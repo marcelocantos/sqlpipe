@@ -18,8 +18,6 @@ let package = Package(
             // copies would duplicate their symbols. lp_lempar.c is a lemon
             // template #included by parse.c, not compiled on its own.
             exclude: [
-                "sqldeep.cpp",
-                "sqlift.cpp",
                 "sqlpipe_pg.cpp",
                 "deepparser/lp_lempar.c",
             ],
@@ -44,6 +42,7 @@ let package = Package(
             name: "Sqlpipe",
             dependencies: ["CSqlpipe"]
         ),
+        .testTarget(name: "SqlpipeTests", dependencies: ["Sqlpipe", "CSqlpipe"]),
     ],
     cxxLanguageStandard: .cxx2b
 )

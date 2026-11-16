@@ -1,8 +1,9 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-#include "include/sqlpipe_capi.h"
+#include "sqlpipe_capi.h"
 #include "include/sqlpipe.h"
+#include "include/sqlpipe_ffi.h"
 
 #include <cstring>
 #include <new>
@@ -14,153 +15,53 @@ struct sqlpipe_master {
     sqlpipe::Master impl;
     sqlpipe_master(sqlite3* db, sqlpipe::MasterConfig cfg)
         : impl(db, std::move(cfg)) {}
+    sqlpipe_master(PGconn* conn, sqlpipe::MasterConfig cfg)
+        : impl(conn, std::move(cfg)) {}
 };
 
 struct sqlpipe_replica {
     sqlpipe::Replica impl;
     sqlpipe_replica(sqlite3* db, sqlpipe::ReplicaConfig cfg)
         : impl(db, std::move(cfg)) {}
+    sqlpipe_replica(PGconn* conn, sqlpipe::ReplicaConfig cfg)
+        : impl(conn, std::move(cfg)) {}
 };
 
 struct sqlpipe_peer {
     sqlpipe::Peer impl;
+    sqlpipe_peer(PGconn* conn, sqlpipe::PeerConfig cfg)
+        : impl(conn, std::move(cfg)) {}
     sqlpipe_peer(sqlite3* db, sqlpipe::PeerConfig cfg)
         : impl(db, std::move(cfg)) {}
+};
+
+// One native dependency/hash engine, independent of replication connections.
+struct sqlpipe_query_watch {
+    sqlite3* db;
+    sqlpipe::QueryWatch watch;
+    sqlite3_session* session = nullptr;
+
+    explicit sqlpipe_query_watch(sqlite3* handle) : db(handle), watch(handle) { reset(); }
+    ~sqlpipe_query_watch() { if (session) sqlite3session_delete(session); }
+
+    void reset() {
+        sqlite3_session* next = nullptr;
+        int rc = sqlite3session_create(db, "main", &next);
+        if (rc == SQLITE_OK) rc = sqlite3session_attach(next, nullptr);
+        if (rc != SQLITE_OK) {
+            if (next) sqlite3session_delete(next);
+            throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, sqlite3_errstr(rc));
+        }
+        if (session) sqlite3session_delete(session);
+        session = next;
+    }
 };
 
 // ── Encoding helpers ────────────────────────────────────────────
 
 namespace {
 
-using Buf = std::vector<uint8_t>;
-
-void put_u8(Buf& b, uint8_t v) { b.push_back(v); }
-
-void put_u32(Buf& b, uint32_t v) {
-    b.push_back(v & 0xFF);
-    b.push_back((v >> 8) & 0xFF);
-    b.push_back((v >> 16) & 0xFF);
-    b.push_back((v >> 24) & 0xFF);
-}
-
-void put_i32(Buf& b, int32_t v) { put_u32(b, static_cast<uint32_t>(v)); }
-
-void put_u64(Buf& b, uint64_t v) {
-    for (int i = 0; i < 8; ++i)
-        b.push_back((v >> (i * 8)) & 0xFF);
-}
-
-void put_i64(Buf& b, int64_t v) { put_u64(b, static_cast<uint64_t>(v)); }
-
-void put_string(Buf& b, const std::string& s) {
-    put_u32(b, static_cast<uint32_t>(s.size()));
-    b.insert(b.end(), s.begin(), s.end());
-}
-
-void put_bytes(Buf& b, const uint8_t* data, size_t len) {
-    b.insert(b.end(), data, data + len);
-}
-
-// Encode a sqlpipe::Value.
-void encode_value(Buf& b, const sqlpipe::Value& v) {
-    if (std::holds_alternative<std::monostate>(v)) {
-        put_u8(b, 0x00);
-    } else if (auto* p = std::get_if<int64_t>(&v)) {
-        put_u8(b, 0x01);
-        put_i64(b, *p);
-    } else if (auto* p = std::get_if<double>(&v)) {
-        put_u8(b, 0x02);
-        uint64_t bits;
-        std::memcpy(&bits, p, 8);
-        put_u64(b, bits);
-    } else if (auto* p = std::get_if<std::string>(&v)) {
-        put_u8(b, 0x03);
-        put_string(b, *p);
-    } else if (auto* p = std::get_if<std::vector<uint8_t>>(&v)) {
-        put_u8(b, 0x04);
-        put_u32(b, static_cast<uint32_t>(p->size()));
-        put_bytes(b, p->data(), p->size());
-    }
-}
-
-// Encode a ChangeEvent.
-void encode_change_event(Buf& b, const sqlpipe::ChangeEvent& e) {
-    put_string(b, e.table);
-    put_u8(b, static_cast<uint8_t>(e.op));
-    put_u32(b, static_cast<uint32_t>(e.pk_flags.size()));
-    for (bool f : e.pk_flags) put_u8(b, f ? 1 : 0);
-    put_u32(b, static_cast<uint32_t>(e.old_values.size()));
-    for (auto& v : e.old_values) encode_value(b, v);
-    put_u32(b, static_cast<uint32_t>(e.new_values.size()));
-    for (auto& v : e.new_values) encode_value(b, v);
-}
-
-// Encode a QueryResult.
-void encode_query_result(Buf& b, const sqlpipe::QueryResult& qr) {
-    put_u64(b, qr.id);
-    put_u32(b, static_cast<uint32_t>(qr.columns.size()));
-    for (auto& col : qr.columns) put_string(b, col);
-    put_u32(b, static_cast<uint32_t>(qr.rows.size()));
-    for (auto& row : qr.rows) {
-        for (auto& v : row) encode_value(b, v);
-    }
-}
-
-// Encode vector<OutMessage> as [u32 count][[serialized msg][u8 delivery]]...
-Buf encode_messages(const std::vector<sqlpipe::OutMessage>& msgs) {
-    Buf b;
-    put_u32(b, static_cast<uint32_t>(msgs.size()));
-    for (auto& om : msgs) {
-        auto wire = sqlpipe::serialize(om.msg);
-        put_bytes(b, wire.data(), wire.size());
-        put_u8(b, static_cast<uint8_t>(om.delivery));
-    }
-    return b;
-}
-
-// Encode vector<PeerOutMessage> as [u32 count][[serialized pmsg][u8 delivery]]...
-Buf encode_peer_messages(const std::vector<sqlpipe::PeerOutMessage>& msgs) {
-    Buf b;
-    put_u32(b, static_cast<uint32_t>(msgs.size()));
-    for (auto& om : msgs) {
-        auto wire = sqlpipe::serialize(om.msg);
-        put_bytes(b, wire.data(), wire.size());
-        put_u8(b, static_cast<uint8_t>(om.delivery));
-    }
-    return b;
-}
-
-// Encode HandleResult.
-Buf encode_handle_result(const sqlpipe::HandleResult& hr) {
-    Buf b;
-    put_u32(b, static_cast<uint32_t>(hr.messages.size()));
-    for (auto& om : hr.messages) {
-        auto wire = sqlpipe::serialize(om.msg);
-        put_bytes(b, wire.data(), wire.size());
-        put_u8(b, static_cast<uint8_t>(om.delivery));
-    }
-    put_u32(b, static_cast<uint32_t>(hr.changes.size()));
-    for (auto& ce : hr.changes) encode_change_event(b, ce);
-    put_u32(b, static_cast<uint32_t>(hr.subscriptions.size()));
-    for (auto& qr : hr.subscriptions) encode_query_result(b, qr);
-    return b;
-}
-
-// Encode PeerHandleResult.
-Buf encode_peer_handle_result(const sqlpipe::PeerHandleResult& phr) {
-    Buf b;
-    put_u32(b, static_cast<uint32_t>(phr.messages.size()));
-    for (auto& om : phr.messages) {
-        auto wire = sqlpipe::serialize(om.msg);
-        put_bytes(b, wire.data(), wire.size());
-        put_u8(b, static_cast<uint8_t>(om.delivery));
-    }
-    put_u32(b, static_cast<uint32_t>(phr.changes.size()));
-    for (auto& ce : phr.changes) encode_change_event(b, ce);
-    put_u32(b, static_cast<uint32_t>(phr.subscriptions.size()));
-    for (auto& qr : phr.subscriptions) encode_query_result(b, qr);
-    return b;
-}
+using namespace sqlpipe::ffi;
 
 // Deserialize multiple messages from a packed buffer.
 // Format: [u32 count][msg1 (with 4B length prefix)][msg2]...
@@ -417,6 +318,20 @@ sqlpipe_error sqlpipe_master_new(
     }
 }
 
+sqlpipe_error sqlpipe_master_new_pg(
+    PGconn* conn, sqlpipe_master_config cfg, sqlpipe_master** out) {
+    try {
+        *out = new sqlpipe_master(conn, to_master_config(cfg));
+        return ok();
+    } catch (const sqlpipe::Error& e) {
+        *out = nullptr;
+        return make_error(e);
+    } catch (const std::exception& e) {
+        *out = nullptr;
+        return make_error(1, e.what());
+    }
+}
+
 void sqlpipe_master_free(sqlpipe_master* m) { delete m; }
 
 sqlpipe_error sqlpipe_master_flush(sqlpipe_master* m, sqlpipe_buf* out) {
@@ -464,6 +379,20 @@ sqlpipe_error sqlpipe_replica_new(
     sqlite3* db, sqlpipe_replica_config cfg, sqlpipe_replica** out) {
     try {
         *out = new sqlpipe_replica(db, to_replica_config(cfg));
+        return ok();
+    } catch (const sqlpipe::Error& e) {
+        *out = nullptr;
+        return make_error(e);
+    } catch (const std::exception& e) {
+        *out = nullptr;
+        return make_error(1, e.what());
+    }
+}
+
+sqlpipe_error sqlpipe_replica_new_pg(
+    PGconn* conn, sqlpipe_replica_config cfg, sqlpipe_replica** out) {
+    try {
+        *out = new sqlpipe_replica(conn, to_replica_config(cfg));
         return ok();
     } catch (const sqlpipe::Error& e) {
         *out = nullptr;
@@ -623,6 +552,20 @@ sqlpipe_error sqlpipe_peer_new(
     }
 }
 
+sqlpipe_error sqlpipe_peer_new_pg(
+    PGconn* conn, sqlpipe_peer_config cfg, sqlpipe_peer** out) {
+    try {
+        *out = new sqlpipe_peer(conn, to_peer_config(cfg));
+        return ok();
+    } catch (const sqlpipe::Error& e) {
+        *out = nullptr;
+        return make_error(e);
+    } catch (const std::exception& e) {
+        *out = nullptr;
+        return make_error(1, e.what());
+    }
+}
+
 void sqlpipe_peer_free(sqlpipe_peer* p) { delete p; }
 
 sqlpipe_error sqlpipe_peer_start(sqlpipe_peer* p, sqlpipe_buf* out) {
@@ -690,6 +633,76 @@ void sqlpipe_peer_owned_tables(
 void sqlpipe_peer_remote_tables(
     sqlpipe_peer* p, char*** out_tables, size_t* out_count) {
     set_to_string_array(p->impl.remote_tables(), out_tables, out_count);
+}
+
+sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out) {
+    try { *out = new sqlpipe_query_watch(db); return ok(); }
+    catch (const sqlpipe::Error& e) { return make_error(e); }
+    catch (const std::exception& e) { return make_error(1, e.what()); }
+}
+void sqlpipe_query_watch_free(sqlpipe_query_watch* w) { delete w; }
+sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* sql, sqlpipe_buf* out) {
+    try {
+        if (!sqlite3_get_autocommit(w->db))
+            throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "subscribe requires a committed database");
+        auto id = w->watch.subscribe(sql);
+        // Evaluate only the new subscription, without draining changes or
+        // notifying existing subscriptions during incomplete replication.
+        try {
+            auto results = w->watch.notify({});
+            for (const auto& result : results) {
+                if (result.id == id) {
+                    Buf b;
+                    encode_query_result(b, result);
+                    *out = to_buf(std::move(b));
+                    return ok();
+                }
+            }
+            throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "missing initial query result");
+        } catch (...) { w->watch.unsubscribe(id); throw; }
+    }
+    catch (const sqlpipe::Error& e) { return make_error(e); }
+    catch (const std::exception& e) { return make_error(1, e.what()); }
+}
+void sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id) { w->watch.unsubscribe(id); }
+sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* w, sqlpipe_buf* out) {
+    try {
+        // A partial transaction is never a published observation. Session
+        // changesets compare the original and current rows, so rollback,
+        // savepoint rollback and same-value updates produce no dirty rows.
+        if (!sqlite3_get_autocommit(w->db)) { *out = {nullptr, 0}; return ok(); }
+        int size = 0;
+        void* raw = nullptr;
+        int rc = sqlite3session_changeset(w->session, &size, &raw);
+        if (rc != SQLITE_OK) throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, sqlite3_errstr(rc));
+        std::unique_ptr<void, decltype(&sqlite3_free)> data(raw, sqlite3_free);
+        sqlite3_changeset_iter* iter = nullptr;
+        rc = sqlite3changeset_start(&iter, size, raw);
+        if (rc != SQLITE_OK) throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, sqlite3_errstr(rc));
+        std::set<std::string> tables;
+        while ((rc = sqlite3changeset_next(iter)) == SQLITE_ROW) {
+            const char* table = nullptr;
+            int columns, operation, indirect;
+            int op_rc = sqlite3changeset_op(iter, &table, &columns, &operation, &indirect);
+            if (op_rc != SQLITE_OK) { rc = op_rc; break; }
+            tables.insert(table);
+        }
+        int finish_rc = sqlite3changeset_finalize(iter);
+        if (rc != SQLITE_DONE || finish_rc != SQLITE_OK)
+            throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, sqlite3_errstr(rc != SQLITE_DONE ? rc : finish_rc));
+        // Table-level invalidation is conservative for arbitrary SQL, including
+        // scalar subqueries whose changed columns are not represented by the
+        // optional native predicate optimizer. Native result hashes still
+        // suppress unchanged projections.
+        auto results = w->watch.notify(tables);
+        w->reset();
+        Buf b;
+        put_u32(b, static_cast<uint32_t>(results.size()));
+        for (const auto& result : results) encode_query_result(b, result);
+        *out = to_buf(std::move(b));
+        return ok();
+    } catch (const sqlpipe::Error& e) { return make_error(e); }
+      catch (const std::exception& e) { return make_error(1, e.what()); }
 }
 
 // ── Database utilities ──────────────────────────────────────────

@@ -62,3 +62,28 @@ func TestPeerFrameBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleResultCorpus(t *testing.T) {
+	raw, err := os.ReadFile("testdata/handle-result.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values []int
+	if err = json.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, len(values))
+	for i, v := range values {
+		b[i] = byte(v)
+	}
+	hr, err := decodeHandleResultBytes(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hr.Messages) != 2 || hr.Messages[0].Delivery != DeliveryReliable || hr.Messages[1].Delivery != DeliveryBestEffort {
+		t.Fatalf("messages: %+v", hr.Messages)
+	}
+	if hr.Messages[1].Msg.(AckMsg).Seq != 56 || hr.Subscriptions[0].ID != 42 {
+		t.Fatal(hr)
+	}
+}

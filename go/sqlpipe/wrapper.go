@@ -21,42 +21,9 @@ int sqldeep_register_sqlite(sqlite3* db);
 
 void sqlpipe_reconcile_schema_hash(sqlite3* db);
 
-typedef struct sqlift_db sqlift_db;
-typedef struct sqlift_apply_options {
-	unsigned int allow;
-} sqlift_apply_options;
-
-enum sqlift_error_type {
-	SQLIFT_OK = 0,
-	SQLIFT_ERROR = 1,
-	SQLIFT_PARSE_ERROR = 2,
-	SQLIFT_EXTRACT_ERROR = 3,
-	SQLIFT_DIFF_ERROR = 4,
-	SQLIFT_APPLY_ERROR = 5,
-	SQLIFT_DRIFT_ERROR = 6,
-	SQLIFT_DESTRUCTIVE_ERROR = 7,
-	SQLIFT_BREAKING_CHANGE_ERROR = 8,
-	SQLIFT_JSON_ERROR = 9,
-	SQLIFT_REBUILD_ERROR = 10,
-};
-
-#define SQLIFT_ALLOW_REBUILD        (1u << 0)
-#define SQLIFT_ALLOW_DESTRUCTIVE    (1u << 1)
-#define SQLIFT_ALLOW_LOOSEN         (1u << 2)
-#define SQLIFT_ALLOW_DATA_DEPENDENT (1u << 3)
-#define SQLIFT_ALLOW_ALL            (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE \
-                                     | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT)
-
+#include "internal/c/sqlift.h"
+// sqlpipe shim over the canonical sqlift C API.
 sqlift_db* sqlift_db_wrap(sqlite3* handle);
-void sqlift_db_close(sqlift_db* db);
-char* sqlift_parse(const char* ddl, int* err_type, char** err_msg);
-char* sqlift_extract(sqlift_db* db, int* err_type, char** err_msg);
-char* sqlift_diff(const char* current_json, const char* desired_json,
-                  int* err_type, char** err_msg);
-int sqlift_apply(sqlift_db* db, const char* plan_json,
-                 const sqlift_apply_options opts,
-                 int* err_type, char** err_msg);
-void sqlift_free(void* ptr);
 
 // SQLITE_TRANSIENT is a macro casting -1 to a function pointer,
 // which CGo can't handle. Provide a C wrapper.
@@ -927,6 +894,10 @@ func decodeHandleResult(buf C.sqlpipe_buf) (HandleResult, error) {
 	}
 	defer C.sqlpipe_free_buf(buf)
 	data := C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))
+	return decodeHandleResultBytes(data)
+}
+
+func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 	d := &decoder{data: data}
 
 	// Messages.

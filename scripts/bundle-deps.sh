@@ -21,6 +21,9 @@
 # Usage: scripts/bundle-deps.sh
 
 set -euo pipefail
+if [ "${1:-}" = --check ]; then
+    exec python3 "$(dirname "$0")/sync-wrappers.py" --check
+fi
 cd "$(git rev-parse --show-toplevel)"
 
 SQLDEEP_SUB=vendor/github.com/marcelocantos/sqldeep
@@ -266,3 +269,5 @@ else
     echo "Warning: $DEEPPARSER_SUB not found — wrapper deepparser sources not refreshed" >&2
 fi
 echo "Copied to Go and Swift wrappers"
+
+python3 scripts/sync-wrappers.py

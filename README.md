@@ -103,10 +103,10 @@ but the SQLite fault matrix does not cover Postgres.
 |---|---|---|---|
 | C++ | `dist/sqlpipe.h` + `dist/sqlpipe.cpp` | Copy two files (includes sqlpipe + sqlift + sqldeep) | Full API, including Relay and prediction |
 | Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction present |
-| Swift | `swift/` | SPM package (`CSqlpipe` + `Sqlpipe`) | Prediction via `TruthReplica`; `make gate` runs `swift build` only |
-| TypeScript/Wasm | `web/` | `cv wasm` then `npx tsc` in `web/` | **Reduced:** no prediction API; HandleResult omits the delivery byte |
+| Swift | `swift/` | SPM package (`CSqlpipe` + `Sqlpipe`) | Prediction via `TruthReplica`; `make gate` runs `swift test` |
+| TypeScript/Wasm | `web/` | `cv wasm` then `npx tsc` in `web/` | **Reduced:** no prediction API; HandleResult shares the native delivery-byte framing |
 
-`scripts/bundle-deps.sh` copies `dist/` into the Go and Swift trees. That copy is not a gate lockstep check. Relay has no C ABI.
+`scripts/bundle-deps.sh` copies `dist/` into the Go and Swift trees. The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.py --check`. Relay has no C ABI.
 
 ## Requirements
 
@@ -209,8 +209,8 @@ for (auto& om : msgs) {
 `OutMessage` pairs a `Message` with a `Delivery` hint (`Reliable` or
 `BestEffort`). `serialize` / `handle_message` take the inner `Message`.
 Working in-process patterns live in `tests/test_integration.cpp` (the
-doctest suite is the shipped C++ path). `examples/loopback.cpp` is not
-kept in lockstep with `OutMessage` and is not built by the owner gate.
+doctest suite is the shipped C++ path). `cv example` runs a loopback
+handshake and live insert/update/delete, checks convergence, and runs in the owner gate.
 
 ## Building
 
@@ -222,12 +222,11 @@ cv test     # C++ doctest suite (tests/test_*.cpp); live Postgres if PG* is set
 cv wasm     # Wasm module (requires emscripten); reduced TS surface, see above
 ```
 
-`cv example` (`examples/loopback.cpp`) does not currently compile:
-`Master::flush()` returns `std::vector<OutMessage>`, while the example still
-passes that vector to a `deliver` that takes `const std::vector<Message>&`.
-`make gate` runs `cv test`, Go tests (including the live Postgres binding),
-`swift build`, and Wasm+TS smoke — not
-`cv example`.
+`make gate` runs C++ tests with live Postgres, the loopback example,
+a 60-second instrumented fuzz smoke, Go tests, Swift tests, and Wasm+TS smoke
+when those toolchains are installed. TLC is a manual oracle; see `hygiene.yaml`. The owner gate requires
+`govulncheck` and an LLVM compiler with libFuzzer. On macOS, install LLVM;
+Apple Xcode clang does not ship the libFuzzer runtime.
 
 If you use an agentic coding tool (Claude Code, Cursor, Copilot, etc.), include
 [`dist/sqlpipe-agents-guide.md`](dist/sqlpipe-agents-guide.md) in your project
@@ -777,4 +776,4 @@ Third-party dependencies:
 - **sqldeep** — Apache 2.0
 - **doctest** — MIT (test only)
 
-Logging is a `LogCallback` (`SQLPIPE_LOG`); there is no spdlog dependency.
+Logging is a `LogCallback` (`SQLPIPE_LOG`).

@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <cstdlib>
+#include <sqlpipe_ffi.h>
 using namespace sqlpipe;
 
 TEST_CASE("wire corpus matches shipped C++ encoder") {
@@ -21,8 +22,10 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         RowHashesMsg{{{"t", -2, 1023, {{-2, 2, {0xaa, 0xffffffffffffffffULL}}}}}},
         DiffReadyMsg{99, large, {{"t", {-2, 4}}}}
     };
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 1);
-    // One entry per variant, plus the compressed Changeset variant.
+    // Cover every source variant, plus raw and compressed Changesets.
+    std::set<size_t> variants;
+    for (const auto& msg : cases) variants.insert(msg.index());
+    REQUIRE(variants.size() == std::variant_size_v<Message>);
     REQUIRE(cases.size() == std::variant_size_v<Message> + 1);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
@@ -41,4 +44,20 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
     nlohmann::json expected;
     input >> expected;
     CHECK(actual == expected);
+}
+
+
+TEST_CASE("FFI corpus matches shared HandleResult encoder") {
+    HandleResult hr;
+    hr.messages = {{AckMsg{55}, Delivery::Reliable}, {AckMsg{56}, Delivery::BestEffort}};
+    hr.subscriptions = {{42, {"n", "label"}, {{int64_t{7}, std::string{"ok"}}}}};
+    auto bytes = ffi::encode_handle_result(hr);
+    const char* path = "go/sqlpipe/testdata/handle-result.json";
+    if (std::getenv("SQLPIPE_WRITE_WIRE_CORPUS")) {
+        std::ofstream(path) << nlohmann::json(bytes).dump() << "\n";
+    }
+    std::ifstream input(path);
+    REQUIRE(input.good());
+    nlohmann::json expected; input >> expected;
+    CHECK(nlohmann::json(bytes) == expected);
 }

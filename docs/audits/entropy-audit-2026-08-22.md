@@ -668,3 +668,37 @@ vector.
 
 No rewrite of `dist/sqlpipe.cpp` is required to close the P1s.
 )
+
+## Remediation evidence — 2026-11-16
+
+The findings above remain the historical snapshot. The T30 remediation branch
+closes ENT-001 through ENT-010 against the current local owner gate.
+
+| Finding | Standing oracle |
+|---|---|
+| ENT-001 | `scripts/sync-wrappers.py --check` in `make gate`; deliberate Swift core drift rejected |
+| ENT-002 | `wire corpus matches shipped C++ encoder` and Go `TestWireCorpus`, all Message variants plus LZ4; max-size and peer-frame rejection tests |
+| ENT-003 | `FFI corpus matches shared HandleResult encoder`, Go `TestHandleResultCorpus`, TS `node test-ffi.mjs`; prediction unsupported on Wasm is catalogue-checked |
+| ENT-004 | `cv example` in the owner gate, with a final state/row equality check |
+| ENT-005 | `scripts/check-docs.py` in the owner gate; deliberate catalogue drift rejected |
+| ENT-006 | Swift `testPeerLogContextsAreIndependent` and `testPeerHandshakeAndLiveInsert` in `swift test` |
+| ENT-007 | Instrumented `cv fuzz` (60 seconds), the quoted-table replication test, and a regression for the malformed peer allocation found by fuzzing; TLC is explicitly manual |
+| ENT-008 | Cgo includes the canonical C-only sqlift header; wrapper drift check and Go migration tests |
+| ENT-009 | Wrapper checker rejects obsolete copies/dead hash source; Swift tests pass after deletion |
+| ENT-010 | Existing `hygiene.yaml` refreshed without lowering any floor; hygiene validator PASS; govulncheck and npm audit owner-gated |
+
+Pueue task 65 ran `make gate` successfully, including real ephemeral Postgres,
+native C++, Go (SQLite and Postgres), Swift and Wasm/TS. No release was used
+as a verification loop. Fuzz first exposed an oversized peer-frame reserve;
+the regression rejects that six-byte input before allocation.
+
+Verification scope: codec identity and generated-copy/doc checks are binary
+and metadata contracts, so unit/meta guards are their complete oracle.
+The replication checks use shipped library/binding paths and real embedded
+SQLite or live Postgres. They do not claim coverage of a host application's
+transport, UI, or provider integration. TLC, additional OS gates, native-CVE
+scanning and other declared hygiene gaps remain outside this closure.
+
+Wasm and TS must ship together because delivery bytes now match the native
+binding format. Wasm prediction remains unsupported. The settling-clock
+consequence is recorded in STABILITY.md and T2.
