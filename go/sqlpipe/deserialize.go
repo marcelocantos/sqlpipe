@@ -156,6 +156,9 @@ func DeserializePeer(buf []byte) (PeerMessage, error) {
 	}
 
 	total := binary.LittleEndian.Uint32(buf[:4])
+	if total < 2 || uint64(total)+4 != uint64(len(buf)) || total > MaxMessageSize {
+		return PeerMessage{}, errorf(ErrProtocol, "invalid peer message length")
+	}
 	role := SenderRole(buf[4])
 	if role != RoleAsMaster && role != RoleAsReplica {
 		return PeerMessage{}, errorf(ErrProtocol, "invalid sender role: %d", buf[4])
@@ -436,4 +439,3 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 	}
 	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes}, nil
 }
-
