@@ -10,8 +10,8 @@ cxxflags = -Wall -Wextra -Wpedantic $sqlite_flags
 
 vendor      = vendor
 sqldeep     = ../sqldeep
-deepparser  = $vendor/github.com/marcelocantos/deepparser
-incflags    = -Idist -I$vendor/include -I$deepparser/src
+deepparser  = go/sqlpipe/internal/c/deepparser
+incflags    = -Idist -I$vendor/include -I$deepparser
 
 # Optional live Postgres engine (tests/test_postgres_sync.cpp). Absent libpq →
 # constructors throw; the suite skips at runtime / compile-time.
@@ -109,9 +109,9 @@ build/tests/{name}.o: tests/{name}.cpp
 build/examples/{name}.o: examples/{name}.cpp
     $cxx $cxxflags $incflags -c $input -o $target
 
-build/deepparser/{name}.o: $deepparser/src/{name}.c
-    $cc -w -O2 -I$deepparser/src -c $input -o $target
+build/deepparser/{name}.o: $deepparser/{name}.c
+    $cc -w -O2 -I$deepparser -c $input -o $target
 
-build/wasm/deepparser/{name}.o: $deepparser/src/{name}.c
-    emcc -w -O2 -DARENA_DEFAULT_ALIGN=16 -I$deepparser/src -c $input -o $target
+build/wasm/deepparser/{name}.o: $deepparser/{name}.c
+    emcc -w -O2 -DARENA_DEFAULT_ALIGN=16 -I$deepparser -c $input -o $target
 

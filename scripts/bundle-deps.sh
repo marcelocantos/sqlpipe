@@ -49,6 +49,9 @@ else
     exit 1
 fi
 
+# Keep the EXPLAIN AST rewrite until the bundled sqldeep revision has it.
+git apply vendor/patches/sqldeep-explain.patch
+
 # Postgres extract/parse-on/diff/apply ships in sqlift itself
 # (sqlift_db_wrap_exec). Do not re-apply a local patch on top.
 
@@ -245,11 +248,19 @@ cp dist/sqlpipe.h swift/Sources/CSqlpipe/include/
 # feeds cgo the wrong prototypes. Keep it in lockstep with the source of truth.
 cp go/sqlpipe/sqlpipe_capi.{h,cpp} go/sqlpipe/internal/c/
 
-# ── 6. Sync deepparser sources to wrappers ────────────────────
-# The bundled sqldeep parses input via deepparser. Wrappers must
-# vendor deepparser sources so consumers don't need to fetch them.
+# ── 6. Sync deepparser sources ────────────────────────────────
+# C++, Wasm, and Go compile the Go vendored copy. Swift ships its own copy.
 if [ -d "$DEEPPARSER_SUB/src" ]; then
-    dp_files=(arena.c arena.h liteparser.c liteparser.h liteparser_internal.h lp_lempar.c lp_tokenize.c lp_unparse.c parse.c parse.h)
+    # Regenerate from the patched grammar without modifying the submodule.
+    mkdir -p build
+    parser_tmp=$(mktemp -d "$PWD/build/bundle-parser.XXXXXX")
+    trap 'rm -rf "$parser_tmp"' EXIT
+    cp "$DEEPPARSER_SUB/src/"{lp_parse.y,lp_lempar.c} "$parser_tmp/"
+    patch --batch --forward "$parser_tmp/lp_parse.y" < vendor/patches/deepparser-explain.patch
+    "${CC:-cc}" -O2 -o "$parser_tmp/lemon" "$DEEPPARSER_SUB/tool/lemon.c"
+    (cd "$parser_tmp" && ./lemon -q -Tlp_lempar.c lp_parse.y)
+
+    dp_files=(arena.c arena.h liteparser.c liteparser.h liteparser_internal.h lp_lempar.c lp_tokenize.c lp_unparse.c)
     # Both the Go and Swift wrappers compile the bundled sqlpipe.cpp, which
     # parses via deepparser; each must vendor the deepparser sources so
     # consumers don't need to fetch them. (The Swift package excludes
@@ -260,6 +271,8 @@ if [ -d "$DEEPPARSER_SUB/src" ]; then
         for f in "${dp_files[@]}"; do
             cp "$DEEPPARSER_SUB/src/$f" "$dest/"
         done
+        cp "$parser_tmp/lp_parse.c" "$dest/parse.c"
+        cp "$parser_tmp/lp_parse.h" "$dest/parse.h"
     done
     echo "Copied deepparser sources to Go and Swift wrappers ($(cd "$DEEPPARSER_SUB" && git describe --tags --always))"
 else
