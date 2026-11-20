@@ -208,9 +208,8 @@ for (auto& om : msgs) {
 
 `OutMessage` pairs a `Message` with a `Delivery` hint (`Reliable` or
 `BestEffort`). `serialize` / `handle_message` take the inner `Message`.
-Working in-process patterns live in `tests/test_integration.cpp` (the
-doctest suite is the shipped C++ path). `examples/loopback.cpp` is not
-kept in lockstep with `OutMessage` and is not built by the owner gate.
+`examples/loopback.cpp` is the same in-process loop, and `make gate`
+builds and runs it (`cv example`).
 
 ## Building
 
@@ -222,12 +221,9 @@ cv test     # C++ doctest suite (tests/test_*.cpp); live Postgres if PG* is set
 cv wasm     # Wasm module (requires emscripten); reduced TS surface, see above
 ```
 
-`cv example` (`examples/loopback.cpp`) does not currently compile:
-`Master::flush()` returns `std::vector<OutMessage>`, while the example still
-passes that vector to a `deliver` that takes `const std::vector<Message>&`.
-`make gate` runs `cv test`, Go tests (including the live Postgres binding),
-`swift build`, and Wasm+TS smoke — not
-`cv example`.
+`make gate` runs the wrapper lockstep check, `cv example`, `cv test`,
+Go tests (including the live Postgres binding), `swift build`, and
+Wasm+TS smoke when those toolchains are on `PATH`.
 
 If you use an agentic coding tool (Claude Code, Cursor, Copilot, etc.), include
 [`dist/sqlpipe-agents-guide.md`](dist/sqlpipe-agents-guide.md) in your project

@@ -22,10 +22,9 @@ Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
 Requires C++23. SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 -DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile).
 
-`cv example` (`examples/loopback.cpp`) does **not** compile: `flush()`
-returns `std::vector<OutMessage>` and the example still takes
-`vector<Message>`. The owner gate does not run it. Use
-`tests/test_integration.cpp` for a working in-process loop.
+`cv example` (`examples/loopback.cpp`) is an in-process Master/Replica
+loop. `make gate` runs it. `tests/test_integration.cpp` is the doctest
+coverage of the same loop.
 
 `compile_flags.txt` is stale (`-std=c++20`, a non-existent spdlog
 include). Follow `cvfile`, not that file.
@@ -220,7 +219,7 @@ dist/sqlpipe.h                 Public C++ API
 dist/sqlpipe.cpp               Implementation (sqlift + sqldeep bundled)
 dist/sqlpipe-agents-guide.md   Condensed C++ consumer / agent API
 tests/                         doctest files + fuzz_deserialize.cpp
-examples/loopback.cpp          Stale vs OutMessage; not in CI
+examples/loopback.cpp          In-process loop; `cv example`, run by `make gate`
 vendor/                        sqlite3, lz4, json, doctest, submodules
 go/sqlpipe/                    Go CGo wrapper + C-API
 swift/                         SPM: CSqlpipe + Sqlpipe
@@ -257,7 +256,7 @@ Do not cite a frozen case count in docs; read `cv test` output.
 
 There is no GitHub Actions workflow. The owner oracle is local `make gate`
 (host `cv test` with live Postgres, Go tests, and Swift/Wasm when those
-toolchains are on PATH). Not in that gate: example, fuzz, TLC, Swift tests,
+toolchains are on PATH). Not in that gate: fuzz, TLC, Swift tests,
 wrapper-copy lockstep.
 
 ## Conventions

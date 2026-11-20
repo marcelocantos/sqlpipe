@@ -21,6 +21,10 @@ echo "→ wrapper lockstep"
 python3 scripts/check-wrapper-lockstep.py
 echo "✓ wrapper lockstep"
 
+echo "→ cv example"
+cv example
+echo "✓ cv example"
+
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"
 cv test
 echo "✓ cv test"

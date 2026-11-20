@@ -27,7 +27,7 @@ when those toolchains are on PATH).
 
 Streaming SQLite replication. Two-file C++ library: `dist/sqlpipe.h` +
 `dist/sqlpipe.cpp` (sqlift + sqldeep bundled). C++23. Outgoing methods
-return `OutMessage`, not bare `Message`. Shipped C++ gate is `cv test`;
-`cv example` does not compile.
+return `OutMessage`, not bare `Message`. The owner gate runs `cv test`
+and `cv example`.
 
 @AGENTS.md
