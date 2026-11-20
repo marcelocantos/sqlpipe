@@ -30,10 +30,16 @@ copy("go/sqlpipe/sqlpipe_capi.cpp", "go/sqlpipe/internal/c/sqlpipe_capi.cpp")
 copy("go/sqlpipe/sqlpipe_capi.cpp", "swift/Sources/CSqlpipe/sqlpipe_capi.cpp",
      transform=lambda data: data.replace(b"internal/c/", b"include/"))
 dp = "vendor/github.com/marcelocantos/deepparser/"
+go_dp = "go/sqlpipe/internal/c/deepparser/"
+swift_dp = "swift/Sources/CSqlpipe/deepparser/"
 for name in ("arena.c", "arena.h", "liteparser.c", "liteparser.h", "liteparser_internal.h",
-             "lp_lempar.c", "lp_tokenize.c", "lp_unparse.c", "parse.c", "parse.h", "LICENSE"):
+             "lp_lempar.c", "lp_tokenize.c", "lp_unparse.c", "LICENSE"):
     source = dp + ("" if name == "LICENSE" else "src/") + name
-    copy(source, "go/sqlpipe/internal/c/deepparser/" + name, "swift/Sources/CSqlpipe/deepparser/" + name)
+    copy(source, go_dp + name, swift_dp + name)
+# The bundler compiles the patched grammar into the parser used by Go,
+# native C++ and Wasm. Swift ships a copy of that same parser.
+for name in ("parse.c", "parse.h"):
+    copy(go_dp + name, go_dp + name, swift_dp + name)
 # cgo only watches native files in the package directory, not internal/c.
 # Force a new package build when any vendored native source/header changes.
 digest = hashlib.sha256()

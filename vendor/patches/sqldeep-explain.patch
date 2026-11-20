@@ -1,0 +1,20 @@
+diff --git a/vendor/src/sqldeep.cpp b/vendor/src/sqldeep.cpp
+index ae94ecc..3ca8a4f 100644
+--- a/vendor/src/sqldeep.cpp
++++ b/vendor/src/sqldeep.cpp
+@@ -383,4 +383,7 @@ private:
+     void walk_for_aliases(LpNode *node) {
+         switch (node->kind) {
++            case LP_STMT_EXPLAIN:
++                build_alias_map(node->u.explain.stmt);
++                break;
+             case LP_STMT_SELECT:
+                 build_alias_map(node->u.select.from);
+@@ -613,4 +616,7 @@ private:
+     void walk_children(LpNode *node, int depth, XmlMode mode) {
+         switch (node->kind) {
++            case LP_STMT_EXPLAIN:
++                node->u.explain.stmt = walk(node->u.explain.stmt, depth, mode);
++                break;
+             case LP_STMT_SELECT:
+                 walk_list(&node->u.select.result_columns, depth, mode);

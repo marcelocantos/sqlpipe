@@ -90,8 +90,8 @@ cd web && npx tsc && node dist/test/smoke.test.js
 framing: `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild Wasm and
 TS together. Smoke covers handshake + live insert + QueryWatch.
 
-deepparser is linked from the `vendor/github.com/marcelocantos/deepparser`
-submodule.
+Native and Wasm builds link the patched deepparser sources in
+`go/sqlpipe/internal/c/deepparser`, refreshed by `scripts/bundle-deps.sh`.
 
 ## Dependencies
 
@@ -99,7 +99,7 @@ submodule.
 - **LZ4** — `vendor/src/lz4.c` + `vendor/include/lz4.h`
 - **sqlift** — submodule `vendor/github.com/marcelocantos/sqlift` (bundled into dist)
 - **sqldeep** — submodule `vendor/github.com/marcelocantos/sqldeep` (bundled into dist)
-- **deepparser** — submodule `vendor/github.com/marcelocantos/deepparser` (linked, not bundled)
+- **deepparser** — submodule `vendor/github.com/marcelocantos/deepparser` (patched during bundling and linked separately)
 - **doctest** — `vendor/include/doctest.h` (test only)
 - **nlohmann/json** — `vendor/include/nlohmann/json.hpp`
 

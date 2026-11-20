@@ -1,0 +1,19 @@
+--- lp_parse.y
++++ lp_parse.y
+@@ -114,3 +114,3 @@
+ }
+-ecmd ::= explain cmdx SEMI.       {NEVER-REDUCE}
++ecmd ::= explain cmdx SEMI.
+ explain ::= EXPLAIN.              { ctx->explain = 1; }
+@@ -118,6 +118,8 @@
+ cmdx ::= cmd. {
+-  if( ctx->explain && ctx->result ){
+-    ctx->result = lp_make_explain(ctx, ctx->explain==2, ctx->result);
+-    ctx->explain = 0;
++  if (ctx->explain && ctx->result) {
++    LpNode *explained = lp_make_explain(ctx, ctx->explain == 2, ctx->result);
++    if (explained) lp_list_append(ctx, &ctx->stmts, explained);
++    ctx->result = NULL;
+   }
++  ctx->explain = 0;
+ }
