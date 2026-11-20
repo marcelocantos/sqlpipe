@@ -3,7 +3,10 @@
 
 package sqlpipe
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"sort"
+)
 
 // Serialize encodes a Message to a length-prefixed byte buffer.
 // Format: [4-byte LE length][1-byte tag][payload...]
@@ -15,8 +18,11 @@ func Serialize(msg Message) []byte {
 		buf = append(buf, byte(TagHello))
 		buf = putU32(buf, m.ProtocolVersion)
 		buf = putFingerprint(buf, m.SchemaVersion)
-		buf = putU32(buf, uint32(len(m.OwnedTables)))
-		for _, t := range m.OwnedTables {
+		tables := append([]string(nil), m.OwnedTables...)
+		sort.Strings(tables)
+		tables = compactTables(tables)
+		buf = putU32(buf, uint32(len(tables)))
+		for _, t := range tables {
 			buf = putString(buf, t)
 		}
 		buf = putI64(buf, int64(m.LastSeq))
@@ -146,4 +152,16 @@ func putString(buf []byte, s string) []byte {
 func putFingerprint(buf []byte, fp SchemaVersion) []byte {
 	buf = putU32(buf, uint32(len(fp)))
 	return append(buf, fp...)
+}
+
+// Hello tables are a C++ set: ordering and duplicates have no wire meaning.
+func compactTables(tables []string) []string {
+	n := 0
+	for _, table := range tables {
+		if n == 0 || tables[n-1] != table {
+			tables[n] = table
+			n++
+		}
+	}
+	return tables[:n]
 }

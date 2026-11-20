@@ -1,6 +1,11 @@
 # Local dependency patches
 
-None. Postgres extract, parse-on, diff, and apply live in the sqlift
-submodule (`sqlift_db_wrap_exec`). `scripts/bundle-deps.sh` copies
-`dist/sqlift.h` and `dist/sqlift.cpp` directly. Do not reintroduce a
-patch that forks that API.
+`scripts/bundle-deps.sh` applies two patches for T38.
+
+- `deepparser-explain.patch` makes the reachable `EXPLAIN` rule legal and
+  records the wrapped statement. The bundler regenerates `parse.c` and
+  `parse.h` with the submodule's Lemon generator.
+- `sqldeep-explain.patch` rewrites the statement inside the `EXPLAIN` node.
+
+Drop each patch when its upstream fix is in the corresponding submodule pin.
+The bundler copies sqlift directly, including its PostgreSQL support.

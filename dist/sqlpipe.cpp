@@ -553,7 +553,9 @@ Message deserialize(std::span<const std::uint8_t> buf) {
 
     Reader r(buf);
     auto total_len = r.read_u32();
-    (void)total_len;  // already have the full buffer
+    if (total_len != buf.size() - 4) {
+        throw Error(ErrorCode::ProtocolError, "invalid message length");
+    }
 
     auto tag = static_cast<MessageTag>(r.read_u8());
 
@@ -869,8 +871,8 @@ std::vector<std::string> get_tracked_tables(
         // PRIMARY KEY (a rowid alias). PRAGMA table_info column 5 is the
         // 1-based PK position (0 = not part of the PK); column 2 is the
         // declared type.
-        std::string pragma = "PRAGMA table_info('" + name + "')";
-        auto pk_stmt = prepare(db, pragma.c_str());
+        auto pk_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
+        sqlite3_bind_text(pk_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
         int pk_count = 0;
         std::string pk_type;
         while (sqlite3_step(pk_stmt.get()) == SQLITE_ROW) {
@@ -2337,8 +2339,8 @@ SchemaMap build_schema_map(sqlite3* db) {
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
         std::string table(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
-        std::string pragma = "PRAGMA table_info('" + table + "')";
-        auto col_stmt = prepare(db, pragma.c_str());
+        auto col_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
+        sqlite3_bind_text(col_stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
         TableSchema cols;
         while (sqlite3_step(col_stmt.get()) == SQLITE_ROW) {
             int idx = sqlite3_column_int(col_stmt.get(), 0);
@@ -6328,6 +6330,10 @@ PeerMessage deserialize_peer(std::span<const std::uint8_t> buf) {
         (static_cast<std::uint32_t>(buf[1]) << 8) |
         (static_cast<std::uint32_t>(buf[2]) << 16) |
         (static_cast<std::uint32_t>(buf[3]) << 24);
+
+    if (total < 2 || total > kMaxMessageSize || total != buf.size() - 4) {
+        throw Error(ErrorCode::ProtocolError, "invalid peer message length");
+    }
 
     auto role = static_cast<SenderRole>(buf[4]);
     if (role != SenderRole::AsMaster && role != SenderRole::AsReplica) {
@@ -11128,6 +11134,9 @@ private:
 
     void walk_for_aliases(LpNode *node) {
         switch (node->kind) {
+            case LP_STMT_EXPLAIN:
+                build_alias_map(node->u.explain.stmt);
+                break;
             case LP_STMT_SELECT:
                 build_alias_map(node->u.select.from);
                 for (int i = 0; i < node->u.select.result_columns.count; i++)
@@ -11358,6 +11367,9 @@ private:
 
     void walk_children(LpNode *node, int depth, XmlMode mode) {
         switch (node->kind) {
+            case LP_STMT_EXPLAIN:
+                node->u.explain.stmt = walk(node->u.explain.stmt, depth, mode);
+                break;
             case LP_STMT_SELECT:
                 walk_list(&node->u.select.result_columns, depth, mode);
                 node->u.select.from   = walk(node->u.select.from, depth, mode);

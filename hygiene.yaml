@@ -4,25 +4,25 @@
 #
 # Honest init (2026-08-22): floors are the held tier this tree already reaches.
 # Gaps sit above the floor in the aspires band. Owner oracle is `make gate`
-# (docker Postgres + cv test + go test). `cv example` does not compile.
-# Do not read this file as a promise to add scanners or a format/lint job.
+# (live Postgres + C++/Go/Swift/Wasm tests, example and fuzz smoke).
+# Dependency scans run in the owner gate; native-CVE/SAST gaps remain declared.
 
 schema_version: 1
 
 repo: sqlpipe
 aspires: 3
 floors:            # per-dimension held-tier ratchet; below floor => DRIFT
-  correctness: 1   # make gate is the owner oracle; example stale; fuzz/TLA not in gate
+  correctness: 1   # make gate is the owner oracle; TLC and the OS matrix remain manual
   security: 2      # vendor + go.sum; GitHub secret scan is T3 with planned SAST
   quality: 1       # -Wall -Wextra -Wpedantic in cvfile; no format/lint CI gate
   deps: 2          # vendor + go.sum + NOTICE; no Dependabot
   release: 2       # MINOR v* tags + version macros; no release.yml (library)
   governance: 2    # Apache-2.0 + squash-only; no SECURITY.md
-  build: 2         # cvfile + CI; Makefile is the bullseye hook only
+  build: 2         # cvfile + owner gate + bullseye hook
   docs: 2          # README + STABILITY + agents-guide; TLA not in CI
   perf: 0          # doctest bench exists; no perf regression gate
   vcs: 1           # master + .gitignore; no committed hooks / branch protection
-  agent: 2         # CLAUDE.md / bullseye / agents-guide; no AGENTS.md on master
+  agent: 2         # AGENTS.md / bullseye / agents-guide
 
 tiers:
   1: baseline    # LICENSE + README + .gitignore; tests build & run
@@ -82,25 +82,21 @@ items:
 
   - id: correctness.swift-build
     dim: correctness
-    desc: Swift package (swift build) compiles when swift is on PATH
+    desc: Swift package builds as part of swift test when swift is installed
     state: present
     cadence: continuous
     enforce: warning
     tier: 2
-    evidence: {file: {path: scripts/gate.sh, matches: 'swift build'}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'swift test'}}
 
   - id: correctness.examples
     dim: correctness
-    desc: examples/loopback.cpp builds and runs in CI
-    state: planned
+    desc: Loopback example runs and checks live replication in the owner gate
+    state: enforced
     cadence: continuous
-    enforce: warning
+    enforce: blocking
     tier: 2
-    reason: >-
-      cv example does not compile (flush() returns vector<OutMessage>; the
-      example still takes vector<Message>). CI does not run it. Integration
-      coverage is tests/test_integration.cpp.
-    evidence: {absent: {ci_step: {workflow: ci.yml, name: Example}}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'cv example'}}
 
   - id: correctness.fuzz-harness
     dim: correctness
@@ -113,23 +109,21 @@ items:
 
   - id: correctness.fuzz-ci
     dim: correctness
-    desc: Fuzz harness runs in CI
-    state: planned
+    desc: Instrumented core fuzz smoke runs for 60 seconds in the owner gate
+    state: enforced
     cadence: continuous
-    enforce: informational
+    enforce: blocking
     tier: 3
-    reason: cv fuzz / tests/fuzz_deserialize.cpp exist; CI does not invoke them.
-    evidence: {absent: {ci_job: ci.yml#fuzz}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'cv fuzz'}}
 
   - id: correctness.tlc-ci
     dim: correctness
-    desc: TLC model-checks formal/Convergence.tla in CI
-    state: planned
-    cadence: continuous
+    desc: TLC model and configuration are available; execution remains manual
+    state: present
+    cadence: periodic:quarterly
     enforce: informational
     tier: 3
-    reason: formal/Convergence.tla exists; TLC is not a CI job (AGENTS.md).
-    evidence: {absent: {ci_job: ci.yml#tlc}}
+    evidence: {file: {path: formal/Convergence.cfg}}
 
   - id: correctness.postgres-live
     dim: correctness
@@ -142,13 +136,12 @@ items:
 
   - id: correctness.swift-tests
     dim: correctness
-    desc: Swift package has an in-package test target run in CI
-    state: planned
+    desc: Swift tests exercise independent logging and handshake plus live insert
+    state: enforced
     cadence: continuous
-    enforce: warning
+    enforce: blocking
     tier: 3
-    reason: CI is `swift build` only; there is no in-package test target.
-    evidence: {absent: {ci_step: {workflow: ci.yml, name: Swift test}}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'swift test'}}
 
   - id: correctness.windows
     dim: correctness
@@ -229,13 +222,12 @@ items:
 
   - id: security.dep-vuln-scan
     dim: security
-    desc: Advisory scan over Go modules and/or vendored C sources
-    state: planned
-    cadence: periodic:30d
-    enforce: warning
+    desc: Owner gate runs govulncheck and npm audit
+    state: enforced
+    cadence: continuous
+    enforce: blocking
     tier: 3
-    reason: go.sum and vendor/ are pinned; no govulncheck/OSV/pip-audit job.
-    evidence: {absent: {scanner: {tool: govulncheck}}}
+    evidence: {make_target: security}
 
   - id: security.actions-perms
     dim: security
@@ -276,7 +268,7 @@ items:
     cadence: continuous
     enforce: blocking
     tier: 2
-    reason: No .clang-format / gofmt CI step; compile_flags.txt is stale and unused.
+    reason: No .clang-format / gofmt CI step; formatting has no standing gate.
     evidence: {absent: {ci_step: {workflow: ci.yml, name: clang-format}}}
 
   - id: quality.lint
@@ -530,14 +522,12 @@ items:
 
   - id: docs.todo-md
     dim: docs
-    desc: docs/TODO.md is not the work ledger (bullseye.yaml is)
-    state: planned
+    desc: Followable work lives in bullseye rather than a TODO file
+    state: skipped
+    reason: The stale DDL propagation idea is already covered by T26's structural-schema doctrine
     cadence: once-must-hold
     enforce: informational
     tier: 3
-    reason: >-
-      docs/TODO.md still exists with live items (DDL propagation). Global
-      convention is bullseye.yaml; promote remaining entries and delete.
     evidence: {absent: {file: {path: docs/TODO.md}}}
 
   # ============================== PERFORMANCE ===========================
@@ -605,15 +595,12 @@ items:
 
   - id: agent.agents-md
     dim: agent
-    desc: AGENTS.md is the shared multi-tool instruction file
-    state: planned
+    desc: AGENTS.md is the shared instruction file; CLAUDE.md is its adapter
+    state: present
     cadence: once-must-hold
     enforce: informational
     tier: 3
-    reason: >-
-      Master has CLAUDE.md only (no AGENTS.md). Global convention prefers
-      AGENTS.md as canonical with a thin CLAUDE.md adapter.
-    evidence: {absent: {file: {path: AGENTS.md}}}
+    evidence: {file: {path: AGENTS.md}}
 
   - id: agent.bullseye
     dim: agent
@@ -632,3 +619,32 @@ items:
     enforce: informational
     tier: 2
     evidence: {file: {path: dist/sqlpipe-agents-guide.md, matches: 'sqlpipe'}}
+
+
+  - id: security.native-vuln-scan
+    dim: security
+    desc: Vendored native libraries have an SBOM/CVE scan
+    state: planned
+    reason: Go and npm scanners do not cover bundled SQLite/LZ4/sqlift/sqldeep
+    cadence: per-release
+    enforce: warning
+    tier: 3
+    evidence: {absent: {file: {path: sbom.json}}}
+
+  - id: quality.wrapper-lockstep
+    dim: quality
+    desc: Wrapper copies agree with the canonical generation manifest
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 1
+    evidence: {command: 'python3 scripts/sync-wrappers.py --check'}
+
+  - id: docs.current-catalogue
+    dim: docs
+    desc: Current instructions and test-file catalogue are checked
+    state: enforced
+    cadence: continuous
+    enforce: blocking
+    tier: 2
+    evidence: {command: 'python3 scripts/check-docs.py'}

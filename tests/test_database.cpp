@@ -276,6 +276,35 @@ TEST_CASE("database: sqldeep transpilation is automatic") {
     CHECK(val.find("Widget") != std::string::npos);
 }
 
+TEST_CASE("database: explain query plan for a sqldeep object projection") {
+    Database db(":memory:",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+    db.exec("INSERT INTO items VALUES (1, 'Widget')");
+
+    // Reduced shape of Jevons internal/planusage/projection.sql.
+    const std::string projection = R"sql(
+        WITH visible_items AS MATERIALIZED (
+            SELECT id, name FROM items WHERE id > 0
+        )
+        SELECT {items: SELECT {item.id, item.name} FROM visible_items AS item}
+    )sql";
+
+    auto result = db.query(projection);
+    REQUIRE(result.rows.size() == 1);
+    CHECK(value_to_string(result.rows[0][0]) ==
+          R"({"items":[{"id":1,"name":"Widget"}]})");
+
+    auto plan = db.query("EXPLAIN QUERY PLAN " + projection);
+    CHECK(plan.columns ==
+          std::vector<std::string>{"id", "parent", "notused", "detail"});
+    CHECK_FALSE(plan.rows.empty());
+
+    auto bytecode = db.query("EXPLAIN " + projection);
+    REQUIRE(bytecode.columns.size() >= 2);
+    CHECK(bytecode.columns[1] == "opcode");
+    CHECK_FALSE(bytecode.rows.empty());
+}
+
 TEST_CASE("database: sqldeep subscription works") {
     Database db(":memory:",
         "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");

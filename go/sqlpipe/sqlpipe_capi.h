@@ -19,6 +19,10 @@ extern "C" {
 typedef struct sqlite3 sqlite3;
 typedef struct pg_conn PGconn;
 
+// The default sqldeep backend emits sqldeep_json_* functions. C++ Database
+// and Go OpenDatabase register them at open; Swift must call this too.
+int sqldeep_register_sqlite(sqlite3* db);
+
 // ── Opaque handles ──────────────────────────────────────────────
 
 typedef struct sqlpipe_master  sqlpipe_master;

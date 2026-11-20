@@ -2,7 +2,7 @@
 # `gate-linux` / `gate-windows` are optional extra OS checks.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
-.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty
+.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security
 
 gate:
 	/bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
@@ -40,3 +40,8 @@ check-dirty:
 	  echo "================================================================"; \
 	  echo ""; \
 	fi
+
+
+security:
+	cd go/sqlpipe && GOWORK=off govulncheck ./...
+	cd web && npm audit --audit-level=high

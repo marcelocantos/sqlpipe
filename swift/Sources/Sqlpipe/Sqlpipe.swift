@@ -71,6 +71,11 @@ public enum LogLevel: UInt8, Sendable {
 /// Callback for sqlpipe log output.
 public typealias LogHandler = @Sendable (LogLevel, String) -> Void
 
+private final class LogContext: @unchecked Sendable {
+    let handler: LogHandler
+    init(_ handler: @escaping LogHandler) { self.handler = handler }
+}
+
 // MARK: - SyncPeer
 
 /// Swift wrapper around sqlpipe's Peer C API for bidirectional SQLite sync.
@@ -81,6 +86,7 @@ public typealias LogHandler = @Sendable (LogLevel, String) -> Void
 public final class SyncPeer: @unchecked Sendable {
     private var db: OpaquePointer?
     private var peer: OpaquePointer?
+    private let logContext: LogContext?
 
     /// Open a local SQLite database and create a sqlpipe Peer.
     ///
@@ -93,6 +99,7 @@ public final class SyncPeer: @unchecked Sendable {
         ownedTables: [String],
         logHandler: LogHandler? = nil
     ) throws {
+        logContext = logHandler.map(LogContext.init)
         let rc = sqlite3_open_v2(
             dbPath,
             &db,
@@ -107,6 +114,12 @@ public final class SyncPeer: @unchecked Sendable {
         }
 
         sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil)
+        if sqldeep_register_sqlite(db) != SQLITE_OK {
+            let msg = String(cString: sqlite3_errmsg(db))
+            sqlite3_close(db)
+            self.db = nil
+            throw SqlpipeError.openFailed(msg)
+        }
 
         var cfg = sqlpipe_peer_config()
 
@@ -118,19 +131,14 @@ public final class SyncPeer: @unchecked Sendable {
             cfg.owned_tables = buf.baseAddress
             cfg.owned_table_count = ownedTables.count
 
-            if logHandler != nil {
-                cfg.on_log = { _, level, message in
-                    guard let message else { return }
-                    // Note: logHandler is captured via the cfg context, but
-                    // sqlpipe's C API uses a void* context which we don't use
-                    // here. For simplicity, the log handler is a file-level
-                    // variable set before peer creation.
-                    let msg = String(cString: message)
-                    _currentLogHandler?(LogLevel(rawValue: level) ?? .info, msg)
+            if let logContext {
+                cfg.log_ctx = Unmanaged.passUnretained(logContext).toOpaque()
+                cfg.on_log = { context, level, message in
+                    guard let context, let message else { return }
+                    let logger = Unmanaged<LogContext>.fromOpaque(context).takeUnretainedValue()
+                    logger.handler(LogLevel(rawValue: level) ?? .info, String(cString: message))
                 }
             }
-
-            _currentLogHandler = logHandler
 
             var peerPtr: OpaquePointer?
             let err = sqlpipe_peer_new(db, cfg, &peerPtr)
@@ -466,7 +474,7 @@ public final class SyncPeer: @unchecked Sendable {
 
     private func logError(_ err: sqlpipe_error, _ ctx: String) {
         let msg = err.msg.flatMap { String(cString: $0) } ?? "code \(err.code)"
-        _currentLogHandler?(.error, "SyncPeer.\(ctx) failed: \(msg)")
+        logContext?.handler(.error, "SyncPeer.\(ctx) failed: \(msg)")
         sqlpipe_free_error(err)
     }
 
@@ -482,6 +490,3 @@ public final class SyncPeer: @unchecked Sendable {
         return String(cString: result)
     }
 }
-
-// File-level log handler (workaround for C callback context limitations).
-private nonisolated(unsafe) var _currentLogHandler: LogHandler?

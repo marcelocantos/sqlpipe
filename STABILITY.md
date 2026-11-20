@@ -385,12 +385,12 @@ not a second stability contract:
 | Surface | vs C++ HEAD |
 |---|---|
 | Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. |
-| Swift (`swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction via `TruthReplica`. the owner gate runs `swift build` only — no in-package test target. |
-| Wasm/TS (`web/`) | **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult encoding is `[u32 count][serialized msg]…` with **no** delivery byte (deliberate fork from the Go C-API). |
+| Swift (`swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction via `TruthReplica`. The owner gate runs `swift test`, including independent logs and live replication. |
+| Wasm/TS (`web/`) | **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. |
 | Relay | C++ only; no C ABI. |
 
 `scripts/bundle-deps.sh` copies `dist/sqlpipe.{h,cpp}` into Go and Swift.
-That copy is not a gate lockstep check.
+The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.py --check`.
 
 ## Gaps
 
@@ -409,3 +409,9 @@ That copy is not a gate lockstep check.
   is rowid-keyed and requires a rowid alias; such tables are rejected at
   construction.
 - Incremental View Maintenance for subscriptions.
+
+
+Unreleased T30 remediation changes the Wasm binding buffer framing to the shared
+native FFI format, adding delivery bytes. Rebuild the Wasm module and TS wrapper
+together. This resets settling for that binding when shipped; it does not change
+the transport protocol or the C++ API. Prediction remains unsupported on Wasm.

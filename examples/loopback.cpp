@@ -10,10 +10,10 @@
 
 using namespace sqlpipe;
 
-static HandleResult deliver(const std::vector<Message>& msgs, Replica& handler) {
+static HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
     HandleResult result;
     for (const auto& m : msgs) {
-        auto resp = handler.handle_message(m);
+        auto resp = handler.handle_message(m.msg);
         result.messages.insert(result.messages.end(),
                                resp.messages.begin(), resp.messages.end());
         result.changes.insert(result.changes.end(),
@@ -106,6 +106,11 @@ int main() {
                 static_cast<long long>(master.current_seq()),
                 static_cast<long long>(replica.current_seq()));
 
+    if (query(master_db, "SELECT id, name, email FROM users ORDER BY id").rows !=
+        query(replica_db, "SELECT id, name, email FROM users ORDER BY id").rows ||
+        replica.state() != Replica::State::Live || replica.current_seq() != master.current_seq()) {
+        return 1;
+    }
     sqlite3_close(master_db);
     sqlite3_close(replica_db);
     return 0;

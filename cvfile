@@ -2,6 +2,7 @@
 ccache = $[shell command -v ccache 2>/dev/null]
 cc  = $ccache cc
 cxx = $ccache c++ -std=c++23
+fuzz_cxx = $ccache $[shell command -v clang++-21 2>/dev/null || (if test -x /opt/homebrew/opt/llvm/bin/clang++; then echo /opt/homebrew/opt/llvm/bin/clang++; else command -v clang++; fi)] -std=c++23
 ar  = ar
 
 sqlite_flags = -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_DESERIALIZE
@@ -9,9 +10,8 @@ cflags   = -w $sqlite_flags
 cxxflags = -Wall -Wextra -Wpedantic $sqlite_flags
 
 vendor      = vendor
-sqldeep     = ../sqldeep
-deepparser  = $vendor/github.com/marcelocantos/deepparser
-incflags    = -Idist -I$vendor/include -I$deepparser/src
+deepparser  = go/sqlpipe/internal/c/deepparser
+incflags    = -Idist -I$vendor/include -I$deepparser
 
 # Optional live Postgres engine (tests/test_postgres_sync.cpp). Absent libpq →
 # constructors throw; the suite skips at runtime / compile-time.
@@ -42,8 +42,8 @@ build/libsqlpipe.a: build/sqlite3.o build/lz4.o build/sqlpipe.o $dp_objs
     ./$input
 
 !fuzz: build/fuzz_deserialize
-    mkdir -p corpus/deserialize
-    ./$input corpus/deserialize -max_total_time=60
+    mkdir -p build/fuzz-corpus
+    ./$input build/fuzz-corpus -artifact_prefix=build/fuzz-corpus/ -max_total_time=60
 
 !wasm: build/wasm/sqlpipe.js
 
@@ -60,11 +60,14 @@ build/loopback: build/examples/loopback.o build/libsqlpipe.a
 build/fault_consumer: build/examples/fault_consumer.o build/libsqlpipe.a
     $cxx $cxxflags -o $target $inputs $pq_libs
 
-build/fuzz_deserialize: build/tests/fuzz_deserialize.o build/libsqlpipe.a
-    $cxx $cxxflags -fsanitize=fuzzer,address -o $target $inputs
+build/fuzz_deserialize: build/tests/fuzz_deserialize.o build/fuzz/sqlpipe.o build/sqlite3.o build/lz4.o $dp_objs
+    $fuzz_cxx $cxxflags -fsanitize=fuzzer,address -o $target $inputs $pq_libs
+
+build/fuzz/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h dist/sqlpipe_pg.cpp
+    $fuzz_cxx $cxxflags $incflags $pq_cflags $pq_def -fsanitize=fuzzer-no-link,address -g -c $input -o $target
 
 build/tests/fuzz_deserialize.o: tests/fuzz_deserialize.cpp
-    $cxx $cxxflags $incflags -fsanitize=fuzzer,address -c $input -o $target
+    $fuzz_cxx $cxxflags $incflags -fsanitize=fuzzer,address -c $input -o $target
 
 # ── Wasm (Emscripten) ──────────────────────────────────────────
 wasm_emflags = -sMODULARIZE=1 -sEXPORT_NAME=createSqlpipeModule \
@@ -78,13 +81,13 @@ wasm_dp_objs = $[patsubst %,build/wasm/deepparser/%.o,$dp_srcs]
 build/wasm/sqlpipe.js: build/wasm/sqlpipe_wapi.o build/wasm/sqldeep_wapi.o build/wasm/sqlpipe.o build/wasm/sqlite3.o build/wasm/lz4.o $wasm_dp_objs
     em++ -std=c++23 $wasm_emflags -o $target $inputs
 
-build/wasm/sqlpipe_wapi.o: web/sqlpipe_wapi.cpp
+build/wasm/sqlpipe_wapi.o: web/sqlpipe_wapi.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
     em++ -std=c++23 $cxxflags $incflags -c $input -o $target
 
 build/wasm/sqldeep_wapi.o: web/sqldeep_wapi.cpp
     em++ -std=c++23 $cxxflags $incflags -c $input -o $target
 
-build/wasm/sqlpipe.o: dist/sqlpipe.cpp
+build/wasm/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h
     em++ -std=c++23 $cxxflags $incflags -c $input -o $target
 
 build/wasm/sqlite3.o: $vendor/src/sqlite3.c
@@ -100,18 +103,18 @@ build/sqlite3.o: $vendor/src/sqlite3.c
 build/lz4.o: $vendor/src/lz4.c
     $cc $cflags -I$vendor/include -c $input -o $target
 
-build/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe_pg.cpp
+build/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe_pg.cpp dist/sqlpipe.h
     $cxx $cxxflags $incflags $pq_cflags $pq_def -c $input -o $target
 
-build/tests/{name}.o: tests/{name}.cpp
+build/tests/{name}.o: tests/{name}.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
     $cxx $cxxflags $incflags $pq_cflags $pq_def -c $input -o $target
 
-build/examples/{name}.o: examples/{name}.cpp
+build/examples/{name}.o: examples/{name}.cpp dist/sqlpipe.h
     $cxx $cxxflags $incflags -c $input -o $target
 
-build/deepparser/{name}.o: $deepparser/src/{name}.c
-    $cc -w -O2 -I$deepparser/src -c $input -o $target
+build/deepparser/{name}.o: $deepparser/{name}.c
+    $cc -w -O2 -I$deepparser -c $input -o $target
 
-build/wasm/deepparser/{name}.o: $deepparser/src/{name}.c
-    emcc -w -O2 -DARENA_DEFAULT_ALIGN=16 -I$deepparser/src -c $input -o $target
+build/wasm/deepparser/{name}.o: $deepparser/{name}.c
+    emcc -w -O2 -DARENA_DEFAULT_ALIGN=16 -I$deepparser -c $input -o $target
 

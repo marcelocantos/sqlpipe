@@ -21,6 +21,9 @@
 # Usage: scripts/bundle-deps.sh
 
 set -euo pipefail
+if [ "${1:-}" = --check ]; then
+    exec python3 "$(dirname "$0")/sync-wrappers.py" --check
+fi
 cd "$(git rev-parse --show-toplevel)"
 
 SQLDEEP_SUB=vendor/github.com/marcelocantos/sqldeep
@@ -48,6 +51,9 @@ else
     echo "Error: $SQLIFT_SUB not found — run 'git submodule update --init'" >&2
     exit 1
 fi
+
+# Keep the EXPLAIN AST rewrite until the bundled sqldeep revision has it.
+git apply vendor/patches/sqldeep-explain.patch
 
 # Postgres extract/parse-on/diff/apply ships in sqlift itself
 # (sqlift_db_wrap_exec). Do not re-apply a local patch on top.
@@ -232,37 +238,16 @@ SHIM
 mv dist/sqlpipe.cpp.tmp dist/sqlpipe.cpp
 echo "Bundled sqlift + sqldeep + sqldeep_xml into dist/sqlpipe.cpp"
 
-# ── 5. Copy to wrappers ───────────────────────────────────────
-cp dist/sqlpipe.{h,cpp} go/sqlpipe/internal/c/
-cp dist/sqlpipe_pg.cpp go/sqlpipe/internal/c/
-cp dist/sqlpipe.{h,cpp} swift/Sources/CSqlpipe/
-cp dist/sqlpipe_pg.cpp swift/Sources/CSqlpipe/
-cp dist/sqlpipe.h swift/Sources/CSqlpipe/include/
+# ── 6. Regenerate patched parser and sync wrappers ────────────
+# C++, Wasm, and Go compile the Go vendored copy. Swift ships its own copy.
+mkdir -p build
+parser_tmp=$(mktemp -d "$PWD/build/bundle-parser.XXXXXX")
+trap 'rm -rf "$parser_tmp"' EXIT
+cp "$DEEPPARSER_SUB/src/"{lp_parse.y,lp_lempar.c} "$parser_tmp/"
+patch --batch --forward "$parser_tmp/lp_parse.y" < vendor/patches/deepparser-explain.patch
+"${CC:-cc}" -O2 -o "$parser_tmp/lemon" "$DEEPPARSER_SUB/tool/lemon.c"
+(cd "$parser_tmp" && ./lemon -q -Tlp_lempar.c lp_parse.y)
+cp "$parser_tmp/lp_parse.c" go/sqlpipe/internal/c/deepparser/parse.c
+cp "$parser_tmp/lp_parse.h" go/sqlpipe/internal/c/deepparser/parse.h
 
-# The Go module vendors a copy of the C-API shim under internal/c/ as well as
-# the top-level go/sqlpipe/ copy: the cgo-generated prolog resolves
-# #include "sqlpipe_capi.h" via -I internal/c, so a stale copy there silently
-# feeds cgo the wrong prototypes. Keep it in lockstep with the source of truth.
-cp go/sqlpipe/sqlpipe_capi.{h,cpp} go/sqlpipe/internal/c/
-
-# ── 6. Sync deepparser sources to wrappers ────────────────────
-# The bundled sqldeep parses input via deepparser. Wrappers must
-# vendor deepparser sources so consumers don't need to fetch them.
-if [ -d "$DEEPPARSER_SUB/src" ]; then
-    dp_files=(arena.c arena.h liteparser.c liteparser.h liteparser_internal.h lp_lempar.c lp_tokenize.c lp_unparse.c parse.c parse.h)
-    # Both the Go and Swift wrappers compile the bundled sqlpipe.cpp, which
-    # parses via deepparser; each must vendor the deepparser sources so
-    # consumers don't need to fetch them. (The Swift package excludes
-    # lp_lempar.c from compilation via Package.swift — it is a lemon template.)
-    for dest in go/sqlpipe/internal/c/deepparser swift/Sources/CSqlpipe/deepparser; do
-        mkdir -p "$dest"
-        cp "$DEEPPARSER_SUB/LICENSE" "$dest/LICENSE"
-        for f in "${dp_files[@]}"; do
-            cp "$DEEPPARSER_SUB/src/$f" "$dest/"
-        done
-    done
-    echo "Copied deepparser sources to Go and Swift wrappers ($(cd "$DEEPPARSER_SUB" && git describe --tags --always))"
-else
-    echo "Warning: $DEEPPARSER_SUB not found — wrapper deepparser sources not refreshed" >&2
-fi
-echo "Copied to Go and Swift wrappers"
+python3 scripts/sync-wrappers.py

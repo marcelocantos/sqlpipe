@@ -117,8 +117,12 @@ func Deserialize(buf []byte) (Message, error) {
 	r := &reader{data: buf}
 
 	// Skip 4-byte length prefix (we already have the full buffer).
-	if _, err := r.readU32(); err != nil {
+	length, err := r.readU32()
+	if err != nil {
 		return nil, err
+	}
+	if uint64(length)+4 != uint64(len(buf)) {
+		return nil, errorf(ErrProtocol, "invalid message length")
 	}
 
 	tagByte, err := r.readU8()
@@ -156,6 +160,9 @@ func DeserializePeer(buf []byte) (PeerMessage, error) {
 	}
 
 	total := binary.LittleEndian.Uint32(buf[:4])
+	if total < 2 || uint64(total)+4 != uint64(len(buf)) || total > MaxMessageSize {
+		return PeerMessage{}, errorf(ErrProtocol, "invalid peer message length")
+	}
 	role := SenderRole(buf[4])
 	if role != RoleAsMaster && role != RoleAsReplica {
 		return PeerMessage{}, errorf(ErrProtocol, "invalid sender role: %d", buf[4])
@@ -436,4 +443,3 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 	}
 	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes}, nil
 }
-

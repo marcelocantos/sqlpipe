@@ -15,22 +15,20 @@ make gate   # owner oracle: docker Postgres + cv test + go test (+ swift/wasm)
 cv test     # C++ doctest suite (tests/test_*.cpp)
 cv wasm     # Wasm module (requires emscripten)
 cv clean    # remove build/
-cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); not in the owner gate
+cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); owner-gated
 ```
 
 Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
-Requires C++23. SQLite is compiled with `-DSQLITE_ENABLE_SESSION
+Requires C++23, Docker, and govulncheck for the owner gate. Fuzz needs
+a compiler with libFuzzer (Homebrew LLVM on macOS; clang++ on Linux).
+SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 -DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile).
 
-`cv example` (`examples/loopback.cpp`) does **not** compile: `flush()`
-returns `std::vector<OutMessage>` and the example still takes
-`vector<Message>`. The owner gate does not run it. Use
-`tests/test_integration.cpp` for a working in-process loop.
+`cv example` runs a handshake and live insert/update/delete, checks final
+convergence, and runs in the owner gate. Fuzz uses an instrumented core
+and a 60-second budget. TLC remains manual (see `hygiene.yaml`).
 
-`compile_flags.txt` is stale (`-std=c++20`, a non-existent spdlog
-include). Follow `cvfile`, not that file.
-
-Logging is `SQLPIPE_LOG` → `LogCallback`. There is no spdlog submodule.
+Logging is `SQLPIPE_LOG` → `LogCallback`.
 
 ### Go wrapper
 
@@ -41,47 +39,25 @@ GOWORK=off go test ./...
 
 Self-contained CGo module: vendored SQLite with session/preupdate flags.
 Sources live in `go/sqlpipe/internal/c/` so `go get` works standalone.
-Go also has its own `Serialize`/`Deserialize` (a second live wire codec).
+Go retains `Serialize`/`Deserialize` for transport, ratcheted against a
+native-generated corpus in `testdata/wire.json`; both use vendored LZ4.
 
-When `dist/sqlpipe.h`, `dist/sqlpipe.cpp`, or vendored dependencies
-change, run `scripts/bundle-deps.sh` to regenerate the bundled dist and
-copy into Go/Swift. That script is **not** a CI lockstep check.
-
-sqlite3 / lz4 / nlohmann/json are **not** copied by the bundler — copy
-those by hand if they change:
-
-```sh
-cp vendor/src/sqlite3.c go/sqlpipe/internal/c/
-cp vendor/src/lz4.c go/sqlpipe/internal/c/
-cp vendor/include/{sqlite3.h,lz4.h} go/sqlpipe/internal/c/
-cp vendor/include/nlohmann/json.hpp go/sqlpipe/internal/c/nlohmann/
-```
-
-Swift (`swift/Sources/CSqlpipe/`):
-
-```sh
-cp vendor/src/{sqlite3.c,lz4.c} swift/Sources/CSqlpipe/
-cp vendor/include/{sqlite3.h,lz4.h} swift/Sources/CSqlpipe/include/
-cp vendor/include/nlohmann/json.hpp swift/Sources/CSqlpipe/include/nlohmann/
-cp go/sqlpipe/sqlpipe_capi.{h,cpp} swift/Sources/CSqlpipe/ && cp go/sqlpipe/sqlpipe_capi.h swift/Sources/CSqlpipe/include/
-```
-
-`sqlpipe_capi.cpp` in Swift uses `#include "include/..."` (Go uses
-`#include "internal/c/..."`). `Package.swift` `publicHeadersPath` is
-`include/`; the extra root `swift/Sources/CSqlpipe/sqlpipe_capi.h` is
-unused. `sqlift.cpp` / `sqldeep.cpp` under Swift are excluded leftovers
-(already bundled into `sqlpipe.cpp`).
+When the core or bundled dependencies change, run `scripts/bundle-deps.sh`.
+All wrapper copies (including the Swift C shim and vendored libraries) are
+managed by `scripts/sync-wrappers.py`; `--check` fails on drift without writing.
+The owner gate runs that check. The Swift C shim is a known include-path
+transform of the Go shim. Swift's public headers live under `include/`.
 
 ### Swift wrapper
 
 ```sh
-cd swift && swift build
+cd swift && swift test
 ```
 
 SPM package: `CSqlpipe` (C/C++) + `Sqlpipe` (Swift). `SyncPeer` is
 bidirectional sync; `TruthReplica` is the prediction-capable replica.
-`make gate` runs `swift build` when `swift` is on PATH — no in-package
-test target.
+`make gate` runs `swift test` when `swift` is on PATH. Tests cover independent
+peer log contexts and a native peer handshake followed by live insertion.
 
 ### Version strings
 
@@ -110,13 +86,12 @@ cv wasm
 cd web && npx tsc && node dist/test/smoke.test.js
 ```
 
-**Reduced surface:** no prediction API; HandleResult encoding is
-`[u32 count][serialized msg]…` with no delivery byte (unlike the Go
-C-API). Smoke covers handshake + live insert + QueryWatch.
+**Reduced surface:** no prediction API. All bindings share HandleResult
+framing: `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild Wasm and
+TS together. Smoke covers handshake + live insert + QueryWatch.
 
-deepparser is linked from the `vendor/github.com/marcelocantos/deepparser`
-submodule (not from a sibling `../sqldeep` path). The unused `sqldeep = ../sqldeep`
-line in `cvfile` is leftover.
+Native and Wasm builds link the patched deepparser sources in
+`go/sqlpipe/internal/c/deepparser`, refreshed by `scripts/bundle-deps.sh`.
 
 ## Dependencies
 
@@ -124,11 +99,11 @@ line in `cvfile` is leftover.
 - **LZ4** — `vendor/src/lz4.c` + `vendor/include/lz4.h`
 - **sqlift** — submodule `vendor/github.com/marcelocantos/sqlift` (bundled into dist)
 - **sqldeep** — submodule `vendor/github.com/marcelocantos/sqldeep` (bundled into dist)
-- **deepparser** — submodule `vendor/github.com/marcelocantos/deepparser` (linked, not bundled)
+- **deepparser** — submodule `vendor/github.com/marcelocantos/deepparser` (patched during bundling and linked separately)
 - **doctest** — `vendor/include/doctest.h` (test only)
 - **nlohmann/json** — `vendor/include/nlohmann/json.hpp`
 
-No spdlog.
+Logging uses callbacks.
 
 ## Architecture
 
@@ -218,7 +193,7 @@ dist/sqlpipe.h                 Public C++ API
 dist/sqlpipe.cpp               Implementation (sqlift + sqldeep bundled)
 dist/sqlpipe-agents-guide.md   Condensed C++ consumer / agent API
 tests/                         doctest files + fuzz_deserialize.cpp
-examples/loopback.cpp          Stale vs OutMessage; not in CI
+examples/loopback.cpp          Owner-gated loopback replication
 vendor/                        sqlite3, lz4, json, doctest, submodules
 go/sqlpipe/                    Go CGo wrapper + C-API
 swift/                         SPM: CSqlpipe + Sqlpipe
@@ -226,7 +201,7 @@ web/                           Wasm/TS (reduced surface)
   sqlpipe_wapi.cpp             Emscripten shim
   sqldeep_wapi.cpp             sqldeep transpiler shim
   src/                         TypeScript wrapper
-formal/Convergence.tla         Abstract convergence model (not in CI)
+formal/Convergence.tla         Abstract convergence model (manual)
 cvfile                         Build system
 ```
 
@@ -249,18 +224,22 @@ Add new tests to the file matching the component:
 - `test_bench.cpp` — large-row diff timing (still doctest)
 - `test_stress.cpp` — random live / diff / peer
 - `test_fault_suite.cpp` — recovery, health, subscriptions, delayed NeedBuckets
-- `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; not in default `cv test`
+- `test_quoted_tables.cpp` — quoted names in schema inspection and replication
+- `test_wire_corpus.cpp` — native wire/FFI corpus ratchets shared with Go/TS
+- `test_postgres_sync.cpp` — live Postgres engine replication and prediction
+- `test_peer_handshake_writes.cpp` — queued writes during peer handshake
+- `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
 Do not cite a frozen case count in docs; read `cv test` output.
 
-There is no GitHub Actions workflow. The owner oracle is local `make gate`
-(host `cv test` with live Postgres, Go tests, and Swift/Wasm when those
-toolchains are on PATH). Not in that gate: example, fuzz, TLC, Swift tests,
-wrapper-copy lockstep.
+There is no GitHub Actions workflow. The owner oracle is local `make gate`:
+live Postgres, C++ tests, example, fuzz smoke, Go tests, wrapper and docs checks,
+plus Swift tests and Wasm+TS smoke when those toolchains are installed.
+TLC is manual. Security scans are declared in `hygiene.yaml`.
 
 ## Conventions
 
-- Log with `SQLPIPE_LOG` / `LogCallback`, not spdlog macros.
+- Log with `SQLPIPE_LOG` / `LogCallback`, using the callback configured by the caller.
 - Tracked tables: single `INTEGER PRIMARY KEY` rowid alias.
 - Apache 2.0 with SPDX headers on source files.
 - Agent-facing C++ API: `dist/sqlpipe-agents-guide.md`.

@@ -17,9 +17,21 @@ if [ "$(uname -s)" = Darwin ]; then
     done
 fi
 
+python3 scripts/check-docs.py
+
+echo "→ generated wrapper lockstep"
+python3 scripts/sync-wrappers.py --check
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"
 cv test
 echo "✓ cv test"
+
+echo "→ loopback example"
+cv example
+echo "✓ loopback example"
+
+echo "→ fuzz smoke (60 seconds)"
+cv fuzz
+echo "✓ fuzz smoke"
 
 echo "→ fault suite"
 ./build/sqlpipe_tests --list-test-cases --test-case='*fault-suite*'
@@ -35,12 +47,16 @@ echo "→ go test"
 )
 echo "✓ go test"
 
+echo "→ Go vulnerability scan"
+(cd go/sqlpipe && GOWORK=off govulncheck ./...)
+echo "✓ Go vulnerability scan"
+
 if command -v swift >/dev/null 2>&1; then
-    echo "→ swift build"
-    (cd swift && swift build)
-    echo "✓ swift build"
+    echo "→ swift test"
+    (cd swift && swift test)
+    echo "✓ swift test"
 else
-    echo "· swift build skipped (no swift)"
+    echo "· swift test skipped (no swift)"
 fi
 
 if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
@@ -49,7 +65,9 @@ if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
     (
         cd web
         if [ ! -d node_modules ]; then npm install; fi
+        npm audit --audit-level=high
         npx tsc
+        node test-ffi.mjs
         node dist/test/smoke.test.js
     )
     echo "✓ wasm"

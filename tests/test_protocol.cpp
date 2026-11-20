@@ -349,3 +349,13 @@ TEST_CASE("checked_malloc throws on allocation failure (T23/F9)") {
     // SIZE_MAX bytes cannot be allocated → malloc returns nullptr → must throw.
     CHECK_THROWS_AS(detail::checked_malloc(SIZE_MAX), std::bad_alloc);
 }
+
+TEST_CASE("peer frame lengths are rejected before allocation (fuzz regression)") {
+    for (const auto& bytes : std::vector<std::vector<std::uint8_t>>{
+        {0x0a, 0, 0x96, 0x96, 1, 0x96},
+        {0, 0, 0, 0, 0, 8},
+        {1, 0, 0, 0, 0, 8},
+        {0xff, 0xff, 0xff, 0xff, 0, 8}}) {
+        CHECK_THROWS_AS(deserialize_peer(bytes), Error);
+    }
+}

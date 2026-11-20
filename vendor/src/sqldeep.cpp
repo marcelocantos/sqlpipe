@@ -382,6 +382,9 @@ private:
 
     void walk_for_aliases(LpNode *node) {
         switch (node->kind) {
+            case LP_STMT_EXPLAIN:
+                build_alias_map(node->u.explain.stmt);
+                break;
             case LP_STMT_SELECT:
                 build_alias_map(node->u.select.from);
                 for (int i = 0; i < node->u.select.result_columns.count; i++)
@@ -612,6 +615,9 @@ private:
 
     void walk_children(LpNode *node, int depth, XmlMode mode) {
         switch (node->kind) {
+            case LP_STMT_EXPLAIN:
+                node->u.explain.stmt = walk(node->u.explain.stmt, depth, mode);
+                break;
             case LP_STMT_SELECT:
                 walk_list(&node->u.select.result_columns, depth, mode);
                 node->u.select.from   = walk(node->u.select.from, depth, mode);

@@ -17,12 +17,18 @@ extern "C" {
 
 // Forward-declare sqlite3 (defined in go-sqlite3's compiled binding).
 typedef struct sqlite3 sqlite3;
+typedef struct pg_conn PGconn;
+
+// The default sqldeep backend emits sqldeep_json_* functions. C++ Database
+// and Go OpenDatabase register them at open; Swift must call this too.
+int sqldeep_register_sqlite(sqlite3* db);
 
 // ── Opaque handles ──────────────────────────────────────────────
 
 typedef struct sqlpipe_master  sqlpipe_master;
 typedef struct sqlpipe_replica sqlpipe_replica;
 typedef struct sqlpipe_peer    sqlpipe_peer;
+typedef struct sqlpipe_query_watch sqlpipe_query_watch;
 
 // ── Byte buffer ─────────────────────────────────────────────────
 
@@ -135,6 +141,8 @@ typedef struct {
 
 sqlpipe_error sqlpipe_master_new(
     sqlite3* db, sqlpipe_master_config cfg, sqlpipe_master** out);
+sqlpipe_error sqlpipe_master_new_pg(
+    PGconn* conn, sqlpipe_master_config cfg, sqlpipe_master** out);
 void sqlpipe_master_free(sqlpipe_master* m);
 
 // Returns serialized messages: [u32 count][msg1][msg2]...
@@ -157,6 +165,8 @@ sqlpipe_buf sqlpipe_master_schema_version(sqlpipe_master* m);
 
 sqlpipe_error sqlpipe_replica_new(
     sqlite3* db, sqlpipe_replica_config cfg, sqlpipe_replica** out);
+sqlpipe_error sqlpipe_replica_new_pg(
+    PGconn* conn, sqlpipe_replica_config cfg, sqlpipe_replica** out);
 void sqlpipe_replica_free(sqlpipe_replica* r);
 
 // Returns a single serialized HelloMsg.
@@ -202,6 +212,8 @@ uint8_t sqlpipe_replica_queues_while_predicting(sqlpipe_replica* r);
 
 sqlpipe_error sqlpipe_peer_new(
     sqlite3* db, sqlpipe_peer_config cfg, sqlpipe_peer** out);
+sqlpipe_error sqlpipe_peer_new_pg(
+    PGconn* conn, sqlpipe_peer_config cfg, sqlpipe_peer** out);
 void sqlpipe_peer_free(sqlpipe_peer* p);
 
 // Returns serialized PeerMessages: [u32 count][pmsg1][pmsg2]...
@@ -228,6 +240,15 @@ void sqlpipe_peer_owned_tables(
 void sqlpipe_peer_remote_tables(
     sqlpipe_peer* p, char*** out_tables, size_t* out_count);
 void sqlpipe_free_string_array(char** arr, size_t count);
+
+// A database-lifetime native query watch. Tracks net committed changes using
+// SQLite sessions; notify inside a transaction leaves changes pending.
+sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out);
+void sqlpipe_query_watch_free(sqlpipe_query_watch* watch);
+sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* watch, const char* sql, sqlpipe_buf* out);
+void sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
+// Encoded [u32 count][QueryResult...]. Only changed results are returned.
+sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 
 // ── Database utilities ──────────────────────────────────────────
 

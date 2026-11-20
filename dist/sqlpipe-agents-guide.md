@@ -13,6 +13,8 @@ sqldeep and sqlift — no separate installs needed. Compile with:
 -std=c++23 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK
 ```
 
+Use the headers in `go/sqlpipe/internal/c/deepparser` and compile its
+`arena.c`, `liteparser.c`, `lp_tokenize.c`, `lp_unparse.c`, and `parse.c` as C.
 Requires SQLite 3 on the include path. All tables must have a single
 `INTEGER PRIMARY KEY` (a rowid alias). Composite primary keys, non-`INTEGER`
 primary keys (e.g. `TEXT`), and `WITHOUT ROWID` tables are not supported and are
@@ -408,9 +410,9 @@ _ = db.Exec("CREATE VIRTUAL TABLE docs USING fts5(content)")
 
 Also: `Master` / `Replica` / `Peer` with the same wire protocol as C++.
 Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
-Go encodes HandleResult with a delivery byte; Wasm/TS does **not**, and
+Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
-the C-API prediction symbols; the owner gate runs `swift build` only.
+the C-API prediction symbols. The owner gate runs `swift test`.
 
 ## Gotchas
 

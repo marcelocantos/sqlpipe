@@ -8,6 +8,8 @@ import { OpType } from './types.js';
 export interface WireMessage {
   /** Serialized wire-format message (including 4-byte length prefix). */
   data: Uint8Array;
+  /** Transport delivery hint: 0 reliable, 1 best effort. */
+  delivery?: number;
 }
 
 /** Little-endian binary reader over a Uint8Array. */
@@ -112,7 +114,9 @@ function decodeWireMessages(buf: Uint8Array, r: Reader, count: number): WireMess
     const start = r.pos - 4;
     r.pos += len;
     const data = buf.slice(start, r.pos);
-    msgs.push({ data });
+    const delivery = r.u8();
+    if (delivery > 1) throw new Error("invalid delivery hint");
+    msgs.push({ data, delivery });
   }
   return msgs;
 }
