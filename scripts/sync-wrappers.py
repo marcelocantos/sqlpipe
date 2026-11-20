@@ -3,7 +3,17 @@
 """One manifest for generated wrapper copies. --check never writes."""
 import argparse
 import hashlib
+import re
 from pathlib import Path
+
+
+def sqlift_allow_flags(path):
+    text = path.read_text().replace("\\\n", "")
+    return {
+        match[1]: re.sub(r"\s+", "", match[2])
+        for match in re.finditer(r"(?m)^#define[ \t]+(SQLIFT_ALLOW_\w+)[ \t]+(.+)$", text)
+    }
+
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--check", action="store_true")
@@ -29,6 +39,17 @@ copy("go/sqlpipe/sqlpipe_capi.h", "go/sqlpipe/internal/c/sqlpipe_capi.h", "swift
 copy("go/sqlpipe/sqlpipe_capi.cpp", "go/sqlpipe/internal/c/sqlpipe_capi.cpp")
 copy("go/sqlpipe/sqlpipe_capi.cpp", "swift/Sources/CSqlpipe/sqlpipe_capi.cpp",
      transform=lambda data: data.replace(b"internal/c/", b"include/"))
+
+if args.check:
+    flags = sqlift_allow_flags(root / "vendor/include/sqlift.h")
+    if "SQLIFT_ALLOW_ALL" not in flags or flags != sqlift_allow_flags(root / "dist/sqlpipe.h"):
+        raise SystemExit("SQLIFT_ALLOW_* drift between the Go source header and dist/sqlpipe.h")
+    preamble = (root / "go/sqlpipe/wrapper.go").read_text()
+    if '#include "internal/c/sqlift.h"' not in preamble or re.search(
+        r"(?m)^\s*#\s*define\s+SQLIFT_ALLOW_", preamble
+    ):
+        raise SystemExit("Go cgo preamble must use canonical sqlift permission flags")
+
 dp = "vendor/github.com/marcelocantos/deepparser/"
 go_dp = "go/sqlpipe/internal/c/deepparser/"
 swift_dp = "swift/Sources/CSqlpipe/deepparser/"
