@@ -14,9 +14,8 @@ let package = Package(
     targets: [
         .target(
             name: "CSqlpipe",
-            // sqldeep and sqlift are bundled into sqlpipe.cpp; the standalone
-            // copies would duplicate their symbols. lp_lempar.c is a lemon
-            // template #included by parse.c, not compiled on its own.
+            // sqlpipe_pg.cpp requires libpq. lp_lempar.c is a Lemon template
+            // that parse.c includes. sqldeep and sqlift ship in sqlpipe.cpp.
             exclude: [
                 "sqlpipe_pg.cpp",
                 "deepparser/lp_lempar.c",

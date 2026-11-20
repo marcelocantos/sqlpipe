@@ -412,7 +412,7 @@ Also: `Master` / `Replica` / `Peer` with the same wire protocol as C++.
 Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
 Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
-the C-API prediction symbols; the owner gate runs `swift build` only.
+the C-API prediction symbols. The owner gate runs `swift test`.
 
 ## Gotchas
 

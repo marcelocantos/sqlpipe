@@ -21,7 +21,7 @@ cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); owner-gated
 Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
 Requires C++23, Docker, and govulncheck for the owner gate. Fuzz needs
 a compiler with libFuzzer (Homebrew LLVM on macOS; clang++ on Linux).
-Requires C++23. SQLite is compiled with `-DSQLITE_ENABLE_SESSION
+SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 -DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile).
 
 `cv example` runs a handshake and live insert/update/delete, checks final
