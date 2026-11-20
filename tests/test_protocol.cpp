@@ -15,6 +15,18 @@ TEST_CASE("HelloMsg round-trip") {
     CHECK(m.owned_tables.empty());
 }
 
+TEST_CASE("deserialize rejects trailing bytes") {
+    HelloMsg orig{kProtocolVersion, SchemaVersion{0x01}, {"t"}};
+    auto buf = serialize(Message{orig});
+    buf.push_back(0xAB);
+    auto total = static_cast<std::uint32_t>(buf.size() - 4);
+    buf[0] = static_cast<std::uint8_t>(total);
+    buf[1] = static_cast<std::uint8_t>(total >> 8);
+    buf[2] = static_cast<std::uint8_t>(total >> 16);
+    buf[3] = static_cast<std::uint8_t>(total >> 24);
+    CHECK_THROWS_AS(deserialize(buf), Error);
+}
+
 TEST_CASE("ChangesetMsg round-trip") {
     Changeset data = {0x01, 0x02, 0x03, 0xFF};
     ChangesetMsg orig{7, data};
@@ -358,4 +370,32 @@ TEST_CASE("peer frame lengths are rejected before allocation (fuzz regression)")
         {0xff, 0xff, 0xff, 0xff, 0, 8}}) {
         CHECK_THROWS_AS(deserialize_peer(bytes), Error);
     }
+}
+
+// The trailing-bytes check sits in a destructor and stands down while a
+// decode error unwinds. It must not also stand down when the caller is
+// already unwinding an unrelated exception, such as a decode in a
+// destructor or a catch-and-rethrow path.
+TEST_CASE("trailing bytes are rejected while another exception unwinds") {
+    auto bytes = serialize(Message{AckMsg{7}});
+    bytes.push_back(0);
+    ++bytes[0];
+    bool rejected = false;
+    struct DecodeOnExit {
+        const std::vector<std::uint8_t>& bytes;
+        bool& rejected;
+        ~DecodeOnExit() {
+            try {
+                deserialize(bytes);
+            } catch (const Error& e) {
+                rejected = e.code() == ErrorCode::ProtocolError;
+            }
+        }
+    };
+    try {
+        DecodeOnExit guard{bytes, rejected};
+        throw 1;
+    } catch (int) {
+    }
+    CHECK(rejected);
 }

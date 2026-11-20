@@ -796,24 +796,88 @@ func decodePeerMessages(buf C.sqlpipe_buf) ([]PeerOutMessage, error) {
 type decoder struct {
 	data []byte
 	pos  int
+	err  error
 }
 
-func (d *decoder) u8() uint8   { v := d.data[d.pos]; d.pos++; return v }
-func (d *decoder) u32() uint32 { v := binary.LittleEndian.Uint32(d.data[d.pos:]); d.pos += 4; return v }
-func (d *decoder) i32() int32  { return int32(d.u32()) }
-func (d *decoder) u64() uint64 { v := binary.LittleEndian.Uint64(d.data[d.pos:]); d.pos += 8; return v }
-func (d *decoder) i64() int64  { return int64(d.u64()) }
+func (d *decoder) need(n int) bool {
+	if d.err != nil {
+		return false
+	}
+	if n < 0 || d.pos > len(d.data) || n > len(d.data)-d.pos {
+		d.err = errorf(ErrProtocol, "handle result truncated")
+		return false
+	}
+	return true
+}
+
+func (d *decoder) needCount(n uint32) bool {
+	if d.err != nil {
+		return false
+	}
+	if d.pos > len(d.data) || uint64(n) > uint64(len(d.data)-d.pos) {
+		d.err = errorf(ErrProtocol, "handle result truncated")
+		return false
+	}
+	return true
+}
+
+func (d *decoder) u8() uint8 {
+	if !d.need(1) {
+		return 0
+	}
+	v := d.data[d.pos]
+	d.pos++
+	return v
+}
+func (d *decoder) u32() uint32 {
+	if !d.need(4) {
+		return 0
+	}
+	v := binary.LittleEndian.Uint32(d.data[d.pos:])
+	d.pos += 4
+	return v
+}
+func (d *decoder) i32() int32 { return int32(d.u32()) }
+func (d *decoder) u64() uint64 {
+	if !d.need(8) {
+		return 0
+	}
+	v := binary.LittleEndian.Uint64(d.data[d.pos:])
+	d.pos += 8
+	return v
+}
+func (d *decoder) i64() int64 { return int64(d.u64()) }
 func (d *decoder) str() string {
 	n := d.u32()
+	if !d.needCount(n) {
+		return ""
+	}
 	s := string(d.data[d.pos : d.pos+int(n)])
 	d.pos += int(n)
 	return s
 }
 func (d *decoder) bytes(n int) []byte {
+	if !d.need(n) {
+		return nil
+	}
 	b := make([]byte, n)
 	copy(b, d.data[d.pos:])
 	d.pos += n
 	return b
+}
+
+// splitFramed splits one [4B LE length][payload][u8 delivery] frame.
+// A length past the buffer is a protocol error, not a panic.
+func splitFramed(data []byte) (frame []byte, delivery byte, rest []byte, err error) {
+	if len(data) < 5 {
+		return nil, 0, nil, errorf(ErrProtocol, "message too short")
+	}
+	mlen := uint64(binary.LittleEndian.Uint32(data[:4]))
+	if mlen >= uint64(len(data)-4) {
+		return nil, 0, nil, errorf(ErrProtocol, "message length exceeds buffer")
+	}
+	total := 4 + int(mlen)
+	return data[:total], data[total], data[total+1:], nil
 }
 
 func (d *decoder) value() Value {
@@ -830,6 +894,9 @@ func (d *decoder) value() Value {
 		return d.str()
 	case 0x04:
 		n := d.u32()
+		if !d.needCount(n) {
+			return nil
+		}
 		return d.bytes(int(n))
 	default:
 		return nil
@@ -902,17 +969,21 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 
 	// Messages.
 	msgCount := d.u32()
+	if d.err != nil {
+		return HandleResult{}, d.err
+	}
 	var msgs []OutMessage
 	for i := uint32(0); i < msgCount; i++ {
-		mlen := binary.LittleEndian.Uint32(d.data[d.pos:])
-		total := 4 + int(mlen)
-		msg, err := Deserialize(d.data[d.pos : d.pos+total])
+		frame, delivery, rest, err := splitFramed(d.data[d.pos:])
 		if err != nil {
 			return HandleResult{}, err
 		}
-		d.pos += total
-		delivery := Delivery(d.u8())
-		msgs = append(msgs, OutMessage{Msg: msg, Delivery: delivery})
+		msg, err := Deserialize(frame)
+		if err != nil {
+			return HandleResult{}, err
+		}
+		d.pos += len(d.data[d.pos:]) - len(rest)
+		msgs = append(msgs, OutMessage{Msg: msg, Delivery: Delivery(delivery)})
 	}
 
 	// Changes.
@@ -947,6 +1018,9 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 	var subs []QueryResult
 	for i := uint32(0); i < subCount; i++ {
 		subs = append(subs, decodeQueryResult(d))
+	}
+	if d.err != nil {
+		return HandleResult{}, d.err
 	}
 
 	return HandleResult{Messages: msgs, Changes: changes, Subscriptions: subs}, nil
@@ -963,17 +1037,21 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 
 	// PeerMessages.
 	msgCount := d.u32()
+	if d.err != nil {
+		return PeerHandleResult{}, d.err
+	}
 	var msgs []PeerOutMessage
 	for i := uint32(0); i < msgCount; i++ {
-		mlen := binary.LittleEndian.Uint32(d.data[d.pos:])
-		total := 4 + int(mlen)
-		msg, err := DeserializePeer(d.data[d.pos : d.pos+total])
+		frame, delivery, rest, err := splitFramed(d.data[d.pos:])
 		if err != nil {
 			return PeerHandleResult{}, err
 		}
-		d.pos += total
-		delivery := Delivery(d.u8())
-		msgs = append(msgs, PeerOutMessage{Msg: msg, Delivery: delivery})
+		msg, err := DeserializePeer(frame)
+		if err != nil {
+			return PeerHandleResult{}, err
+		}
+		d.pos += len(d.data[d.pos:]) - len(rest)
+		msgs = append(msgs, PeerOutMessage{Msg: msg, Delivery: Delivery(delivery)})
 	}
 
 	// Changes.
@@ -1008,6 +1086,9 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 	var subs []QueryResult
 	for i := uint32(0); i < subCount; i++ {
 		subs = append(subs, decodeQueryResult(d))
+	}
+	if d.err != nil {
+		return PeerHandleResult{}, d.err
 	}
 
 	return PeerHandleResult{Messages: msgs, Changes: changes, Subscriptions: subs}, nil
@@ -1255,19 +1336,15 @@ func (r *Replica) Hello() (OutMessage, error) {
 	}
 	defer C.sqlpipe_free_buf(buf)
 	data := C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))
-	if len(data) < 5 {
-		return OutMessage{}, fmt.Errorf("hello response too short: %d bytes", len(data))
-	}
-	// The wire format is [serialized msg][u8 delivery].
-	// The serialized msg has a 4-byte LE length prefix.
-	mlen := binary.LittleEndian.Uint32(data[:4])
-	total := 4 + int(mlen)
-	msg, err := Deserialize(data[:total])
+	frame, delivery, _, err := splitFramed(data)
 	if err != nil {
 		return OutMessage{}, err
 	}
-	delivery := Delivery(data[total])
-	return OutMessage{Msg: msg, Delivery: delivery}, nil
+	msg, err := Deserialize(frame)
+	if err != nil {
+		return OutMessage{}, err
+	}
+	return OutMessage{Msg: msg, Delivery: Delivery(delivery)}, nil
 }
 
 // Converge initiates a convergence round. Computes bucket hashes for
@@ -1281,17 +1358,15 @@ func (r *Replica) Converge() (OutMessage, error) {
 	}
 	defer C.sqlpipe_free_buf(buf)
 	data := C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))
-	if len(data) < 5 {
-		return OutMessage{}, fmt.Errorf("converge response too short: %d bytes", len(data))
-	}
-	mlen := binary.LittleEndian.Uint32(data[:4])
-	total := 4 + int(mlen)
-	msg, err := Deserialize(data[:total])
+	frame, delivery, _, err := splitFramed(data)
 	if err != nil {
 		return OutMessage{}, err
 	}
-	delivery := Delivery(data[total])
-	return OutMessage{Msg: msg, Delivery: delivery}, nil
+	msg, err := Deserialize(frame)
+	if err != nil {
+		return OutMessage{}, err
+	}
+	return OutMessage{Msg: msg, Delivery: Delivery(delivery)}, nil
 }
 
 // HandleMessage processes an incoming message from the master.

@@ -447,6 +447,68 @@ func TestDeserializeRejectsNegativeRowHashCount(t *testing.T) {
 	}
 }
 
+func duplicateHello() []byte {
+	buf := make([]byte, 4)
+	buf = append(buf, byte(TagHello))
+	buf = putU32(buf, ProtocolVersion)
+	buf = putFingerprint(buf, SchemaVersion{0x01})
+	buf = putU32(buf, 2)
+	buf = putString(buf, "t")
+	buf = putString(buf, "t")
+	buf = putI64(buf, -1)
+	total := uint32(len(buf) - 4)
+	buf[0] = byte(total)
+	buf[1] = byte(total >> 8)
+	buf[2] = byte(total >> 16)
+	buf[3] = byte(total >> 24)
+	return buf
+}
+
+func TestDeserializeHelloCollapsesDuplicateTables(t *testing.T) {
+	msg, err := Deserialize(duplicateHello())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, ok := msg.(HelloMsg)
+	if !ok {
+		t.Fatalf("got %T", msg)
+	}
+	if len(hello.OwnedTables) != 1 || hello.OwnedTables[0] != "t" {
+		t.Fatalf("owned tables = %#v", hello.OwnedTables)
+	}
+}
+
+func TestDeserializeRejectsTrailingBytes(t *testing.T) {
+	buf := duplicateHello()
+	buf = append(buf, 0xAB)
+	total := uint32(len(buf) - 4)
+	buf[0] = byte(total)
+	buf[1] = byte(total >> 8)
+	buf[2] = byte(total >> 16)
+	buf[3] = byte(total >> 24)
+	_, err := Deserialize(buf)
+	if err == nil {
+		t.Fatal("trailing byte accepted")
+	}
+}
+
+func TestSplitFramedRejectsShortLength(t *testing.T) {
+	if _, _, _, err := splitFramed([]byte{100, 0, 0, 0}); err == nil {
+		t.Fatal("short frame accepted")
+	}
+}
+
+func TestDecodeHandleResultShortLength(t *testing.T) {
+	buf := []byte{
+		1, 0, 0, 0,
+		100, 0, 0, 0,
+	}
+	_, err := decodeHandleResultBytes(buf)
+	if err == nil {
+		t.Fatal("short handle result accepted")
+	}
+}
+
 // Helpers.
 
 func bytesEqual(a, b []byte) bool {
@@ -471,4 +533,34 @@ func int64sEqual(a, b []int64) bool {
 		}
 	}
 	return true
+}
+
+// A frame with enough bytes for a header and a delivery byte, whose
+// length still points past the buffer. The four-byte inputs above stop at
+// the minimum-size check; this one reaches the length check itself.
+func TestSplitFramedRejectsLengthPastBuffer(t *testing.T) {
+	for _, data := range [][]byte{
+		{100, 0, 0, 0, 1, 2, 3, 4, 5},
+		{5, 0, 0, 0, 1, 2, 3, 4, 5}, // payload fills the buffer: no delivery byte
+		{0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4, 5},
+	} {
+		if _, _, _, err := splitFramed(data); err == nil {
+			t.Fatalf("frame %v accepted", data)
+		}
+	}
+	frame, delivery, rest, err := splitFramed([]byte{4, 0, 0, 0, 1, 2, 3, 4, 9, 7})
+	if err != nil || len(frame) != 8 || delivery != 9 || len(rest) != 1 {
+		t.Fatalf("well-formed frame: frame=%v delivery=%d rest=%v err=%v", frame, delivery, rest, err)
+	}
+}
+
+func TestDecodeHandleResultLengthPastBuffer(t *testing.T) {
+	buf := []byte{
+		1, 0, 0, 0,
+		100, 0, 0, 0,
+		1, 2, 3, 4, 5,
+	}
+	if _, err := decodeHandleResultBytes(buf); err == nil {
+		t.Fatal("handle result with a length past the buffer accepted")
+	}
 }

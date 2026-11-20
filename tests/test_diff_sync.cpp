@@ -921,3 +921,188 @@ TEST_CASE("sqlite peer rejects postgres protocol v8 Hello (T34)") {
     REQUIRE(std::holds_alternative<ErrorMsg>(resp[0].msg));
     CHECK(std::get<ErrorMsg>(resp[0].msg).code == ErrorCode::ProtocolError);
 }
+
+// A live changeset that arrives while converge is still exchanging bucket
+// hashes must not stick the replica in Error. The diff finishes, the row
+// lands, and redelivering the changeset afterwards is a no-op.
+TEST_CASE("changeset during converge does not latch Error") {
+    DB master_db;
+    master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    DB replica_db;
+    replica_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    handshake(master, replica);
+
+    master_db.exec("INSERT INTO t1 VALUES (1, 'live')");
+    auto live = master.flush();
+    REQUIRE_FALSE(live.empty());
+
+    auto probe = replica.converge();
+    REQUIRE(replica.state() == Replica::State::DiffBuckets);
+    auto early = replica.handle_message(live[0].msg);
+    CHECK(replica.state() == Replica::State::DiffBuckets);
+    bool invalid = false;
+    for (const auto& om : early.messages) {
+        if (auto* err = std::get_if<ErrorMsg>(&om.msg)) {
+            invalid = err->code == ErrorCode::InvalidState;
+        }
+    }
+    CHECK(invalid);
+
+    auto resp = master.handle_message(probe[0].msg);
+    for (const auto& om : resp) {
+        auto next = replica.handle_message(om.msg);
+        for (const auto& om2 : next.messages) {
+            auto back = master.handle_message(om2.msg);
+            for (const auto& om3 : back) replica.handle_message(om3.msg);
+        }
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.query_val("SELECT val FROM t1 WHERE id = 1") == "live");
+    CHECK_NOTHROW(replica.handle_message(live[0].msg));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.count("t1") == 1);
+
+    // The batch entry point has the same gate.
+    Replica batch(replica_db.db);
+    handshake(master, batch);
+    auto again = batch.converge();
+    REQUIRE(batch.state() == Replica::State::DiffBuckets);
+    Message one = live[0].msg;
+    auto batched = batch.handle_messages(std::span<const Message>(&one, 1));
+    CHECK(batch.state() == Replica::State::DiffBuckets);
+    bool batch_invalid = false;
+    for (const auto& om : batched.messages) {
+        if (auto* err = std::get_if<ErrorMsg>(&om.msg)) {
+            batch_invalid = err->code == ErrorCode::InvalidState;
+        }
+    }
+    CHECK(batch_invalid);
+    (void)again;
+}
+
+
+// A delete table name is data. It must not close the quoted identifier
+// and turn the rest of the statement into SQL.
+TEST_CASE("diff delete name cannot become SQL") {
+    DB master_db;
+    master_db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+    master_db.exec("INSERT INTO items VALUES (1, 'a'), (2, 'b')");
+    DB replica_db;
+    replica_db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("INSERT INTO items VALUES (1, 'a'), (2, 'b')");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    REQUIRE(replica_db.count("items") == 2);
+
+    DiffReadyMsg evil;
+    evil.seq = replica.current_seq();
+    evil.deletes.push_back(TableDeletes{"items\" WHERE 1 --", {1}});
+    CHECK_THROWS_AS(replica.handle_message(Message{evil}), Error);
+    CHECK(replica_db.count("items") == 2);
+    CHECK(replica.state() == Replica::State::Live);
+}
+
+// A delete may name only a table the replica replicates. A table that
+// exists on the replica but is outside its filter is the replica's own,
+// and a quoted name for it is valid SQL, so only the tracked-set check
+// stands between a DiffReady and its rows.
+TEST_CASE("diff delete of a table outside the filter is refused") {
+    DB master_db;
+    master_db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+    master_db.exec("INSERT INTO items VALUES (1, 'a')");
+    DB replica_db;
+    replica_db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("INSERT INTO items VALUES (1, 'a')");
+    replica_db.exec("CREATE TABLE local_notes (id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("INSERT INTO local_notes VALUES (1, 'mine'), (2, 'also mine')");
+    MasterConfig mc;
+    mc.table_filter = std::set<std::string>{"items"};
+    ReplicaConfig rc;
+    rc.table_filter = std::set<std::string>{"items"};
+    Master master(master_db.db, mc);
+    Replica replica(replica_db.db, rc);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    DiffReadyMsg evil;
+    evil.seq = replica.current_seq();
+    evil.deletes.push_back(TableDeletes{"local_notes", {1}});
+    CHECK_THROWS_AS(replica.handle_message(Message{evil}), Error);
+    CHECK(replica_db.count("local_notes") == 2);
+    CHECK(replica_db.count("items") == 1);
+    CHECK(replica.state() == Replica::State::Live);
+}
+
+// A row written and flushed while converge is waiting for row hashes, in a
+// bucket that already matched, is in no requested range. The replica
+// refuses the changeset while it is diffing and skips it afterwards, since
+// the DiffReady carries a later sequence. The diff has to carry the row.
+TEST_CASE("row flushed during a converge round trip in a matched bucket") {
+    for (const bool exclusive : {false, true}) {
+        CAPTURE(exclusive);
+        DB master_db;
+        DB replica_db;
+        for (auto* db : {&master_db, &replica_db}) {
+            db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+            db->exec("INSERT INTO t VALUES (5000, 'same')");
+        }
+        MasterConfig mc;
+        mc.changeset_queue_size = 0;
+        mc.exclusive_replica = exclusive;
+        Master master(master_db.db, mc);
+        Replica replica(replica_db.db);
+        handshake(master, replica);
+
+        master_db.exec("INSERT INTO t VALUES (1, 'a')");
+        for (const auto& om : master.flush()) replica.handle_message(om.msg);
+        replica_db.exec("UPDATE t SET val = 'drift' WHERE id = 1");
+
+        auto buckets = replica.converge();
+        auto need = master.handle_message(buckets[0].msg);
+        master_db.exec("INSERT INTO t VALUES (5001, 'during')");
+        auto live = master.flush();
+        REQUIRE_FALSE(live.empty());
+        for (const auto& om : live) replica.handle_message(om.msg);
+
+        std::vector<Message> to_master;
+        for (const auto& om : need) {
+            for (const auto& back : replica.handle_message(om.msg).messages) {
+                to_master.push_back(back.msg);
+            }
+        }
+        for (const auto& msg : to_master) {
+            for (const auto& om : master.handle_message(msg)) replica.handle_message(om.msg);
+        }
+        for (const auto& om : live) replica.handle_message(om.msg);
+
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master.current_seq());
+        CHECK(replica_db.query_val("SELECT val FROM t WHERE id = 1") == "a");
+        CHECK(replica_db.query_val("SELECT val FROM t WHERE id = 5001") == "during");
+    }
+}
+
+// The master builds its bucket hashes from the tables present now, not
+// from the list it scanned at construction. The row hashes that answer
+// them name the same tables and must be accepted.
+TEST_CASE("converge covers a table created after the master") {
+    DB master_db;
+    DB replica_db;
+    Master master(master_db.db);
+    for (auto* db : {&master_db, &replica_db}) {
+        db->exec("CREATE TABLE later (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    master_db.exec("INSERT INTO later VALUES (1, 'new')");
+    replica_db.exec("INSERT INTO later VALUES (2, 'remove')");
+    Replica replica(replica_db.db);
+
+    handshake(master, replica);
+
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.query_val("SELECT val FROM later WHERE id = 1") == "new");
+    CHECK(replica_db.count("later") == 1);
+}

@@ -1094,6 +1094,17 @@ struct PgReplicaState {
     }
 
     HandleResult handle_diff_ready(const DiffReadyMsg& m) {
+        if (m.seq < seq) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "ignoring stale DiffReady seq={} current={}", m.seq, seq);
+            return {};
+        }
+        for (const auto& td : m.deletes) {
+            if (!find_table(tables, td.table)) {
+                throw Error(ErrorCode::ProtocolError,
+                            "diff delete names an untracked table");
+            }
+        }
         pg_exec(pg, "BEGIN");
         try {
             pg_exec(pg, "SET CONSTRAINTS ALL DEFERRED");

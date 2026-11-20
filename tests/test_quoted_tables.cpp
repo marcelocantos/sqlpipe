@@ -14,3 +14,22 @@ TEST_CASE("quoted table names survive schema inspection and live replication") {
     CHECK(query(source.handle(), "SELECT * FROM \"owner's rows\"").rows ==
           query(target.handle(), "SELECT * FROM \"owner's rows\"").rows);
 }
+
+TEST_CASE("diff sync handles a newly created table with an embedded double quote") {
+    Database master_db(":memory:");
+    Database replica_db(":memory:");
+    Master master(master_db.handle());
+    constexpr auto schema = R"(CREATE TABLE "a""b" (id INTEGER PRIMARY KEY, value TEXT))";
+    master_db.exec(schema);
+    replica_db.exec(schema);
+    master_db.exec(R"(INSERT INTO "a""b" VALUES (1, 'new'))");
+    replica_db.exec(R"(INSERT INTO "a""b" VALUES (2, 'remove'))");
+    Replica replica(replica_db.handle());
+
+    sync_handshake(master, replica);
+
+    REQUIRE(replica.state() == Replica::State::Live);
+    auto rows = replica_db.query(R"(SELECT id, value FROM "a""b")");
+    REQUIRE(rows.rows.size() == 1);
+    CHECK(rows.rows[0] == std::vector<Value>{int64_t{1}, std::string{"new"}});
+}

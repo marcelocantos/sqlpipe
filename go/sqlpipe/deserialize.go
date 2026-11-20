@@ -131,26 +131,50 @@ func Deserialize(buf []byte) (Message, error) {
 	}
 	tag := MessageTag(tagByte)
 
+	var msg Message
 	switch tag {
 	case TagHello:
-		return deserializeHello(r)
+		var m HelloMsg
+		m, err = deserializeHello(r)
+		msg = m
 	case TagChangeset:
-		return deserializeChangeset(r)
+		var m ChangesetMsg
+		m, err = deserializeChangeset(r)
+		msg = m
 	case TagAck:
-		return deserializeAck(r)
+		var m AckMsg
+		m, err = deserializeAck(r)
+		msg = m
 	case TagError:
-		return deserializeError(r)
+		var m ErrorMsg
+		m, err = deserializeError(r)
+		msg = m
 	case TagBucketHashes:
-		return deserializeBucketHashes(r)
+		var m BucketHashesMsg
+		m, err = deserializeBucketHashes(r)
+		msg = m
 	case TagNeedBuckets:
-		return deserializeNeedBuckets(r)
+		var m NeedBucketsMsg
+		m, err = deserializeNeedBuckets(r)
+		msg = m
 	case TagRowHashes:
-		return deserializeRowHashes(r)
+		var m RowHashesMsg
+		m, err = deserializeRowHashes(r)
+		msg = m
 	case TagDiffReady:
-		return deserializeDiffReady(r)
+		var m DiffReadyMsg
+		m, err = deserializeDiffReady(r)
+		msg = m
 	default:
 		return nil, errorf(ErrProtocol, "unknown message tag: %d", tag)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if !r.atEnd() {
+		return nil, errorf(ErrProtocol, "trailing bytes in message")
+	}
+	return msg, nil
 }
 
 // DeserializePeer decodes a length-prefixed byte buffer into a PeerMessage.
@@ -207,6 +231,7 @@ func deserializeHello(r *reader) (HelloMsg, error) {
 		m.OwnedTables[i] = s
 	}
 	sort.Strings(m.OwnedTables)
+	m.OwnedTables = compactTables(m.OwnedTables)
 	lastSeq, err := r.readI64()
 	if err != nil {
 		return HelloMsg{}, err

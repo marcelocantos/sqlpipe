@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -567,127 +568,136 @@ Message deserialize(std::span<const std::uint8_t> buf) {
         }
     };
 
-    switch (tag) {
-    case MessageTag::Hello: {
-        HelloMsg m;
-        m.protocol_version = r.read_u32();
-        m.schema_version = r.read_fingerprint();
-        {
+    Message msg = [&]() -> Message {
+        switch (tag) {
+        case MessageTag::Hello: {
+            HelloMsg m;
+            m.protocol_version = r.read_u32();
+            m.schema_version = r.read_fingerprint();
+            {
+                auto count = r.read_u32();
+                check_count(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    m.owned_tables.insert(r.read_string());
+                }
+            }
+            m.last_seq = r.read_i64();
+            return m;
+        }
+        case MessageTag::Changeset: {
+            ChangesetMsg m;
+            m.seq = r.read_i64();
+            m.data = r.read_changeset();
+            return m;
+        }
+        case MessageTag::Ack: {
+            AckMsg m;
+            m.seq = r.read_i64();
+            return m;
+        }
+        case MessageTag::Error: {
+            ErrorMsg m;
+            m.code = static_cast<ErrorCode>(r.read_i32());
+            m.detail = r.read_string();
+            m.remote_schema_version = r.read_fingerprint();
+            m.remote_schema_sql = r.read_string();
+            return m;
+        }
+        case MessageTag::BucketHashes: {
+            BucketHashesMsg m;
+            m.last_seq = r.read_i64();
+            m.protocol_version = r.read_u32();
+            m.schema_version = r.read_fingerprint();
             auto count = r.read_u32();
             check_count(count);
+            m.buckets.resize(count);
             for (std::uint32_t i = 0; i < count; ++i) {
-                m.owned_tables.insert(r.read_string());
+                m.buckets[i].table = r.read_string();
+                m.buckets[i].bucket_lo = r.read_i64();
+                m.buckets[i].bucket_hi = r.read_i64();
+                m.buckets[i].hash = r.read_u64();
+                m.buckets[i].row_count = r.read_i64();
             }
+            return m;
         }
-        m.last_seq = r.read_i64();
-        return m;
-    }
-    case MessageTag::Changeset: {
-        ChangesetMsg m;
-        m.seq = r.read_i64();
-        m.data = r.read_changeset();
-        return m;
-    }
-    case MessageTag::Ack: {
-        AckMsg m;
-        m.seq = r.read_i64();
-        return m;
-    }
-    case MessageTag::Error: {
-        ErrorMsg m;
-        m.code = static_cast<ErrorCode>(r.read_i32());
-        m.detail = r.read_string();
-        m.remote_schema_version = r.read_fingerprint();
-        m.remote_schema_sql = r.read_string();
-        return m;
-    }
-    case MessageTag::BucketHashes: {
-        BucketHashesMsg m;
-        m.last_seq = r.read_i64();
-        m.protocol_version = r.read_u32();
-        m.schema_version = r.read_fingerprint();
-        auto count = r.read_u32();
-        check_count(count);
-        m.buckets.resize(count);
-        for (std::uint32_t i = 0; i < count; ++i) {
-            m.buckets[i].table = r.read_string();
-            m.buckets[i].bucket_lo = r.read_i64();
-            m.buckets[i].bucket_hi = r.read_i64();
-            m.buckets[i].hash = r.read_u64();
-            m.buckets[i].row_count = r.read_i64();
+        case MessageTag::NeedBuckets: {
+            NeedBucketsMsg m;
+            auto count = r.read_u32();
+            check_count(count);
+            m.ranges.resize(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                m.ranges[i].table = r.read_string();
+                m.ranges[i].lo = r.read_i64();
+                m.ranges[i].hi = r.read_i64();
+            }
+            return m;
         }
-        return m;
-    }
-    case MessageTag::NeedBuckets: {
-        NeedBucketsMsg m;
-        auto count = r.read_u32();
-        check_count(count);
-        m.ranges.resize(count);
-        for (std::uint32_t i = 0; i < count; ++i) {
-            m.ranges[i].table = r.read_string();
-            m.ranges[i].lo = r.read_i64();
-            m.ranges[i].hi = r.read_i64();
-        }
-        return m;
-    }
-    case MessageTag::RowHashes: {
-        RowHashesMsg m;
-        auto entry_count = r.read_u32();
-        check_count(entry_count);
-        m.entries.resize(entry_count);
-        for (std::uint32_t i = 0; i < entry_count; ++i) {
-            m.entries[i].table = r.read_string();
-            m.entries[i].lo = r.read_i64();
-            m.entries[i].hi = r.read_i64();
-            auto run_count = r.read_u32();
-            check_count(run_count);
-            m.entries[i].runs.resize(run_count);
-            for (std::uint32_t j = 0; j < run_count; ++j) {
-                m.entries[i].runs[j].start_rowid = r.read_i64();
-                auto run_len = r.read_i64();
-                // run.count is an i64 read straight off the wire; validate it
-                // before resize so a negative value (std::length_error) or a
-                // huge one (std::bad_alloc / memory amplification) surfaces as
-                // a ProtocolError instead of escaping the contract (F5).
-                if (run_len < 0 ||
-                    static_cast<std::uint64_t>(run_len) > kMaxArrayCount) {
-                    throw Error(ErrorCode::ProtocolError,
-                                "row hash run count out of range");
-                }
-                m.entries[i].runs[j].count = run_len;
-                m.entries[i].runs[j].hashes.resize(
-                    static_cast<std::size_t>(run_len));
-                for (std::int64_t k = 0; k < m.entries[i].runs[j].count; ++k) {
-                    m.entries[i].runs[j].hashes[static_cast<std::size_t>(k)] =
-                        r.read_u64();
+        case MessageTag::RowHashes: {
+            RowHashesMsg m;
+            auto entry_count = r.read_u32();
+            check_count(entry_count);
+            m.entries.resize(entry_count);
+            for (std::uint32_t i = 0; i < entry_count; ++i) {
+                m.entries[i].table = r.read_string();
+                m.entries[i].lo = r.read_i64();
+                m.entries[i].hi = r.read_i64();
+                auto run_count = r.read_u32();
+                check_count(run_count);
+                m.entries[i].runs.resize(run_count);
+                for (std::uint32_t j = 0; j < run_count; ++j) {
+                    m.entries[i].runs[j].start_rowid = r.read_i64();
+                    auto run_len = r.read_i64();
+                    // run.count is an i64 read straight off the wire; validate it
+                    // before resize so a negative value (std::length_error) or a
+                    // huge one (std::bad_alloc / memory amplification) surfaces as
+                    // a ProtocolError instead of escaping the contract (F5).
+                    if (run_len < 0 ||
+                        static_cast<std::uint64_t>(run_len) > kMaxArrayCount) {
+                        throw Error(ErrorCode::ProtocolError,
+                                    "row hash run count out of range");
+                    }
+                    m.entries[i].runs[j].count = run_len;
+                    m.entries[i].runs[j].hashes.resize(
+                        static_cast<std::size_t>(run_len));
+                    for (std::int64_t k = 0; k < m.entries[i].runs[j].count; ++k) {
+                        m.entries[i].runs[j].hashes[static_cast<std::size_t>(k)] =
+                            r.read_u64();
+                    }
                 }
             }
+            return m;
         }
-        return m;
-    }
-    case MessageTag::DiffReady: {
-        DiffReadyMsg m;
-        m.seq = r.read_i64();
-        m.patchset = r.read_changeset();
-        auto del_count = r.read_u32();
-        check_count(del_count);
-        m.deletes.resize(del_count);
-        for (std::uint32_t i = 0; i < del_count; ++i) {
-            m.deletes[i].table = r.read_string();
-            auto rid_count = r.read_u32();
-            check_count(rid_count);
-            m.deletes[i].rowids.resize(rid_count);
-            for (std::uint32_t j = 0; j < rid_count; ++j) {
-                m.deletes[i].rowids[j] = r.read_i64();
+        case MessageTag::DiffReady: {
+            DiffReadyMsg m;
+            m.seq = r.read_i64();
+            m.patchset = r.read_changeset();
+            auto del_count = r.read_u32();
+            check_count(del_count);
+            m.deletes.resize(del_count);
+            for (std::uint32_t i = 0; i < del_count; ++i) {
+                m.deletes[i].table = r.read_string();
+                auto rid_count = r.read_u32();
+                check_count(rid_count);
+                m.deletes[i].rowids.resize(rid_count);
+                for (std::uint32_t j = 0; j < rid_count; ++j) {
+                    m.deletes[i].rowids[j] = r.read_i64();
+                }
             }
+            return m;
         }
-        return m;
+        default:
+            throw Error(ErrorCode::ProtocolError,
+                        "unknown message tag: " +
+                        std::to_string(static_cast<int>(tag)));
+        }
+    }();
+
+    // The length prefix already matches the buffer. Bytes the tag did
+    // not read make it a different message.
+    if (!r.at_end()) {
+        throw Error(ErrorCode::ProtocolError, "trailing bytes in message");
     }
-    default:
-        throw Error(ErrorCode::ProtocolError,
-                    "unknown message tag: " +
-                    std::to_string(static_cast<int>(tag)));
-    }
+    return msg;
 }
 
 } // namespace sqlpipe
@@ -836,9 +846,21 @@ std::string fingerprint_hex(const SchemaVersion& fp) {
     return s;
 }
 
+std::string quote_ident(const std::string& name) {
+    std::string out;
+    out.reserve(name.size() + 2);
+    out.push_back('"');
+    for (char c : name) {
+        if (c == '"') out.push_back('"');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
 bool is_without_rowid(sqlite3* db, const std::string& table) {
     // A WITHOUT ROWID table will fail when you try to select rowid.
-    std::string sql = "SELECT rowid FROM \"" + table + "\" LIMIT 0";
+    std::string sql = "SELECT rowid FROM " + quote_ident(table) + " LIMIT 0";
     sqlite3_stmt* raw = nullptr;
     int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr);
     if (raw) sqlite3_finalize(raw);
@@ -1230,8 +1252,8 @@ std::uint64_t hash_bucket_entry(std::int64_t rowid, std::uint64_t row_hash) {
 std::vector<RowHashInfo> compute_row_hashes(
         sqlite3* db, const std::string& table,
         std::int64_t lo, std::int64_t hi) {
-    std::string sql = "SELECT rowid, * FROM \"" + table +
-                      "\" WHERE rowid >= ? AND rowid <= ? ORDER BY rowid";
+    std::string sql = "SELECT rowid, * FROM " + quote_ident(table) +
+                      " WHERE rowid >= ? AND rowid <= ? ORDER BY rowid";
     auto stmt = prepare(db, sql.c_str());
     sqlite3_bind_int64(stmt.get(), 1, lo);
     sqlite3_bind_int64(stmt.get(), 2, hi);
@@ -1304,7 +1326,7 @@ std::vector<RowHashInfo> compute_row_hashes(
 std::vector<BucketInfo> compute_table_buckets(
         sqlite3* db, const std::string& table, std::int64_t bucket_size) {
     // Get min and max rowid.
-    std::string minmax_sql = "SELECT MIN(rowid), MAX(rowid) FROM \"" + table + "\"";
+    std::string minmax_sql = "SELECT MIN(rowid), MAX(rowid) FROM " + quote_ident(table);
     auto stmt = prepare(db, minmax_sql.c_str());
     if (sqlite3_step(stmt.get()) != SQLITE_ROW ||
         sqlite3_column_type(stmt.get(), 0) == SQLITE_NULL) {
@@ -1401,8 +1423,8 @@ Changeset build_insert_patchset(
     // Build the IN clause or use individual inserts.
     for (auto rid : rowids) {
         std::string ins_sql =
-            "INSERT INTO _sqlpipe_stage.\"" + table +
-            "\" SELECT * FROM main.\"" + table + "\" WHERE rowid = ?";
+            "INSERT INTO _sqlpipe_stage." + quote_ident(table) +
+            " SELECT * FROM main." + quote_ident(table) + " WHERE rowid = ?";
         auto ins_stmt = prepare(db, ins_sql.c_str());
         sqlite3_bind_int64(ins_stmt.get(), 1, rid);
         step_done(db, ins_stmt.get());
@@ -1427,7 +1449,7 @@ Changeset build_insert_patchset(
     // Cleanup. Free the session, then drop the staged table; DetachGuard
     // detaches _sqlpipe_stage on return.
     session = SessionGuard{};  // delete before detach
-    exec(db, ("DROP TABLE _sqlpipe_stage.\"" + table + "\"").c_str());
+    exec(db, ("DROP TABLE _sqlpipe_stage." + quote_ident(table)).c_str());
 
     return cs;
 }
@@ -1605,6 +1627,19 @@ struct Master::Impl {
         Changeset data;
     };
     std::deque<QueuedChangeset> changeset_queue;
+    // Changes taken out of the session before a flush: because the schema
+    // changed, a schema callback had to rebuild the session, or a diff was
+    // built. Each already has its sequence number; flush sends them, in
+    // order, before anything recorded on the new session.
+    struct Withheld {
+        Seq       seq;
+        Changeset data;
+    };
+    std::vector<Withheld> withheld;
+    // Rows in changesets closed while a diff waits for row hashes. The
+    // bucket comparison has already run, so a row here in a bucket that
+    // matched is in no requested range; the diff carries it instead.
+    std::map<std::string, std::set<std::int64_t>> closed_during_diff;
 
     void enqueue_changeset(Seq s, const Changeset& data) {
         if (config.changeset_queue_size == 0) return;
@@ -1648,6 +1683,49 @@ struct Master::Impl {
         return 0;
     }
 
+    // Close what the session has recorded as the next changeset, now:
+    // give it its sequence number and keep it for the next flush. A diff
+    // built after this carries those rows at that same sequence, so the
+    // replica that takes the diff skips the changeset as already applied,
+    // and the replicas that did not resync still receive it.
+    void stash_session() {
+        if (hs_state == HSState::WaitRowHashes) {
+            for (auto& [table, rowids] : session_rowids()) {
+                closed_during_diff[table].insert(rowids.begin(), rowids.end());
+            }
+        }
+        auto cs = extract_changeset();
+        if (cs.empty()) return;
+        recreate_session();
+        seq++;
+        detail::write_seq(db, seq, config.seq_key);
+        enqueue_changeset(seq, cs);
+        withheld.push_back(Withheld{seq, std::move(cs)});
+    }
+
+    // The tracked set changed. Keep rows committed against the old set.
+    void note_schema() {
+        stash_session();
+        cached_sv = detail::compute_schema_fingerprint(db, filter());
+        scan_tables();
+        recreate_session();
+    }
+
+    std::vector<OutMessage> emit_pending() {
+        auto sv = detail::compute_schema_fingerprint(db, filter());
+        if (sv != cached_sv) note_schema();
+        stash_session();
+
+        std::vector<OutMessage> out;
+        for (auto& w : withheld) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Debug,
+                        "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
+            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
+        }
+        withheld.clear();
+        return out;
+    }
+
     void auto_flush() {
         // flush_pending is one-shot: consume it on entry so a later statement
         // that does not commit never re-triggers a flush (F2). in_auto_flush
@@ -1661,29 +1739,8 @@ struct Master::Impl {
             ~ResetGuard() { self->in_auto_flush = false; }
         } reset_guard{this};
 
-        // Check for schema changes.
-        auto sv = detail::compute_schema_fingerprint(db, filter());
-        if (sv != cached_sv) {
-            cached_sv = sv;
-            scan_tables();
-            recreate_session();
-        }
-
-        auto cs = extract_changeset();
-        if (!cs.empty()) {
-            recreate_session();
-            seq++;
-            detail::write_seq(db, seq, config.seq_key);
-
-            SQLPIPE_LOG(config.on_log, LogLevel::Debug,
-                        "auto-flushed changeset seq={} ({} bytes)", seq, cs.size());
-
-            enqueue_changeset(seq, cs);
-
-            std::vector<OutMessage> msgs = {
-                tagged(Message{ChangesetMsg{seq, std::move(cs)}})};
-            config.on_flush(msgs);
-        }
+        auto msgs = emit_pending();
+        if (!msgs.empty()) config.on_flush(msgs);
     }
 
     void init() {
@@ -1763,7 +1820,7 @@ struct Master::Impl {
     }
 
     bool row_exists(const std::string& table, std::int64_t rowid) {
-        std::string sql = "SELECT 1 FROM \"" + table + "\" WHERE rowid = ?";
+        std::string sql = "SELECT 1 FROM " + detail::quote_ident(table) + " WHERE rowid = ?";
         auto stmt = detail::prepare(db, sql.c_str());
         sqlite3_bind_int64(stmt.get(), 1, rowid);
         return sqlite3_step(stmt.get()) == SQLITE_ROW;
@@ -1782,10 +1839,9 @@ struct Master::Impl {
         if (hello.schema_version != my_sv) {
             if (config.on_schema_mismatch &&
                 config.on_schema_mismatch(hello.schema_version, my_sv, "")) {
-                // Callback may have modified the schema. Recompute.
-                cached_sv = detail::compute_schema_fingerprint(db, filter());
-                scan_tables();
-                recreate_session();
+                // Callback may have modified the schema. Recompute without
+                // dropping rows the session had not flushed yet.
+                note_schema();
                 my_sv = cached_sv;
             }
             if (hello.schema_version != my_sv) {
@@ -1868,9 +1924,7 @@ struct Master::Impl {
             if (msg.schema_version != my_sv) {
                 if (config.on_schema_mismatch &&
                     config.on_schema_mismatch(msg.schema_version, my_sv, "")) {
-                    cached_sv = detail::compute_schema_fingerprint(db, filter());
-                    scan_tables();
-                    recreate_session();
+                    note_schema();
                     my_sv = cached_sv;
                 }
                 if (msg.schema_version != my_sv) {
@@ -2019,8 +2073,10 @@ struct Master::Impl {
             // All buckets match. Skip row-hash exchange. Everything the
             // session recorded is already on the replica, so for a
             // single-replica master the session restarts here: a later
-            // flush must not send those rows again.
+            // flush must not send those rows again. A fan-out master closes
+            // them as the next changeset and sends the diff at its sequence.
             if (config.exclusive_replica) recreate_session();
+            else stash_session();
             hs_state = HSState::Live;
             SQLPIPE_LOG(config.on_log, LogLevel::Info, "all buckets match, entering live at seq={}", seq);
             return {tagged(Message{NeedBucketsMsg{}}),
@@ -2029,6 +2085,7 @@ struct Master::Impl {
 
         pending_ranges = need.ranges;
         hs_state = HSState::WaitRowHashes;
+        closed_during_diff.clear();
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "{} mismatched bucket ranges", need.ranges.size());
         return {tagged(Message{std::move(need)})};
     }
@@ -2069,7 +2126,15 @@ struct Master::Impl {
         std::int64_t tables_done = 0;
         auto tables_total = static_cast<std::int64_t>(table_ranges.size());
 
+        // The bucket hashes came from the tables present now, which can
+        // include one created since tracked_tables was scanned.
+        const auto live_tables = detail::get_tracked_tables(db, filter());
+        const std::set<std::string> known(live_tables.begin(), live_tables.end());
         for (const auto& [table, ranges] : table_ranges) {
+            if (!known.contains(table)) {
+                return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
+                    "row hash names an untracked table"}})};
+            }
             report(DiffPhase::ComputingRowHashes, table,
                    tables_done, tables_total);
 
@@ -2129,18 +2194,29 @@ struct Master::Impl {
         // written since then in a bucket that matched is not in the ranges
         // above, and without this it would be in neither the diff nor any
         // later changeset.
-        if (config.exclusive_replica) {
-            for (const auto& [table, rowids] : session_rowids()) {
-                for (auto rid : rowids) {
-                    if (row_exists(table, rid)) {
-                        table_upserts[table].insert(rid);
-                    } else {
-                        table_deletes[table].insert(rid);
-                    }
+        //
+        // A fan-out master does the same with the rows, and closes the
+        // session as the next changeset instead of discarding it: the
+        // replicas already live still need those rows, and this diff is
+        // sent at that changeset's sequence, so this replica skips it.
+        auto touched = session_rowids();
+        for (auto& [table, rowids] : closed_during_diff) {
+            touched[table].insert(rowids.begin(), rowids.end());
+        }
+        closed_during_diff.clear();
+        for (const auto& [table, rowids] : touched) {
+            // A table dropped since those writes has nothing to send.
+            if (!known.contains(table)) continue;
+            for (auto rid : rowids) {
+                if (row_exists(table, rid)) {
+                    table_upserts[table].insert(rid);
+                } else {
+                    table_deletes[table].insert(rid);
                 }
             }
-            recreate_session();
         }
+        if (config.exclusive_replica) recreate_session();
+        else stash_session();
 
         std::vector<Changeset> patchsets;
         std::vector<TableDeletes> deletes;
@@ -2238,27 +2314,7 @@ std::vector<OutMessage> Master::flush() {
     if (impl_->pg) return impl_->pg->flush();
 #endif
 #endif
-    // If DDL ran since last flush, the tracked table set may have changed.
-    auto sv = detail::compute_schema_fingerprint(impl_->db, impl_->filter());
-    if (sv != impl_->cached_sv) {
-        impl_->cached_sv = sv;
-        impl_->scan_tables();
-        impl_->recreate_session();
-    }
-
-    auto cs = impl_->extract_changeset();
-    if (cs.empty()) return {};
-
-    impl_->recreate_session();
-
-    impl_->seq++;
-    detail::write_seq(impl_->db, impl_->seq, impl_->config.seq_key);
-
-    SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug, "flushed changeset seq={} ({} bytes)", impl_->seq, cs.size());
-
-    impl_->enqueue_changeset(impl_->seq, cs);
-
-    return {tagged(Message{ChangesetMsg{impl_->seq, std::move(cs)}})};
+    return impl_->emit_pending();
 }
 
 std::vector<OutMessage> Master::handle_message(const Message& msg) {
@@ -4030,7 +4086,7 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     int64_t rowid = sqlite3_value_int64(pk_val);
 
     // Read current row from DB (= new state).
-    std::string sql = "SELECT * FROM \"" + table + "\" WHERE rowid = ?";
+    std::string sql = "SELECT * FROM " + quote_ident(table) + " WHERE rowid = ?";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         if (stmt) sqlite3_finalize(stmt);
@@ -5415,6 +5471,82 @@ std::string Database::migration(const std::string& from_ddl,
 
 namespace sqlpipe {
 
+namespace {
+
+bool sqlite_value_equal(sqlite3_value* a, sqlite3_value* b) {
+    if (!a || !b) return a == b;
+    int ta = sqlite3_value_type(a);
+    int tb = sqlite3_value_type(b);
+    if (ta != tb) return false;
+    switch (ta) {
+    case SQLITE_NULL:
+        return true;
+    case SQLITE_INTEGER:
+        return sqlite3_value_int64(a) == sqlite3_value_int64(b);
+    case SQLITE_FLOAT: {
+        double da = sqlite3_value_double(a);
+        double db = sqlite3_value_double(b);
+        return da == db || (std::isnan(da) && std::isnan(db));
+    }
+    case SQLITE_TEXT:
+    case SQLITE_BLOB: {
+        int na = sqlite3_value_bytes(a);
+        int nb = sqlite3_value_bytes(b);
+        if (na != nb) return false;
+        if (na == 0) return true;
+        const void* pa = ta == SQLITE_TEXT
+            ? static_cast<const void*>(sqlite3_value_text(a))
+            : sqlite3_value_blob(a);
+        const void* pb = tb == SQLITE_TEXT
+            ? static_cast<const void*>(sqlite3_value_text(b))
+            : sqlite3_value_blob(b);
+        if (!pa || !pb) return pa == pb;
+        return std::memcmp(pa, pb, static_cast<std::size_t>(na)) == 0;
+    }
+    default:
+        return false;
+    }
+}
+
+// A resend of a change the replica already has. OMIT lets the changeset
+// succeed and the sequence advance; aborting here leaves every later
+// changeset a sequence gap.
+bool change_already_present(int conflict, sqlite3_changeset_iter* iter) {
+    const char* table = nullptr;
+    int ncol = 0;
+    int op = 0;
+    int indirect = 0;
+    if (sqlite3changeset_op(iter, &table, &ncol, &op, &indirect) != SQLITE_OK) {
+        return false;
+    }
+    (void)table;
+    (void)indirect;
+    if (conflict == SQLITE_CHANGESET_NOTFOUND && op == SQLITE_DELETE) {
+        return true;
+    }
+    if (conflict != SQLITE_CHANGESET_CONFLICT &&
+        conflict != SQLITE_CHANGESET_DATA) {
+        return false;
+    }
+    for (int i = 0; i < ncol; ++i) {
+        sqlite3_value* current = nullptr;
+        if (sqlite3changeset_conflict(iter, i, &current) != SQLITE_OK) return false;
+        sqlite3_value* incoming = nullptr;
+        if (sqlite3changeset_new(iter, i, &incoming) != SQLITE_OK) return false;
+        if (incoming) {
+            if (!sqlite_value_equal(incoming, current)) return false;
+            continue;
+        }
+        if (op != SQLITE_UPDATE) return false;
+        sqlite3_value* original = nullptr;
+        if (sqlite3changeset_old(iter, i, &original) != SQLITE_OK) return false;
+        if (original && !sqlite_value_equal(original, current)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 struct Replica::Impl {
     sqlite3*       db = nullptr;
 #ifdef SQLPIPE_HAVE_POSTGRES
@@ -5477,6 +5609,9 @@ struct Replica::Impl {
     }
 
     std::vector<ChangeEvent> apply_changeset(const Changeset& data, Seq new_seq) {
+        // Already applied, including a duplicate delivery of this sequence.
+        // A gap still refuses the changeset; a resend does not.
+        if (new_seq <= seq) return {};
         if (new_seq != seq + 1) {
             throw Error(ErrorCode::ProtocolError,
                         "changeset seq gap: expected " +
@@ -5504,6 +5639,9 @@ struct Replica::Impl {
             nullptr,
             [](void* ctx, int conflict_type, sqlite3_changeset_iter* iter)
                 -> int {
+                if (change_already_present(conflict_type, iter)) {
+                    return SQLITE_CHANGESET_OMIT;
+                }
                 auto* cfg = static_cast<ReplicaConfig*>(ctx);
                 if (!cfg->on_conflict) {
                     return SQLITE_CHANGESET_ABORT;
@@ -5605,6 +5743,15 @@ struct Replica::Impl {
                 "received NeedBucketsMsg in unexpected state"}})}, {}, {}};
         }
 
+        auto tracked = detail::get_tracked_tables(db, filter());
+        std::set<std::string> known(tracked.begin(), tracked.end());
+        for (const auto& range : m.ranges) {
+            if (!known.contains(range.table)) {
+                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
+                    "row hash names an untracked table"}})}, {}, {}};
+            }
+        }
+
         state = Replica::State::DiffRows;
 
         if (m.ranges.empty()) {
@@ -5662,6 +5809,15 @@ struct Replica::Impl {
     }
 
     HandleResult handle_diff_ready(const DiffReadyMsg& m) {
+        // A resync captured before the replica's current sequence would put
+        // old row values back and move the sequence backwards. Refuse it
+        // outright; the replica stays where it is.
+        if (m.seq < seq) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "ignoring stale DiffReady seq={} current={}", m.seq, seq);
+            return {};
+        }
+
         // Accept in DiffRows, DiffBuckets (normal handshake), or Live (re-convergence).
         // DiffRows means the NeedBuckets for this round was already consumed.
         const bool arrived_before_need =
@@ -5673,6 +5829,19 @@ struct Replica::Impl {
             state = Replica::State::Error;
             return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
                 "received DiffReadyMsg in unexpected state"}})}, {}, {}};
+        }
+
+        // Names in a delete are data. One that is not a tracked table, or
+        // that closes the quotes around an identifier, must not run.
+        {
+            auto tracked = detail::get_tracked_tables(db, filter());
+            std::set<std::string> known(tracked.begin(), tracked.end());
+            for (const auto& td : m.deletes) {
+                if (!known.contains(td.table)) {
+                    throw Error(ErrorCode::ProtocolError,
+                                "diff delete names an untracked table");
+                }
+            }
         }
 
         std::vector<ChangeEvent> events;
@@ -5740,7 +5909,8 @@ struct Replica::Impl {
             for (auto rid : td.rowids) {
                 // Query the row before deleting to collect change events.
                 std::string sel_sql =
-                    "SELECT * FROM \"" + td.table + "\" WHERE rowid = ?";
+                    "SELECT * FROM " + detail::quote_ident(td.table) +
+                    " WHERE rowid = ?";
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
                 sqlite3_bind_int64(sel_stmt.get(), 1, rid);
                 if (sqlite3_step(sel_stmt.get()) == SQLITE_ROW) {
@@ -5759,7 +5929,8 @@ struct Replica::Impl {
                 sel_stmt = detail::StmtGuard{};
 
                 std::string del_sql =
-                    "DELETE FROM \"" + td.table + "\" WHERE rowid = ?";
+                    "DELETE FROM " + detail::quote_ident(td.table) +
+                    " WHERE rowid = ?";
                 auto del_stmt = detail::prepare(db, del_sql.c_str());
                 sqlite3_bind_int64(del_stmt.get(), 1, rid);
                 detail::step_done(db, del_stmt.get());
@@ -5915,8 +6086,10 @@ HandleResult Replica::handle_message(const Message& msg) {
             return impl_->handle_diff_ready(m);
         }
         else if constexpr (std::is_same_v<T, ChangesetMsg>) {
+            // Leave the state alone. A changeset that arrives during
+            // converge is early, not fatal: latching Error here makes the
+            // in-flight DiffReady refuse, and the replica stays wedged.
             if (impl_->state != State::Live) {
-                impl_->state = State::Error;
                 return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
                     "received ChangesetMsg in unexpected state"}})}, {}, {}};
             }
@@ -6040,7 +6213,6 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
             }
             else if constexpr (std::is_same_v<T, ChangesetMsg>) {
                 if (impl_->state != State::Live) {
-                    impl_->state = State::Error;
                     return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
                         "received ChangesetMsg in unexpected state"}})}, {}, {}};
                 }
