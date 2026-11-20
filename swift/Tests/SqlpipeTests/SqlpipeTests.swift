@@ -80,4 +80,25 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
         XCTAssertEqual(String(cString: sqlite3_column_text(stmt, 0)), "hello")
     }
+
+    func testExplainSqldeepObjectProjection() throws {
+        let peer = try SyncPeer(dbPath: ":memory:", ownedTables: ["items"])
+        defer { peer.close() }
+        try peer.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        try peer.execute("INSERT INTO items VALUES (1, 'Widget')")
+        let projection = """
+            WITH visible_items AS MATERIALIZED (
+                SELECT id, name FROM items WHERE id > 0
+            )
+            SELECT {items: SELECT {item.id, item.name} FROM visible_items AS item}
+            """
+        let rows = peer.query(projection)
+        XCTAssertEqual(rows?.count, 1)
+        let plan = peer.query("EXPLAIN QUERY PLAN " + projection)
+        XCTAssertFalse(plan?.isEmpty ?? true)
+        XCTAssertFalse((plan?.first?["detail"] as? String ?? "").isEmpty)
+        let bytecode = peer.query("EXPLAIN " + projection)
+        XCTAssertEqual(bytecode?.first?["opcode"] as? String != nil, true)
+        XCTAssertFalse(bytecode?.isEmpty ?? true)
+    }
 }

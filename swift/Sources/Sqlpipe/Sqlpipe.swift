@@ -114,6 +114,12 @@ public final class SyncPeer: @unchecked Sendable {
         }
 
         sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil)
+        if sqldeep_register_sqlite(db) != SQLITE_OK {
+            let msg = String(cString: sqlite3_errmsg(db))
+            sqlite3_close(db)
+            self.db = nil
+            throw SqlpipeError.openFailed(msg)
+        }
 
         var cfg = sqlpipe_peer_config()
 

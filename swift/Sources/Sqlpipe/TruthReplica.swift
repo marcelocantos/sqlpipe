@@ -30,6 +30,12 @@ public final class TruthReplica: @unchecked Sendable {
             throw SqlpipeError.openFailed(msg)
         }
         sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil)
+        if sqldeep_register_sqlite(db) != SQLITE_OK {
+            let msg = String(cString: sqlite3_errmsg(db))
+            sqlite3_close(db)
+            self.db = nil
+            throw SqlpipeError.openFailed(msg)
+        }
 
         var cfg = sqlpipe_replica_config()
         cfg.queue_while_predicting = queueWhilePredicting ? 1 : 0
