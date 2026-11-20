@@ -30,4 +30,24 @@ Streaming SQLite replication. Two-file C++ library: `dist/sqlpipe.h` +
 return `OutMessage`, not bare `Message`. The owner gate runs `cv test`
 and `cv example`.
 
+## Tests
+
+`cv test` compiles `tests/doctest_main.cpp` and these files. The same
+list is in `AGENTS.md`. Do not cite a case count; read `cv test`.
+
+- `test_bench.cpp`
+- `test_database.cpp`
+- `test_diff_sync.cpp`
+- `test_fault_suite.cpp`
+- `test_integration.cpp`
+- `test_master.cpp`
+- `test_peer.cpp`
+- `test_peer_handshake_writes.cpp`
+- `test_postgres_sync.cpp`
+- `test_prediction_queue.cpp`
+- `test_protocol.cpp`
+- `test_query_watch.cpp`
+- `test_replica.cpp`
+- `test_stress.cpp`
+
 @AGENTS.md

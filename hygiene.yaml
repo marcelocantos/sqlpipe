@@ -531,13 +531,10 @@ items:
   - id: docs.todo-md
     dim: docs
     desc: docs/TODO.md is not the work ledger (bullseye.yaml is)
-    state: planned
+    state: present
     cadence: once-must-hold
     enforce: informational
     tier: 3
-    reason: >-
-      docs/TODO.md still exists with live items (DDL propagation). Global
-      convention is bullseye.yaml; promote remaining entries and delete.
     evidence: {absent: {file: {path: docs/TODO.md}}}
 
   # ============================== PERFORMANCE ===========================

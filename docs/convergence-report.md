@@ -4,7 +4,7 @@ Evaluated: 2026-07-11 (ownership pass — reconcile graph with shipped product).
 
 ## Standing invariants
 
-Local `cv test`: **165 cases, 739 assertions, all pass.**  
+Local `cv test` on this date passed. That run's counts are not the current suite; run `cv test`.
 CI master: last run success (2026-07-06, Swift deepparser vendoring #20).
 
 ## Movement this pass

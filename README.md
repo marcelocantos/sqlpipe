@@ -773,4 +773,4 @@ Third-party dependencies:
 - **sqldeep** — Apache 2.0
 - **doctest** — MIT (test only)
 
-Logging is a `LogCallback` (`SQLPIPE_LOG`); there is no spdlog dependency.
+Logging is a `LogCallback` (`SQLPIPE_LOG`).

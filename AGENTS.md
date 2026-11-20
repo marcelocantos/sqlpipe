@@ -26,10 +26,9 @@ Requires C++23. SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 loop. `make gate` runs it. `tests/test_integration.cpp` is the doctest
 coverage of the same loop.
 
-`compile_flags.txt` is stale (`-std=c++20`, a non-existent spdlog
-include). Follow `cvfile`, not that file.
-
-Logging is `SQLPIPE_LOG` → `LogCallback`. There is no spdlog submodule.
+`compile_flags.txt` follows `cvfile`: `-std=c++23`, SQLite session
+flags, and the deepparser include. Logging is `SQLPIPE_LOG` →
+`LogCallback`.
 
 ### Go wrapper
 
@@ -132,8 +131,6 @@ Native and Wasm builds link the patched deepparser sources in
 - **deepparser** — submodule `vendor/github.com/marcelocantos/deepparser` (patched during bundling and linked separately)
 - **doctest** — `vendor/include/doctest.h` (test only)
 - **nlohmann/json** — `vendor/include/nlohmann/json.hpp`
-
-No spdlog.
 
 ## Architecture
 
@@ -249,6 +246,8 @@ Add new tests to the file matching the component:
 - `test_integration.cpp` — live streaming, diff, subscriptions, Relay chain
 - `test_diff_sync.cpp` — schema mismatch, overlap, converge()
 - `test_peer.cpp` — ownership, bidirectional, reconnect, globs
+- `test_peer_handshake_writes.cpp` — writes committed mid-handshake
+- `test_postgres_sync.cpp` — live Postgres Master/Replica loopback
 - `test_prediction_queue.cpp` — prediction hold/drain/reset
 - `test_query_watch.cpp` — standalone QueryWatch
 - `test_bench.cpp` — large-row diff timing (still doctest)
@@ -257,15 +256,16 @@ Add new tests to the file matching the component:
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; not in default `cv test`
 
 Do not cite a frozen case count in docs; read `cv test` output.
+`make gate` runs `scripts/check-catalogues.py`, which fails if this
+list or the one in `CLAUDE.md` drifts from `tests/test_*.cpp`.
 
 There is no GitHub Actions workflow. The owner oracle is local `make gate`
 (host `cv test` with live Postgres, Go tests, and Swift/Wasm when those
-toolchains are on PATH). Not in that gate: fuzz, TLC, Swift tests,
-wrapper-copy lockstep.
+toolchains are on PATH). Not in that gate: fuzz, TLC, Swift tests.
 
 ## Conventions
 
-- Log with `SQLPIPE_LOG` / `LogCallback`, not spdlog macros.
+- Log with `SQLPIPE_LOG` / `LogCallback`.
 - Tracked tables: single `INTEGER PRIMARY KEY` rowid alias.
 - Apache 2.0 with SPDX headers on source files.
 - Agent-facing C++ API: `dist/sqlpipe-agents-guide.md`.

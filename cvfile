@@ -9,7 +9,6 @@ cflags   = -w $sqlite_flags
 cxxflags = -Wall -Wextra -Wpedantic $sqlite_flags
 
 vendor      = vendor
-sqldeep     = ../sqldeep
 deepparser  = go/sqlpipe/internal/c/deepparser
 incflags    = -Idist -I$vendor/include -I$deepparser
 

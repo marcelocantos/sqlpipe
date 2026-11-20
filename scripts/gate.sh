@@ -25,6 +25,10 @@ echo "→ sqlift capi"
 bash scripts/bundle-deps.sh --check-sqlift-capi
 echo "✓ sqlift capi"
 
+echo "→ catalogues"
+python3 scripts/check-catalogues.py
+echo "✓ catalogues"
+
 echo "→ cv example"
 cv example
 echo "✓ cv example"
