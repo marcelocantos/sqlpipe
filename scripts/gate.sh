@@ -21,6 +21,10 @@ echo "→ wrapper lockstep"
 python3 scripts/check-wrapper-lockstep.py
 echo "✓ wrapper lockstep"
 
+echo "→ sqlift capi"
+bash scripts/bundle-deps.sh --check-sqlift-capi
+echo "✓ sqlift capi"
+
 echo "→ cv example"
 cv example
 echo "✓ cv example"

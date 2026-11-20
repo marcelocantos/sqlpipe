@@ -14,49 +14,16 @@ package sqlpipe
 
 // Bundled C APIs from dist/sqlpipe (linked via sqlpipe_impl.cpp). Declared
 // here rather than #include "sqlpipe.h" because that header continues into
-// C++ after the sqldeep/sqlift extern "C" blocks.
+// C++ after the sqldeep/sqlift extern "C" blocks. The sqlift block is the
+// generated C-only header, kept in lockstep with vendor/include/sqlift.h
+// by scripts/bundle-deps.sh.
 char* sqldeep_transpile(const char* input, char** err_msg, int* err_line, int* err_col);
 void sqldeep_free(void* ptr);
 int sqldeep_register_sqlite(sqlite3* db);
 
 void sqlpipe_reconcile_schema_hash(sqlite3* db);
 
-typedef struct sqlift_db sqlift_db;
-typedef struct sqlift_apply_options {
-	unsigned int allow;
-} sqlift_apply_options;
-
-enum sqlift_error_type {
-	SQLIFT_OK = 0,
-	SQLIFT_ERROR = 1,
-	SQLIFT_PARSE_ERROR = 2,
-	SQLIFT_EXTRACT_ERROR = 3,
-	SQLIFT_DIFF_ERROR = 4,
-	SQLIFT_APPLY_ERROR = 5,
-	SQLIFT_DRIFT_ERROR = 6,
-	SQLIFT_DESTRUCTIVE_ERROR = 7,
-	SQLIFT_BREAKING_CHANGE_ERROR = 8,
-	SQLIFT_JSON_ERROR = 9,
-	SQLIFT_REBUILD_ERROR = 10,
-};
-
-#define SQLIFT_ALLOW_REBUILD        (1u << 0)
-#define SQLIFT_ALLOW_DESTRUCTIVE    (1u << 1)
-#define SQLIFT_ALLOW_LOOSEN         (1u << 2)
-#define SQLIFT_ALLOW_DATA_DEPENDENT (1u << 3)
-#define SQLIFT_ALLOW_ALL            (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE \
-                                     | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT)
-
-sqlift_db* sqlift_db_wrap(sqlite3* handle);
-void sqlift_db_close(sqlift_db* db);
-char* sqlift_parse(const char* ddl, int* err_type, char** err_msg);
-char* sqlift_extract(sqlift_db* db, int* err_type, char** err_msg);
-char* sqlift_diff(const char* current_json, const char* desired_json,
-                  int* err_type, char** err_msg);
-int sqlift_apply(sqlift_db* db, const char* plan_json,
-                 const sqlift_apply_options opts,
-                 int* err_type, char** err_msg);
-void sqlift_free(void* ptr);
+#include "internal/c/sqlift_capi.h"
 
 // SQLITE_TRANSIENT is a macro casting -1 to a function pointer,
 // which CGo can't handle. Provide a C wrapper.
@@ -112,6 +79,13 @@ import (
 	"strings"
 	"unsafe"
 )
+
+// sqliftAllowAllCompiled is the SQLIFT_ALLOW_ALL mask this file's cgo
+// preamble compiled. It has to live in wrapper.go: cgo only resolves a
+// macro from the preamble of the file that names it.
+func sqliftAllowAllCompiled() uint32 {
+	return uint32(C.SQLIFT_ALLOW_ALL)
+}
 
 // ── Database ─────────────────────────────────────────────────────
 

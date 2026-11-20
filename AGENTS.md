@@ -43,8 +43,12 @@ Sources live in `go/sqlpipe/internal/c/` so `go get` works standalone.
 Go also has its own `Serialize`/`Deserialize` (a second live wire codec).
 
 When `dist/sqlpipe.h`, `dist/sqlpipe.cpp`, or vendored dependencies
-change, run `scripts/bundle-deps.sh` to regenerate the bundled dist and
-copy into Go/Swift. That script is **not** a CI lockstep check.
+change, run `scripts/bundle-deps.sh` to regenerate the bundled dist,
+`go/sqlpipe/internal/c/sqlift_capi.h`, and the Go/Swift copies. The Go
+cgo preamble includes that generated header instead of redeclaring
+`SQLIFT_ALLOW_*`. `make gate` runs
+`scripts/bundle-deps.sh --check-sqlift-capi` and fails if the header
+or that include drifts. The full bundler is not re-run by the gate.
 
 sqlite3 / lz4 / nlohmann/json are **not** copied by the bundler — copy
 those by hand if they change:
