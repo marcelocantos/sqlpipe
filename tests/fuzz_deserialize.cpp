@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // libFuzzer harness for sqlpipe::deserialize and sqlpipe::deserialize_peer.
-// Build with: mk fuzz
-// Run with:   ./build/fuzz_deserialize corpus/deserialize -max_total_time=60
+// Build and run the 60-second smoke with: cv fuzz
 
 #include "sqlpipe.h"
 

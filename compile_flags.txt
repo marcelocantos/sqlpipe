@@ -7,4 +7,4 @@
 -DSQLITE_ENABLE_DESERIALIZE
 -Idist
 -Ivendor/include
--Ivendor/github.com/marcelocantos/deepparser/src
+-Igo/sqlpipe/internal/c/deepparser

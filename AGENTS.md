@@ -15,7 +15,7 @@ make gate   # owner oracle: docker Postgres + cv test + go test (+ swift/wasm)
 cv test     # C++ doctest suite (tests/test_*.cpp)
 cv wasm     # Wasm module (requires emscripten)
 cv clean    # remove build/
-cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); not in the owner gate
+cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); owner-gated
 ```
 
 Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
