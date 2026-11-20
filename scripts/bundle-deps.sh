@@ -248,6 +248,11 @@ cp dist/sqlpipe.h swift/Sources/CSqlpipe/include/
 # feeds cgo the wrong prototypes. Keep it in lockstep with the source of truth.
 cp go/sqlpipe/sqlpipe_capi.{h,cpp} go/sqlpipe/internal/c/
 
+# Swift's public header is the Go header minus Postgres and QueryWatch.
+# scripts/check-wrapper-lockstep.py is the definition of that transform.
+python3 scripts/check-wrapper-lockstep.py --emit-swift-header \
+    > swift/Sources/CSqlpipe/include/sqlpipe_capi.h
+
 # ── 6. Sync deepparser sources ────────────────────────────────
 # C++, Wasm, and Go compile the Go vendored copy. Swift ships its own copy.
 if [ -d "$DEEPPARSER_SUB/src" ]; then

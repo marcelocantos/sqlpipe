@@ -17,6 +17,10 @@ if [ "$(uname -s)" = Darwin ]; then
     done
 fi
 
+echo "→ wrapper lockstep"
+python3 scripts/check-wrapper-lockstep.py
+echo "✓ wrapper lockstep"
+
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"
 cv test
 echo "✓ cv test"

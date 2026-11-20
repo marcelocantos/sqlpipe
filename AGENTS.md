@@ -63,14 +63,17 @@ Swift (`swift/Sources/CSqlpipe/`):
 cp vendor/src/{sqlite3.c,lz4.c} swift/Sources/CSqlpipe/
 cp vendor/include/{sqlite3.h,lz4.h} swift/Sources/CSqlpipe/include/
 cp vendor/include/nlohmann/json.hpp swift/Sources/CSqlpipe/include/nlohmann/
-cp go/sqlpipe/sqlpipe_capi.{h,cpp} swift/Sources/CSqlpipe/ && cp go/sqlpipe/sqlpipe_capi.h swift/Sources/CSqlpipe/include/
+cp go/sqlpipe/sqlpipe_capi.cpp swift/Sources/CSqlpipe/
+python3 scripts/check-wrapper-lockstep.py --emit-swift-header \
+    > swift/Sources/CSqlpipe/include/sqlpipe_capi.h
 ```
 
 `sqlpipe_capi.cpp` in Swift uses `#include "include/..."` (Go uses
 `#include "internal/c/..."`). `Package.swift` `publicHeadersPath` is
-`include/`; the extra root `swift/Sources/CSqlpipe/sqlpipe_capi.h` is
-unused. `sqlift.cpp` / `sqldeep.cpp` under Swift are excluded leftovers
-(already bundled into `sqlpipe.cpp`).
+`include/`. Swift's `include/sqlpipe_capi.h` is the Go header with the
+Postgres and QueryWatch declarations removed. `scripts/check-wrapper-lockstep.py`
+(run by `make gate`) fails if the three `sqlpipe.cpp` copies diverge or
+that transform drifts.
 
 ### Swift wrapper
 
