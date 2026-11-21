@@ -3,8 +3,8 @@
 #include "sqlpipe.h"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1249,10 +1249,49 @@ std::uint64_t hash_bucket_entry(std::int64_t rowid, std::uint64_t row_hash) {
     return hash;
 }
 
+struct WritableColumns {
+    std::string names;
+    std::string definitions;
+};
+
+WritableColumns writable_columns(sqlite3* db, const std::string& table) {
+    auto stmt = prepare(db,
+        "SELECT name, pk FROM pragma_table_info(?1, 'main') ORDER BY cid");
+    int rc = sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    WritableColumns columns;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        if (!columns.names.empty()) {
+            columns.names += ", ";
+            columns.definitions += ", ";
+        }
+        const auto* column = sqlite3_column_text(stmt.get(), 0);
+        if (!column) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        auto name = quote_ident(reinterpret_cast<const char*>(column));
+        columns.names += name;
+        columns.definitions += name;
+        if (sqlite3_column_int(stmt.get(), 1) != 0) {
+            columns.definitions += " INTEGER PRIMARY KEY";
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    if (columns.names.empty()) {
+        throw Error(ErrorCode::SqliteError, "table '" + table + "' has no writable columns");
+    }
+    return columns;
+}
+
 std::vector<RowHashInfo> compute_row_hashes(
         sqlite3* db, const std::string& table,
         std::int64_t lo, std::int64_t hi) {
-    std::string sql = "SELECT rowid, * FROM " + quote_ident(table) +
+    auto columns = writable_columns(db, table);
+    std::string sql = "SELECT rowid, " + columns.names + " FROM " + quote_ident(table) +
                       " WHERE rowid >= ? AND rowid <= ? ORDER BY rowid";
     auto stmt = prepare(db, sql.c_str());
     sqlite3_bind_int64(stmt.get(), 1, lo);
@@ -1378,17 +1417,13 @@ Changeset build_insert_patchset(
         const std::vector<std::int64_t>& rowids) {
     if (rowids.empty()) return {};
 
-    auto create_sql = get_table_create_sql(db, table);
+    auto columns = writable_columns(db, table);
+    auto name = quote_ident(table);
+    auto staged = "_sqlpipe_stage." + name;
 
     exec(db, "ATTACH ':memory:' AS _sqlpipe_stage");
 
-    // Detach _sqlpipe_stage on every exit path, including exceptions. Without
-    // this, a throw between here and the explicit detach (e.g. a generated
-    // column making the INSERT ... SELECT * fail) leaves the schema name bound
-    // to the caller's connection, and every future diff sync fails at ATTACH
-    // with "database _sqlpipe_stage is already in use" (F8). The session
-    // (SessionGuard, declared below) is destroyed before this guard runs, so
-    // the detach always sees no attached session.
+    // Detach after the session is destroyed, including when staging fails.
     struct DetachGuard {
         sqlite3* db;
         ~DetachGuard() {
@@ -1396,13 +1431,10 @@ Changeset build_insert_patchset(
         }
     } detach_guard{db};
 
-    // Create table in _sqlpipe_stage.
-    std::string prefixed = create_sql;
-    auto pos = prefixed.find("CREATE TABLE ");
-    if (pos != std::string::npos) {
-        prefixed.insert(pos + 13, "_sqlpipe_stage.");
-    }
-    exec(db, prefixed.c_str());
+    // A patchset contains only selected rows from this one table. Copy the
+    // column order and primary key, leaving constraints to the replica and
+    // preserving each value's storage class without applying affinity again.
+    exec(db, ("CREATE TABLE " + staged + " (" + columns.definitions + ")").c_str());
 
     // Create session on _sqlpipe_stage.
     sqlite3_session* raw = nullptr;
@@ -1419,15 +1451,15 @@ Changeset build_insert_patchset(
                     std::string("session_attach: ") + sqlite3_errmsg(db));
     }
 
-    // Insert target rows from main into _sqlpipe_stage.
-    // Build the IN clause or use individual inserts.
-    for (auto rid : rowids) {
-        std::string ins_sql =
-            "INSERT INTO _sqlpipe_stage." + quote_ident(table) +
-            " SELECT * FROM main." + quote_ident(table) + " WHERE rowid = ?";
+    {
+        std::string ins_sql = "INSERT INTO " + staged + " (" + columns.names +
+            ") SELECT " + columns.names + " FROM main." + name + " WHERE rowid = ?";
         auto ins_stmt = prepare(db, ins_sql.c_str());
-        sqlite3_bind_int64(ins_stmt.get(), 1, rid);
-        step_done(db, ins_stmt.get());
+        for (auto rid : rowids) {
+            sqlite3_bind_int64(ins_stmt.get(), 1, rid);
+            step_done(db, ins_stmt.get());
+            sqlite3_reset(ins_stmt.get());
+        }
     }
 
     // Extract patchset.
@@ -1449,7 +1481,7 @@ Changeset build_insert_patchset(
     // Cleanup. Free the session, then drop the staged table; DetachGuard
     // detaches _sqlpipe_stage on return.
     session = SessionGuard{};  // delete before detach
-    exec(db, ("DROP TABLE _sqlpipe_stage." + quote_ident(table)).c_str());
+    exec(db, ("DROP TABLE " + staged).c_str());
 
     return cs;
 }
@@ -5483,11 +5515,9 @@ bool sqlite_value_equal(sqlite3_value* a, sqlite3_value* b) {
         return true;
     case SQLITE_INTEGER:
         return sqlite3_value_int64(a) == sqlite3_value_int64(b);
-    case SQLITE_FLOAT: {
-        double da = sqlite3_value_double(a);
-        double db = sqlite3_value_double(b);
-        return da == db || (std::isnan(da) && std::isnan(db));
-    }
+    case SQLITE_FLOAT:
+        return std::bit_cast<std::uint64_t>(sqlite3_value_double(a)) ==
+               std::bit_cast<std::uint64_t>(sqlite3_value_double(b));
     case SQLITE_TEXT:
     case SQLITE_BLOB: {
         int na = sqlite3_value_bytes(a);
@@ -5815,6 +5845,14 @@ struct Replica::Impl {
         if (m.seq < seq) {
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "ignoring stale DiffReady seq={} current={}", m.seq, seq);
+            // A duplicate of a round that already applied arrives while
+            // Live, and its empty NeedBuckets follows. Counting the
+            // refusal keeps that NeedBuckets from entering DiffRows to
+            // wait for a DiffReady that was refused. A replica already
+            // inside a diff round is left there: leaving it is the
+            // restarted-master question, and this refusal does not
+            // answer it.
+            if (state == Replica::State::Live) ++unpaired_early_diff_ready;
             return {};
         }
 
@@ -5906,11 +5944,12 @@ struct Replica::Impl {
 
         // Delete rows by rowid.
         for (const auto& td : m.deletes) {
+            if (td.rowids.empty()) continue;
+            auto columns = detail::writable_columns(db, td.table);
+            std::string sel_sql = "SELECT " + columns.names + " FROM " +
+                detail::quote_ident(td.table) + " WHERE rowid = ?";
             for (auto rid : td.rowids) {
                 // Query the row before deleting to collect change events.
-                std::string sel_sql =
-                    "SELECT * FROM " + detail::quote_ident(td.table) +
-                    " WHERE rowid = ?";
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
                 sqlite3_bind_int64(sel_stmt.get(), 1, rid);
                 if (sqlite3_step(sel_stmt.get()) == SQLITE_ROW) {
@@ -5934,6 +5973,19 @@ struct Replica::Impl {
                 auto del_stmt = detail::prepare(db, del_sql.c_str());
                 sqlite3_bind_int64(del_stmt.get(), 1, rid);
                 detail::step_done(db, del_stmt.get());
+            }
+        }
+
+        // Upserts and deletes may temporarily break references. Check the
+        // final state before committing while FK actions are still disabled.
+        if (fk_was_on) {
+            auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
+            int rc = sqlite3_step(check.get());
+            if (rc == SQLITE_ROW) {
+                throw Error(ErrorCode::SqliteError, "diff violates a foreign key constraint");
+            }
+            if (rc != SQLITE_DONE) {
+                throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
             }
         }
 

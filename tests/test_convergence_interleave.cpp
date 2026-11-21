@@ -17,6 +17,7 @@
 
 #include <sqlite3.h>
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -64,7 +65,8 @@ std::string cell(sqlite3_stmt* stmt, int col) {
     case SQLITE_INTEGER:
         return "i:" + std::to_string(sqlite3_column_int64(stmt, col));
     case SQLITE_FLOAT:
-        return "f:" + std::to_string(sqlite3_column_double(stmt, col));
+        return "f:" + std::to_string(
+            std::bit_cast<std::uint64_t>(sqlite3_column_double(stmt, col)));
     case SQLITE_TEXT: {
         auto* text = sqlite3_column_text(stmt, col);
         return std::string("t:") + (text ? reinterpret_cast<const char*>(text) : "");
@@ -149,7 +151,12 @@ struct World {
     // to exist first. Creating it afterwards leaves the insert untracked
     // and an empty flush no longer means the schema change dropped it.
     sqlite3* create_schema() {
-        const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)";
+        const char* schema = "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);"
+            "INSERT INTO parent VALUES (1), (2);"
+            "CREATE TABLE t (size INTEGER GENERATED ALWAYS AS (length(val)) STORED, "
+            "id INTEGER PRIMARY KEY, val TEXT, measure, "
+            "parent_id INTEGER REFERENCES parent (id))";
         master_db.exec(schema);
         for (auto& db : replica_db) db.exec(schema);
         return master_db.db;
@@ -196,8 +203,11 @@ struct World {
 
     int insert_row() {
         int id = kRowSpread * next_id++;
-        master_db.exec("INSERT INTO t (id, val) VALUES (" + std::to_string(id) +
-                       ", 'v" + std::to_string(id) + "')");
+        const char* measure = id % 2 != 0 ? "-0.0" : "0.0";
+        const char* parent = id % 2 != 0 ? "1" : "2";
+        master_db.exec("INSERT INTO t (id, val, measure, parent_id) VALUES (" +
+                       std::to_string(id) + ", 'v" + std::to_string(id) + "', " +
+                       measure + ", " + parent + ")");
         live_ids.push_back(id);
         return id;
     }
@@ -403,10 +413,12 @@ std::string user_schema(sqlite3* db) {
 // reach a replica only through a resync, so they are not compared here.
 static std::string rows_of_t(sqlite3* db) {
     sqlite3_stmt* stmt = nullptr;
-    sqlite3_prepare_v2(db, "SELECT id, val FROM t ORDER BY id", -1, &stmt, nullptr);
+    sqlite3_prepare_v2(db, "SELECT id, val, measure, parent_id, size FROM t ORDER BY id",
+                       -1, &stmt, nullptr);
     std::string out;
     while (stmt && sqlite3_step(stmt) == SQLITE_ROW) {
-        out += cell(stmt, 0) + "|" + cell(stmt, 1) + "\n";
+        out += cell(stmt, 0) + "|" + cell(stmt, 1) + "|" + cell(stmt, 2) +
+               "|" + cell(stmt, 3) + "|" + cell(stmt, 4) + "\n";
     }
     sqlite3_finalize(stmt);
     return out;
@@ -567,6 +579,7 @@ TEST_CASE("convergence: interleaved writes schema changes and lossy resync") {
     }
     DB behind_db;
     behind_db.exec(user_schema(world.master_db.db));
+    behind_db.exec("INSERT INTO parent VALUES (1), (2)");
     Replica behind(behind_db.db);
     auto stale = world.capture_diff(behind);
     REQUIRE(stale.has_value());

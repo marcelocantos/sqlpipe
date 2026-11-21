@@ -121,6 +121,10 @@ primary key, a non-`INTEGER` primary key (e.g. `TEXT`), or `WITHOUT ROWID` are
 not supported and are rejected at `Master`/`Replica` construction with
 `WithoutRowidTable`.
 
+For tables with generated columns, compile the bundled `vendor/src/sqlite3.c`.
+Its session extension captures writable columns and lets each replica
+compute its own generated values.
+
 ## Quick start
 
 ### Database API (recommended)

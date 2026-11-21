@@ -3,6 +3,8 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <bit>
+#include <cmath>
 #include <sqlite3.h>
 
 using namespace sqlpipe;
@@ -25,6 +27,52 @@ struct DB {
 };
 
 } // namespace
+
+TEST_CASE("replica: conflict omission compares stored float representations") {
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        // No affinity: SQLite can preserve the sign of zero in storage.
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val)");
+    }
+    Master master(source.db);
+    int conflicts = 0;
+    ReplicaConfig config;
+    config.on_conflict = [&](ConflictType type, const ChangeEvent&) {
+        CHECK(type == ConflictType::Conflict);
+        ++conflicts;
+        return ConflictAction::Replace;
+    };
+    Replica replica(target.db, config);
+    sync_handshake(master, replica);
+
+    source.exec("INSERT INTO t VALUES (1, 0.0), (2, -0.0)");
+    target.exec("INSERT INTO t VALUES (1, -0.0), (2, -0.0)");
+    // SQLite normalizes even distinct NaN payloads to the same SQL NULL.
+    const std::uint64_t payloads[] = {0x7ff8000000000001ULL, 0x7ff8000000000002ULL};
+    for (auto* db : {&source, &target}) {
+        sqlite3_stmt* insert = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db->db, "INSERT INTO t VALUES (3, ?)", -1,
+                                   &insert, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_bind_double(insert, 1, std::bit_cast<double>(
+            payloads[db == &source ? 0 : 1])) == SQLITE_OK);
+        CHECK(sqlite3_step(insert) == SQLITE_DONE);
+        CHECK(sqlite3_finalize(insert) == SQLITE_OK);
+    }
+    for (const auto& message : master.flush()) {
+        replica.handle_message(message.msg);
+    }
+    CHECK(conflicts == 1);
+    sqlite3_stmt* rows = nullptr;
+    REQUIRE(sqlite3_prepare_v2(target.db, "SELECT val FROM t ORDER BY id", -1,
+                               &rows, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(rows) == SQLITE_ROW);
+    CHECK_FALSE(std::signbit(sqlite3_column_double(rows, 0)));
+    CHECK(sqlite3_step(rows) == SQLITE_ROW);
+    CHECK(std::signbit(sqlite3_column_double(rows, 0)));
+    CHECK(sqlite3_step(rows) == SQLITE_ROW);
+    CHECK(sqlite3_column_type(rows, 0) == SQLITE_NULL);
+    CHECK(sqlite3_finalize(rows) == SQLITE_OK);
+}
 
 TEST_CASE("replica: initial state") {
     DB d;

@@ -92742,6 +92742,7 @@ static UnpackedRecord *vdbeUnpackRecord(
 SQLITE_API int sqlite3_preupdate_old(sqlite3 *db, int iIdx, sqlite3_value **ppValue){
   PreUpdate *p;
   Mem *pMem;
+  int iCol;
   int rc = SQLITE_OK;
 
 #ifdef SQLITE_ENABLE_API_ARMOR
@@ -92764,7 +92765,13 @@ SQLITE_API int sqlite3_preupdate_old(sqlite3 *db, int iIdx, sqlite3_value **ppVa
     goto preupdate_old_out;
   }
 
-  if( iIdx==p->pTab->iPKey ){
+  /* Rowid-table preupdate values are indexed by storage slot. Use the
+  ** declared ordinal to look up metadata when virtual columns are present. */
+  iCol = iIdx;
+  if( !p->pPk && iIdx<p->pTab->nNVCol ){
+    iCol = sqlite3StorageColumnToTable(p->pTab, iIdx);
+  }
+  if( iCol==p->pTab->iPKey ){
     *ppValue = pMem = &p->oldipk;
     sqlite3VdbeMemSetInt64(pMem, p->iKey1);
   }else{
@@ -92794,7 +92801,7 @@ SQLITE_API int sqlite3_preupdate_old(sqlite3 *db, int iIdx, sqlite3_value **ppVa
     if( iIdx>=p->pUnpacked->nField ){
       /* This occurs when the table has been extended using ALTER TABLE
       ** ADD COLUMN. The value to return is the default value of the column. */
-      Column *pCol = &p->pTab->aCol[iIdx];
+      Column *pCol = &p->pTab->aCol[iCol];
       if( pCol->iDflt>0 ){
         if( p->apDflt==0 ){
           int nByte = sizeof(sqlite3_value*)*p->pTab->nCol;
@@ -92816,7 +92823,7 @@ SQLITE_API int sqlite3_preupdate_old(sqlite3 *db, int iIdx, sqlite3_value **ppVa
       }else{
         *ppValue = (sqlite3_value *)columnNullValue();
       }
-    }else if( p->pTab->aCol[iIdx].affinity==SQLITE_AFF_REAL ){
+    }else if( p->pTab->aCol[iCol].affinity==SQLITE_AFF_REAL ){
       if( pMem->flags & (MEM_Int|MEM_IntReal) ){
         testcase( pMem->flags & MEM_Int );
         testcase( pMem->flags & MEM_IntReal );
@@ -92895,6 +92902,7 @@ SQLITE_API int sqlite3_preupdate_new(sqlite3 *db, int iIdx, sqlite3_value **ppVa
   PreUpdate *p;
   int rc = SQLITE_OK;
   Mem *pMem;
+  int iCol;
 
 #ifdef SQLITE_ENABLE_API_ARMOR
   if( db==0 || ppValue==0 ){
@@ -92914,6 +92922,10 @@ SQLITE_API int sqlite3_preupdate_new(sqlite3 *db, int iIdx, sqlite3_value **ppVa
     goto preupdate_new_out;
   }
 
+  iCol = iIdx;
+  if( !p->pPk && iIdx<p->pTab->nNVCol ){
+    iCol = sqlite3StorageColumnToTable(p->pTab, iIdx);
+  }
   if( p->op==SQLITE_INSERT ){
     /* For an INSERT, memory cell p->iNewReg contains the serialized record
     ** that is being inserted. Deserialize it. */
@@ -92930,7 +92942,7 @@ SQLITE_API int sqlite3_preupdate_new(sqlite3 *db, int iIdx, sqlite3_value **ppVa
       p->pNewUnpacked = pUnpack;
     }
     pMem = &pUnpack->aMem[iIdx];
-    if( iIdx==p->pTab->iPKey ){
+    if( iCol==p->pTab->iPKey ){
       sqlite3VdbeMemSetInt64(pMem, p->iKey2);
     }else if( iIdx>=pUnpack->nField ){
       pMem = (sqlite3_value *)columnNullValue();
@@ -92952,7 +92964,7 @@ SQLITE_API int sqlite3_preupdate_new(sqlite3 *db, int iIdx, sqlite3_value **ppVa
     assert( iIdx>=0 && iIdx<p->pCsr->nField );
     pMem = &p->aNew[iIdx];
     if( pMem->flags==0 ){
-      if( iIdx==p->pTab->iPKey ){
+      if( iCol==p->pTab->iPKey ){
         sqlite3VdbeMemSetInt64(pMem, p->iKey2);
       }else{
         rc = sqlite3VdbeMemCopy(pMem, &p->v->aMem[p->iNewReg+1+iIdx]);
@@ -228365,14 +228377,42 @@ static void xPreUpdate(
 /*
 ** The pre-update hook implementations.
 */
+/* SQLpipe: sessionTableInfo uses table_info, which omits generated columns.
+** For rowid tables, map this writable-column ordinal to a preupdate storage
+** slot. STORED columns occupy slots, whereas VIRTUAL columns do not. */
+static int sessionPreupdateColumn(sqlite3 *db, int iVal){
+  Table *pTab = db->pPreUpdate->pTab;
+  if( HasRowid(pTab) && (pTab->tabFlags & TF_HasGenerated)!=0 ){
+    int i;
+    for(i=0; i<pTab->nCol; i++){
+      if( (pTab->aCol[i].colFlags & COLFLAG_GENERATED)==0 && iVal--==0 ){
+        return sqlite3TableColumnToStorage(pTab, i);
+      }
+    }
+    return -1;
+  }
+  return iVal;
+}
 static int sessionPreupdateOld(void *pCtx, int iVal, sqlite3_value **ppVal){
-  return sqlite3_preupdate_old((sqlite3*)pCtx, iVal, ppVal);
+  sqlite3 *db = (sqlite3*)pCtx;
+  return sqlite3_preupdate_old(db, sessionPreupdateColumn(db, iVal), ppVal);
 }
 static int sessionPreupdateNew(void *pCtx, int iVal, sqlite3_value **ppVal){
-  return sqlite3_preupdate_new((sqlite3*)pCtx, iVal, ppVal);
+  sqlite3 *db = (sqlite3*)pCtx;
+  return sqlite3_preupdate_new(db, sessionPreupdateColumn(db, iVal), ppVal);
 }
 static int sessionPreupdateCount(void *pCtx){
-  return sqlite3_preupdate_count((sqlite3*)pCtx);
+  sqlite3 *db = (sqlite3*)pCtx;
+  Table *pTab = db->pPreUpdate->pTab;
+  if( HasRowid(pTab) && (pTab->tabFlags & TF_HasGenerated)!=0 ){
+    int i;
+    int nCol = 0;
+    for(i=0; i<pTab->nCol; i++){
+      if( (pTab->aCol[i].colFlags & COLFLAG_GENERATED)==0 ) nCol++;
+    }
+    return nCol;
+  }
+  return sqlite3_preupdate_count(db);
 }
 static int sessionPreupdateDepth(void *pCtx){
   return sqlite3_preupdate_depth((sqlite3*)pCtx);
@@ -229199,7 +229239,8 @@ static int sessionAppendDelete(
 ** Formulate and prepare a SELECT statement to retrieve a row from table
 ** zTab in database zDb based on its primary key. i.e.
 **
-**   SELECT *, <noop-test> FROM zDb.zTab WHERE (pk1, pk2,...) IS (?1, ?2,...)
+**   SELECT <writable columns>, <noop-test> FROM zDb.zTab
+**     WHERE (pk1, pk2,...) IS (?1, ?2,...)
 **
 ** where <noop-test> is:
 **
@@ -229221,13 +229262,14 @@ static int sessionSelectStmt(
   int rc = SQLITE_OK;
   char *zSql = 0;
   const char *zSep = "";
-  const char *zCols = bRowid ? SESSIONS_ROWID ", *" : "*";
+  const char *zCols = "tbl, ?2, stat";
   int nSql = -1;
   int i;
 
   SessionBuffer nooptest = {0, 0, 0};
   SessionBuffer pkfield = {0, 0, 0};
   SessionBuffer pkvar = {0, 0, 0};
+  SessionBuffer columns = {0, 0, 0};
 
   sessionAppendStr(&nooptest, ", 1", &rc);
 
@@ -229237,9 +229279,15 @@ static int sessionSelectStmt(
     sessionAppendStr(&pkvar,
         "?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)", &rc
     );
-    zCols = "tbl, ?2, stat";
   }else{
+    /* Use table_info order for both serialization and conflict row reads. */
     for(i=0; i<nCol; i++){
+      if( i!=0 ) sessionAppendStr(&columns, ", ", &rc);
+      if( bRowid && i==0 ){
+        sessionAppendStr(&columns, SESSIONS_ROWID, &rc);
+      }else{
+        sessionAppendIdent(&columns, azCol[i], &rc);
+      }
       if( abPK[i] ){
         sessionAppendStr(&pkfield, zSep, &rc);
         sessionAppendStr(&pkvar, zSep, &rc);
@@ -229248,10 +229296,11 @@ static int sessionSelectStmt(
         sessionAppendPrintf(&pkvar, &rc, "?%d", i+1);
       }else{
         sessionAppendPrintf(&nooptest, &rc,
-            " AND (?%d OR ?%d IS %w.%w)", i+1+nCol, i+1, zTab, azCol[i]
+            " AND (?%d OR ?%d IS \"%w\".\"%w\")", i+1+nCol, i+1, zTab, azCol[i]
         );
       }
     }
+    zCols = (const char*)columns.aBuf;
   }
 
   if( rc==SQLITE_OK ){
@@ -229300,6 +229349,7 @@ static int sessionSelectStmt(
   sqlite3_free(nooptest.aBuf);
   sqlite3_free(pkfield.aBuf);
   sqlite3_free(pkvar.aBuf);
+  sqlite3_free(columns.aBuf);
   return rc;
 }
 

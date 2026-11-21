@@ -86,6 +86,45 @@ HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
 
 } // namespace
 
+TEST_CASE("convergence: foreign keys are valid after applying the diff") {
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("PRAGMA foreign_keys = ON");
+        db->exec("CREATE TABLE parent (id INTEGER PRIMARY KEY, val TEXT);"
+                 "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER, val TEXT,"
+                 "FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE)");
+    }
+    Master master(source.db);
+    Replica replica(target.db);
+    source.exec("INSERT INTO parent VALUES (1, 'parent');"
+                "INSERT INTO child VALUES (10, 1, 'child')");
+    target.exec("INSERT INTO parent VALUES (2, 'obsolete');"
+                "INSERT INTO child VALUES (10, 2, 'old'), (20, 2, 'obsolete')");
+
+    auto probe = replica.converge();
+    REQUIRE(probe.size() == 1);
+    auto need = deliver(master.handle_message(probe.front().msg), replica);
+    REQUIRE(need.messages.size() == 1);
+    auto diff = master.handle_message(need.messages.front().msg);
+    deliver(diff, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(target.count("parent") == 1);
+    CHECK(target.count("child") == 1);
+    CHECK(target.query_val("SELECT val FROM child WHERE id = 10 AND parent_id = 1") == "child");
+    CHECK(target.query_val("SELECT COUNT(*) FROM pragma_foreign_key_check") == "0");
+    CHECK(source.query_val("PRAGMA foreign_keys") == "1");
+    CHECK(target.query_val("PRAGMA foreign_keys") == "1");
+
+    // A later diff may be incomplete, for example if the parent is out of
+    // the table filter. With enforcement on, an orphan must roll back.
+    CHECK_THROWS_AS(replica.handle_message(DiffReadyMsg{
+        replica.current_seq() + 1, {}, {{"parent", {1}}}}), Error);
+    CHECK(target.count("parent") == 1);
+    CHECK(target.count("child") == 1);
+    CHECK(target.query_val("PRAGMA foreign_keys") == "1");
+    CHECK(replica.current_seq() == master.current_seq());
+}
+
 TEST_CASE("diff sync: schema mismatch produces ErrorMsg") {
     DB master_db, replica_db;
     master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
@@ -720,6 +759,33 @@ TEST_CASE("convergence: stale DiffReady after queue replay") {
     CHECK(replica_db.count("t1") == 2);
 }
 
+// A duplicated round delivers DiffReady twice. The second copy is stale.
+// Its NeedBuckets still arrives afterwards. Stepping into DiffRows to wait
+// for a DiffReady that was already refused rejects every later changeset.
+TEST_CASE("convergence: stale DiffReady keeps its NeedBuckets from waiting") {
+    DB master_db, replica_db;
+    master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    sync_handshake(master, replica);
+    master_db.exec("INSERT INTO t1 VALUES (1, 'a')");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    REQUIRE(replica.state() == Replica::State::Live);
+    REQUIRE(replica.current_seq() == 1);
+
+    replica.handle_message(DiffReadyMsg{0, {}, {}});
+    replica.handle_message(NeedBucketsMsg{});
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == 1);
+
+    master_db.exec("INSERT INTO t1 VALUES (2, 'b')");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == 2);
+    CHECK(replica_db.count("t1") == 2);
+}
+
 TEST_CASE("convergence: schema mismatch via converge()") {
     // Schema mismatch detected through converge() rather than hello().
     DB master_db, replica_db;
@@ -830,42 +896,34 @@ TEST_CASE("diff sync: delete-loop failure rolls back and restores FK (T21/F7)") 
     CHECK(replica_db.query_val("PRAGMA foreign_keys") == "1");
 }
 
-// T22/F8: a throw inside build_insert_patchset (e.g. a generated column that
-// makes `INSERT ... SELECT *` fail) must not leak the _sqlpipe_stage attached
-// database, which would poison all future diff syncs on that connection.
+// T22/F8: a throw inside build_insert_patchset must not leave its
+// attachment behind and poison future diff syncs on the same connection.
 TEST_CASE("diff sync: failed patchset build does not leak _sqlpipe_stage (T22/F8)") {
     DB master_db, replica_db;
-    const char* schema =
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, "
-        "vlen INTEGER GENERATED ALWAYS AS (length(v)) STORED)";
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)";
     master_db.exec(schema);
     replica_db.exec(schema);
 
     Master master(master_db.db);
-    // Populate the master directly (no flush(): a generated column also breaks
-    // main-session changeset extraction, and diff sync reads table state, not
-    // the session). Both sides stay at seq 0, so a full diff sync runs.
     master_db.exec("INSERT INTO t (id, v) VALUES (1, 'hello')");
 
+    REQUIRE(sqlite3_set_authorizer(master_db.db,
+        [](void*, int op, const char* table, const char*, const char* schema, const char*) {
+            return op == SQLITE_INSERT && schema && table &&
+                std::string_view(schema) == "_sqlpipe_stage" &&
+                std::string_view(table) == "t" ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr) == SQLITE_OK);
     Replica replica(replica_db.db);
-    // The generated column makes build_insert_patchset throw; the sync fails
-    // either way, but it must not leak the attachment.
     CHECK_THROWS_AS(handshake(master, replica), Error);
+    REQUIRE(sqlite3_set_authorizer(master_db.db, nullptr, nullptr) == SQLITE_OK);
     CHECK(master_db.query_val(
         "SELECT name FROM pragma_database_list WHERE name='_sqlpipe_stage'")
         == "");
 
-    // A second attempt must fail with the SAME (generated-column) error, never
-    // "database _sqlpipe_stage is already in use".
     Replica replica2(replica_db.db);
-    bool already_in_use = false;
-    try {
-        handshake(master, replica2);
-    } catch (const Error& e) {
-        already_in_use =
-            std::string(e.what()).find("already in use") != std::string::npos;
-    }
-    CHECK_FALSE(already_in_use);
+    handshake(master, replica2);
+    CHECK(replica2.state() == Replica::State::Live);
+    CHECK(replica_db.count("t") == 1);
 }
 
 // T24/F10: the schema fingerprint carries the full sqlift structural hash

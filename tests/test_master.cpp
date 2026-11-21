@@ -22,9 +22,71 @@ struct DB {
             throw std::runtime_error(msg);
         }
     }
+    int int_value(const char* sql) {
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+        int value = -1;
+        if (sqlite3_step(stmt) == SQLITE_ROW) value = sqlite3_column_int(stmt, 0);
+        CHECK(sqlite3_finalize(stmt) == SQLITE_OK);
+        return value;
+    }
 };
 
 } // namespace
+
+TEST_CASE("master: generated columns are computed on the replica") {
+    for (const std::string kind : {"STORED", "VIRTUAL"}) {
+        CAPTURE(kind);
+        DB source, target;
+        const auto schema = "CREATE TABLE t (prefix INTEGER GENERATED ALWAYS AS (length(val)) " +
+            kind + ", id INTEGER PRIMARY KEY, val TEXT, "
+            "suffix TEXT GENERATED ALWAYS AS (val || '!') " + kind + ")";
+        source.exec(schema.c_str());
+        target.exec(schema.c_str());
+        Master master(source.db);
+        Replica replica(target.db);
+        sync_handshake(master, replica);
+
+        source.exec("INSERT INTO t (id, val) VALUES (1, 'first')");
+        auto msgs = master.flush();
+        REQUIRE(msgs.size() == 1);
+        auto changes = replica.handle_message(msgs.front().msg).changes;
+        REQUIRE(changes.size() == 1);
+        CHECK(changes.front().new_values.size() == 2);
+
+        // Replaying a row that a diff already copied compares only the
+        // writable values, even when a generated column comes first.
+        source.exec("INSERT INTO t (id, val) VALUES (3, 'same')");
+        target.exec("INSERT INTO t (id, val) VALUES (3, 'same')");
+        msgs = master.flush();
+        REQUIRE(msgs.size() == 1);
+        CHECK_NOTHROW(replica.handle_message(msgs.front().msg));
+
+        source.exec("UPDATE t SET val = 'updated' WHERE id = 1");
+        msgs = master.flush();
+        REQUIRE(msgs.size() == 1);
+        replica.handle_message(msgs.front().msg);
+        CHECK(target.int_value(
+            "SELECT prefix = 7 AND suffix = 'updated!' FROM t WHERE id = 1") == 1);
+
+        source.exec("DELETE FROM t WHERE id = 1");
+        msgs = master.flush();
+        REQUIRE(msgs.size() == 1);
+        replica.handle_message(msgs.front().msg);
+        CHECK(replica.current_seq() == master.current_seq());
+        CHECK(target.int_value("SELECT COUNT(*) FROM t WHERE id = 1") == 0);
+
+        // A fresh replica needs a patchset for the same schema.
+        source.exec("INSERT INTO t (id, val) VALUES (2, 'diff')");
+        DB fresh;
+        fresh.exec(schema.c_str());
+        Replica behind(fresh.db);
+        sync_handshake(master, behind);
+        CHECK(behind.state() == Replica::State::Live);
+        CHECK(fresh.int_value(
+            "SELECT prefix = 4 AND suffix = 'diff!' FROM t WHERE id = 2") == 1);
+    }
+}
 
 TEST_CASE("master: initial state") {
     DB d;
