@@ -327,14 +327,24 @@ A hello now takes the fast path. The C++ probe `overlap` is this trace.
 
 ### F2. A duplicated BucketHashes on the dual channel (`f2-dup-bh`, D2)
 
-Steps 1–3 as F1. The transport duplicates the `BucketHashes` (a
-best-effort datagram). The first copy completes the round as in F1
-steps 4–9: the replica holds `r1 = v1` at seq 1. The master deletes r1
-and flushes `C(2)`. The second copy of the old `BucketHashes` now
-reaches the master, which finds all buckets equal (absent against
-absent), sends `NeedBuckets{}` and `DiffReady(2)`; the replica applies
-the empty diff at seq 2 and skips `C(2)`. End state as F1. No call by
-the application is wrong; one datagram was delivered twice.
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2 | `Write` | `INSERT` | `r1 = v1`, unflushed |
+| 3 | `Converge(1)` | 6051 | `BucketHashes(seq 0, r1 absent)` on the datagram path |
+| 4 | `Duplicate` | transport | a second copy of that datagram |
+| 5–7 | deliver BH, NB, RH | 2105–2122, 5785–5837, 2125–2279 | first round as F1 steps 4–7: stash `C(1)`, `DiffReady(1, r1 = v1)` |
+| 8 | `Write` | `DELETE` | `r1` absent, unflushed |
+| 9 | `Flush` | 1746 | stash `C(2) = delete`, seq 2; sends `C(1)`, `C(2)` |
+| 10 | deliver DR(1) | 5841–6008 | replica `r1 = v1`, seq 1, `Live`; arrived after its `NeedBuckets`, so the early-DiffReady counter stays 0 |
+| 11 | deliver C(1) | 5644 | at or below seq 1: skipped |
+| 12 | deliver the duplicate BH | 2104–2116 | old snapshot (absent) against master (absent): all match; session empty, no stash; `NeedBuckets{}`, `DiffReady(2)` with no rows |
+| 13 | deliver NB{} | 5768–5785 | counter is 0, so a `Live` replica moves to `DiffRows` (D7) |
+| 14 | deliver C(2) | 6139–6147 | refused in `DiffRows` (`InvalidState`); the delete is consumed |
+| 15 | deliver DR(2) | 5841–6008 | seq 2, `Live`, no rows changed |
+
+End: as F1, the replica holds `r1 = v1` at seq 2, `Live`, the master has
+no row and nothing pending. No application call is wrong; one datagram
+was delivered twice.
 
 ## 6. The T53 and T54 options
 
