@@ -414,6 +414,27 @@ the link sends meanwhile is refused and lost. The rows reach the replica
 only through a later reconnect whose diff carries a sequence at or above
 the replica's; with no further writes on the busier link, none does.
 
+### F6. T53 option B' still replays across the restart (`t53-nofastnoreplay`)
+
+Hello's fast path and hello's queue replay are both off; the diff it
+starts is not.
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2–4 | `Write`, `Flush`, deliver | | replica `r1 = v1` at seq 1; queue `[C(1)]` |
+| 5 | `Write` | `DELETE` | `r1` absent, unflushed |
+| 6 | `MasterRestart` | `init` 1778–1791 | session and queue gone; seq 1 |
+| 7–8 | `Write`, `Flush` | | `r1 = v3` (an insert on the new session: old value absent); `C(2)`, queue `[C(2)]` |
+| 9–12 | `Reconnect`, Hello, Hello(-1), `BucketHashes(seq 1)` | 1861–1933 (no fast path, no replay), 5719–5754 | the hello leads into a diff |
+| 13 | deliver BH | `handle_bucket_hashes` 1977–2002 | replica at 1 is inside the queue (`1 >= 2 - 1`): `NeedBuckets{}`, `DiffReady(1)`, `C(2)`; no comparison |
+| 14–15 | deliver NB, DR | 5756–6008 | `Live` at seq 1 with `r1 = v1` |
+| 16 | deliver C(2) | 5665–5700 | insert of r1 meets `v1`: conflict, abort; the caller sees the throw |
+| 17–19 | `Reconnect` … | | back to step 13, forever |
+
+With one row the post-restart write meets the stale row and aborts.
+Had it written another row, the replay would apply and the delete from
+before the restart would be lost silently, as in F4.
+
 ## 6. The T53 and T54 options
 
 Each option is a constant of `Replication.tla`; the configurations are in
@@ -437,12 +458,15 @@ repeats option C with two replicas and one round per master at a time.
 | C (mine): fast path and replay only for a replica whose sequence is above the one this Master instance started at | no disk state; one diff per replica per master restart | *pending* |
 
 *Why B and A fail as written.* Both close the fast path but leave queue
-replay open. After the restart the queue is empty, so the first write
-and flush put `C(S+1)` in it, carrying only the new write. A replica at
-`S` that reconnects then is "inside the queue" (`S >= front - 1`) and is
-replayed `C(S+1)`; the unflushed row from before the restart is in no
-changeset and no diff runs. Under A the same flush also clears the
-dirty bit. The trace is in section 5 (F4).
+replay open, and there are two replay paths: hello's (1906–1927) and
+the bucket comparison's (1977–2002), which a hello that "always
+compares" reaches anyway. After the restart the queue is empty, so the
+first write and flush put `C(S+1)` in it, carrying only the new write.
+A replica at `S` is then "inside the queue" (`S >= front - 1`) and is
+replayed `C(S+1)` instead of being compared; the unflushed write from
+before the restart is in no changeset. Under A the same flush also
+clears the dirty bit. Trace F6 is B'; B fails the same way one step
+earlier, through hello's replay.
 
 *What each costs.* B' diffs on every reconnect: the replica hashes every
 tracked table and the master compares buckets, even when nothing

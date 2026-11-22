@@ -136,11 +136,14 @@ config("f8-fanout-two-rounds-safety", "pass",
 T53 = dict(MaxRestarts="1", Recovery='"hello"', MaxReconnects="1",
            QueueSize="2", MaxWrites="3", MaxNet="5")
 config("t53-actual", "inv:QuiescentLiveIsExact", "T53, code as is", **T53)
-config("t53-nofast", "inv:QuiescentLiveIsExact",
+config("t53-nofast", "temporal",
        "T53 option B: no fast path, queue replay kept", HelloPolicy='"nofast"', **T53)
-config("t53-nofastnoreplay", "pass",
+config("t53-nofastnoreplay", "temporal",
        "T53 option B': every hello diffs (no fast path, no replay)",
        HelloPolicy='"nofastnoreplay"', **T53)
+config("t53-nofastnoreplay-converge", "pass",
+       "T53 option B'': every hello diffs and the diff never replays the queue",
+       HelloPolicy='"nofastnoreplay"', FixNoReplayInConverge="TRUE", **T53)
 config("t53-dirtyhello", "inv:QuiescentLiveIsExact",
        "T53 option A as written: dirty bit blocks fast path and replay, cleared by the next flush",
        HelloPolicy='"dirtyhello"', **T53)
