@@ -264,7 +264,67 @@ the application is wrong; one datagram was delivered twice.
 
 ## 6. The T53 and T54 options
 
-*pending*
+Each option is a constant of `Replication.tla`; the configurations are in
+`run-checks.py` under "T53 options" and "T54 options". The outcome
+column is TLC's; section 4 has state counts.
+
+### 6.1 T53: a restart skips an unflushed row
+
+Bounds for every T53 case: fan-out master, two replicas, one row, three
+writes, a two-entry changeset queue, one master restart, reconnect by
+hello, one round across the master at a time.
+
+| Option | As modelled | Outcome |
+|---|---|---|
+| Code as is | fast path on equal sequences, queue replay when inside the queue | *pending* |
+| B: "always compare on Hello" | no fast path; queue replay kept | *pending* |
+| B': B and no queue replay on hello either | every hello diffs | *pending* |
+| A: "persist a dirty bit transactionally with tracked writes", cleared with the sequence write | while the bit is set, no fast path and no replay; the next stash clears it | *pending* |
+| A': A, and a startup that finds the bit set advances the sequence by one with no changeset | as A, plus the bump | *pending* |
+| C (mine): fast path and replay only for a replica whose sequence is above the one this Master instance started at | no disk state; one diff per replica per master restart | *pending* |
+
+*Why B and A fail as written.* Both close the fast path but leave queue
+replay open. After the restart the queue is empty, so the first write
+and flush put `C(S+1)` in it, carrying only the new write. A replica at
+`S` that reconnects then is "inside the queue" (`S >= front - 1`) and is
+replayed `C(S+1)`; the unflushed row from before the restart is in no
+changeset and no diff runs. Under A the same flush also clears the
+dirty bit. The trace is in section 5 (F4).
+
+*What each costs.* B' diffs on every reconnect: the replica hashes every
+tracked table and the master compares buckets, even when nothing
+changed. A' writes the bit in every tracked transaction (a trigger or
+the preupdate hook writing `_sqlpipe_meta`, which then must not be in
+the session), clears it in the sequence-write transaction, and must
+treat an existing database without the bit and with a nonzero sequence
+as dirty. C costs one full diff per replica after each master restart
+and nothing at all otherwise; it needs no disk format change and keeps
+the fast path for every reconnect that is not across a master restart.
+C and A' both make every property hold at these bounds; C is the
+smaller change.
+
+### 6.2 T54: every link shares one sequence counter
+
+Bounds for every T54 case: two Peer links (server Masters, exclusive)
+on one database, one row, three writes, one reconnect before the stop,
+reconnect by hello (Peer has no `converge()`).
+
+| Option | As modelled | Outcome |
+|---|---|---|
+| Code as is | one `"master_seq"` for both links | *pending* |
+| Shared key, an old sequence raises (pre-`7fa550d` behaviour) | `DupPolicy = raise` | *pending* |
+| Shared key, a stale `DiffReady` during a round is adopted (T52 "support a restarted master") | `StalePolicy = adopt` | *pending* |
+| Shared key, a stale `DiffReady` during a round is an error (T52's acceptance) | `StalePolicy = error` | *pending* |
+| Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | *pending* |
+
+The digest and epoch options are not in `Replication.tla`. The kept
+projections answer them: `DuplicatePolicy.tla` shows that no replica-side
+policy over a bounded history both accepts every retry and refuses every
+reused sequence (each policy fails one of the two at history length 1),
+and `EpochRecovery.tla` shows that an epoch carried on the wire with an
+acknowledged snapshot per epoch keeps the (epoch, sequence) pair
+monotone and converges, while the scalar sequence alone goes backwards.
+Rerun results: *pending*.
 
 ## 7. Confirmed defects
 
@@ -607,4 +667,36 @@ them. What I kept, and why:
 
 ## 11. Coverage
 
-*pending*
+**Read in full.** `dist/sqlpipe.h` (1,300 lines). In `dist/sqlpipe.cpp`:
+the SQLite helpers and meta table (1–320, 707–900), `Master::Impl` and
+the public Master (1533–2410), `Replica::Impl` and the public Replica
+(5504–6520), `Peer`, `sync_handshake` and `Relay` (6586–7150). In
+`dist/sqlpipe_pg.cpp`: the Postgres Master and Replica states
+(720–1197). `tests/test_convergence_interleave.cpp`. In
+`go/sqlpipe/transport/transport.go`: `Link`, `RunMaster`, `RunReplica`
+and the start of `RunPeer` (1–380). `formal/Convergence.tla` and its
+configuration. Targets T41–T60 in `bullseye.yaml`. The sqlpipe sections
+of `/Users/marcelo/master/defect-hunts-2026-11-20.md`. All 41 Codex
+partial files. The C++ rule files `cpp.md`, `go.md`, `sql.md`,
+`tlaplus.md` (and `python.md`, `bash.md` for the runner).
+
+**Skimmed.** `go/sqlpipe/wrapper.go` (Master and Replica constructors,
+to establish that nothing locks), the Go transport tests' fakes, the
+README feature list and its TLA+ note, `Makefile`, `scripts/gate.sh`,
+`scripts/check-docs.py`, `cvfile`.
+
+**Not reached.** Wire encoding and decoding (320–706) beyond the frame
+layout; the hashing and diff helpers (`compute_row_hashes`,
+`compute_all_buckets`, `build_insert_patchset`, 900–1532), taken as
+correct; `QueryWatch`, `Database`, subscriptions and the prediction API;
+the bundled sqlift and sqldeep; the Postgres catalog, trigger and outbox
+helpers (`sqlpipe_pg.cpp` 1–720); Swift, Wasm and the C ABI shim; Go
+`RunPeer` after line 380 and its lifecycle tests; every test file other
+than the interleave test; the fuzz harness. Nothing was run against
+Postgres, Swift or Wasm.
+
+**Bounds.** Every TLC result holds only at the bounds in its
+configuration (section 4): at most two replicas or links, two rows,
+three writes, five messages in flight, two losses, one duplicate, two
+reconnects, one master restart. A pass is evidence at those bounds, not
+a proof.
