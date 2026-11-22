@@ -6,11 +6,49 @@ Analysis of `master` at `d8648a5`, written 2026-11-22/23 on branch
 the runner and the C++ reproductions are beside this file in
 `docs/analysis/`.
 
-Status: skeleton. Sections marked *pending* are not written yet.
+Status: in progress. Cells marked *pending* wait for a model-checking
+run.
 
 ## Answer in brief
 
-*pending*
+**Not correct under the conditions it is documented for.** On a reliable
+ordered stream plus a lossy datagram channel, with callers that may call
+`converge()` at any time, processes that restart, Peer hubs and schema
+changes, the SQLite engine at `d8648a5` can end with a replica `Live` at
+the master's sequence holding different rows, so that every later hello
+takes the fast path and keeps the difference; and it can wedge a
+replica or a Peer link so that no further changeset applies. TLC finds
+each of these on a model of the code (`docs/analysis/Replication.tla`),
+and every one is reproduced against the real library (section 7): ten
+defects, of which six are new (D2–D8 less D7, which is T59's cause) and
+four are on targets already.
+
+**It is correct, at the bounds checked, under these assumptions**
+(section 4.1):
+
+1. A replica starts a diff round only when the previous round's messages
+   have all been delivered or lost, and a fan-out master runs one round
+   at a time (T50).
+2. Best-effort messages may be lost but are never duplicated; reliable
+   messages arrive in order, once, while a connection lasts.
+3. A master that will see hello reconnects never exits with a committed,
+   unflushed row (T53).
+4. Each persisted sequence key has exactly one writer (T54; also Relay).
+5. No table is created and written between two flushes, and no replica
+   receives changesets for a table it lacks (D4, D5).
+6. Only the owner writes a tracked table.
+7. The caller recovers: a periodic `converge()`, or reset and hello
+   whenever the replica is not `Live` or an apply threw.
+
+Dropping any one of 1–5 gives a counterexample, mapped step by step to
+the code in section 5. The shipped Go transport breaks assumption 1 by
+design: it re-sends `Converge()` every 50 ms while not `Live` (D2).
+
+**T53.** Both options written on the target still lose the row through
+queue replay after the restart; see section 6.1 for the variants that
+make every property hold. **T54.** Only one writer per key (the link-id
+option) makes the properties hold; raising on old sequences, or the
+digest, does not restore convergence. Section 6.2.
 
 ## 1. What the system is
 
