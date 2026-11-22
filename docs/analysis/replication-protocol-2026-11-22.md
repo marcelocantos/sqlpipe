@@ -346,6 +346,49 @@ End: as F1, the replica holds `r1 = v1` at seq 2, `Live`, the master has
 no row and nothing pending. No application call is wrong; one datagram
 was delivered twice.
 
+### F3. The T59 wedge (`f2-dup-mid`, D7)
+
+`RoundGate = "mid"` is the rule of `World::converge` in
+tests/test_convergence_interleave.cpp (242–249): start a round only when
+no replica is in `DiffBuckets` or `DiffRows`.
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2 | `Converge(1)` | 6051 | `BucketHashes(seq 0)`; master and replica both empty |
+| 3 | deliver BH | 2104–2116 | all match: `NeedBuckets{}` (datagram), `DiffReady(0)` (stream) |
+| 4 | deliver DR(0) | 5841–6008, 6006 | arrives first: `Live`, early-DiffReady counter 1 |
+| 5 | `Duplicate` | transport | a second copy of the empty `NeedBuckets` |
+| 6–8 | `Write`, `Stop`, `Flush` | | `r1 = v1`; `C(1)` sent |
+| 9 | deliver NB{} | 5761–5767 | counter 1 → 0, ignored |
+| 10 | deliver the copy | 5768–5785 | counter 0 and `Live`: the replica moves to `DiffRows` with nothing outstanding |
+| 11 | deliver C(1) | 6139–6147 | refused (`InvalidState`) |
+| 12 | stuttering | `World::converge` | no round may start while a replica is in `DiffRows`; nothing else is enabled |
+
+`Convergence` fails: the replica never gets `r1`. In the seeded test the
+same holds with the copy arriving after an in-order round (the kept seed
+replay, section 7, D7). With periodic `converge()` and no gate
+(`ok-*` configurations) the next round repairs it, so in the library
+this is a stall that refuses every changeset until the caller converges;
+in `RunReplica`, which stops probing once `Live`, nothing converges
+again.
+
+### F4. A restart with an unflushed row (`f3-restart-hello`, D1, T53)
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2 | `Write` | `INSERT` | `r1 = v1` |
+| 3 | `Flush` | 1746, 1723–1736 | `C(1)`, seq 1, key 1 |
+| 4 | `Write` | `UPDATE` | `r1 = v2`, committed, in the session only |
+| 5 | deliver C(1) | 5641–5717 | replica `r1 = v1`, seq 1 |
+| 6 | `MasterRestart` | `init` 1778–1791 | new empty session; seq read back as 1; the connection drops |
+| 7 | `Stop` | | |
+| 8 | `Reconnect(1)` | `reset` 6429, `hello` 6037 | `Hello(seq 1)` |
+| 9 | deliver Hello | `handle_hello` 1895 | 1 = 1: fast path, `Hello(1)` back |
+| 10 | deliver Hello | 5735 | 1 = 1: `Live` |
+
+End: master `r1 = v2`, replica `r1 = v1`, both at seq 1, `Live`,
+nothing pending. The probe `t53` is this trace with an insert in step 4.
+
 ## 6. The T53 and T54 options
 
 Each option is a constant of `Replication.tla`; the configurations are in
