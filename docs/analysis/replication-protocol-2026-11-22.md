@@ -448,14 +448,16 @@ writes, a two-entry changeset queue, one master restart, one hello
 reconnect before the stop, hello recovery. `t53-restartdiff-2rep`
 repeats option C with two replicas and one round per master at a time.
 
-| Option | As modelled | Outcome |
-|---|---|---|
-| Code as is | fast path on equal sequences, queue replay when inside the queue | *pending* |
-| B: "always compare on Hello" | no fast path; queue replay kept | *pending* |
-| B': B and no queue replay on hello either | every hello diffs | *pending* |
-| A: "persist a dirty bit transactionally with tracked writes", cleared with the sequence write | while the bit is set, no fast path and no replay; the next stash clears it | *pending* |
-| A': A, and a startup that finds the bit set advances the sequence by one with no changeset | as A, plus the bump | *pending* |
-| C (mine): fast path and replay only for a replica whose sequence is above the one this Master instance started at | no disk state; one diff per replica per master restart | *pending* |
+| Option | As modelled | Outcome | States |
+|---|---|---|---|
+| Code as is | fast path on equal sequences, queue replay when inside the queue | `QuiescentLiveIsExact` violated (F4) | 2,141 |
+| B: "always compare on Hello" | no fast path; hello's queue replay kept | temporal violated: replay, abort, reconnect, forever | 13,817 |
+| B': B and no queue replay on hello | the hello always leads into the bucket comparison | temporal violated (F6): the bucket comparison replays | 13,649 |
+| B'': B' and the bucket comparison never replays either | every hello diffs | *pending* | |
+| A: "persist a dirty bit transactionally with tracked writes", cleared with the sequence write | while the bit is set, no fast path and no replay on either path; the next stash clears it | temporal violated: the first post-restart flush clears the bit, then the replay | 13,366 |
+| A': A, and a startup that finds the bit set advances the sequence by one with no changeset | as A, plus the bump | **pass** | 8,680 |
+| C (mine): fast path and replay, on both paths, only for a replica whose sequence is above the one this Master instance started at | no disk state | **pass** | 11,468 |
+| C with two replicas, one round per master at a time | | *pending* | |
 
 *Why B and A fail as written.* Both close the fast path but leave queue
 replay open, and there are two replay paths: hello's (1906–1927) and
