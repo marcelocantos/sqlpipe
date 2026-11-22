@@ -154,10 +154,11 @@ Each row is a sentence a test or the model can check. "Model" means
 | I7 | A changeset that arrives during a diff round is refused without changing state (T45) | 6139–6147 | a transport that forwards the replica's `ErrorMsg` gets an `ErrorMsg` back from the master (2373–2376), and that latches `Error` (6178) (D8) | violated, reproduced |
 | I8 | A changeset apply commits its rows and its sequence together or neither | `BEGIN`/`TxGuard`/`COMMIT` (5650–5716) | — | holds by argument |
 | I9 | A diff apply commits rows, deletes and the sequence together, and leaves no foreign key broken | 5893–5997, `foreign_key_check` (5980–5990) | — | holds by argument |
-| I10 | The master's persisted sequence is never below a sequence it has sent | `write_seq` runs in `stash_session` before `emit_pending` sends | `write_seq` throwing after the session restarted (1730–1733) loses the changeset and leaves memory ahead of disk | unknown (U1) |
+| I10 | The master's persisted sequence is never below a sequence it has sent | `write_seq` runs in `stash_session` before `emit_pending` sends | `write_seq` throwing after the session restarted (1728–1733) loses the changeset and leaves memory ahead of disk | violated, reproduced (D11) |
 | I11 | Only the owner writes a tracked table | not enforced; Peer ownership negotiation (6713–6759) | a local write on a replica table makes the next changeset conflict and abort | assumption |
 | I12 | Equal fingerprints mean the same tracked tables and columns | sqlift structural SHA-256 (743–790) | hash collision only | holds by argument |
 | I13 | A replica's row never returns to an older version of itself | stale `DiffReady` refused (5845) | a `DiffReady` replayed at an equal sequence (D9) | violated, reproduced |
+| I14 | Every user table with a single INTEGER PRIMARY KEY is tracked | `get_tracked_tables` (870–935) | `LIKE` patterns with `_` as a wildcard exclude user tables (D12) | violated, reproduced |
 
 ## 3. The specification
 
@@ -257,7 +258,42 @@ carried a change the replica neither held nor had superseded.
 
 ## 4. Model-checking results
 
-*pending*
+TLC 2 (`~/.local/lib/tla2tools.jar`), one worker per run, through Pueue
+(group `default`), one-minute load average between 90 and 180 while
+these ran. "States" is distinct states; every run explored its whole
+state space unless it stopped at a counterexample. Each configuration
+checks `TypeOK`, `QuiescentLiveIsExact` and `NoSilentDiscard` as
+invariants and the three monotonicity properties, `Convergence` and
+`LiveAgain` as temporal properties, except where a row says otherwise.
+Evidence (TLC logs) is under the directories `run-checks.py` prints.
+
+### 4.1 The assumption set under which every property holds
+
+| Case | What it adds to the base (fan-out, 1 replica, 1 row, 2 writes, ordered reliable channels, a round starts only when the replica has nothing in flight, periodic converge) | Outcome | States | Seconds |
+|---|---|---|---|---|
+| `ok-fanout-1` | — | pass | 698 | 17 |
+| `ok-fanout-2rows` | 2 rows, 3 writes | pass | 21,376 | 129 |
+| `ok-fanout-2rep` | 2 replicas, one round per master at a time | pass | 5,288 | 73 |
+| `ok-fanout-queue` | a 2-entry changeset queue, 2 hello reconnects, hello recovery | pass | 1,612 | 37 |
+| `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | *pending* | | |
+| `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | *pending* | | |
+| `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | *pending* | | |
+| `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | *pending* | | |
+| `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | *pending* | | |
+
+### 4.2 One assumption dropped at a time
+
+| Case | Assumption dropped | Outcome | States | Trace |
+|---|---|---|---|---|
+| `f1-overlap` | a round may start while the previous one is in flight | `QuiescentLiveIsExact` violated | 21,533 | F1 |
+| `f1-overlap-queue` | as f1, with a changeset queue; liveness only | *pending* | | |
+| `f2-dup-bh` | best-effort messages may be duplicated | *pending* | | F2 |
+| `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | *pending* | | |
+| `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | *pending* | | |
+| `f4-peer-shared-key` | two Peer links share one key | *pending* | | |
+| `f5-schema` | a table is created and written between flushes | *pending* | | |
+| `f6-lossy` | any message may be lost and reordered (no duplicates) | *pending* | | |
+| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | *pending* | | |
 
 ## 5. Counterexamples mapped to the code
 
@@ -587,10 +623,50 @@ row each for every Peer on the connection.
 
 *Reproduction.* Probe `t54` (master side): `shared-key=1
 client_a.s="1=s1,…,5=s5" server.s="1=s1,…,7=s7" client_a-state=2`
-(Diffing, no error). Probe `t54-replica` (replica side): see the
-pueue log; quoted in section 6.2. Model: `f4-peer-shared-key`.
+(Diffing, no error): client A's link, recreated, starts from client B's
+counter, its `DiffReady` is refused as stale and rows 6 and 7 never
+arrive. Probe `t54-replica` (replica side, new): `shared-key=5
+server.b="1=b1" client_b.b="1=b1,2=b2,3=b3" server_b-state=2`: the
+server's recreated replica for B reads A's counter, refuses B's
+`DiffReady(1)` and never takes B's rows 2 and 3. Model:
+`f4-peer-shared-key`.
 
 *Smallest fix.* Section 6.2.
+
+### D11. A failed sequence write keeps the changeset (new)
+
+*Medium.* Any `write_seq` failure in `stash_session` (a locked database,
+a full disk, an I/O error) loses the changeset: the session was already
+restarted and the sequence incremented in memory (1728–1732), and the
+throw leaves the changeset in neither the withheld list nor the queue.
+The next flush sends nothing for those rows; the next changeset is a
+gap for every replica; after a restart the rows are committed and in no
+changeset at the persisted sequence, and hello takes the fast path.
+
+*Reproduction.* Probe `u1`, with a second connection holding
+`BEGIN IMMEDIATE` during `flush()`: `flush-error="database is locked"
+second-flush=0 memory-seq=2 disk-seq=1 after-restart master.t="1=one,2=two"
+replica.t="1=one" state=Live`.
+
+*Smallest fix.* In `stash_session`, write the sequence first, then
+restart the session, increment, queue and withhold; on a throw nothing
+has changed and the next flush retries.
+
+### D12. Every user table with a single INTEGER PRIMARY KEY is tracked (new)
+
+*Low to medium.* `get_tracked_tables` excludes internal tables with
+`name NOT LIKE '_sqlpipe_%'`, `'_sqlift_%'` and `'sqlite_%'` (874–878;
+the same pattern at 2426). In `LIKE`, `_` matches any one character, so
+`sqlite3_cache`, `xsqlpipe_jobs` and similar user tables are silently
+not replicated, with no log line and no error.
+
+*Reproduction.* Probe `like`: `replica plain="1=p" sqlite3_cache=""
+xsqlpipe_jobs="" (master has one row in each) state=Live`, after a
+flush and a full converge.
+
+*Smallest fix.* `LIKE '\_sqlpipe\_%' ESCAPE '\'` (the test fixture
+already does this, tests/test_convergence_interleave.cpp 87–92), or
+`substr(name, 1, 9) <> '_sqlpipe_'`.
 
 ## 8. Design findings
 
@@ -603,8 +679,8 @@ path (1895, 5735), the duplicate skip (5644), and queue replay, which
 `handle_bucket_hashes` prefers to a diff whenever the replica is behind
 inside the queue (1977–2002), so even an explicit `converge()` cannot
 repair a replica whose rows disagree with its sequence while the queue
-covers it (`f1-overlap-queue`). This report has ten ways to make the
-sequence and the rows disagree (D1–D7, D9, D10, and the D11 suspicion).
+covers it (`f1-overlap-queue`). This report has eleven ways to make the
+sequence and the rows disagree (D1–D7, D9–D11, and D12 for whole tables).
 *Change:* keep queue replay for hello only, so `converge()` always
 compares data, and make the fast path depend on evidence that the
 master's rows are covered by its sequence (D1's fix). *Cost:* a
@@ -682,11 +758,11 @@ worker each took 15 s to 3 min under a load average above 100 here.
 
 | # | Suspicion | What I tried | Why unconfirmed |
 |---|---|---|---|
-| U1 | `stash_session` restarts the session and bumps the sequence before `write_seq` (1728–1733); if `write_seq` fails, the changeset is lost and memory is ahead of disk | probe `u1` (SQLITE_BUSY from a second connection's `BEGIN IMMEDIATE`) | *pending run* |
-| U2 | `get_tracked_tables` excludes names `LIKE '_sqlpipe_%'`, `'_sqlift_%'`, `'sqlite_%'` (874–878; also 2426): `_` is a wildcard, so tables such as `sqlite3_cache` or `xsqlpipe_jobs` are silently not replicated | probe `like` | *pending run* |
-| U3 | Postgres master: `absorb_outbox` in `handle_hello` and `handle_bucket_hashes` (sqlpipe_pg.cpp 817–823, called at 826 and 863) assigns the next sequence to pending changes and queues them but does not send them; live replicas then see the next `flush()` as a gap | read only | needs a Postgres server; `make gate` starts one in Docker, which the brief's load limit kept me from running |
-| U4 | Postgres replica: a duplicate changeset is a gap error (1004–1008), and a changeset is applied in any state and moves the replica to `Live` (1137–1142), so a changeset during a round can end the round early | read only | as U3 |
-| U5 | Auto-flush runs only inside `Master::exec` (2323–2335): writes through any other path on the same handle set `flush_pending` but are not sent until the next `Master::exec` or `flush()` | read only | the README describes auto-flush as commit-driven; whether callers write through other paths is a usage question |
+| U1 | Postgres master: `absorb_outbox` in `handle_hello` and `handle_bucket_hashes` (sqlpipe_pg.cpp 817–823, called at 826 and 863) assigns the next sequence to pending changes and queues them but does not send them; live replicas then see the next `flush()` as a gap | read only | needs a Postgres server; `make gate` starts one in Docker, which the brief's load limit kept me from running |
+| U2 | Postgres replica: a duplicate changeset is a gap error (1004–1008), and a changeset is applied in any state and moves the replica to `Live` (1137–1142), so a changeset during a round can end the round early | read only | as U1 |
+| U3 | Auto-flush runs only inside `Master::exec` (2323–2335): writes through any other path on the same handle set `flush_pending` but are not sent until the next `Master::exec` or `flush()` | read only | the README describes auto-flush as commit-driven; whether callers write through other paths is a usage question |
+| U4 | Go `RunMaster` and `RunReplica` call one native Master or Replica from three goroutines (stream receiver, datagram receiver, flush forwarder or re-converge ticker) with no lock (go/sqlpipe/transport/transport.go 127–206, 215–306); neither the Go wrapper nor `Master::Impl`/`Replica::Impl` synchronise, so a datagram and a stream message handled at once race on the session, `hs_state`, `pending_ranges` and the replica state. `RunPeer` serialises its native calls (342–343) | read: no `sync` in `wrapper.go`, no mutex in the C++ core | the Go race detector does not see C++ memory; a TSan build of the CGo core on darwin/arm64 conflicts with Go's own race runtime, and a stress run would only show a crash by chance |
+| U5 | Fan-out through the Go transport: `RunMaster`'s flush forwarder sends `m.Flush()` only on its own link, so one Master shared by several `RunMaster`s delivers each changeset to whichever link flushed first; one Master per link then shares the `"seq"` key unless each sets `SeqKey` (G3) | read only | not run; the transport tests use one Master per link |
 | U6 | A Peer's owned and remote table sets are computed once at `start()` (6895–6923); a table created later is in neither and never replicates until both sides reset | read only | not run |
 
 ## 10. What was kept from the 2026-11-21 Codex partials

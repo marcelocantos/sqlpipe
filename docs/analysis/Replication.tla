@@ -701,12 +701,13 @@ TypeOK ==
 Synced(i) == rd[i] = md /\ rschema[i] = mschema /\ rseq[i] = mseq[L(i)]
 
 \* Safety 1. A replica that is Live at its master's sequence, with nothing in
-\* flight to or from it and nothing unflushed or withheld at the master,
-\* holds exactly the master's rows. The hello fast path (1895, 5735) and the
+\* flight to or from it, nothing unflushed or withheld at the master, and no
+\* broken connection reported to its caller (alarm), holds exactly the
+\* master's rows. The hello fast path (1895, 5735) and the
 \* duplicate skip (5644) rely on this.
 QuiescentLiveIsExact ==
     \A i \in Replicas :
-        (/\ rstate[i] = "Live" /\ rseq[i] = mseq[L(i)] /\ rschema[i] = mschema
+        (/\ rstate[i] = "Live" /\ ~alarm[i] /\ rseq[i] = mseq[L(i)] /\ rschema[i] = mschema
          /\ ~InFlight(i) /\ SessRows(L(i)) = {} /\ withheld[L(i)] = <<>>
          /\ mschema = cached[L(i)])
         => rd[i] = md
