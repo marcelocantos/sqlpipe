@@ -287,13 +287,13 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 |---|---|---|---|---|
 | `f1-overlap` | a round may start while the previous one is in flight | `QuiescentLiveIsExact` violated | 21,533 | F1 |
 | `f1-overlap-queue` | as f1, with a changeset queue; liveness only | *pending* | | |
-| `f2-dup-bh` | best-effort messages may be duplicated | *pending* | | F2 |
-| `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | *pending* | | |
-| `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | *pending* | | |
-| `f4-peer-shared-key` | two Peer links share one key | *pending* | | |
+| `f2-dup-bh` | best-effort messages may be duplicated | `QuiescentLiveIsExact` violated | 7,050 | F2 |
+| `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | `Convergence` violated (stuttering) | 11,379 | F3 |
+| `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | `QuiescentLiveIsExact` violated | 233 | F4 |
+| `f4-peer-shared-key` | two Peer links share one key | `MasterSeqMonotone` violated | 834 | F5 |
 | `f5-schema` | a table is created and written between flushes | *pending* | | |
 | `f6-lossy` | any message may be lost and reordered (no duplicates) | *pending* | | |
-| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | *pending* | | |
+| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 2,543 | F7 |
 
 ## 5. Counterexamples mapped to the code
 
@@ -528,8 +528,7 @@ waiting for the round in flight, so any round slower than 50 ms (two
 round trips plus hashing) overlaps the next; and it stops probing once
 `Live`, so nothing repairs the divergence afterwards. The window is a
 row that changes and changes back (here inserted and deleted) on the
-master while the rounds overlap. Reachability through the Go transport
-is by reading; the C++ probe drives the same calls by hand.
+master while the rounds overlap.
 
 *Mechanism.* `converge()` may be called "in any state" (header 925–941,
 6051–6077) and the replica accepts a `DiffReady` in `DiffBuckets` or
@@ -543,7 +542,16 @@ the delete as already applied (5644). A transport-duplicated
 
 *Reproduction.* TLC `f1-overlap` (trace F1, section 5) and `f2-dup-bh`
 (trace F2). Probe `overlap`: `master.t="" replica.t="1=a" seq m/r=2/2
-state=Live`, and still so after `reset()` and a hello.
+state=Live`, and still so after `reset()` and a hello. Through the
+shipped Go transport, `repro/go/main.go` runs `RunMaster` and
+`RunReplica` over an in-memory link whose reliable stream is 60 ms
+slow, holds the second probe at the master until the first round is
+done and drops later probes (best-effort loss); 3 runs of 3 (pueue
+1559): `master=[] replica=[[1 a]] seq m/r=2/2 state=4 (Live=4)`. Once
+`Live`, `RunReplica` never probes again. Probe
+`converge-cannot-repair-inside-queue` (G1) shows the next step: a later
+write of the same row aborts on the ghost row, and every `converge()`
+replays the same changeset from the queue instead of diffing.
 
 *Smallest fix, no wire change.* The replica remembers whether its rows
 changed since the last `BucketHashes` it sent (a flag set by
