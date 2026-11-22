@@ -74,7 +74,7 @@ tables it owns plus a Replica for the other side's tables, one Peer
 object per connection; its Master sets `exclusive_replica`. A `Relay` is
 a Replica (upstream) and a Master (downstream) on one connection. There
 is no transport: every method takes and returns messages, tagged
-`Reliable` or `BestEffort` (`delivery_for`, header 664–675). The
+`Reliable` or `BestEffort` (`delivery_for`, header 697–708). The
 documented deployment is a reliable ordered stream plus unreliable
 datagrams for the three diff-hash messages.
 
@@ -125,7 +125,7 @@ in the same transaction as the rows it applies (5650–5716, 5893–5997).
 **Conflicts.** A live changeset is applied by `sqlite3changeset_apply`.
 The handler first omits a change whose result is already the row's
 value, or a delete of an absent row (`change_already_present`,
-5542–5576); otherwise it calls `on_conflict`, and with no callback (the
+5544–5576); otherwise it calls `on_conflict`, and with no callback (the
 default, and every Peer that does not set one) it aborts the whole
 changeset, which throws and leaves the sequence where it was. A diff
 always uses REPLACE.
@@ -145,11 +145,11 @@ Each row is a sentence a test or the model can check. "Model" means
 
 | # | Invariant | Maintained at | How it breaks | Status |
 |---|---|---|---|---|
-| I1 | Every committed write to a tracked table is in the master's session, in a withheld or sent changeset, or already on every replica | session attached to every tracked table (1795–1814); `stash_session` keeps closed changesets (1723–1736); T42 stashes before a rescan (1739–1744) | the session is memory: a restart loses unflushed rows (T53); a table created after the last scan is in no session (new-table case); an exclusive diff restarts the session and the diff is then the only copy | violated, reproduced (D1, D4) |
+| I1 | Every committed write to a tracked table is in the master's session, in a withheld or sent changeset, or already on every replica | session attached to every tracked table (1798–1816); `stash_session` keeps closed changesets (1723–1736); T42 stashes before a rescan (1739–1744) | the session is memory: a restart loses unflushed rows (T53); a table created after the last scan is in no session (new-table case); an exclusive diff restarts the session and the diff is then the only copy | violated, reproduced (D1, D4) |
 | I2 | A replica at sequence *s* holds the master's rows as of *s*, so equal sequences mean equal data | changeset and diff applied in one transaction with the sequence (5650–5716, 5893–5997) | overlapping rounds of one replica (D2); a stale `RowHashes` (D6); rows for a missing table skipped while the sequence advances (D5); an exclusive diff at an unchanged sequence (D9); T53 | violated, reproduced |
 | I3 | No sequence number, in memory or on disk, goes backwards | increments only (1732, 5713, 5996); stale `DiffReady` refused (5845, T44) | two writers of one key: Peer links (T54), Relay's Master and Replica (D3) | violated, reproduced |
 | I4 | One sequence number names one changeset | the master increments before it sends | a rewound key reissues old numbers for new rows, and the replica skips them (5644) | violated, reproduced (T54, D3) |
-| I5 | Every message of a diff round is answered as part of the round that sent it | nothing: no round id on the wire; one `hs_state`, `pending_ranges`, `closed_during_diff` per Master (1676–1696) | overlapping rounds (D2, D6), duplicated `NeedBuckets` (D7, T59), two replicas at once (T50), late round messages (T51) | violated, reproduced |
+| I5 | Every message of a diff round is answered as part of the round that sent it | nothing: no round id on the wire; one `hs_state`, `pending_ranges`, `closed_during_diff` per Master (1674, 1691, 1694) | overlapping rounds (D2, D6), duplicated `NeedBuckets` (D7, T59), two replicas at once (T50), late round messages (T51) | violated, reproduced |
 | I6 | A Live replica keeps accepting the next changeset until the caller resets it | `unpaired_early_diff_ready` absorbs one late empty `NeedBuckets` per early `DiffReady` (5761–5767, 6006) | a duplicated empty `NeedBuckets` arriving after the round moves it to `DiffRows` with nothing outstanding (D7) | violated, reproduced |
 | I7 | A changeset that arrives during a diff round is refused without changing state (T45) | 6139–6147 | a transport that forwards the replica's `ErrorMsg` gets an `ErrorMsg` back from the master (2373–2376), and that latches `Error` (6178) (D8) | violated, reproduced |
 | I8 | A changeset apply commits its rows and its sequence together or neither | `BEGIN`/`TxGuard`/`COMMIT` (5650–5716) | — | holds by argument |
@@ -239,9 +239,9 @@ carried a change the replica neither held nor had superseded.
 **Properties.**
 
 - `QuiescentLiveIsExact` (safety). A replica that is `Live` at its
-  master's sequence and schema, with nothing in flight to or from it and
-  nothing unflushed or withheld at the master, holds exactly the master's
-  rows. This is the claim the hello fast path (1895, 5735), the duplicate
+  master's sequence and schema, with nothing in flight to or from it,
+  nothing unflushed or withheld at the master, and no broken connection
+  reported to its caller, holds exactly the master's rows. This is the claim the hello fast path (1895, 5735), the duplicate
   skip (5644) and `SyncStatus::Live` rest on. A violation is a silent
   divergence: a hello takes the fast path and keeps it.
 - `NoSilentDiscard` (safety). No changeset is skipped as already applied
