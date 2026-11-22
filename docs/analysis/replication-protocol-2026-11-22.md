@@ -401,9 +401,9 @@ nothing pending. The probe `t53` is this trace with an insert in step 4.
 `MasterSeqMonotone` fails at step 7. What follows (the C++ probe `t54`
 shows it): the link's `DiffReady(1)` is below the replica's 2 and is
 ignored (5845), the replica stays in a diff round, and every changeset
-the link sends is refused; once the link's sequence passes the
-replica's again, its first changesets are skipped as already applied
-(5644).
+the link sends meanwhile is refused and lost. The rows reach the replica
+only through a later reconnect whose diff carries a sequence at or above
+the replica's; with no further writes on the busier link, none does.
 
 ## 6. The T53 and T54 options
 
