@@ -510,7 +510,9 @@ format.
 Most severe first. Each title is the desired state. "Probe" means a case
 in `repro/probes.cpp`, built against `dist/sqlpipe.cpp` at `d8648a5` with
 the vendored SQLite and run in an empty temporary directory under
-`scratch-root` (pueue 1489, 1493–1496 and later; the outputs are quoted).
+`scratch-root`. The outputs quoted are from one run of all 13 cases
+(pueue 1567, every case `reproduced=1`), and of the kept seed replay
+(pueue 1489).
 "New" means no target or hunt report names it.
 
 ### D1. A master restart keeps committed rows that were never flushed (T53)
@@ -792,7 +794,10 @@ path (1895, 5735), the duplicate skip (5644), and queue replay, which
 `handle_bucket_hashes` prefers to a diff whenever the replica is behind
 inside the queue (1977–2002), so even an explicit `converge()` cannot
 repair a replica whose rows disagree with its sequence while the queue
-covers it (`f1-overlap-queue`). This report has eleven ways to make the
+covers it: probe `converge-cannot-repair-inside-queue`, after D3's
+divergence and one more write of the same row, gets `live-error="changeset_apply:
+not an error" converge-failures=3/3 … master.t="1=b" replica.t="1=a"
+seq m/r=3/2`. This report has eleven ways to make the
 sequence and the rows disagree (D1–D8, D10–D11, and D12 for whole tables).
 *Change:* keep queue replay for hello only, so `converge()` always
 compares data, and make the fast path depend on evidence that the
