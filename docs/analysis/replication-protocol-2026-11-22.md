@@ -524,6 +524,21 @@ the vendored SQLite and run in an empty temporary directory under
 (pueue 1489).
 "New" means no target or hunt report names it.
 
+| # | Desired state | Severity | Where | Status |
+|---|---|---|---|---|
+| D1 | A master restart keeps committed rows that were never flushed | critical | `dist/sqlpipe.cpp` 1723–1736, 1778–1791, 1895 | T53 |
+| D2 | Peer links on one database keep independent sequences | critical | `dist/sqlpipe.cpp` 6645, 6666 | T54 (replica side new) |
+| D3 | A DiffReady is applied only to the rows it was computed against | high | `dist/sqlpipe.cpp` 2104–2116, 5861–5874; `go/sqlpipe/transport/transport.go` 261–284 | new |
+| D4 | A Relay's upstream position survives a reconnect | high | `dist/sqlpipe.cpp` 7038–7052, 6456 | new |
+| D5 | Rows written to a newly created table reach the replicas | high | `dist/sqlpipe.cpp` 1746–1749, 1798–1816 | new |
+| D6 | A changeset for a table the replica lacks is refused, not consumed | high with D5, else medium | `dist/sqlpipe.cpp` 5665–5717 | new |
+| D7 | A RowHashes is answered only by the round that asked for it | medium | `dist/sqlpipe.cpp` 2125–2279, 1943, 2120 | new |
+| D8 | A Live replica ignores a duplicated empty NeedBuckets | medium | `dist/sqlpipe.cpp` 5761–5785 | cause of T59 |
+| D9 | A changeset during a diff round never latches Error | medium | `dist/sqlpipe.cpp` 2373–2376, 6139–6147, 6178 | new (T45 regression) |
+| D10 | A DiffReady replayed at the replica's own sequence does not restore old rows | medium | `dist/sqlpipe.cpp` 5845 | new |
+| D11 | A failed sequence write keeps the changeset | medium | `dist/sqlpipe.cpp` 1728–1733 | new |
+| D12 | Every user table with a single INTEGER PRIMARY KEY is tracked | low to medium | `dist/sqlpipe.cpp` 874–878 | new |
+
 ### D1. A master restart keeps committed rows that were never flushed (T53)
 
 *Critical.* Default configuration, no fault but a process exit between a
@@ -699,7 +714,7 @@ replica was mid-round (`refused=3`, nothing lost in transit), then
 *Smallest fix.* `handle_row_hashes` ignores a `RowHashesMsg` whose
 `(table, lo, hi)` entries are not exactly `pending_ranges`.
 
-### D8. A Live replica ignores a duplicated empty NeedBuckets (the cause of T59)
+### D8. A Live replica ignores a duplicated empty NeedBuckets (the cause of T59; first reproduced by the Codex partial's seed replay)
 
 *Medium.* A Live replica moves to `DiffRows` with nothing outstanding
 and refuses every changeset (`InvalidState`, no error state, no throw)
@@ -742,7 +757,7 @@ replica.t=` (empty).
 it) instead of answering it; or the replica returns no message for an
 early changeset, since nothing on the master can act on it.
 
-### D10. A DiffReady replayed at the replica's own sequence does not restore old rows
+### D10. A DiffReady replayed at the replica's own sequence does not restore old rows (new; found by the 2026-11-21 Codex partial, never reported)
 
 *Medium.* On an exclusive Master (every Peer link) a diff does not
 advance the sequence, so two rounds can carry the same sequence. A late
