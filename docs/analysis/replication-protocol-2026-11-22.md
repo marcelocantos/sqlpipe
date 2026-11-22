@@ -278,6 +278,7 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | pass | 28,634 | 528 |
 | `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | pass | 6,278 | 97 |
 | `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | pass | 1,882 | 25 |
+| `ok-lossy` | every message may be lost (2) and reordered; no duplicates | pass | 12,026 | 68 |
 | `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | pass | 35,766 | 362 |
 | `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | *pending* | | |
 
@@ -291,9 +292,17 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | `Convergence` violated (stuttering) | 11,379 | F3 |
 | `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | `QuiescentLiveIsExact` violated | 233 | F4 |
 | `f4-peer-shared-key` | two Peer links share one key | `MasterSeqMonotone` violated | 834 | F5 |
-| `f5-schema` | a table is created and written between flushes | *pending* | | |
-| `f6-lossy` | any message may be lost and reordered (no duplicates) | *pending* | | |
-| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 2,543 | F7 |
+| `f5-schema` | a table is created and written between flushes; safety only | *pending* | | |
+| `f5-schema-hello-live` | a schema change, hello-only recovery; liveness only | `Convergence` violated (stuttering) | 198 | — |
+| `f6-lossy-overlap` | messages lost and reordered, and rounds may overlap; safety only | *pending* | | |
+| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 2,543 | — |
+| `f8-fanout-two-rounds` | fan-out, two replicas' rounds may overlap (T50); liveness only | *pending* | | |
+| `f8-fanout-two-rounds-safety` | as f8; safety only | *pending* | | |
+
+`f5-schema-hello-live` is not a defect of its own: a master schema change
+reaches a `Live` replica only at its next hello or `converge()`, and a
+caller that reconnects only on failure never makes one. Until then the
+replica consumes changesets for the new table without them (D6).
 
 ## 5. Counterexamples mapped to the code
 
@@ -869,7 +878,8 @@ but that model has no hello, no fast path, no session, no queue of
 withheld changesets, no Peer, one replica, and patches that carry the
 whole database. *Change:* replace it with `docs/analysis/Replication.tla`
 (or move it to `formal/`) and run the `ok-*` set in `make gate`; at one
-worker each took 15 s to 3 min under a load average above 100 here.
+worker each took between 15 s and 9 min under a load average above
+100 here.
 *Cost:* TLC (Java) in the owner gate.
 
 ## 9. Unconfirmed suspicions

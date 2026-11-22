@@ -123,6 +123,15 @@ config("f7-exclusive-dup", "action:RowVersionMonotone",
        Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
        INV="TypeOK", PROPS="RowVersionMonotone")
 
+config("f8-fanout-two-rounds", "temporal",
+       "fan-out, 2 replicas whose rounds may overlap each other (T50)",
+       Replicas="{1, 2}", MaxNet="5", INV="TypeOK", PROPS="Convergence")
+config("f8-fanout-two-rounds-safety", "pass",
+       "as f8, safety only: does the interference corrupt data or only stall?",
+       Replicas="{1, 2}", MaxNet="5",
+       INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
+       PROPS="RowVersionMonotone ReplicaSeqMonotone")
+
 # --- T53 options: a master restart with unflushed rows (section 6.1) -------
 T53 = dict(MaxRestarts="1", Recovery='"hello"', MaxReconnects="1",
            QueueSize="2", MaxWrites="3", MaxNet="5")
