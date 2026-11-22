@@ -301,7 +301,15 @@ option B as written both still lose the row through queue replay.
 `converge()` calls on a reliable, ordered transport, or one duplicated
 `BucketHashes` datagram. The replica ends `Live` at the master's
 sequence holding a row the master deleted, and every later hello takes
-the fast path.
+the fast path. The shipped Go transport makes the overlap routine:
+`RunReplica` sends a new `Converge()` every 50 ms while the replica is
+not `Live` (go/sqlpipe/transport/transport.go 33–35, 261–284) without
+waiting for the round in flight, so any round slower than 50 ms (two
+round trips plus hashing) overlaps the next; and it stops probing once
+`Live`, so nothing repairs the divergence afterwards. The window is a
+row that changes and changes back (here inserted and deleted) on the
+master while the rounds overlap. Reachability through the Go transport
+is by reading; the C++ probe drives the same calls by hand.
 
 *Mechanism.* `converge()` may be called "in any state" (header 925–941,
 6051–6077) and the replica accepts a `DiffReady` in `DiffBuckets` or
