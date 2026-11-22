@@ -223,7 +223,44 @@ carried a change the replica neither held nor had superseded.
 
 ## 5. Counterexamples mapped to the code
 
-*pending*
+Each trace is TLC's, shortened by `trace.py` to the variables that
+change; `r1` is the model's only row, `vN` the value written by write N,
+"absent" value 0. The evidence directories are under the path
+`scratch-root` printed (`/Volumes/Storage/worktrees/sqlpipe-tlc-*`).
+
+### F1. Two rounds of one replica on a reliable transport (`f1-overlap`, D2)
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 1 | `Init` | after `sync_handshake` | both empty, seq 0, replica `Live` |
+| 2 | `Write` | application `INSERT` | `r1 = v1`; the session records r1 (was absent) |
+| 3 | `Converge(1)` | `Replica::converge` 6051 | replica `DiffBuckets`; `BucketHashes(seq 0, r1 absent)` |
+| 4 | deliver BH | `handle_bucket_hashes` 2105–2122 | bucket of r1 differs; `NeedBuckets({r1})`; master `WaitRowHashes` |
+| 5 | deliver NB | `handle_need_buckets` 5785–5837 | replica `DiffRows`; `RowHashes(r1 absent)` |
+| 6 | `Converge(1)` | `converge` again ("any state") | replica `DiffBuckets`; second `BucketHashes(seq 0, r1 absent)` |
+| 7 | deliver RH | `handle_row_hashes` 2125–2279, `stash_session` 1723 | r1 pending and in the session; stash `C(1) = insert v1`, seq 1; `DiffReady(1, r1 = v1)` |
+| 8 | `Write` | application `DELETE` | `r1` absent; the session records r1 (was v1) |
+| 9 | deliver DR(1) | `handle_diff_ready` 5861–6008 | accepted in `DiffBuckets`; `r1 = v1`, seq 1, `Live` |
+| 10 | deliver second BH | `handle_bucket_hashes` 2104–2116 | compares master (absent) with the old snapshot (absent): all match; fan-out stash `C(2) = delete`, seq 2; `NeedBuckets{}`, `DiffReady(2)` with no rows |
+| 11 | `Flush` | `emit_pending` 1746 | sends `C(1)`, `C(2)` |
+| 12 | deliver NB{} | 5761–5767 | absorbed by `unpaired_early_diff_ready` |
+| 13 | deliver DR(2) | 5841–6008 | seq 2, `Live`; no rows changed |
+| 14–15 | deliver C(1), C(2) | `apply_changeset` 5644 | both at or below seq 2: skipped |
+
+End: master `r1` absent, replica `r1 = v1`, both at seq 2, replica
+`Live`, nothing in flight or pending: `QuiescentLiveIsExact` is false.
+A hello now takes the fast path. The C++ probe `overlap` is this trace.
+
+### F2. A duplicated BucketHashes on the dual channel (`f2-dup-bh`, D2)
+
+Steps 1–3 as F1. The transport duplicates the `BucketHashes` (a
+best-effort datagram). The first copy completes the round as in F1
+steps 4–9: the replica holds `r1 = v1` at seq 1. The master deletes r1
+and flushes `C(2)`. The second copy of the old `BucketHashes` now
+reaches the master, which finds all buckets equal (absent against
+absent), sends `NeedBuckets{}` and `DiffReady(2)`; the replica applies
+the empty diff at seq 2 and skips `C(2)`. End state as F1. No call by
+the application is wrong; one datagram was delivered twice.
 
 ## 6. The T53 and T54 options
 
@@ -451,11 +488,100 @@ pueue log; quoted in section 6.2. Model: `f4-peer-shared-key`.
 
 ## 8. Design findings
 
-*pending*
+Not defects on their own; each is the reason several defects exist or
+survived the tests.
+
+**G1. Equal sequence numbers are trusted as equal data.** Three places
+act on a sequence comparison without looking at rows: the hello fast
+path (1895, 5735), the duplicate skip (5644), and queue replay, which
+`handle_bucket_hashes` prefers to a diff whenever the replica is behind
+inside the queue (1977–2002), so even an explicit `converge()` cannot
+repair a replica whose rows disagree with its sequence while the queue
+covers it (`f1-overlap-queue`). This report has ten ways to make the
+sequence and the rows disagree (D1–D7, D9, D10, and the D11 suspicion).
+*Change:* keep queue replay for hello only, so `converge()` always
+compares data, and make the fast path depend on evidence that the
+master's rows are covered by its sequence (D1's fix). *Cost:* a
+converge against a slightly-behind replica pays a bucket comparison
+instead of a replay; the replica already computes its buckets either
+way.
+
+**G2. A diff round has no identity.** The wire carries no round id, the
+Master keeps one `hs_state`, `pending_ranges` and `closed_during_diff`
+for all its replicas (1674, 1691, 1694), and the Replica one state. D2, D6, D7,
+D9, T50, T51 and T59 are this one gap seen from different sides. *Change:*
+a round id chosen by the replica in `converge()` and echoed by
+`NeedBuckets`, `RowHashes` and `DiffReady`; master round state keyed by
+replica and round; a replica accepts only its current round. *Cost:*
+protocol version 8 for SQLite, every wrapper and the wire corpus. The
+local guards in D2, D6 and D7 are a stopgap without a wire change, and
+section 6.3 checks them.
+
+**G3. Sequence keys collide by default.** A key is a free string with
+defaults that two objects on one connection share: every Peer link
+(`"master_seq"`, `"replica_seq"`), and a Relay's two halves (`"seq"`).
+Nothing detects a second writer of a key. *Change:* derive the key from
+a stable link identity in the config (T54's proposal) and refuse, at
+construction, a second live object on the same connection and key (a
+process-wide registry keyed by `sqlite3*` and key). *Cost:* a public
+config field, a one-time migration of the existing keys, and every
+wrapper.
+
+**G4. The seeded convergence test runs in a kinder world than the
+documented one.** `World::deliver` (tests/test_convergence_interleave.cpp
+254–297) puts a refused message back in the queue, so a changeset
+refused during a round is delivered later instead of being lost as a
+real transport would lose it; it never forwards a message the replica
+returns if it is an `ErrorMsg` (hides D8); `deliver_random`'s "drop"
+keeps the packet (nothing is ever lost); and `World::converge` starts a
+round only when no replica is mid-round (hides D2, D6 and T50, and is
+itself what wedges in T59). *Change:* a mode that really drops
+best-effort messages and refused messages, forwards everything, lets
+`converge()` overlap, and checks `QuiescentLiveIsExact` after each
+step. *Cost:* the test fails until D2, D6 and D7 are fixed.
+
+**G5. Failures become silence.** A stale `DiffReady` during a round is
+ignored with an Info log (T52); an early changeset is answered with an
+`ErrorMsg` nothing can act on; rows for a missing table are skipped
+(D5); an old sequence is skipped without looking at its payload (T54);
+a duplicated empty `NeedBuckets` stops the stream without an error
+(D7). Each turns a divergence into `Live`, against T41.2's acceptance
+("unsupported or incompatible schema states produce actionable errors
+rather than apparent health"). *Change:* each of these returns an error
+result or throws; the caller's resync is the recovery. *Cost:* more
+resyncs on noisy transports; T43's "duplicate is not an error" would be
+kept only for a payload equal to the one applied, which needs a
+per-sequence digest (section 6.2).
+
+**G6. Two engines implement the protocol separately and disagree.** The
+Postgres engine's replica treats a duplicate changeset as a gap
+(sqlpipe_pg.cpp 1004–1008), applies a changeset in any state and sets
+`Live` (1136–1141), and its master closes the outbox into the queue on
+every hello and bucket comparison without sending it to live replicas
+(`absorb_outbox`, 817–823, called at 826 and 863). The SQLite fixes of 2026-11-20/21
+were not carried over. *Change:* one protocol state machine over a
+storage interface (session vs outbox). *Cost:* a large refactor; until
+then, a shared conformance suite run against both engines.
+
+**G7. `formal/Convergence.tla` cannot answer the questions the targets
+ask of it.** T53 and T54 both say "review … in formal/Convergence.tla",
+but that model has no hello, no fast path, no session, no queue of
+withheld changesets, no Peer, one replica, and patches that carry the
+whole database. *Change:* replace it with `docs/analysis/Replication.tla`
+(or move it to `formal/`) and run the `ok-*` set in `make gate`; at one
+worker each took 15 s to 3 min under a load average above 100 here.
+*Cost:* TLC (Java) in the owner gate.
 
 ## 9. Unconfirmed suspicions
 
-*pending*
+| # | Suspicion | What I tried | Why unconfirmed |
+|---|---|---|---|
+| U1 | `stash_session` restarts the session and bumps the sequence before `write_seq` (1728–1733); if `write_seq` fails, the changeset is lost and memory is ahead of disk | probe `u1` (SQLITE_BUSY from a second connection's `BEGIN IMMEDIATE`) | *pending run* |
+| U2 | `get_tracked_tables` excludes names `LIKE '_sqlpipe_%'`, `'_sqlift_%'`, `'sqlite_%'` (874–878; also 2426): `_` is a wildcard, so tables such as `sqlite3_cache` or `xsqlpipe_jobs` are silently not replicated | probe `like` | *pending run* |
+| U3 | Postgres master: `absorb_outbox` in `handle_hello` and `handle_bucket_hashes` (sqlpipe_pg.cpp 817–823, called at 826 and 863) assigns the next sequence to pending changes and queues them but does not send them; live replicas then see the next `flush()` as a gap | read only | needs a Postgres server; `make gate` starts one in Docker, which the brief's load limit kept me from running |
+| U4 | Postgres replica: a duplicate changeset is a gap error (1004–1008), and a changeset is applied in any state and moves the replica to `Live` (1137–1142), so a changeset during a round can end the round early | read only | as U3 |
+| U5 | Auto-flush runs only inside `Master::exec` (2323–2335): writes through any other path on the same handle set `flush_pending` but are not sent until the next `Master::exec` or `flush()` | read only | the README describes auto-flush as commit-driven; whether callers write through other paths is a usage question |
+| U6 | A Peer's owned and remote table sets are computed once at `start()` (6895–6923); a table created later is in neither and never replicates until both sides reset | read only | not run |
 
 ## 10. What was kept from the 2026-11-21 Codex partials
 

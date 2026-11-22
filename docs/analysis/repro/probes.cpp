@@ -597,10 +597,47 @@ void peers_share_replica_seq() {
            std::to_string(static_cast<int>(server_b->state())) + " error=\"" + error + "\"");
 }
 
+// get_tracked_tables excludes names LIKE '_sqlpipe_%', '_sqlift_%' and
+// 'sqlite_%' (874-878). In LIKE, '_' matches any one character, so user
+// tables such as "sqlite3_cache" or "xsqlpipe_jobs" are silently not
+// replicated.
+void like_wildcard_untracks_user_tables() {
+    Db src, dst;
+    const char* schema =
+        "CREATE TABLE sqlite3_cache (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE xsqlpipe_jobs (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, val TEXT)";
+    src.exec(schema);
+    dst.exec(schema);
+    Master master(src.p);
+    Replica replica(dst.p);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO sqlite3_cache VALUES (1, 'c');"
+             "INSERT INTO xsqlpipe_jobs VALUES (1, 'j');"
+             "INSERT INTO plain VALUES (1, 'p')");
+    deliver_all(replica, master.flush());
+    replica.reset();
+    for (const auto& m : replica.converge()) {
+        for (const auto& r : master.handle_message(m.msg)) {
+            auto back = replica.handle_message(r.msg);
+            for (const auto& b : back.messages) {
+                for (const auto& r2 : master.handle_message(b.msg)) replica.handle_message(r2.msg);
+            }
+        }
+    }
+    bool reproduced = dst.rows("plain") == "1=p" && dst.rows("sqlite3_cache").empty() &&
+                      dst.rows("xsqlpipe_jobs").empty();
+    report("like-wildcard-untracks-user-tables", reproduced,
+           "replica plain=\"" + dst.rows("plain") + "\" sqlite3_cache=\"" +
+           dst.rows("sqlite3_cache") + "\" xsqlpipe_jobs=\"" + dst.rows("xsqlpipe_jobs") +
+           "\" (master has one row in each) state=" + state_name(replica.state()));
+}
+
 }  // namespace
 
 int main() {
     const std::vector<std::pair<const char*, std::function<void()>>> cases = {
+        {"like", like_wildcard_untracks_user_tables},
         {"u1", write_seq_failure_drops_changeset},
         {"t54-replica", peers_share_replica_seq},
         {"overlap", overlapping_rounds_skip_delete},
