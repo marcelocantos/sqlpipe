@@ -439,10 +439,55 @@ void peers_share_master_seq() {
            std::to_string(static_cast<int>(client_a->state())) + " error=\"" + error + "\"");
 }
 
+// New, found by TLC (cfg/fanout-reliable, section 5 trace F1). One replica,
+// a reliable ordered transport, no loss and no duplicate: the replica calls
+// converge() a second time while its first round is in flight. Round 1's
+// DiffReady is applied after round 2's BucketHashes was taken, so round 2
+// compares the master with an older snapshot, finds every bucket equal, and
+// answers with a DiffReady at a newer sequence that carries no rows. The
+// changeset that deletes the row has that sequence and is skipped as a
+// duplicate.
+void overlapping_rounds_skip_delete() {
+    Db src, dst;
+    src.exec(kSchema);
+    dst.exec(kSchema);
+    Master master(src.p);
+    Replica replica(dst.p);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO t VALUES (1, 'a')");              // not flushed yet
+    auto bh1 = replica.converge();
+    auto nb1 = master.handle_message(bh1.front().msg);      // bucket of row 1 differs
+    auto rh1 = replica.handle_message(nb1.front().msg);
+    auto bh2 = replica.converge();                          // snapshot: no rows
+    auto dr1 = master.handle_message(rh1.messages.front().msg);  // DiffReady(1) with row 1
+    src.exec("DELETE FROM t WHERE id = 1");                 // not flushed yet
+    deliver_all(replica, dr1);                              // replica: row 1, seq 1, Live
+    auto round2 = master.handle_message(bh2.front().msg);   // all buckets match: NB{}, DiffReady(2)
+    auto live = master.flush();                             // C(1) insert, C(2) delete
+    deliver_all(replica, round2);
+    std::string error;
+    try {
+        deliver_all(replica, live);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    bool reproduced = replica.state() == Replica::State::Live &&
+                      replica.current_seq() == master.current_seq() &&
+                      src.rows("t").empty() && dst.rows("t") == "1=a";
+    replica.reset();
+    sync_handshake(master, replica);  // hello: same sequence, fast path
+    reproduced = reproduced && dst.rows("t") == "1=a";
+    report("overlapping-rounds-skip-delete", reproduced,
+           "master.t=\"" + src.rows("t") + "\" replica.t=\"" + dst.rows("t") + "\" seq m/r=" +
+           std::to_string(master.current_seq()) + "/" + std::to_string(replica.current_seq()) +
+           " state=" + state_name(replica.state()) + " error=\"" + error + "\"");
+}
+
 }  // namespace
 
 int main() {
     const std::vector<std::pair<const char*, std::function<void()>>> cases = {
+        {"overlap", overlapping_rounds_skip_delete},
         {"t53", restart_skips_unflushed_row},
         {"newtable", new_table_row_before_rescan},
         {"newtable-auto", new_table_row_auto_flush},
