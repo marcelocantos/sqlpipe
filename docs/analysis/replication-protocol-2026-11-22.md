@@ -496,6 +496,23 @@ dirty bit cleared by the next flush fails; a dirty bit kept until a
 compare passes. That last agrees with A' and C below only because the
 projection has no changeset queue.
 
+### 6.2a The other open targets this analysis touches
+
+- **T59.** The 20262079 wedge is D8: a duplicated empty `NeedBuckets`
+  moves Live replica 1 to `DiffRows`, and the test harness's
+  `World::converge` then never starts another round (trace F3). It is
+  not the T52 restarted-master case. Fixing D8 (6.3) passes the model's
+  version of the seed; the harness's gate should also go (G4).
+- **T52.** "Adopt a lower-sequence `DiffReady` during a round" restores
+  convergence for a rewound or restored master but lets the replica's
+  sequence go backwards; "report an error" keeps the replica stuck, now
+  visibly. Section 6.2 has both. Neither is needed once D2 is fixed
+  unless a master database can be restored from a backup.
+- **T50.** `f8-fanout-two-rounds` (section 4.2) lets two replicas' rounds
+  overlap on one fan-out master.
+- **T51.** D3, D7, D8 and D10 are its instances. The local guards of
+  6.3 close them without a round id; G2 is the wire-level answer.
+
 ### 6.3 The local fixes of section 7, checked in the model
 
 Each fix is a constant of `Replication.tla` (`Fix*`), switched on
