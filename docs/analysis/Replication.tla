@@ -192,7 +192,7 @@ CommitLink(l, st) ==
 
 -----------------------------------------------------------------------------
 \* Replica-side changeset application (S6): sqlite3changeset_apply with the
-\* conflict handler at 5649-5700. change_already_present (5544-5576) omits a
+\* conflict handler at 5665-5700. change_already_present (5544-5576) omits a
 \* change whose result is already the row's value, and a delete of a row
 \* that is absent.
 

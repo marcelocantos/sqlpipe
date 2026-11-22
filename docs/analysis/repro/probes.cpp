@@ -483,10 +483,126 @@ void overlapping_rounds_skip_delete() {
            " state=" + state_name(replica.state()) + " error=\"" + error + "\"");
 }
 
+// U1. stash_session restarts the session and increments the sequence before
+// write_seq persists it (1728-1733). If write_seq fails (here SQLITE_BUSY
+// from a second connection's write lock), the changeset is in neither the
+// session nor the withheld list, and memory is ahead of disk. After a
+// restart the row is committed and in no changeset, and hello takes the
+// fast path.
+void write_seq_failure_drops_changeset() {
+    std::remove("u1-src.db");
+    std::remove("u1-src.db-journal");
+    Db src("u1-src.db"), dst;
+    src.exec(kSchema);
+    dst.exec(kSchema);
+    std::string error;
+    Seq memory_seq = 0;
+    std::string disk_seq;
+    std::size_t second_flush = 0;
+    {
+        Master master(src.p);
+        Replica replica(dst.p);
+        sync_handshake(master, replica);
+        src.exec("INSERT INTO t VALUES (1, 'one')");
+        deliver_all(replica, master.flush());  // seq 1 everywhere
+        src.exec("INSERT INTO t VALUES (2, 'two')");
+        Db other("u1-src.db");
+        other.exec("BEGIN IMMEDIATE");  // holds the write lock
+        try {
+            (void)master.flush();
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        other.exec("ROLLBACK");
+        auto again = master.flush();  // nothing left to send
+        second_flush = again.size();
+        deliver_all(replica, again);
+        memory_seq = master.current_seq();
+        disk_seq = src.meta("seq");
+    }
+    Master master(src.p);  // restart
+    Replica replica(dst.p);
+    sync_handshake(master, replica);
+    bool reproduced = !error.empty() && second_flush == 0 && dst.rows("t") == "1=one" &&
+                      src.rows("t") == "1=one,2=two" && replica.state() == Replica::State::Live;
+    report("u1-write-seq-failure-drops-changeset", reproduced,
+           "flush-error=\"" + error + "\" second-flush=" + std::to_string(second_flush) +
+           " memory-seq=" + std::to_string(memory_seq) + " disk-seq=" + disk_seq +
+           " after-restart master.t=\"" + src.rows("t") + "\" replica.t=\"" + dst.rows("t") +
+           "\" state=" + state_name(replica.state()));
+}
+
+// T54, replica side. Two client links on one server: the server's Replica
+// for each client persists under the same "replica_seq". Client A's five
+// changesets put the key at 5; client B's one leaves its link at 1, but a
+// recreated server link for B reads 5, refuses B's DiffReady(1) as stale and
+// never takes B's later rows.
+void peers_share_replica_seq() {
+    const char* schema =
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, val TEXT)";
+    Db server_db, a_db, b_db;
+    server_db.exec(schema);
+    a_db.exec(schema);
+    b_db.exec(schema);
+    auto make_server = [&]() {
+        PeerConfig c;
+        c.role = PeerRole::Server;
+        return std::make_unique<Peer>(server_db.p, c);
+    };
+    auto make_client = [&](Db& db, const char* table) {
+        PeerConfig c;
+        c.role = PeerRole::Client;
+        c.owned_tables = {table};
+        return std::make_unique<Peer>(db.p, c);
+    };
+    auto server_a = make_server();
+    auto server_b = make_server();
+    auto client_a = make_client(a_db, "a");
+    auto client_b = make_client(b_db, "b");
+    sync_handshake(*client_a, *server_a);
+    sync_handshake(*client_b, *server_b);
+    auto pump = [](Peer& from, Peer& to) {
+        for (const auto& m : from.flush()) to.handle_message(m.msg);
+    };
+    b_db.exec("INSERT INTO b VALUES (1, 'b1')");
+    pump(*client_b, *server_b);  // server replica for B at 1
+    for (int i = 1; i <= 5; ++i) {
+        a_db.exec("INSERT INTO a VALUES (" + std::to_string(i) + ", 'a" + std::to_string(i) + "')");
+        pump(*client_a, *server_a);  // shared key ends at 5
+    }
+    std::string key = server_db.meta("replica_seq");
+    // B reconnects.
+    server_b = make_server();
+    client_b->reset();
+    std::string error;
+    try {
+        sync_handshake(*client_b, *server_b);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    for (int i = 2; i <= 3; ++i) {
+        b_db.exec("INSERT INTO b VALUES (" + std::to_string(i) + ", 'b" + std::to_string(i) + "')");
+        try {
+            pump(*client_b, *server_b);
+        } catch (const std::exception& e) {
+            error += std::string(" live: ") + e.what();
+        }
+    }
+    bool reproduced = server_db.rows("b") != b_db.rows("b");
+    report("t54-peers-share-replica-seq", reproduced,
+           "shared-key=" + key + " server.b=\"" + server_db.rows("b") + "\" client_b.b=\"" +
+           b_db.rows("b") + "\" server_b-state=" +
+           std::to_string(static_cast<int>(server_b->state())) + " error=\"" + error + "\"");
+}
+
 }  // namespace
 
 int main() {
     const std::vector<std::pair<const char*, std::function<void()>>> cases = {
+        {"u1", write_seq_failure_drops_changeset},
+        {"t54-replica", peers_share_replica_seq},
         {"overlap", overlapping_rounds_skip_delete},
         {"t53", restart_skips_unflushed_row},
         {"newtable", new_table_row_before_rescan},
