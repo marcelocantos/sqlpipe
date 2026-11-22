@@ -52,13 +52,13 @@ CONSTANTS
     DupPolicy,       \* T54/T43: "ignore" (actual) | "raise"
     StalePolicy,     \* T52: "ignore" (actual) | "adopt" | "error"
     \* Candidate fixes (section 6.3); FALSE is the code at d8648a5.
-    FixDiffGuard,    \* D2/D9: apply a DiffReady only if the replica's rows have not
+    FixDiffGuard,    \* D3/D10: apply a DiffReady only if the replica's rows have not
                      \* changed since the BucketHashes it last sent
-    FixRowGuard,     \* D6: ignore a RowHashes whose ranges are not the pending ones
-    FixEmptyNeed,    \* D7: a Live replica ignores an empty NeedBuckets
-    FixNewTable,     \* D4: the session records every table from its first write
-    FixMissingTable, \* D5: a changeset or diff row for a missing table is an error
-    FixEcho,         \* D8: the master does not answer a replica's ErrorMsg
+    FixRowGuard,     \* D7: ignore a RowHashes whose ranges are not the pending ones
+    FixEmptyNeed,    \* D8: a Live replica ignores an empty NeedBuckets
+    FixNewTable,     \* D5: the session records every table from its first write
+    FixMissingTable, \* D6: a changeset or diff row for a missing table is an error
+    FixEcho,         \* D9: the master does not answer a replica's ErrorMsg
     FixNoReplayInConverge \* converge always diffs; queue replay only on hello
 
 ASSUME Net \in {"reliable", "dual", "lossy"}

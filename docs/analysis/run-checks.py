@@ -115,7 +115,7 @@ config("f5-schema-hello-live", "temporal",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1", Recovery='"hello"',
        INV="TypeOK", PROPS="Convergence")
 config("f6-lossy-overlap", "inv:QuiescentLiveIsExact",
-       "any message lost or reordered, and rounds may overlap (D6)",
+       "any message lost or reordered, and rounds may overlap (D7)",
        Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
 config("f7-exclusive-dup", "action:RowVersionMonotone",
@@ -186,11 +186,11 @@ config("t54-namespaced-mastermono", "pass", "T54: one key per link; master seque
 
 
 # --- Candidate fixes, each against the case it targets (section 6.3) -------
-config("fix-overlap", "pass", "f1-overlap with the DiffReady guard (D2); safety",
+config("fix-overlap", "pass", "f1-overlap with the DiffReady guard (D3); safety",
        RoundGate='"none"', MaxNet="3", FixDiffGuard="TRUE",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
        PROPS="RowVersionMonotone ReplicaSeqMonotone")
-config("fix-overlap-live", "pass", "f1-overlap with the DiffReady guard (D2); liveness",
+config("fix-overlap-live", "pass", "f1-overlap with the DiffReady guard (D3); liveness",
        RoundGate='"none"', MaxNet="3", FixDiffGuard="TRUE",
        INV="TypeOK", PROPS="Convergence")
 config("fix-overlap-queue", "pass",
@@ -200,10 +200,10 @@ config("fix-overlap-queue", "pass",
        INV="TypeOK QuiescentLiveIsExact", PROPS="Convergence")
 config("fix-dup-bh", "pass", "f2-dup-bh with the DiffReady guard",
        Net='"dual"', MaxDup="1", MaxNet="5", FixDiffGuard="TRUE")
-config("fix-dup-mid", "pass", "f2-dup-mid with Live ignoring an empty NeedBuckets (D7)",
+config("fix-dup-mid", "pass", "f2-dup-mid with Live ignoring an empty NeedBuckets (D8)",
        Net='"dual"', MaxDup="1", RoundGate='"mid"', MaxNet="5", FixEmptyNeed="TRUE",
        INV="TypeOK", PROPS="Convergence")
-config("fix-schema", "pass", "f5-schema with sessions on every table and missing tables refused (D4, D5)",
+config("fix-schema", "pass", "f5-schema with sessions on every table and missing tables refused (D5, D6)",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
        FixNewTable="TRUE", FixMissingTable="TRUE")
 config("fix-schema-newtable-only", "inv:QuiescentLiveIsExact",
@@ -211,11 +211,11 @@ config("fix-schema-newtable-only", "inv:QuiescentLiveIsExact",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
        FixNewTable="TRUE", INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
        PROPS="RowVersionMonotone")
-config("fix-lossy", "pass", "f6-lossy-overlap with the DiffReady and RowHashes guards (D2, D6)",
+config("fix-lossy", "pass", "f6-lossy-overlap with the DiffReady and RowHashes guards (D3, D7)",
        Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
        FixDiffGuard="TRUE", FixRowGuard="TRUE",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
-config("fix-exclusive-dup", "pass", "f7-exclusive-dup with the DiffReady guard (D9)",
+config("fix-exclusive-dup", "pass", "f7-exclusive-dup with the DiffReady guard (D10)",
        Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
        FixDiffGuard="TRUE", INV="TypeOK", PROPS="RowVersionMonotone")
 config("fix-all-lossy", "pass",

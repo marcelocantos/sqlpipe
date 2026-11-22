@@ -1,7 +1,7 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// D2 through the shipped Go transport (docs/analysis/replication-protocol-2026-11-22.md).
+// D3 through the shipped Go transport (docs/analysis/replication-protocol-2026-11-22.md).
 //
 // transport.RunReplica sends a new Converge() every ReConvergeInterval while
 // the replica is not Live, without waiting for the round in flight. This

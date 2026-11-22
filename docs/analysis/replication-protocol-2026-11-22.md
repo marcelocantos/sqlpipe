@@ -20,7 +20,7 @@ takes the fast path and keeps the difference; and it can wedge a
 replica or a Peer link so that no further changeset applies. TLC finds
 each of these on a model of the code (`docs/analysis/Replication.tla`),
 and every one is reproduced against the real library (section 7): ten
-defects, of which six are new (D2–D8 less D7, which is T59's cause) and
+defects, of which six are new (D3–D9 less D8, which is T59's cause) and
 four are on targets already.
 
 **It is correct, at the bounds checked, under these assumptions**
@@ -35,14 +35,14 @@ four are on targets already.
    unflushed row (T53).
 4. Each persisted sequence key has exactly one writer (T54; also Relay).
 5. No table is created and written between two flushes, and no replica
-   receives changesets for a table it lacks (D4, D5).
+   receives changesets for a table it lacks (D5, D6).
 6. Only the owner writes a tracked table.
 7. The caller recovers: a periodic `converge()`, or reset and hello
    whenever the replica is not `Live` or an apply threw.
 
 Dropping any one of 1–5 gives a counterexample, mapped step by step to
 the code in section 5. The shipped Go transport breaks assumption 1 by
-design: it re-sends `Converge()` every 50 ms while not `Live` (D2).
+design: it re-sends `Converge()` every 50 ms while not `Live` (D3).
 
 **T53.** Both options written on the target still lose the row through
 queue replay after the restart; see section 6.1 for the variants that
@@ -145,19 +145,19 @@ Each row is a sentence a test or the model can check. "Model" means
 
 | # | Invariant | Maintained at | How it breaks | Status |
 |---|---|---|---|---|
-| I1 | Every committed write to a tracked table is in the master's session, in a withheld or sent changeset, or already on every replica | session attached to every tracked table (1798–1816); `stash_session` keeps closed changesets (1723–1736); T42 stashes before a rescan (1739–1744) | the session is memory: a restart loses unflushed rows (T53); a table created after the last scan is in no session (new-table case); an exclusive diff restarts the session and the diff is then the only copy | violated, reproduced (D1, D4) |
-| I2 | A replica at sequence *s* holds the master's rows as of *s*, so equal sequences mean equal data | changeset and diff applied in one transaction with the sequence (5650–5716, 5893–5997) | overlapping rounds of one replica (D2); a stale `RowHashes` (D6); rows for a missing table skipped while the sequence advances (D5); an exclusive diff at an unchanged sequence (D9); T53 | violated, reproduced |
-| I3 | No sequence number, in memory or on disk, goes backwards | increments only (1732, 5713, 5996); stale `DiffReady` refused (5845, T44) | two writers of one key: Peer links (T54), Relay's Master and Replica (D3) | violated, reproduced |
-| I4 | One sequence number names one changeset | the master increments before it sends | a rewound key reissues old numbers for new rows, and the replica skips them (5644) | violated, reproduced (T54, D3) |
-| I5 | Every message of a diff round is answered as part of the round that sent it | nothing: no round id on the wire; one `hs_state`, `pending_ranges`, `closed_during_diff` per Master (1674, 1691, 1694) | overlapping rounds (D2, D6), duplicated `NeedBuckets` (D7, T59), two replicas at once (T50), late round messages (T51) | violated, reproduced |
-| I6 | A Live replica keeps accepting the next changeset until the caller resets it | `unpaired_early_diff_ready` absorbs one late empty `NeedBuckets` per early `DiffReady` (5761–5767, 6006) | a duplicated empty `NeedBuckets` arriving after the round moves it to `DiffRows` with nothing outstanding (D7) | violated, reproduced |
-| I7 | A changeset that arrives during a diff round is refused without changing state (T45) | 6139–6147 | a transport that forwards the replica's `ErrorMsg` gets an `ErrorMsg` back from the master (2373–2376), and that latches `Error` (6178) (D8) | violated, reproduced |
+| I1 | Every committed write to a tracked table is in the master's session, in a withheld or sent changeset, or already on every replica | session attached to every tracked table (1798–1816); `stash_session` keeps closed changesets (1723–1736); T42 stashes before a rescan (1739–1744) | the session is memory: a restart loses unflushed rows (T53); a table created after the last scan is in no session (new-table case); an exclusive diff restarts the session and the diff is then the only copy | violated, reproduced (D1, D5) |
+| I2 | A replica at sequence *s* holds the master's rows as of *s*, so equal sequences mean equal data | changeset and diff applied in one transaction with the sequence (5650–5716, 5893–5997) | overlapping rounds of one replica (D3); a stale `RowHashes` (D7); rows for a missing table skipped while the sequence advances (D6); an exclusive diff at an unchanged sequence (D10); T53 | violated, reproduced |
+| I3 | No sequence number, in memory or on disk, goes backwards | increments only (1732, 5713, 5996); stale `DiffReady` refused (5845, T44) | two writers of one key: Peer links (T54), Relay's Master and Replica (D4) | violated, reproduced |
+| I4 | One sequence number names one changeset | the master increments before it sends | a rewound key reissues old numbers for new rows, and the replica skips them (5644) | violated, reproduced (T54, D4) |
+| I5 | Every message of a diff round is answered as part of the round that sent it | nothing: no round id on the wire; one `hs_state`, `pending_ranges`, `closed_during_diff` per Master (1674, 1691, 1694) | overlapping rounds (D3, D7), duplicated `NeedBuckets` (D8, T59), two replicas at once (T50), late round messages (T51) | violated, reproduced |
+| I6 | A Live replica keeps accepting the next changeset until the caller resets it | `unpaired_early_diff_ready` absorbs one late empty `NeedBuckets` per early `DiffReady` (5761–5767, 6006) | a duplicated empty `NeedBuckets` arriving after the round moves it to `DiffRows` with nothing outstanding (D8) | violated, reproduced |
+| I7 | A changeset that arrives during a diff round is refused without changing state (T45) | 6139–6147 | a transport that forwards the replica's `ErrorMsg` gets an `ErrorMsg` back from the master (2373–2376), and that latches `Error` (6178) (D9) | violated, reproduced |
 | I8 | A changeset apply commits its rows and its sequence together or neither | `BEGIN`/`TxGuard`/`COMMIT` (5650–5716) | — | holds by argument |
 | I9 | A diff apply commits rows, deletes and the sequence together, and leaves no foreign key broken | 5893–5997, `foreign_key_check` (5980–5990) | — | holds by argument |
 | I10 | The master's persisted sequence is never below a sequence it has sent | `write_seq` runs in `stash_session` before `emit_pending` sends | `write_seq` throwing after the session restarted (1728–1733) loses the changeset and leaves memory ahead of disk | violated, reproduced (D11) |
 | I11 | Only the owner writes a tracked table | not enforced; Peer ownership negotiation (6713–6759) | a local write on a replica table makes the next changeset conflict and abort | assumption |
 | I12 | Equal fingerprints mean the same tracked tables and columns | sqlift structural SHA-256 (743–790) | hash collision only | holds by argument |
-| I13 | A replica's row never returns to an older version of itself | stale `DiffReady` refused (5845) | a `DiffReady` replayed at an equal sequence (D9) | violated, reproduced |
+| I13 | A replica's row never returns to an older version of itself | stale `DiffReady` refused (5845) | a `DiffReady` replayed at an equal sequence (D10) | violated, reproduced |
 | I14 | Every user table with a single INTEGER PRIMARY KEY is tracked | `get_tracked_tables` (870–938) | `LIKE` patterns with `_` as a wildcard exclude user tables (D12) | violated, reproduced |
 
 ## 3. The specification
@@ -204,12 +204,12 @@ table maps them.
 - *Schema*: one extra table `B`, created on the master; a replica adopts
   it through `ErrorMsg(SchemaMismatch)` and sqlift. A changeset or diff
   row for a table the replica lacks is skipped, as
-  `sqlite3changeset_apply` does (shown by probe `missing-table`, D5).
+  `sqlite3changeset_apply` does (shown by probe `missing-table`, D6).
   Drops and column changes are not modelled.
 - *Peer*: each link is one direction, server Master to client Replica;
   the other direction is the same protocol on disjoint tables. The
   replica-side shared key (`replica_seq`) is not modelled; the Relay
-  reproduction (D3) is a replica-side rewind.
+  reproduction (D4) is a replica-side rewind.
 - *The caller's policy is a constant.* `Recovery = "converge"` is a
   periodic `converge()`; `"hello"` is reset and hello whenever the
   replica is not `Live` or the caller saw an exception (the ghost
@@ -302,7 +302,7 @@ change; `r1` is the model's only row, `vN` the value written by write N,
 "absent" value 0. The evidence directories are under the path
 `scratch-root` printed (`/Volumes/Storage/worktrees/sqlpipe-tlc-*`).
 
-### F1. Two rounds of one replica on a reliable transport (`f1-overlap`, D2)
+### F1. Two rounds of one replica on a reliable transport (`f1-overlap`, D3)
 
 | # | Model action | Code | Effect |
 |---|---|---|---|
@@ -325,7 +325,7 @@ End: master `r1` absent, replica `r1 = v1`, both at seq 2, replica
 `Live`, nothing in flight or pending: `QuiescentLiveIsExact` is false.
 A hello now takes the fast path. The C++ probe `overlap` is this trace.
 
-### F2. A duplicated BucketHashes on the dual channel (`f2-dup-bh`, D2)
+### F2. A duplicated BucketHashes on the dual channel (`f2-dup-bh`, D3)
 
 | # | Model action | Code | Effect |
 |---|---|---|---|
@@ -338,7 +338,7 @@ A hello now takes the fast path. The C++ probe `overlap` is this trace.
 | 10 | deliver DR(1) | 5841–6008 | replica `r1 = v1`, seq 1, `Live`; arrived after its `NeedBuckets`, so the early-DiffReady counter stays 0 |
 | 11 | deliver C(1) | 5644 | at or below seq 1: skipped |
 | 12 | deliver the duplicate BH | 2104–2116 | old snapshot (absent) against master (absent): all match; session empty, no stash; `NeedBuckets{}`, `DiffReady(2)` with no rows |
-| 13 | deliver NB{} | 5768–5785 | counter is 0, so a `Live` replica moves to `DiffRows` (D7) |
+| 13 | deliver NB{} | 5768–5785 | counter is 0, so a `Live` replica moves to `DiffRows` (D8) |
 | 14 | deliver C(2) | 6139–6147 | refused in `DiffRows` (`InvalidState`); the delete is consumed |
 | 15 | deliver DR(2) | 5841–6008 | seq 2, `Live`, no rows changed |
 
@@ -346,7 +346,7 @@ End: as F1, the replica holds `r1 = v1` at seq 2, `Live`, the master has
 no row and nothing pending. No application call is wrong; one datagram
 was delivered twice.
 
-### F3. The T59 wedge (`f2-dup-mid`, D7)
+### F3. The T59 wedge (`f2-dup-mid`, D8)
 
 `RoundGate = "mid"` is the rule of `World::converge` in
 tests/test_convergence_interleave.cpp (242–249): start a round only when
@@ -366,7 +366,7 @@ no replica is in `DiffBuckets` or `DiffRows`.
 
 `Convergence` fails: the replica never gets `r1`. In the seeded test the
 same holds with the copy arriving after an in-order round (the kept seed
-replay, section 7, D7). With periodic `converge()` and no gate
+replay, section 7, D8). With periodic `converge()` and no gate
 (`ok-*` configurations) the next round repairs it, so in the library
 this is a stall that refuses every changeset until the caller converges;
 in `RunReplica`, which stops probing once `Live`, nothing converges
@@ -389,7 +389,7 @@ again.
 End: master `r1 = v2`, replica `r1 = v1`, both at seq 1, `Live`,
 nothing pending. The probe `t53` is this trace with an insert in step 4.
 
-### F5. Two Peer links on one key (`f4-peer-shared-key`, D10, T54)
+### F5. Two Peer links on one key (`f4-peer-shared-key`, D2, T54)
 
 | # | Model action | Code | Effect |
 |---|---|---|---|
@@ -495,15 +495,15 @@ format.
 
 | Fix (defect) | Case | Fails without it | Outcome with it |
 |---|---|---|---|
-| A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D2, D9) | `fix-overlap`, `fix-overlap-live` | `f1-overlap` | *pending* |
+| A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap`, `fix-overlap-live` | `f1-overlap` | *pending* |
 | same | `fix-dup-bh` | `f2-dup-bh` | *pending* |
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | *pending* |
-| `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D6) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
-| A `Live` replica ignores an empty `NeedBuckets` (D7) | `fix-dup-mid` | `f2-dup-mid` | *pending* |
-| Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D4, D5) | `fix-schema` | `f5-schema` | *pending* |
+| `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
+| A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | *pending* |
+| Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | *pending* |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | *pending* |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | *pending* |
-| Every guard, the master ignoring a replica's `ErrorMsg` (D8), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
+| Every guard, the master ignoring a replica's `ErrorMsg` (D9), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
 
 ## 7. Confirmed defects
 
@@ -534,7 +534,25 @@ without queue replay), or a persisted dirty bit with a sequence bump at
 startup (option A as refined there). Option A as written on T53 and
 option B as written both still lose the row through queue replay.
 
-### D2. A DiffReady is applied only to the rows it was computed against (new)
+### D2. Peer links on one database keep independent sequences (T54, both sides)
+
+*Critical* (as T54 says). Already filed; confirmed on both keys. The
+server side's `"master_seq"` (6645) and `"replica_seq"` (6666) are one
+row each for every Peer on the connection.
+
+*Reproduction.* Probe `t54` (master side): `shared-key=1
+client_a.s="1=s1,…,5=s5" server.s="1=s1,…,7=s7" client_a-state=2`
+(Diffing, no error): client A's link, recreated, starts from client B's
+counter, its `DiffReady` is refused as stale and rows 6 and 7 never
+arrive. Probe `t54-replica` (replica side, new): `shared-key=5
+server.b="1=b1" client_b.b="1=b1,2=b2,3=b3" server_b-state=2`: the
+server's recreated replica for B reads A's counter, refuses B's
+`DiffReady(1)` and never takes B's rows 2 and 3. Model:
+`f4-peer-shared-key`.
+
+*Smallest fix.* Section 6.2.
+
+### D3. A DiffReady is applied only to the rows it was computed against (new)
 
 *High.* Silent divergence with nothing but correct API use: two
 `converge()` calls on a reliable, ordered transport, or one duplicated
@@ -549,7 +567,7 @@ round trips plus hashing) overlaps the next; and it stops probing once
 row that changes and changes back (here inserted and deleted) on the
 master while the rounds overlap.
 
-*Mechanism.* `converge()` may be called "in any state" (header 925–941,
+*Mechanism.* `converge()` may be called "in any state" (header 930–942,
 6051–6077) and the replica accepts a `DiffReady` in `DiffBuckets` or
 `Live` (5861–5874). When the first round's `DiffReady` lands after the
 second round's `BucketHashes` was taken, the master answers the second
@@ -578,7 +596,7 @@ changed since the last `BucketHashes` it sent (a flag set by
 apply) and ignores a `DiffReady` that arrives when they have; the next
 round repairs. Section 6.3 checks this fix in the model.
 
-### D3. A Relay's upstream position survives a reconnect (new)
+### D4. A Relay's upstream position survives a reconnect (new)
 
 *High.* Every `Relay` that has taken a diff loses its upstream position
 on `reset()` or restart; the queue replay that follows aborts on the
@@ -603,7 +621,7 @@ replays from 1, `C(2)` (update v1→v2) meets v3 and aborts
 (`"relay_upstream_seq"`, `"relay_downstream_seq"`), reading an existing
 `"seq"` once for both on first start.
 
-### D4. Rows written to a newly created table reach the replicas (new)
+### D5. Rows written to a newly created table reach the replicas (new)
 
 *High.* Any DDL that creates a table, followed by inserts before the
 next flush (manual flush, or one `Master::exec` with both statements
@@ -628,9 +646,9 @@ applies `tracked_tables` plus the rowid-PK check, so a new table is
 recorded from its first row; or install an authorizer/`commit_hook`
 check that rescans before the first write to an unattached table.
 
-### D5. A changeset for a table the replica lacks is refused, not consumed (new)
+### D6. A changeset for a table the replica lacks is refused, not consumed (new)
 
-*High when combined with D4 or any schema change; medium alone.* The
+*High when combined with D5 or any schema change; medium alone.* The
 replica applies the changeset "successfully", advances its sequence and
 drops the rows. After it migrates, hello takes the fast path and the
 rows never arrive.
@@ -649,7 +667,7 @@ state=Live`.
 (`sqlite3changeset_op`) and throw `SchemaMismatch` for one the replica
 does not track; the caller's resync then migrates and diffs.
 
-### D6. A RowHashes is answered only by the round that asked for it (new)
+### D7. A RowHashes is answered only by the round that asked for it (new)
 
 *Medium.* Needs two overlapping rounds of one replica and the loss of
 one best-effort `NeedBuckets`. The master builds the diff from its
@@ -670,7 +688,7 @@ replica was mid-round (`refused=3`, nothing lost in transit), then
 *Smallest fix.* `handle_row_hashes` ignores a `RowHashesMsg` whose
 `(table, lo, hi)` entries are not exactly `pending_ranges`.
 
-### D7. A Live replica ignores a duplicated empty NeedBuckets (the cause of T59)
+### D8. A Live replica ignores a duplicated empty NeedBuckets (the cause of T59)
 
 *Medium.* A Live replica moves to `DiffRows` with nothing outstanding
 and refuses every changeset (`InvalidState`, no error state, no throw)
@@ -696,7 +714,7 @@ finds the wedge as `f2-dup-mid` under the harness's gate.
 (there is never anything to do for it there); keep the counter only if
 non-empty ones need it, which they do not.
 
-### D8. A changeset during a diff round never latches Error, whatever the transport forwards (new; T45 regression)
+### D9. A changeset during a diff round never latches Error, whatever the transport forwards (new; T45 regression)
 
 *Medium.* With a transport that sends back everything the replica
 returns (as `sync_handshake` does, 7005–7020), the replica's
@@ -713,7 +731,7 @@ replica.t=` (empty).
 it) instead of answering it; or the replica returns no message for an
 early changeset, since nothing on the master can act on it.
 
-### D9. A DiffReady replayed at the replica's own sequence does not restore old rows
+### D10. A DiffReady replayed at the replica's own sequence does not restore old rows
 
 *Medium.* On an exclusive Master (every Peer link) a diff does not
 advance the sequence, so two rounds can carry the same sequence. A late
@@ -725,26 +743,8 @@ equal and the fast path keeps the old values.
 `equal-sequence replay older=0 newer=0 matched-before=1
 diverged-after=1 final-seq=0 state=4`. Model: `f7-exclusive-dup`.
 
-*Smallest fix.* D2's fix covers it: the replayed `DiffReady` arrives
+*Smallest fix.* D3's fix covers it: the replayed `DiffReady` arrives
 after the rows changed since the last `BucketHashes`.
-
-### D10. Peer links on one database keep independent sequences (T54, both sides)
-
-*Critical* (as T54 says). Already filed; confirmed on both keys. The
-server side's `"master_seq"` (6645) and `"replica_seq"` (6666) are one
-row each for every Peer on the connection.
-
-*Reproduction.* Probe `t54` (master side): `shared-key=1
-client_a.s="1=s1,…,5=s5" server.s="1=s1,…,7=s7" client_a-state=2`
-(Diffing, no error): client A's link, recreated, starts from client B's
-counter, its `DiffReady` is refused as stale and rows 6 and 7 never
-arrive. Probe `t54-replica` (replica side, new): `shared-key=5
-server.b="1=b1" client_b.b="1=b1,2=b2,3=b3" server_b-state=2`: the
-server's recreated replica for B reads A's counter, refuses B's
-`DiffReady(1)` and never takes B's rows 2 and 3. Model:
-`f4-peer-shared-key`.
-
-*Smallest fix.* Section 6.2.
 
 ### D11. A failed sequence write keeps the changeset (new)
 
@@ -793,7 +793,7 @@ path (1895, 5735), the duplicate skip (5644), and queue replay, which
 inside the queue (1977–2002), so even an explicit `converge()` cannot
 repair a replica whose rows disagree with its sequence while the queue
 covers it (`f1-overlap-queue`). This report has eleven ways to make the
-sequence and the rows disagree (D1–D7, D9–D11, and D12 for whole tables).
+sequence and the rows disagree (D1–D8, D10–D11, and D12 for whole tables).
 *Change:* keep queue replay for hello only, so `converge()` always
 compares data, and make the fast path depend on evidence that the
 master's rows are covered by its sequence (D1's fix). *Cost:* a
@@ -803,13 +803,13 @@ way.
 
 **G2. A diff round has no identity.** The wire carries no round id, the
 Master keeps one `hs_state`, `pending_ranges` and `closed_during_diff`
-for all its replicas (1674, 1691, 1694), and the Replica one state. D2, D6, D7,
-D9, T50, T51 and T59 are this one gap seen from different sides. *Change:*
+for all its replicas (1674, 1691, 1694), and the Replica one state. D3, D7, D8,
+D10, T50, T51 and T59 are this one gap seen from different sides. *Change:*
 a round id chosen by the replica in `converge()` and echoed by
 `NeedBuckets`, `RowHashes` and `DiffReady`; master round state keyed by
 replica and round; a replica accepts only its current round. *Cost:*
 protocol version 8 for SQLite, every wrapper and the wire corpus. The
-local guards in D2, D6 and D7 are a stopgap without a wire change, and
+local guards in D3, D7 and D8 are a stopgap without a wire change, and
 section 6.3 checks them.
 
 **G3. Sequence keys collide by default.** A key is a free string with
@@ -827,20 +827,20 @@ documented one.** `World::deliver` (tests/test_convergence_interleave.cpp
 254–297) puts a refused message back in the queue, so a changeset
 refused during a round is delivered later instead of being lost as a
 real transport would lose it; it never forwards a message the replica
-returns if it is an `ErrorMsg` (hides D8); `deliver_random`'s "drop"
+returns if it is an `ErrorMsg` (hides D9); `deliver_random`'s "drop"
 keeps the packet (nothing is ever lost); and `World::converge` starts a
-round only when no replica is mid-round (hides D2, D6 and T50, and is
+round only when no replica is mid-round (hides D3, D7 and T50, and is
 itself what wedges in T59). *Change:* a mode that really drops
 best-effort messages and refused messages, forwards everything, lets
 `converge()` overlap, and checks `QuiescentLiveIsExact` after each
-step. *Cost:* the test fails until D2, D6 and D7 are fixed.
+step. *Cost:* the test fails until D3, D7 and D8 are fixed.
 
 **G5. Failures become silence.** A stale `DiffReady` during a round is
 ignored with an Info log (T52); an early changeset is answered with an
 `ErrorMsg` nothing can act on; rows for a missing table are skipped
-(D5); an old sequence is skipped without looking at its payload (T54);
+(D6); an old sequence is skipped without looking at its payload (T54);
 a duplicated empty `NeedBuckets` stops the stream without an error
-(D7). Each turns a divergence into `Live`, against T41.2's acceptance
+(D8). Each turns a divergence into `Live`, against T41.2's acceptance
 ("unsupported or incompatible schema states produce actionable errors
 rather than apparent health"). *Change:* each of these returns an error
 result or throws; the caller's resync is the recovery. *Cost:* more
@@ -885,11 +885,11 @@ them. What I kept, and why:
 
 | File | Verdict | Where it is now |
 |---|---|---|
-| `seed-20262079.cpp` | **Kept.** Sound: it reuses the shipped test fixture by `#include` and only adds tracing. All three of its cases still reproduce on `d8648a5` (pueue 1489): the seed wedge, the equal-sequence `DiffReady` replay (D9) and the duplicated empty `NeedBuckets` (D7). Its trace is what names the cause of T59 (section 5). | `repro/seed_20262079.cpp`, include path adjusted |
-| `LinkSequences.tla`, `RestartRecovery.tla`, `DuplicatePolicy.tla`, `EpochRecovery.tla` and their 20 `.cfg` | **Kept as projections.** Each abstracts one question with atomic delivery; they are sound as far as they go and their conclusions agree with the full model (section 6). They do not model the network, the diff round or the queue, so they cannot show D2, D6, D7 or the queue-replay half of T53. | `kept-2026-11-21/`, unchanged; rerun results in section 6.2 |
+| `seed-20262079.cpp` | **Kept.** Sound: it reuses the shipped test fixture by `#include` and only adds tracing. All three of its cases still reproduce on `d8648a5` (pueue 1489): the seed wedge, the equal-sequence `DiffReady` replay (D10) and the duplicated empty `NeedBuckets` (D8). Its trace is what names the cause of T59 (section 5). | `repro/seed_20262079.cpp`, include path adjusted |
+| `LinkSequences.tla`, `RestartRecovery.tla`, `DuplicatePolicy.tla`, `EpochRecovery.tla` and their 20 `.cfg` | **Kept as projections.** Each abstracts one question with atomic delivery; they are sound as far as they go and their conclusions agree with the full model (section 6). They do not model the network, the diff round or the queue, so they cannot show D3, D7, D8 or the queue-replay half of T53. | `kept-2026-11-21/`, unchanged; rerun results in section 6.2 |
 | `check-restart-options.py` | Kept to rerun the four projections. One flaw: it does not recognise TLC's "Action property … is violated", so `EpochRecovery-scalar` prints `matched: false` although it fails as intended. Left unchanged. | `kept-2026-11-21/` |
 | `DiffProtocol.tla` and 4 `.cfg` | **Redone.** Its one-row-per-bucket and withheld/closed abstraction is right and I reused the idea, but it has no hello path, no queue, no restart, no Peer links, one schema counter, and its configurations were never run. `Replication.tla` replaces it. | — |
-| `schema-conflict-probe.cpp` | First case **redone** in `repro/probes.cpp` (`newtable`, D4), which also shows the next update aborting the stream. Second case (an `Omit` callback keeps a replica's own conflicting value) describes `Omit` working as documented under a broken single-writer assumption; not a defect, not kept. | — |
+| `schema-conflict-probe.cpp` | First case **redone** in `repro/probes.cpp` (`newtable`, D5), which also shows the next update aborting the stream. Second case (an `Omit` callback keeps a replica's own conflicting value) describes `Omit` working as documented under a broken single-writer assumption; not a defect, not kept. | — |
 | `SchemaCapture.tla`, `ConflictPolicy.tla`, `check-policies.py` and 6 `.cfg` | **Not kept.** Five-step scripted traces with the outcome written into the transitions; they cannot find anything the script did not already state. | — |
 
 ## 11. Coverage
