@@ -481,6 +481,45 @@ void overlapping_rounds_skip_delete() {
            "master.t=\"" + src.rows("t") + "\" replica.t=\"" + dst.rows("t") + "\" seq m/r=" +
            std::to_string(master.current_seq()) + "/" + std::to_string(replica.current_seq()) +
            " state=" + state_name(replica.state()) + " error=\"" + error + "\"");
+
+    // G1: once the rows and the sequence disagree, converge() cannot repair
+    // them while the changeset queue covers the replica. The master writes
+    // row 1 again; the changeset conflicts with the ghost row and aborts, so
+    // the replica stays one behind; every converge() then takes the queue
+    // replay path (1977-2002) instead of comparing data, and replays the
+    // same conflicting changeset.
+    src.exec("INSERT INTO t VALUES (1, 'b')");
+    std::string live_error;
+    try {
+        deliver_all(replica, master.flush());
+    } catch (const std::exception& e) {
+        live_error = e.what();
+    }
+    int repairs_failed = 0;
+    std::string repair_error;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        try {
+            for (const auto& bh : replica.converge()) {
+                for (const auto& out : master.handle_message(bh.msg)) {
+                    for (const auto& back : replica.handle_message(out.msg).messages) {
+                        for (const auto& out2 : master.handle_message(back.msg)) {
+                            replica.handle_message(out2.msg);
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            repair_error = e.what();
+            ++repairs_failed;
+        }
+    }
+    bool stuck = !live_error.empty() && repairs_failed == 3 && dst.rows("t") == "1=a" &&
+                 src.rows("t") == "1=b";
+    report("converge-cannot-repair-inside-queue", stuck,
+           "live-error=\"" + live_error + "\" converge-failures=" + std::to_string(repairs_failed) +
+           "/3 last=\"" + repair_error + "\" master.t=\"" + src.rows("t") + "\" replica.t=\"" +
+           dst.rows("t") + "\" seq m/r=" + std::to_string(master.current_seq()) + "/" +
+           std::to_string(replica.current_seq()));
 }
 
 // U1. stash_session restarts the session and increments the sequence before

@@ -158,7 +158,7 @@ Each row is a sentence a test or the model can check. "Model" means
 | I11 | Only the owner writes a tracked table | not enforced; Peer ownership negotiation (6713–6759) | a local write on a replica table makes the next changeset conflict and abort | assumption |
 | I12 | Equal fingerprints mean the same tracked tables and columns | sqlift structural SHA-256 (743–790) | hash collision only | holds by argument |
 | I13 | A replica's row never returns to an older version of itself | stale `DiffReady` refused (5845) | a `DiffReady` replayed at an equal sequence (D9) | violated, reproduced |
-| I14 | Every user table with a single INTEGER PRIMARY KEY is tracked | `get_tracked_tables` (870–935) | `LIKE` patterns with `_` as a wildcard exclude user tables (D12) | violated, reproduced |
+| I14 | Every user table with a single INTEGER PRIMARY KEY is tracked | `get_tracked_tables` (870–938) | `LIKE` patterns with `_` as a wildcard exclude user tables (D12) | violated, reproduced |
 
 ## 3. The specification
 
@@ -275,10 +275,10 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `ok-fanout-2rows` | 2 rows, 3 writes | pass | 21,376 | 129 |
 | `ok-fanout-2rep` | 2 replicas, one round per master at a time | pass | 5,288 | 73 |
 | `ok-fanout-queue` | a 2-entry changeset queue, 2 hello reconnects, hello recovery | pass | 1,612 | 37 |
-| `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | *pending* | | |
-| `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | *pending* | | |
-| `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | *pending* | | |
-| `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | *pending* | | |
+| `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | pass | 28,634 | 528 |
+| `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | pass | 6,278 | 97 |
+| `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | pass | 1,882 | 25 |
+| `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | pass | 35,766 | 362 |
 | `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | *pending* | | |
 
 ### 4.2 One assumption dropped at a time
