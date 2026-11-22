@@ -33,6 +33,9 @@ DEFAULTS = {
     "MaxNet": "4", "MaxDup": "0", "MaxDrop": "0", "MaxRestarts": "0", "MaxReconnects": "0",
     "MaxUnpaired": "2", "Policy": '"abort"', "HelloPolicy": '"actual"',
     "DupPolicy": '"ignore"', "StalePolicy": '"ignore"',
+    "FixDiffGuard": "FALSE", "FixRowGuard": "FALSE", "FixEmptyNeed": "FALSE",
+    "FixNewTable": "FALSE", "FixMissingTable": "FALSE", "FixEcho": "FALSE",
+    "FixNoReplayInConverge": "FALSE",
 }
 INVARIANTS = "TypeOK QuiescentLiveIsExact NoSilentDiscard"
 PROPERTIES = ("ReplicaSeqMonotone MasterSeqMonotone RowVersionMonotone "
@@ -69,6 +72,9 @@ config("ok-dual-drop", "pass",
 config("ok-forward-errors", "pass",
        "the transport forwards the replica's ErrorMsg; periodic converge",
        ForwardErrors="TRUE", MaxNet="5")
+config("ok-lossy", "pass",
+       "every message may be lost or reordered (no duplicates); rounds do not overlap",
+       Net='"lossy"', MaxDrop="2", MaxNet="5")
 config("ok-peer-2links", "pass",
        "Peer links, per-link sequence keys, reconnects",
        Replicas="{1, 2}", PeerLinks="TRUE", Exclusive="TRUE",
@@ -81,10 +87,10 @@ config("ok-peer-restart", "pass",
 # --- Dropping one assumption at a time (section 4.2) -----------------------
 config("f1-overlap", "inv:QuiescentLiveIsExact",
        "a replica starts a round while its previous round is in flight",
-       RoundGate='"none"')
+       RoundGate='"none"', MaxNet="3")
 config("f1-overlap-queue", "temporal",
        "overlap as f1 with a changeset queue: converge cannot repair",
-       RoundGate='"none"', QueueSize="2", MaxWrites="3", MaxNet="5",
+       RoundGate='"none"', QueueSize="1", MaxWrites="3", MaxNet="3",
        INV="TypeOK", PROPS="Convergence")
 config("f2-dup-bh", "inv:QuiescentLiveIsExact",
        "best-effort messages duplicated (a BucketHashes answered twice)",
@@ -96,24 +102,30 @@ config("f2-dup-mid", "temporal",
 config("f3-restart-hello", "inv:QuiescentLiveIsExact",
        "master restarts with a committed unflushed row; hello reconnect (T53)",
        MaxRestarts="1", Recovery='"hello"')
-config("f4-peer-shared-key", "inv:NoSilentDiscard",
+config("f4-peer-shared-key", "action:MasterSeqMonotone",
        "two Peer links share one persisted sequence key (T54)",
        Replicas="{1, 2}", PeerLinks="TRUE", Exclusive="TRUE", SharedKey="TRUE",
        MaxReconnects="1", Recovery='"hello"', MaxWrites="3", MaxNet="5")
 config("f5-schema", "inv:QuiescentLiveIsExact",
-       "a table is created and written before the next flush",
-       Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1", Recovery='"hello"')
-config("f6-lossy", "inv:QuiescentLiveIsExact",
-       "every message may be lost or reordered (no duplicates)",
-       Net='"lossy"', MaxDrop="2", MaxNet="5")
+       "a table is created and written before the next flush; one hello reconnect",
+       Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
+       INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
+config("f5-schema-hello-live", "temporal",
+       "a schema change with hello-only recovery: a Live replica never learns it",
+       Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1", Recovery='"hello"',
+       INV="TypeOK", PROPS="Convergence")
+config("f6-lossy-overlap", "inv:QuiescentLiveIsExact",
+       "any message lost or reordered, and rounds may overlap (D6)",
+       Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
+       INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
 config("f7-exclusive-dup", "action:RowVersionMonotone",
        "exclusive Master, a DiffReady delivered twice at an unchanged sequence",
        Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
        INV="TypeOK", PROPS="RowVersionMonotone")
 
 # --- T53 options: a master restart with unflushed rows (section 6.1) -------
-T53 = dict(Replicas="{1, 2}", MaxRestarts="1", Recovery='"hello"',
-           QueueSize="2", MaxWrites="3", MaxNet="5", RoundGate='"global"')
+T53 = dict(MaxRestarts="1", Recovery='"hello"', MaxReconnects="1",
+           QueueSize="2", MaxWrites="3", MaxNet="5")
 config("t53-actual", "inv:QuiescentLiveIsExact", "T53, code as is", **T53)
 config("t53-nofast", "inv:QuiescentLiveIsExact",
        "T53 option B: no fast path, queue replay kept", HelloPolicy='"nofast"', **T53)
@@ -126,31 +138,89 @@ config("t53-dirtyhello", "inv:QuiescentLiveIsExact",
 config("t53-dirtybump", "pass",
        "T53 option A': dirty bit; a restart that finds it set advances the sequence",
        HelloPolicy='"dirtybump"', **T53)
+config("t53-restartdiff", "pass",
+       "T53 option C: fast path and replay only above the sequence the Master started at",
+       HelloPolicy='"restartdiff"', **T53)
+config("t53-restartdiff-2rep", "pass",
+       "option C with two replicas, one round per master at a time",
+       HelloPolicy='"restartdiff"', Replicas="{1, 2}", RoundGate='"global"',
+       MaxRestarts="1", Recovery='"hello"', QueueSize="2", MaxWrites="3", MaxNet="5")
 
 # --- T54 options: links sharing a key (section 6.2) -------------------------
 T54 = dict(Replicas="{1, 2}", PeerLinks="TRUE", Exclusive="TRUE",
            MaxReconnects="1", Recovery='"hello"', MaxWrites="3", MaxNet="5")
-config("t54-shared", "inv:NoSilentDiscard", "T54, code as is",
-       SharedKey="TRUE", **T54)
-config("t54-shared-raise", "temporal",
-       "shared key; an old sequence raises instead of being skipped",
-       SharedKey="TRUE", DupPolicy='"raise"', INV="TypeOK NoSilentDiscard",
-       PROPS="Convergence", **T54)
-config("t54-shared-adopt-live", "pass",
-       "shared key; a stale DiffReady during a round is adopted (T52 'adopt')",
-       SharedKey="TRUE", StalePolicy='"adopt"', INV="TypeOK",
-       PROPS="Convergence", **T54)
-config("t54-shared-adopt-safety", "action:MasterSeqMonotone",
-       "as t54-shared-adopt-live, checking the safety properties",
-       SharedKey="TRUE", StalePolicy='"adopt"',
+options54 = [
+    ("t54-shared", "one key for both links (code as is)", dict(SharedKey="TRUE")),
+    ("t54-shared-raise", "shared key; an old sequence raises (pre-7fa550d)",
+     dict(SharedKey="TRUE", DupPolicy='"raise"')),
+    ("t54-shared-adopt", "shared key; a stale DiffReady during a round is adopted (T52)",
+     dict(SharedKey="TRUE", StalePolicy='"adopt"')),
+    ("t54-shared-error", "shared key; a stale DiffReady during a round is an error (T52)",
+     dict(SharedKey="TRUE", StalePolicy='"error"')),
+    ("t54-namespaced", "one key per link", dict(SharedKey="FALSE")),
+]
+expect54 = {
+    ("t54-shared", "mono"): "pass",
+    ("t54-shared", "safety"): "pass", ("t54-shared", "live"): "temporal",
+    ("t54-shared-raise", "mono"): "pass",
+    ("t54-shared-raise", "safety"): "pass", ("t54-shared-raise", "live"): "temporal",
+    ("t54-shared-adopt", "mono"): "action:ReplicaSeqMonotone",
+    ("t54-shared-adopt", "safety"): "pass", ("t54-shared-adopt", "live"): "pass",
+    ("t54-shared-error", "mono"): "pass",
+    ("t54-shared-error", "safety"): "pass", ("t54-shared-error", "live"): "temporal",
+    ("t54-namespaced", "mono"): "pass",
+    ("t54-namespaced", "safety"): "pass", ("t54-namespaced", "live"): "pass",
+}
+checks54 = {
+    "mono": dict(INV="TypeOK", PROPS="ReplicaSeqMonotone"),
+    "safety": dict(INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
+                   PROPS="RowVersionMonotone"),
+    "live": dict(INV="TypeOK", PROPS="Convergence LiveAgain"),
+}
+for name, purpose, extra in options54:
+    for check, props in checks54.items():
+        config(f"{name}-{check}", expect54[(name, check)], f"T54: {purpose}; {check}",
+               **T54, **extra, **props)
+config("t54-namespaced-mastermono", "pass", "T54: one key per link; master sequence",
+       SharedKey="FALSE", INV="TypeOK", PROPS="MasterSeqMonotone", **T54)
+
+
+# --- Candidate fixes, each against the case it targets (section 6.3) -------
+config("fix-overlap", "pass", "f1-overlap with the DiffReady guard (D2); safety",
+       RoundGate='"none"', MaxNet="3", FixDiffGuard="TRUE",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
-       PROPS="MasterSeqMonotone ReplicaSeqMonotone RowVersionMonotone", **T54)
-config("t54-shared-error", "temporal",
-       "shared key; a stale DiffReady during a round reports an error (T52 acceptance)",
-       SharedKey="TRUE", StalePolicy='"error"', INV="TypeOK",
-       PROPS="Convergence", **T54)
-config("t54-namespaced", "pass", "T54 option: one key per link",
-       SharedKey="FALSE", **T54)
+       PROPS="RowVersionMonotone ReplicaSeqMonotone")
+config("fix-overlap-live", "pass", "f1-overlap with the DiffReady guard (D2); liveness",
+       RoundGate='"none"', MaxNet="3", FixDiffGuard="TRUE",
+       INV="TypeOK", PROPS="Convergence")
+config("fix-overlap-queue", "pass",
+       "f1-overlap-queue with the DiffReady guard and converge never replaying",
+       RoundGate='"none"', QueueSize="1", MaxWrites="3", MaxNet="3",
+       FixDiffGuard="TRUE", FixNoReplayInConverge="TRUE",
+       INV="TypeOK QuiescentLiveIsExact", PROPS="Convergence")
+config("fix-dup-bh", "pass", "f2-dup-bh with the DiffReady guard",
+       Net='"dual"', MaxDup="1", MaxNet="5", FixDiffGuard="TRUE")
+config("fix-dup-mid", "pass", "f2-dup-mid with Live ignoring an empty NeedBuckets (D7)",
+       Net='"dual"', MaxDup="1", RoundGate='"mid"', MaxNet="5", FixEmptyNeed="TRUE",
+       INV="TypeOK", PROPS="Convergence")
+config("fix-schema", "pass", "f5-schema with sessions on every table and missing tables refused (D4, D5)",
+       Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
+       FixNewTable="TRUE", FixMissingTable="TRUE")
+config("fix-schema-newtable-only", "inv:QuiescentLiveIsExact",
+       "f5-schema with sessions on every table but missing tables still skipped",
+       Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
+       FixNewTable="TRUE", INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
+       PROPS="RowVersionMonotone")
+config("fix-lossy", "pass", "f6-lossy with the DiffReady and RowHashes guards (D2, D6)",
+       Net='"lossy"', MaxDrop="2", MaxNet="5", FixDiffGuard="TRUE", FixRowGuard="TRUE")
+config("fix-exclusive-dup", "pass", "f7-exclusive-dup with the DiffReady guard (D9)",
+       Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
+       FixDiffGuard="TRUE", INV="TypeOK", PROPS="RowVersionMonotone")
+config("fix-all-lossy", "pass",
+       "lossy network with drops and a duplicate, overlapping rounds, every guard",
+       Net='"lossy"', MaxDrop="1", MaxDup="1", RoundGate='"none"', MaxNet="4",
+       FixDiffGuard="TRUE", FixRowGuard="TRUE", FixEmptyNeed="TRUE", FixEcho="TRUE",
+       FixNoReplayInConverge="TRUE", ForwardErrors="TRUE")
 
 
 def tla_jar():

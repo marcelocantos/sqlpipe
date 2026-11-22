@@ -47,17 +47,30 @@ CONSTANTS
     MaxReconnects,   \* budget of reconnects before the stop
     MaxUnpaired,     \* saturation bound of unpaired_early_diff_ready
     Policy,          \* ReplicaConfig::on_conflict: "abort" (nullptr) | "omit" | "replace"
-    HelloPolicy,     \* T53: "actual" | "nofast" | "nofastnoreplay" | "dirtyhello" | "dirtybump"
+    HelloPolicy,     \* T53: "actual" | "nofast" | "nofastnoreplay" | "dirtyhello" |
+                     \* "dirtybump" | "restartdiff"
     DupPolicy,       \* T54/T43: "ignore" (actual) | "raise"
-    StalePolicy      \* T52: "ignore" (actual) | "adopt" | "error"
+    StalePolicy,     \* T52: "ignore" (actual) | "adopt" | "error"
+    \* Candidate fixes (section 6.3); FALSE is the code at d8648a5.
+    FixDiffGuard,    \* D2/D9: apply a DiffReady only if the replica's rows have not
+                     \* changed since the BucketHashes it last sent
+    FixRowGuard,     \* D6: ignore a RowHashes whose ranges are not the pending ones
+    FixEmptyNeed,    \* D7: a Live replica ignores an empty NeedBuckets
+    FixNewTable,     \* D4: the session records every table from its first write
+    FixMissingTable, \* D5: a changeset or diff row for a missing table is an error
+    FixEcho,         \* D8: the master does not answer a replica's ErrorMsg
+    FixNoReplayInConverge \* converge always diffs; queue replay only on hello
 
 ASSUME Net \in {"reliable", "dual", "lossy"}
 ASSUME Recovery \in {"converge", "hello"}
 ASSUME RoundGate \in {"none", "idle", "global", "mid"}
 ASSUME Policy \in {"abort", "omit", "replace"}
-ASSUME HelloPolicy \in {"actual", "nofast", "nofastnoreplay", "dirtyhello", "dirtybump"}
+ASSUME HelloPolicy \in {"actual", "nofast", "nofastnoreplay", "dirtyhello", "dirtybump",
+                        "restartdiff"}
 ASSUME DupPolicy \in {"ignore", "raise"}
 ASSUME StalePolicy \in {"ignore", "adopt", "error"}
+ASSUME \A b \in {FixDiffGuard, FixRowGuard, FixEmptyNeed, FixNewTable,
+                  FixMissingTable, FixEcho, FixNoReplayInConverge} : b \in BOOLEAN
 ASSUME PeerLinks => Exclusive
 ASSUME AllowSchema => 2 \in Rows
 
@@ -92,17 +105,17 @@ VARIABLES
     \* master database (disk)
     md, mver, clock, mschema, pkey, dirty,
     \* master process (memory), per link
-    mseq, sess, satt, cached, withheld, queue, hs, pending, closed, hsdone,
+    mseq, sess, satt, cached, withheld, queue, hs, pending, closed, hsdone, startSeq,
     \* replicas (rd, rseq, rschema on disk; the rest memory) and ghosts
-    rd, rver, rseq, rstate, unpaired, rschema, alarm,
+    rd, rver, rseq, rstate, unpaired, rschema, alarm, fresh,
     \* network
     chan, bag,
     \* budgets and ghosts
     dups, drops, restarts, reconnects, stopped, discarded
 
 mvars == <<md, mver, clock, mschema, pkey, dirty>>
-lvars == <<mseq, sess, satt, cached, withheld, queue, hs, pending, closed, hsdone>>
-rvars == <<rd, rver, rseq, rstate, unpaired, rschema, alarm>>
+lvars == <<mseq, sess, satt, cached, withheld, queue, hs, pending, closed, hsdone, startSeq>>
+rvars == <<rd, rver, rseq, rstate, unpaired, rschema, alarm, fresh>>
 nvars == <<chan, bag>>
 gvars == <<dups, drops, restarts, reconnects, stopped, discarded>>
 vars == <<mvars, lvars, rvars, nvars, gvars>>
@@ -252,6 +265,7 @@ Init ==
     /\ pending = [l \in Links |-> {}]
     /\ closed = [l \in Links |-> {}]
     /\ hsdone = [l \in Links |-> TRUE]
+    /\ startSeq = [l \in Links |-> 0]
     /\ rd = [i \in Replicas |-> [r \in Rows |-> 0]]
     /\ rver = [i \in Replicas |-> [r \in Rows |-> 0]]
     /\ rseq = [i \in Replicas |-> 0]
@@ -259,6 +273,7 @@ Init ==
     /\ unpaired = [i \in Replicas |-> 0]
     /\ rschema = [i \in Replicas |-> 0]
     /\ alarm = [i \in Replicas |-> FALSE]
+    /\ fresh = [i \in Replicas |-> FALSE]
     /\ chan = [i \in Replicas |-> [u \in BOOLEAN |-> <<>>]]
     /\ bag = <<>>
     /\ dups = 0 /\ drops = 0 /\ restarts = 0 /\ reconnects = 0
@@ -280,11 +295,11 @@ Write ==
            /\ mver' = [mver EXCEPT ![r] = v]
            /\ clock' = v
            /\ sess' = [l \in Links |->
-                IF Tbl(r) \in satt[l] /\ sess[l][r] = NoV
+                IF (Tbl(r) \in satt[l] \/ FixNewTable) /\ sess[l][r] = NoV
                 THEN [sess[l] EXCEPT ![r] = md[r]] ELSE sess[l]]
            /\ dirty' = (dirty \/ \E l \in Links : Tbl(r) \in satt[l])
     /\ UNCHANGED <<mschema, pkey, mseq, satt, cached, withheld, queue, hs,
-                   pending, closed, hsdone, rvars, nvars, gvars>>
+                   pending, closed, hsdone, startSeq, rvars, nvars, gvars>>
 
 \* CREATE TABLE B on the master (S2). The sessions keep their attachment
 \* until the next scan.
@@ -320,7 +335,7 @@ Flush(l) ==
           /\ satt' = IF schemaChanged THEN [satt EXCEPT ![l] = TablesOf(mschema)] ELSE satt
           /\ cached' = [cached EXCEPT ![l] = mschema]
           /\ SendAll(out)
-    /\ UNCHANGED <<md, mver, clock, mschema, pending, hsdone, rvars, gvars>>
+    /\ UNCHANGED <<md, mver, clock, mschema, pending, hsdone, startSeq, rvars, gvars>>
 
 \* A master process restart (S8): memory is lost; data, keys and the dirty
 \* bit survive. Master::Impl::init (1778-1791) reads the sequence key.
@@ -334,6 +349,7 @@ MasterRestart ==
     /\ LET bump == HelloPolicy = "dirtybump" /\ dirty
            base == [l \in Links |-> pkey[Key(l)]]
        IN /\ mseq' = [l \in Links |-> IF bump THEN base[l] + 1 ELSE base[l]]
+          /\ startSeq' = [l \in Links |-> IF bump THEN base[l] + 1 ELSE base[l]]
           /\ pkey' = IF bump THEN [k \in Keys |-> pkey[k] + 1] ELSE pkey
           /\ dirty' = IF bump THEN FALSE ELSE dirty
     /\ sess' = [l \in Links |-> EmptySess]
@@ -349,7 +365,7 @@ MasterRestart ==
     /\ chan' = [i \in Replicas |-> [u \in BOOLEAN |-> <<>>]]
     /\ bag' = IF Net = "lossy" THEN bag ELSE <<>>
     /\ UNCHANGED <<md, mver, clock, mschema, rd, rver, rseq, rstate, unpaired,
-                   rschema, dups, drops, reconnects, stopped, discarded>>
+                   rschema, fresh, dups, drops, reconnects, stopped, discarded>>
 
 -----------------------------------------------------------------------------
 \* Replica-initiated actions.
@@ -369,6 +385,7 @@ CanConverge(i) ==
 Converge(i) ==
     /\ CanConverge(i)
     /\ rstate' = [rstate EXCEPT ![i] = "DiffBuckets"]
+    /\ fresh' = [fresh EXCEPT ![i] = TRUE]
     /\ SendAll(<<Msg("BH", i, TRUE, rseq[i], rschema[i], {},
                      [r \in Rows |-> IF HasTable(i, r) THEN rd[i][r] ELSE 0], NoW, NoCS)>>)
     /\ UNCHANGED <<mvars, lvars, rd, rver, rseq, unpaired, rschema, alarm, gvars>>
@@ -389,6 +406,7 @@ Reconnect(i) ==
     /\ rstate' = [rstate EXCEPT ![i] = "Handshake"]
     /\ unpaired' = [unpaired EXCEPT ![i] = 0]
     /\ alarm' = [alarm EXCEPT ![i] = FALSE]
+    /\ fresh' = [fresh EXCEPT ![i] = FALSE]
     /\ LET hello == Msg("HelloR", i, TRUE, IF PeerLinks THEN -1 ELSE rseq[i],
                         rschema[i], {}, NoData, NoW, NoCS)
        IN /\ chan' = [chan EXCEPT ![i] = [u \in BOOLEAN |->
@@ -406,7 +424,8 @@ Reconnect(i) ==
             /\ pending' = [pending EXCEPT ![l] = {}]
             /\ closed' = [closed EXCEPT ![l] = {}]
             /\ hsdone' = [hsdone EXCEPT ![l] = FALSE]
-       ELSE UNCHANGED <<mseq, sess, withheld, queue, hs, pending, closed, hsdone>>
+            /\ startSeq' = [startSeq EXCEPT ![l] = pkey[Key(l)]]
+       ELSE UNCHANGED <<mseq, sess, withheld, queue, hs, pending, closed, hsdone, startSeq>>
     /\ UNCHANGED <<mvars, satt, cached, rd, rver, rseq, rschema, dups, drops, restarts,
                    stopped, discarded>>
 
@@ -420,9 +439,11 @@ MasterHello(l, m, c0, b0) ==
         q == queue[l]
         fast == /\ \/ HelloPolicy \in {"actual", "dirtybump"}
                    \/ HelloPolicy = "dirtyhello" /\ ~dirty
+                   \/ HelloPolicy = "restartdiff" /\ m.s > startSeq[l]
                 /\ m.s > 0 /\ m.s = mseq[l]
         replayable == /\ HelloPolicy # "nofastnoreplay"
                       /\ HelloPolicy = "dirtyhello" => ~dirty
+                      /\ HelloPolicy = "restartdiff" => m.s > startSeq[l]
                       /\ m.s > 0 /\ q # <<>> /\ m.s >= q[1].s - 1
                       /\ \E k \in 1..Len(q) : q[k].s > m.s
         replay == [k \in 1..Len(SelectSeq(q, LAMBDA c : c.s > m.s)) |->
@@ -448,7 +469,10 @@ MasterBuckets(l, m, c0, b0) ==
         replay == [k \in 1..Len(SelectSeq(q, LAMBDA c : c.s > m.s)) |->
                      LET c == SelectSeq(q, LAMBDA c : c.s > m.s)[k]
                      IN Msg("CS", i, FALSE, c.s, 0, {}, NoData, NoW, c.cs)]
-        replayable == /\ m.s > 0 /\ m.s < mseq[l] /\ q # <<>> /\ m.s >= q[1].s - 1
+        replayable == /\ ~FixNoReplayInConverge
+                      /\ HelloPolicy = "restartdiff" => m.s > startSeq[l]
+                      /\ HelloPolicy = "dirtyhello" => ~dirty
+                      /\ m.s > 0 /\ m.s < mseq[l] /\ q # <<>> /\ m.s >= q[1].s - 1
                       /\ Len(replay) > 0
         differ == {r \in Rows : md[r] # m.d[r]}
         sAll == IF Exclusive THEN [s0 EXCEPT !.sess = EmptySess] ELSE StashRec(l, s0)
@@ -486,7 +510,10 @@ MasterRows(l, m, c0, b0) ==
         sAfter == IF Exclusive THEN [s0 EXCEPT !.sess = EmptySess, !.closed = {}]
                   ELSE StashRec(l, [s0 EXCEPT !.closed = {}])
         dd == [r \in Rows |-> IF r \in rows THEN md[r] ELSE NoV]
-    IN IF pending[l] = {}
+    IN IF FixRowGuard /\ pending[l] # {} /\ m.rs # pending[l]
+       THEN /\ SendFrom(c0, b0, <<>>)
+            /\ UNCHANGED <<mseq, sess, closed, queue, withheld, hs, pkey, dirty, pending, hsdone>>
+       ELSE IF pending[l] = {}
        THEN /\ SendFrom(c0, b0, <<Msg("Err", i, FALSE, 0, 0, {"InvalidState"}, NoData, NoW, NoCS)>>)
             /\ UNCHANGED <<mseq, sess, closed, queue, withheld, hs, pkey, dirty, pending, hsdone>>
        ELSE /\ CommitLink(l, [sAfter EXCEPT !.hs = "Live"])
@@ -497,7 +524,8 @@ MasterRows(l, m, c0, b0) ==
 \* Any other message from a replica (an ErrorMsg the transport forwarded)
 \* is answered with ErrorMsg(InvalidState) (2373-2376).
 MasterOther(l, m, c0, b0) ==
-    /\ SendFrom(c0, b0, <<Msg("Err", m.i, FALSE, 0, 0, {"InvalidState"}, NoData, NoW, NoCS)>>)
+    /\ SendFrom(c0, b0, IF FixEcho THEN <<>>
+                        ELSE <<Msg("Err", m.i, FALSE, 0, 0, {"InvalidState"}, NoData, NoW, NoCS)>>)
     /\ UNCHANGED <<mseq, sess, closed, queue, withheld, hs, pkey, dirty, pending, hsdone>>
 
 MasterReceive(m, c0, b0) ==
@@ -506,7 +534,7 @@ MasterReceive(m, c0, b0) ==
          [] m.ty = "BH" -> MasterBuckets(l, m, c0, b0)
          [] m.ty = "RH" -> MasterRows(l, m, c0, b0)
          [] OTHER -> MasterOther(l, m, c0, b0)
-    /\ UNCHANGED <<md, mver, clock, mschema, satt, cached, rvars, gvars>>
+    /\ UNCHANGED <<md, mver, clock, mschema, satt, cached, startSeq, rvars, gvars>>
 
 -----------------------------------------------------------------------------
 \* Replica message handlers (replica i). Each sets the replica variables and
@@ -523,32 +551,33 @@ ReplicaHello(i, m, c0, b0) ==
     IF rstate[i] # "Handshake"
     THEN /\ rstate' = [rstate EXCEPT ![i] = "Error"]
          /\ SendFrom(c0, b0, Fwd(<<ErrUp(i)>>))
-         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm, fresh>>
     ELSE IF s > 0 /\ s = rseq[i]
     THEN /\ rstate' = [rstate EXCEPT ![i] = "Live"]
          /\ SendFrom(c0, b0, <<>>)
-         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm, fresh>>
     ELSE /\ rstate' = [rstate EXCEPT ![i] = "DiffBuckets"]
+         /\ fresh' = [fresh EXCEPT ![i] = TRUE]
          /\ SendFrom(c0, b0, <<Msg("BH", i, TRUE, rseq[i], rschema[i], {},
                           [r \in Rows |-> IF HasTable(i, r) THEN rd[i][r] ELSE 0], NoW, NoCS)>>)
          /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
 
 \* Replica::Impl::handle_need_buckets (5756-5839).
 ReplicaNeed(i, m, c0, b0) ==
-    IF m.rs = {} /\ unpaired[i] > 0
-    THEN /\ unpaired' = [unpaired EXCEPT ![i] = @ - 1]
+    IF m.rs = {} /\ (unpaired[i] > 0 \/ (FixEmptyNeed /\ rstate[i] = "Live"))
+    THEN /\ unpaired' = [unpaired EXCEPT ![i] = IF @ > 0 THEN @ - 1 ELSE 0]
          /\ SendFrom(c0, b0, <<>>)
-         /\ UNCHANGED <<rd, rver, rseq, rstate, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, rstate, rschema, alarm, fresh>>
     ELSE IF rstate[i] \notin {"DiffBuckets", "Live"}
     THEN /\ rstate' = [rstate EXCEPT ![i] = "Error"]
          /\ SendFrom(c0, b0, Fwd(<<ErrUp(i)>>))
-         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm, fresh>>
     ELSE /\ rstate' = [rstate EXCEPT ![i] = "DiffRows"]
          /\ SendFrom(c0, b0, IF m.rs = {} THEN <<>>
                     ELSE <<Msg("RH", i, TRUE, 0, 0, m.rs,
                                [r \in Rows |-> IF r \in m.rs /\ HasTable(i, r)
                                                THEN rd[i][r] ELSE NoV], NoW, NoCS)>>)
-         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm, fresh>>
 
 \* Replica::Impl::handle_diff_ready (5841-6010). Rows of a table the replica
 \* does not have are skipped by the patchset apply; a delete there is a
@@ -556,7 +585,7 @@ ReplicaNeed(i, m, c0, b0) ==
 \* alternatives; "ignore" is the code.
 ReplicaDiff(i, m, c0, b0) ==
     LET stale == m.s < rseq[i]
-        badDelete == \E r \in m.rs : m.d[r] = 0 /\ ~HasTable(i, r)
+        badDelete == \E r \in m.rs : (m.d[r] = 0 \/ FixMissingTable) /\ ~HasTable(i, r)
         newRd == [r \in Rows |-> IF r \in m.rs /\ HasTable(i, r) THEN m.d[r] ELSE rd[i][r]]
         newVer == [r \in Rows |-> IF HasTable(i, r) /\ m.w[r] # NoV THEN m.w[r] ELSE rver[i][r]]
         apply ==
@@ -566,26 +595,30 @@ ReplicaDiff(i, m, c0, b0) ==
             /\ rstate' = [rstate EXCEPT ![i] = "Live"]
             /\ unpaired' = [unpaired EXCEPT ![i] =
                   IF rstate[i] \in {"DiffBuckets", "Live"} THEN Min2(@ + 1, MaxUnpaired) ELSE @]
+            /\ fresh' = [fresh EXCEPT ![i] = FALSE]
             /\ SendFrom(c0, b0, <<>>)
             /\ UNCHANGED <<rschema, alarm>>
-    IN IF stale /\ ~(StalePolicy # "ignore" /\ Mid(i))
+    IN IF FixDiffGuard /\ ~fresh[i] /\ ~stale
+       THEN /\ SendFrom(c0, b0, <<>>)
+            /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, alarm, fresh>>
+       ELSE IF stale /\ ~(StalePolicy # "ignore" /\ Mid(i))
        THEN /\ unpaired' = [unpaired EXCEPT ![i] =
                   IF rstate[i] = "Live" THEN Min2(@ + 1, MaxUnpaired) ELSE @]
             /\ SendFrom(c0, b0, <<>>)
-            /\ UNCHANGED <<rd, rver, rseq, rstate, rschema, alarm>>
+            /\ UNCHANGED <<rd, rver, rseq, rstate, rschema, alarm, fresh>>
        ELSE IF stale /\ StalePolicy = "error"
        THEN /\ rstate' = [rstate EXCEPT ![i] = "Error"]
             /\ alarm' = [alarm EXCEPT ![i] = TRUE]
             /\ SendFrom(c0, b0, <<>>)
-            /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema>>
+            /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, fresh>>
        ELSE IF rstate[i] \notin {"DiffRows", "DiffBuckets", "Live"}
        THEN /\ rstate' = [rstate EXCEPT ![i] = "Error"]
             /\ SendFrom(c0, b0, Fwd(<<ErrUp(i)>>))
-            /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm>>
+            /\ UNCHANGED <<rd, rver, rseq, unpaired, rschema, alarm, fresh>>
        ELSE IF badDelete
        THEN /\ alarm' = [alarm EXCEPT ![i] = TRUE]          \* exception to the caller
             /\ SendFrom(c0, b0, <<>>)
-            /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema>>
+            /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, fresh>>
        ELSE apply
 
 \* ChangesetMsg (6139-6151) and Replica::Impl::apply_changeset (5641-5717).
@@ -594,18 +627,20 @@ ReplicaDiff(i, m, c0, b0) ==
 ReplicaChangeset(i, m, c0, b0) ==
     IF rstate[i] # "Live"
     THEN /\ SendFrom(c0, b0, Fwd(<<ErrUp(i)>>))
-         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, alarm>>
+         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, alarm, fresh>>
     ELSE IF m.s <= rseq[i]
     THEN /\ alarm' = [alarm EXCEPT ![i] = IF DupPolicy = "raise" THEN TRUE ELSE @]
          /\ SendFrom(c0, b0, <<>>)
-         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema>>
+         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, fresh>>
     ELSE IF m.s # rseq[i] + 1 \/ Aborts(i, m.cs)
+            \/ (FixMissingTable /\ \E r \in Rows : m.cs[r].o # NoV /\ ~HasTable(i, r))
     THEN /\ alarm' = [alarm EXCEPT ![i] = TRUE]
          /\ SendFrom(c0, b0, <<>>)
-         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema>>
+         /\ UNCHANGED <<rd, rver, rseq, rstate, unpaired, rschema, fresh>>
     ELSE /\ rd' = [rd EXCEPT ![i] = AppliedRd(i, m.cs)]
          /\ rver' = [rver EXCEPT ![i] = AppliedVer(i, m.cs)]
          /\ rseq' = [rseq EXCEPT ![i] = m.s]
+         /\ fresh' = [fresh EXCEPT ![i] = FALSE]
          /\ SendFrom(c0, b0, <<>>)
          /\ UNCHANGED <<rstate, unpaired, rschema, alarm>>
 
@@ -618,7 +653,7 @@ ReplicaError(i, m, c0, b0) ==
        ELSE /\ rstate' = [rstate EXCEPT ![i] = "Error"]
             /\ UNCHANGED rschema
     /\ SendFrom(c0, b0, <<>>)
-    /\ UNCHANGED <<rd, rver, rseq, unpaired, alarm>>
+    /\ UNCHANGED <<rd, rver, rseq, unpaired, alarm, fresh>>
 
 
 ReplicaReceive(m, c0, b0) ==
