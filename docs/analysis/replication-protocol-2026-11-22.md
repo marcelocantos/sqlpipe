@@ -467,7 +467,24 @@ reused sequence (each policy fails one of the two at history length 1),
 and `EpochRecovery.tla` shows that an epoch carried on the wire with an
 acknowledged snapshot per epoch keeps the (epoch, sequence) pair
 monotone and converges, while the scalar sequence alone goes backwards.
-Rerun results: *pending*.
+
+Rerun on `d8648a5` (pueue 1560, `kept-2026-11-21/check-restart-options.py`,
+one worker): all 20 cases behave as their author recorded.
+`LinkSequences`: namespaced keys and refusing a second link on a key
+pass (3,276 and 124 states); a shared key rewinds, loses rows and does
+not converge; raising on an old sequence still does not converge.
+`DuplicatePolicy` (history length 1): ignoring old sequences accepts a
+reused one silently; raising rejects retries; a digest that ignores
+sequences older than its history accepts a reused one there; a digest
+that rejects them rejects old retries. `EpochRecovery`: the safe
+configuration passes (262 states); the scalar configuration rolls back,
+which TLC reports as `Action property NoScalarRollback is violated` —
+the kept runner looks only for invariant and temporal messages and so
+prints `matched: false` for it. `RestartRecovery` (T53 with atomic
+delivery and no queue): the code fails; always comparing passes; a
+dirty bit cleared by the next flush fails; a dirty bit kept until a
+compare passes. That last agrees with A' and C below only because the
+projection has no changeset queue.
 
 ## 7. Confirmed defects
 
@@ -842,8 +859,8 @@ them. What I kept, and why:
 | File | Verdict | Where it is now |
 |---|---|---|
 | `seed-20262079.cpp` | **Kept.** Sound: it reuses the shipped test fixture by `#include` and only adds tracing. All three of its cases still reproduce on `d8648a5` (pueue 1489): the seed wedge, the equal-sequence `DiffReady` replay (D9) and the duplicated empty `NeedBuckets` (D7). Its trace is what names the cause of T59 (section 5). | `repro/seed_20262079.cpp`, include path adjusted |
-| `LinkSequences.tla`, `RestartRecovery.tla`, `DuplicatePolicy.tla`, `EpochRecovery.tla` and their 22 `.cfg` | **Kept as projections.** Each abstracts one question with atomic delivery; they are sound as far as they go and their conclusions agree with the full model (section 6). They do not model the network, the diff round or the queue, so they cannot show D2, D6, D7 or the queue-replay half of T53. | `kept-2026-11-21/`, unchanged; rerun results in section 6 |
-| `check-restart-options.py` | Kept to rerun the four projections. | `kept-2026-11-21/` |
+| `LinkSequences.tla`, `RestartRecovery.tla`, `DuplicatePolicy.tla`, `EpochRecovery.tla` and their 20 `.cfg` | **Kept as projections.** Each abstracts one question with atomic delivery; they are sound as far as they go and their conclusions agree with the full model (section 6). They do not model the network, the diff round or the queue, so they cannot show D2, D6, D7 or the queue-replay half of T53. | `kept-2026-11-21/`, unchanged; rerun results in section 6.2 |
+| `check-restart-options.py` | Kept to rerun the four projections. One flaw: it does not recognise TLC's "Action property … is violated", so `EpochRecovery-scalar` prints `matched: false` although it fails as intended. Left unchanged. | `kept-2026-11-21/` |
 | `DiffProtocol.tla` and 4 `.cfg` | **Redone.** Its one-row-per-bucket and withheld/closed abstraction is right and I reused the idea, but it has no hello path, no queue, no restart, no Peer links, one schema counter, and its configurations were never run. `Replication.tla` replaces it. | — |
 | `schema-conflict-probe.cpp` | First case **redone** in `repro/probes.cpp` (`newtable`, D4), which also shows the next update aborting the stream. Second case (an `Omit` callback keeps a replica's own conflicting value) describes `Omit` working as documented under a broken single-writer assumption; not a defect, not kept. | — |
 | `SchemaCapture.tla`, `ConflictPolicy.tla`, `check-policies.py` and 6 `.cfg` | **Not kept.** Five-step scripted traces with the outcome written into the transitions; they cannot find anything the script did not already state. | — |
