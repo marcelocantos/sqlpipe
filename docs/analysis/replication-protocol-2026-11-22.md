@@ -457,7 +457,7 @@ repeats option C with two replicas and one round per master at a time.
 | A: "persist a dirty bit transactionally with tracked writes", cleared with the sequence write | while the bit is set, no fast path and no replay on either path; the next stash clears it | temporal violated: the first post-restart flush clears the bit, then the replay | 13,366 |
 | A': A, and a startup that finds the bit set advances the sequence by one with no changeset | as A, plus the bump | **pass** | 8,680 |
 | C (mine): fast path and replay, on both paths, only for a replica whose sequence is above the one this Master instance started at | no disk state | **pass** | 11,468 |
-| C with two replicas, one round per master at a time | | *pending* | |
+| C with two replicas, one round per master at a time | | **pass** | 60,257 |
 
 *Why B and A fail as written.* Both close the fast path but leave queue
 replay open, and there are two replay paths: hello's (1906–1927) and
@@ -470,17 +470,20 @@ before the restart is in no changeset. Under A the same flush also
 clears the dirty bit. Trace F6 is B'; B fails the same way one step
 earlier, through hello's replay.
 
-*What each costs.* B' diffs on every reconnect: the replica hashes every
-tracked table and the master compares buckets, even when nothing
-changed. A' writes the bit in every tracked transaction (a trigger or
-the preupdate hook writing `_sqlpipe_meta`, which then must not be in
-the session), clears it in the sequence-write transaction, and must
-treat an existing database without the bit and with a nonzero sequence
-as dirty. C costs one full diff per replica after each master restart
-and nothing at all otherwise; it needs no disk format change and keeps
-the fast path for every reconnect that is not across a master restart.
-C and A' both make every property hold at these bounds; C is the
-smaller change.
+*What each costs.* B'' diffs on every reconnect and gives up queue
+replay altogether: the replica hashes every tracked table and the
+master compares buckets even when nothing changed. A' writes the bit in
+every tracked transaction (a trigger or the preupdate hook writing
+`_sqlpipe_meta`, which must then stay out of the session), clears it in
+the sequence-write transaction, and must treat an existing database
+without the bit and with a nonzero sequence as dirty. C keeps one
+number in memory (`start_seq`, set in `init()`) and adds
+`last_seq > start_seq` to the three conditions at 1895, 1907 and 1979;
+it costs one full diff per replica after each master restart and nothing
+otherwise, needs no disk format change, and keeps the fast path and
+replay for every reconnect that does not cross a master restart. A'
+and C make every property hold at these bounds; C is the smaller change
+and is the one `repro/fixes.py` applies.
 
 ### 6.2 T54: every link shares one sequence counter
 
@@ -547,7 +550,8 @@ format.
 
 | Fix (defect) | Case | Fails without it | Outcome with it |
 |---|---|---|---|
-| A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap`, `fix-overlap-live` | `f1-overlap` | *pending* |
+| A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap` (safety) | `f1-overlap` | pass, 69,716 states |
+| same | `fix-overlap-live` (liveness) | — | *pending* |
 | same | `fix-dup-bh` | `f2-dup-bh` | *pending* |
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | *pending* |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
@@ -598,10 +602,13 @@ is compared. Later changesets carry only later writes.
 replica=1=flushed,3=later … state=Live seq=2`. The model finds it as
 `f3-restart-hello` (section 5).
 
-*Smallest fix.* See section 6.1: either every hello diffs (option B
-without queue replay), or a persisted dirty bit with a sequence bump at
-startup (option A as refined there). Option A as written on T53 and
-option B as written both still lose the row through queue replay.
+*Smallest fix.* Option C of section 6.1: the Master remembers the
+sequence it started at, and the fast path and both queue-replay paths
+apply only to a replica above it, so the first reconnect of every
+replica after a restart diffs. A persisted dirty bit with a sequence
+bump at startup (A') also works. Both options written on T53 fail in
+the model: queue replay, on the hello path or inside the diff the hello
+starts, skips the unflushed row (F6).
 
 ### D2. Peer links on one database keep independent sequences (T54, both sides)
 
