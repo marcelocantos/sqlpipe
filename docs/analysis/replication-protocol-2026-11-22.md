@@ -389,6 +389,22 @@ again.
 End: master `r1 = v2`, replica `r1 = v1`, both at seq 1, `Live`,
 nothing pending. The probe `t53` is this trace with an insert in step 4.
 
+### F5. Two Peer links on one key (`f4-peer-shared-key`, D10, T54)
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2–3 | `Write`, `Flush(1)` | 1746, 1733 | link 1 sends `C(1)`; key `"master_seq"` = 1 |
+| 4–5 | `Write`, `Flush(1)` | | link 1 sends `C(2)`; key = 2 |
+| 6 | `Flush(2)` | | link 2 closes both writes as its `C(1)`; key = 1 |
+| 7 | `Reconnect(1)` | `Peer::reset`, `create_master` 6642–6660, `init` 1780 | link 1's new Master reads the key: sequence 2 → 1 |
+
+`MasterSeqMonotone` fails at step 7. What follows (the C++ probe `t54`
+shows it): the link's `DiffReady(1)` is below the replica's 2 and is
+ignored (5845), the replica stays in a diff round, and every changeset
+the link sends is refused; once the link's sequence passes the
+replica's again, its first changesets are skipped as already applied
+(5644).
+
 ## 6. The T53 and T54 options
 
 Each option is a constant of `Replication.tla`; the configurations are in
