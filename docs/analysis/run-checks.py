@@ -211,8 +211,10 @@ config("fix-schema-newtable-only", "inv:QuiescentLiveIsExact",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
        FixNewTable="TRUE", INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
        PROPS="RowVersionMonotone")
-config("fix-lossy", "pass", "f6-lossy with the DiffReady and RowHashes guards (D2, D6)",
-       Net='"lossy"', MaxDrop="2", MaxNet="5", FixDiffGuard="TRUE", FixRowGuard="TRUE")
+config("fix-lossy", "pass", "f6-lossy-overlap with the DiffReady and RowHashes guards (D2, D6)",
+       Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
+       FixDiffGuard="TRUE", FixRowGuard="TRUE",
+       INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
 config("fix-exclusive-dup", "pass", "f7-exclusive-dup with the DiffReady guard (D9)",
        Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
        FixDiffGuard="TRUE", INV="TypeOK", PROPS="RowVersionMonotone")

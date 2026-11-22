@@ -413,9 +413,10 @@ column is TLC's; section 4 has state counts.
 
 ### 6.1 T53: a restart skips an unflushed row
 
-Bounds for every T53 case: fan-out master, two replicas, one row, three
-writes, a two-entry changeset queue, one master restart, reconnect by
-hello, one round across the master at a time.
+Bounds for every T53 case: fan-out master, one replica, one row, three
+writes, a two-entry changeset queue, one master restart, one hello
+reconnect before the stop, hello recovery. `t53-restartdiff-2rep`
+repeats option C with two replicas and one round per master at a time.
 
 | Option | As modelled | Outcome |
 |---|---|---|
@@ -485,6 +486,24 @@ delivery and no queue): the code fails; always comparing passes; a
 dirty bit cleared by the next flush fails; a dirty bit kept until a
 compare passes. That last agrees with A' and C below only because the
 projection has no changeset queue.
+
+### 6.3 The local fixes of section 7, checked in the model
+
+Each fix is a constant of `Replication.tla` (`Fix*`), switched on
+against the configuration that fails without it. None changes the wire
+format.
+
+| Fix (defect) | Case | Fails without it | Outcome with it |
+|---|---|---|---|
+| A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D2, D9) | `fix-overlap`, `fix-overlap-live` | `f1-overlap` | *pending* |
+| same | `fix-dup-bh` | `f2-dup-bh` | *pending* |
+| same | `fix-exclusive-dup` | `f7-exclusive-dup` | *pending* |
+| `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D6) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
+| A `Live` replica ignores an empty `NeedBuckets` (D7) | `fix-dup-mid` | `f2-dup-mid` | *pending* |
+| Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D4, D5) | `fix-schema` | `f5-schema` | *pending* |
+| The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | *pending* |
+| `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | *pending* |
+| Every guard, the master ignoring a replica's `ErrorMsg` (D8), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
 
 ## 7. Confirmed defects
 
