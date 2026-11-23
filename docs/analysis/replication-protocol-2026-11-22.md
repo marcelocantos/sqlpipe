@@ -295,7 +295,7 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | pass | 1,882 | 25 |
 | `ok-lossy` | every message may be lost (2) and reordered; no duplicates | pass | 12,026 | 68 |
 | `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | pass | 35,766 | 362 |
-| `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | *pending* | | |
+| `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | pass | 31,218 | 97 |
 
 ### 4.2 One assumption dropped at a time
 
@@ -528,11 +528,11 @@ variant (`f4-peer-shared-key`, F5).
 
 | Option | As modelled | Replica sequence | Data safety | Convergence |
 |---|---|---|---|---|
-| Code as is | one `"master_seq"` for both links | holds (54,108 states) | holds (54,108) | **fails** (50,464) |
+| Code as is | one `"master_seq"` for both links | holds (54,108 states) | holds (54,108) | **fails** (50,464; at two writes 5,756) |
 | Shared key, an old sequence raises (pre-`7fa550d` behaviour) | `DupPolicy = raise` | holds (54,108) | holds (54,108) | **fails** (49,013) |
-| Shared key, a stale `DiffReady` during a round is adopted (T52 "support a restarted master") | `StalePolicy = adopt` | **fails** (27,913) | holds (53,868) | no violation in 34,094 states before the cap (incomplete); two-write run *pending* |
+| Shared key, a stale `DiffReady` during a round is adopted (T52 "support a restarted master") | `StalePolicy = adopt` | **fails** (27,913) | holds (53,868) | holds at two writes (5,748); at three writes no violation in 34,094 states before the cap |
 | Shared key, a stale `DiffReady` during a round is an error (T52's acceptance) | `StalePolicy = error` | holds (54,108) | holds (54,108) | **fails** (51,838) |
-| Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | holds (45,708) | holds (45,708) | **holds** (45,708) |
+| Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | holds (45,708) | holds (45,708) | **holds** (45,708; at two writes 5,332) |
 
 With one key per link the master's sequence never goes back either
 (`t54-namespaced-mastermono`, 45,708 states).
