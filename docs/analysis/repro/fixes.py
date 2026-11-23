@@ -119,11 +119,14 @@ rep('''    impl_->unpaired_early_diff_ready = 0;''',
     '''    impl_->unpaired_early_diff_ready = 0;
     impl_->fresh = false;''')
 
-# D8: a Live replica ignores an empty NeedBuckets.
+# D8: a Live replica ignores every NeedBuckets. A replica starts a round
+# with converge(), which leaves Live, so a NeedBuckets that reaches a Live
+# replica belongs to a round it is not in (a duplicate, or a late answer to
+# an earlier BucketHashes).
 rep('''        if (m.ranges.empty() && unpaired_early_diff_ready > 0) {''',
-    '''        if (m.ranges.empty() && (unpaired_early_diff_ready > 0 ||
-                                 state == Replica::State::Live)) {  // analysis fix D8
-            if (unpaired_early_diff_ready > 0) {''')
+    '''        if ((m.ranges.empty() && unpaired_early_diff_ready > 0) ||
+            state == Replica::State::Live) {  // analysis fix D8
+            if (m.ranges.empty() && unpaired_early_diff_ready > 0) {''')
 rep('''            --unpaired_early_diff_ready;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "ignoring NeedBuckets already satisfied by DiffReady");
