@@ -633,6 +633,12 @@ The four cases whose fixes are not in the copy still reproduce: `t54`
 and `t54-replica` (D2) and both new-table cases (D5). Whether the fixes
 break an existing test: section 6.4.
 
+### 6.4 The repository's own tests against the fixed copy
+
+The C++ suite (`tests/doctest_main.cpp` and every `tests/test_*.cpp`,
+unchanged) compiled in scratch and linked once against the library as
+it is and once against the fixed copy of 6.3: *pending* (pueue 1664).
+
 ## 7. Confirmed defects
 
 Most severe first. Each title is the desired state. "Probe" means a case
