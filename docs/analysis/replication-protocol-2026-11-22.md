@@ -446,6 +446,19 @@ With one row the post-restart write meets the stale row and aborts.
 Had it written another row, the replay would apply and the delete from
 before the restart would be lost silently, as in F4.
 
+### F7. A changeset for a table the replica lacks (`fix-schema-newtable-only`, D6)
+
+With D5 fixed (the session records the new table) and D6 not:
+
+| # | Model action | Code | Effect |
+|---|---|---|---|
+| 2 | `SchemaChange` | application `CREATE TABLE B` | master has B, replica does not |
+| 3 | `Write` | `INSERT INTO B` | `r2 = v1`, recorded |
+| 4 | `Flush` | 1746 | rescan; `C(1)` carries r2 |
+| 5 | deliver C(1) | 5665–5717 | `sqlite3changeset_apply` skips table B; seq 1 |
+| 6–8 | `Converge`, BH, `ErrorMsg(SchemaMismatch)` | 1953–1974, 6153–6175 | the replica migrates (creates B) and returns to `Init` |
+| 9–11 | `Reconnect`, Hello, Hello | 1895, 5735 | 1 = 1: fast path, `Live` without r2 |
+
 ## 6. The T53 and T54 options
 
 Each option is a constant of `Replication.tla`; the configurations are in
