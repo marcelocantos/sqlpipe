@@ -5,8 +5,9 @@
 
 Writes one .cfg per configuration into docs/analysis/cfg/ (committed, so a
 reader can rerun one by hand) and runs TLC on each in a fresh directory under
-the path `scratch-root` prints. A configuration passes when TLC's outcome is
-the one recorded in EXPECT. The report (replication-protocol-2026-11-22.md,
+the path `scratch-root` prints. A configuration "matches" when TLC's outcome
+is the one recorded with it; a run that hits --timeout reports "timeout"
+(the report lists those as incomplete). The report (replication-protocol-2026-11-22.md,
 section 4) quotes the summary this prints.
 
 Usage (from the repository root, through Pueue on a shared machine):
@@ -239,11 +240,12 @@ config("fix-schema-newtable-only", "inv:QuiescentLiveIsExact",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
        FixNewTable="TRUE", INV="TypeOK QuiescentLiveIsExact NoSilentDiscard",
        PROPS="RowVersionMonotone")
-config("fix-lossy", "pass", "f6-lossy-overlap with the DiffReady and RowHashes guards (D3, D7)",
+config("fix-lossy", "inv:QuiescentLiveIsExact",
+       "f6-lossy-overlap with the DiffReady and RowHashes guards (D3, D7): the local guard is not enough",
        Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
        FixDiffGuard="TRUE", FixRowGuard="TRUE",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
-config("fix-lossy-exclusive", "action:RowVersionMonotone",
+config("fix-lossy-exclusive", "inv:QuiescentLiveIsExact",
        "fix-lossy on an exclusive master: a delayed DiffReady at an unchanged sequence",
        Exclusive="TRUE", Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
        FixDiffGuard="TRUE", FixRowGuard="TRUE",
