@@ -603,13 +603,25 @@ format.
 | same | `fix-overlap-live` (liveness) | — | pass, 69,716 states |
 | same | `fix-dup-bh` | `f2-dup-bh` | pass, 8,752 states |
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
-| `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
+| `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | **fails**: `QuiescentLiveIsExact` at 1,717,376 states. Three overlapping rounds and one loss: a `DiffReady` answering the second, older `BucketHashes` arrives after the third `converge()` set the flag, and is applied |
+| same, on an exclusive master | `fix-lossy-exclusive` | — | **fails**: `QuiescentLiveIsExact`, 33,978 states. The first round's empty `DiffReady` arrives after the second round began, is applied and clears the flag; the second round's `DiffReady`, the only copy of a new row once the session restarted, is then refused |
 | A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
 | same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` (fails, 24,253 states) | no violation in 253,451 states (13 interim liveness checks), 24,267 left; incomplete. The C++ check below is the stronger evidence for D8 |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | no violation in 395,228 states (18 interim liveness checks, 19,814 states left) before the cap; incomplete |
 | Every guard, the master ignoring a replica's `ErrorMsg` (D9), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | no violation in 597,809 states (every invariant and action property on each; 14 interim liveness checks) before the cap, 341,559 left; incomplete |
+
+**What the model says about the guard.** It closes D3 when rounds
+overlap on an ordered channel (`fix-overlap`) and when a `BucketHashes`
+is duplicated (`fix-dup-bh`), and D10 when rounds do not overlap
+(`fix-exclusive-dup`). It does not close them when rounds overlap and
+messages are also lost and reordered (`fix-lossy`,
+`fix-lossy-exclusive`): a flag says that the replica's rows match *some*
+recent `BucketHashes`, not which one a `DiffReady` answers. Only a
+round id carried by every message of a round (G2) tells them apart. The
+local guard is a stopgap for the transports that exist (ordered stream
+plus datagrams); the round id is the fix.
 
 **The same fixes against the reproductions.** `repro/fixes.py` writes a
 scratch copy of `dist/sqlpipe.cpp` with the fixes for D1 (option C), D3
@@ -784,7 +796,12 @@ replays the same changeset from the queue instead of diffing.
 changed since the last `BucketHashes` it sent (a flag set by
 `converge()` and by the hello path's bucket hashes, cleared by any
 apply) and ignores a `DiffReady` that arrives when they have; the next
-round repairs. Section 6.3 checks this fix in the model.
+round repairs. The probe and the Go case stop reproducing with it, and
+the model confirms it for overlap on an ordered channel and for a
+duplicated `BucketHashes`; it does not hold once messages are also lost
+and reordered (section 6.3). The complete fix is a round id echoed by
+every message of a round (G2), and, independently, a `RunReplica` that
+does not start a new round while one is in flight.
 
 ### D4. A Relay's upstream position survives a reconnect (new)
 
