@@ -1068,6 +1068,14 @@ helpers (`sqlpipe_pg.cpp` 1–720); Swift, Wasm and the C ABI shim; Go
 than the interleave test; the fuzz harness. Nothing was run against
 Postgres, Swift or Wasm.
 
+**Run conditions.** Every TLC run and build went through Pueue (group
+`default`) with one TLC worker. The machine's one-minute load average was
+between 75 and 560 throughout. Twice my own jobs overlapped beyond two:
+the fixed-copy build and probe run (pueue 1599, about 18 minutes) ran
+beside two TLC jobs, and the test-suite job (pueue 1601) started beside
+them and was paused at once. Three liveness runs hit the 25-minute cap
+and are reported as incomplete with the states they covered.
+
 **Bounds.** Every TLC result holds only at the bounds in its
 configuration (section 4): at most two replicas or links, two rows,
 three writes, five messages in flight, two losses, one duplicate, two
