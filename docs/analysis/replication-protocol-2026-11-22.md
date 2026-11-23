@@ -1025,11 +1025,13 @@ path (1895, 5735), the duplicate skip (5644), and queue replay, which
 `handle_bucket_hashes` prefers to a diff whenever the replica is behind
 inside the queue (1977–2002), so even an explicit `converge()` cannot
 repair a replica whose rows disagree with its sequence while the queue
-covers it: probe `converge-cannot-repair-inside-queue`, after D3's
-divergence and one more write of the same row, gets `live-error="changeset_apply:
-not an error" converge-failures=3/3 … master.t="1=b" replica.t="1=a"
-seq m/r=3/2`. This report has eleven ways to make the
-sequence and the rows disagree (D1–D8, D10–D11, and D12 for whole tables).
+covers it (the model: `f1-overlap-queue`, a lasso of replay, abort,
+converge, replay; the code: probe `converge-cannot-repair-inside-queue`,
+which after D3's divergence and one more write of the same row gets
+`live-error="changeset_apply: not an error" converge-failures=3/3 …
+master.t="1=b" replica.t="1=a" seq m/r=3/2`). This report has eleven
+ways to make the sequence and the rows disagree (D1–D8, D10, D11, and
+D12 for whole tables).
 *Change:* keep queue replay for hello only, so `converge()` always
 compares data, and make the fast path depend on evidence that the
 master's rows are covered by its sequence (D1's fix). *Cost:* a
