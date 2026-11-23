@@ -215,6 +215,12 @@ config("fix-dup-bh", "pass", "f2-dup-bh with the DiffReady guard",
 config("fix-dup-mid", "pass", "f2-dup-mid with Live ignoring an empty NeedBuckets (D8)",
        Net='"dual"', MaxDup="1", RoundGate='"mid"', MaxNet="5", FixEmptyNeed="TRUE",
        INV="TypeOK", PROPS="Convergence")
+config("f2-dup-mid-small", "temporal", "f2-dup-mid at one write and four messages",
+       Net='"dual"', MaxDup="1", RoundGate='"mid"', MaxNet="4", MaxWrites="1",
+       INV="TypeOK", PROPS="Convergence")
+config("fix-dup-mid-small", "pass", "fix-dup-mid at one write and four messages",
+       Net='"dual"', MaxDup="1", RoundGate='"mid"', MaxNet="4", MaxWrites="1",
+       FixEmptyNeed="TRUE", INV="TypeOK", PROPS="Convergence")
 config("fix-schema", "pass", "f5-schema with sessions on every table and missing tables refused (D5, D6)",
        Rows="{1, 2}", AllowSchema="TRUE", MaxReconnects="1",
        FixNewTable="TRUE", FixMissingTable="TRUE")

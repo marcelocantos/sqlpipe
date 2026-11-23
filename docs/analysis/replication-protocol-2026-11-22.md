@@ -564,14 +564,37 @@ format.
 |---|---|---|---|
 | A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap` (safety) | `f1-overlap` | pass, 69,716 states |
 | same | `fix-overlap-live` (liveness) | — | *pending* |
-| same | `fix-dup-bh` | `f2-dup-bh` | *pending* |
+| same | `fix-dup-bh` | `f2-dup-bh` | pass, 8,752 states |
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | *pending* |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
-| A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | *pending* |
-| Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | *pending* |
+| A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
+| same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` | *pending* |
+| Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | *pending* |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | *pending* |
 | Every guard, the master ignoring a replica's `ErrorMsg` (D9), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
+
+**The same fixes against the reproductions.** `repro/fixes.py` writes a
+scratch copy of `dist/sqlpipe.cpp` with the fixes for D1 (option C), D3
+and D10 (the `DiffReady` guard), D4, D6, D7, D8, D9, D11 and D12, each a
+few lines. Built with the same flags and linked to the same probes
+(pueue 1599), every targeted case flips to `reproduced=0`:
+
+| Probe | On the fixed copy |
+|---|---|
+| `overlap` (D3) | `master.t="" replica.t="" seq m/r=2/2 state=Live` |
+| `converge-cannot-repair-inside-queue` (G1) | `converge-failures=0/3 master.t="1=b" replica.t="1=b" seq m/r=3/3` |
+| `t53` (D1) | replica `1=flushed,2=unflushed,3=later`, the first hello already diffs |
+| `relay` (D4) | `relay.t=1=v4 source.t=1=v4`, no reconnect or live error |
+| `missing-table` (D6) | `apply-error="changeset names an untracked table: added" replica-seq-after-apply=0`; after the migration and handshake the replica has `7=seven` |
+| `stale-rowhashes` (D7) | `master.t="" replica.t=""` |
+| `echo` (D9) | `after-echo=DiffBuckets after-round=Live replica.t=1=a` |
+| `u1` (D11) | `second-flush=1 … disk-seq=2`, after the restart the replica has both rows |
+| `like` (D12) | `sqlite3_cache="1=c" xsqlpipe_jobs="1=j"` |
+
+The four cases whose fixes are not in the copy still reproduce: `t54`
+and `t54-replica` (D2) and both new-table cases (D5). Whether the fixes
+break an existing test: section 6.4.
 
 ## 7. Confirmed defects
 
