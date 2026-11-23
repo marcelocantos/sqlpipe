@@ -284,12 +284,14 @@ state space unless it stopped at a counterexample. Each configuration
 checks `TypeOK`, `QuiescentLiveIsExact` and `NoSilentDiscard` as
 invariants and the three monotonicity properties, `Convergence` and
 `LiveAgain` as temporal properties, except where a row says otherwise.
-Evidence (TLC logs) is under the directories `run-checks.py` prints.
+The TLC logs were in scratch directories, removed at the end of the run
+(the scratch rule); `python3 docs/analysis/run-checks.py --only <case>`
+regenerates any of them, and `trace.py` prints a counterexample from a
+log.
 
 ### 4.1 The assumption set under which every property holds
 
-Final specification, pueue 1654 (evidence
-`/Volumes/Storage/worktrees/sqlpipe-tlc-26x8mkn6`).
+Final specification, pueue 1654.
 
 | Case | What it adds to the base (fan-out, 1 replica, 1 row, 2 writes, ordered reliable channels, a round starts only when the replica has nothing in flight, periodic converge) | Outcome | States | Seconds |
 |---|---|---|---|---|
@@ -330,8 +332,7 @@ replica consumes changesets for the new table without them (D6).
 
 Each trace is TLC's, shortened by `trace.py` to the variables that
 change; `r1` is the model's only row, `vN` the value written by write N,
-"absent" value 0. The evidence directories are under the path
-`scratch-root` printed (`/Volumes/Storage/worktrees/sqlpipe-tlc-*`).
+"absent" value 0.
 
 ### F1. Two rounds of one replica on a reliable transport (`f1-overlap`, D3)
 
