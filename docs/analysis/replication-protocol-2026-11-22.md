@@ -307,10 +307,10 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | `Convergence` violated (stuttering) | 11,379 | F3 |
 | `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | `QuiescentLiveIsExact` violated | 233 | F4 |
 | `f4-peer-shared-key` | two Peer links share one key | `MasterSeqMonotone` violated | 834 | F5 |
-| `f5-schema` | a table is created and written between flushes; safety only | *pending* | | |
+| `f5-schema` | a table is created and written between flushes; safety only | `QuiescentLiveIsExact` violated | 7,995 | — |
 | `f5-schema-hello-live` | a schema change, hello-only recovery; liveness only | `Convergence` violated (stuttering) | 198 | — |
-| `f6-lossy-overlap` | messages lost and reordered, and rounds may overlap; safety only | *pending* | | |
-| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 2,543 | — |
+| `f6-lossy-overlap` | messages lost and reordered, and rounds may overlap; safety only | `QuiescentLiveIsExact` violated | 492,671 | — |
+| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated (refined property) | 5,997 | — |
 | `f8-fanout-two-rounds` | fan-out, two replicas' rounds may overlap (T50); liveness only | `Convergence` violated (lasso) | 21,307 | — |
 | `f8-fanout-two-rounds-safety` | as f8; safety only | pass | 44,502 | — |
 
