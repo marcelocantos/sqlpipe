@@ -574,8 +574,20 @@ projection has no changeset queue.
 - **T59.** The 20262079 wedge is D8: a duplicated empty `NeedBuckets`
   moves Live replica 1 to `DiffRows`, and the test harness's
   `World::converge` then never starts another round (trace F3). It is
-  not the T52 restarted-master case. Fixing D8 (6.3) passes the model's
-  version of the seed; the harness's gate should also go (G4).
+  not the T52 restarted-master case. On `d8648a5`, built in scratch, the
+  test at `kSeeds = 1024` (a scratch copy of
+  `tests/test_convergence_interleave.cpp` with only that constant
+  changed) fails 7 seeds, not 1: 20261396, 20261772, 20261940, 20262000,
+  20262040, 20262062 and 20262079 (pueue 1669). The two I traced
+  (20262079, 20261396) are both D8. Against the fixed copy of 6.3 with
+  D8's fix in its final form (a `Live` replica ignores every
+  `NeedBuckets`) the same test passes: 1 test case, 19,775 assertions,
+  0 failed (pueue 1671). An earlier form of the fix, ignoring only
+  *empty* ones, still failed 10 seeds; the one I traced (20261226)
+  had a stale non-empty `NeedBuckets` move a `Live` replica into
+  `DiffRows`, where the guard then correctly refused the stale round's
+  `DiffReady` and the harness's gate stopped any new round. The
+  harness's gate should also go (G4).
 - **T52.** "Adopt a lower-sequence `DiffReady` during a round" restores
   convergence for a rewound or restored master but lets the replica's
   sequence go backwards; "report an error" keeps the replica stuck, now
@@ -605,7 +617,7 @@ format.
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | **fails**: `QuiescentLiveIsExact` at 1,717,376 states. Three overlapping rounds and one loss: a `DiffReady` answering the second, older `BucketHashes` arrives after the third `converge()` set the flag, and is applied |
 | same, on an exclusive master | `fix-lossy-exclusive` | — | **fails**: `QuiescentLiveIsExact`, 33,978 states. The first round's empty `DiffReady` arrives after the second round began, is applied and clears the flag; the second round's `DiffReady`, the only copy of a new row once the session restarted, is then refused |
-| A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
+| A `Live` replica ignores an empty `NeedBuckets` (D8, the first form; the model has only this form) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
 | same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` (fails, 24,253 states) | no violation in 253,451 states (13 interim liveness checks), 24,267 left; incomplete. The C++ check below is the stronger evidence for D8 |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
@@ -644,10 +656,13 @@ few lines. Built with the same flags and linked to the same probes
 The four cases whose fixes are not in the copy still reproduce: `t54`
 and `t54-replica` (D2) and both new-table cases (D5).
 
-The kept seed replay against the same copy (pueue 1667): `seed=20262079
-reproduced=0` (both replicas `Live` at the master's sequence 8),
-`equal-sequence replay … diverged-after=0` (D10), and
-`duplicate-empty-NeedBuckets live-before=1 stuck-after=0` (D8). Whether the fixes
+The kept seed replay against the same copy (pueue 1667, and again after
+D8's fix took its final form, pueue 1671): `seed=20262079 reproduced=0`
+(both replicas `Live` at the master's sequence), `equal-sequence replay
+… diverged-after=0` (D10), and `duplicate-empty-NeedBuckets
+live-before=1 stuck-after=0` (D8). With D8's final form the seeded test
+passes at 1,024 seeds (section 6.2a); the probe results above are the
+same with either form (pueue 1671). Whether the fixes
 break an existing test: section 6.4.
 
 ### 6.4 The repository's own tests against the fixed copy
@@ -655,7 +670,8 @@ break an existing test: section 6.4.
 The C++ suite (`tests/doctest_main.cpp` and every `tests/test_*.cpp`,
 unchanged) compiled in scratch at `-O1` without Postgres, run from a
 temporary directory, and linked once against the library as it is and
-once against the fixed copy of 6.3 (pueue 1664):
+once against the fixed copy of 6.3 (pueue 1664; relinked against the
+final form of D8's fix with the same result, pueue 1671):
 
 | Library | Test cases | Failed |
 |---|---|---|
@@ -917,9 +933,11 @@ the master reaches 9. Its third case shows the same on a fresh pair
 (`duplicate-empty-NeedBuckets live-before=1 stuck-after=1`). The model
 finds the wedge as `f2-dup-mid` under the harness's gate.
 
-*Smallest fix.* An empty `NeedBucketsMsg` received in `Live` is ignored
-(there is never anything to do for it there); keep the counter only if
-non-empty ones need it, which they do not.
+*Smallest fix.* A `Live` replica ignores every `NeedBucketsMsg`, empty or
+not. A replica starts a round with `converge()`, which leaves `Live`, so
+a `NeedBuckets` reaching a `Live` replica answers a round it is not in.
+Ignoring only empty ones is not enough: the 1,024-seed test still failed
+10 seeds with that form, and passes with this one (section 6.2a).
 
 ### D9. A changeset during a diff round never latches Error, whatever the transport forwards (new; T45 regression)
 
