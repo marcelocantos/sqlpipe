@@ -636,8 +636,39 @@ break an existing test: section 6.4.
 ### 6.4 The repository's own tests against the fixed copy
 
 The C++ suite (`tests/doctest_main.cpp` and every `tests/test_*.cpp`,
-unchanged) compiled in scratch and linked once against the library as
-it is and once against the fixed copy of 6.3: *pending* (pueue 1664).
+unchanged) compiled in scratch at `-O1` without Postgres, run from a
+temporary directory, and linked once against the library as it is and
+once against the fixed copy of 6.3 (pueue 1664):
+
+| Library | Test cases | Failed |
+|---|---|---|
+| as it is | 235 | 3: both wire-corpus tests (they read `testdata/` relative to the working directory) and `checked_malloc throws on allocation failure` (did not throw in this build); none is about replication, and `cv test` in the repository is the real run of these |
+| fixed copy | 235 | the same 3, and 4 more, below |
+
+The four new failures, each read against its test:
+
+- `convergence: foreign keys are valid after applying the diff`
+  (test_diff_sync.cpp 119–121), `diff delete name cannot become SQL`
+  (1059–1062) and `diff delete of a table outside the filter is refused`
+  (1071–1092): each hands the replica a `DiffReady` it never asked for, after
+  its round had finished, and expects that `DiffReady`'s validation to
+  throw. The `DiffReady` guard (D3) drops it before validation, so it
+  does not throw; the assertions after it (rows unchanged, replica
+  `Live`, foreign keys on) still pass. If the owner wants those
+  assertions kept, the guard should throw `ProtocolError` instead of
+  returning nothing. That keeps the tests and still refuses the stale
+  diff. The cost is that a transport which tears a link down on any
+  throw (the Go `RunReplica` does for a stream message, transport.go 239–245) then
+  reconnects on a harmless duplicate.
+- `diff sync: fast reconnect when seq matches (no diff messages)`
+  (326–366) creates a new Master on the same database (a restart) and
+  asserts the hello fast path. That is the T53 hazard. Option C removes
+  the fast path across a restart on purpose, at the cost of one diff,
+  so the test would change with the fix.
+
+No test checks a property the fixes break by accident. And no existing test fails on the unfixed library because of D3, D4,
+D6, D7, D9, D11 or D12: the suite passes with all of them present, which
+is G4 seen from the other side.
 
 ## 7. Confirmed defects
 
