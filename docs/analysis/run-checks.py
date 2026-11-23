@@ -197,6 +197,16 @@ config("t54-namespaced-mastermono", "pass", "T54: one key per link; master seque
        SharedKey="FALSE", INV="TypeOK", PROPS="MasterSeqMonotone", **T54)
 
 
+T54S = dict(T54, MaxWrites="2")
+config("t54-shared-live-small", "temporal", "T54 code as is, two writes; liveness",
+       SharedKey="TRUE", INV="TypeOK", PROPS="Convergence", **{k: v for k, v in T54S.items()})
+config("t54-shared-adopt-live-small", "pass", "T54 adopt, two writes; liveness",
+       SharedKey="TRUE", StalePolicy='"adopt"', INV="TypeOK", PROPS="Convergence",
+       **{k: v for k, v in T54S.items()})
+config("t54-namespaced-live-small", "pass", "T54 one key per link, two writes; liveness",
+       SharedKey="FALSE", INV="TypeOK", PROPS="Convergence", **{k: v for k, v in T54S.items()})
+
+
 # --- Candidate fixes, each against the case it targets (section 6.3) -------
 config("fix-overlap", "pass", "f1-overlap with the DiffReady guard (D3); safety",
        RoundGate='"none"', MaxNet="3", FixDiffGuard="TRUE",
