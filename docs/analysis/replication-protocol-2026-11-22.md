@@ -55,11 +55,14 @@ an old sequence does not restore convergence; adopting a stale
 `DiffReady` does but moves the replica's sequence back; one key per
 link makes every property hold.
 
-**Fixes.** Each defect but D2 and D5 has a fix of a few lines with no
-wire change; on a scratch copy of the core they turn all ten targeted
-reproductions off (section 6.3), and the model checks the ones it can
-express. The design gap behind five of them is that a diff round has
-no identity (G2).
+**Fixes** (sections 6.3 and 6.4). Each defect but D2 and D5 has a fix
+of a few lines with no wire change. On a scratch copy of the core they
+turn all ten targeted reproductions off, the seeded convergence test
+then passes at T59's 1,024 seeds (it fails 7 on the code as is), and
+the repository's own suite changes only where a test asserts the old
+behaviour. The model confirms the fixes it can express, with one limit:
+the local guard for D3 does not hold once overlapping rounds also meet
+loss and reordering, and only a round id on the wire closes that (G2).
 
 ## 1. What the system is
 
