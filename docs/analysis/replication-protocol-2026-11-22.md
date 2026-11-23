@@ -491,13 +491,25 @@ Bounds for every T54 case: two Peer links (server Masters, exclusive)
 on one database, one row, three writes, one reconnect before the stop,
 reconnect by hello (Peer has no `converge()`).
 
-| Option | As modelled | Outcome |
-|---|---|---|
-| Code as is | one `"master_seq"` for both links | *pending* |
-| Shared key, an old sequence raises (pre-`7fa550d` behaviour) | `DupPolicy = raise` | *pending* |
-| Shared key, a stale `DiffReady` during a round is adopted (T52 "support a restarted master") | `StalePolicy = adopt` | *pending* |
-| Shared key, a stale `DiffReady` during a round is an error (T52's acceptance) | `StalePolicy = error` | *pending* |
-| Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | *pending* |
+Each option is checked three ways: the replica's sequence never goes
+back (`ReplicaSeqMonotone`); data safety (`QuiescentLiveIsExact`,
+`NoSilentDiscard`, `RowVersionMonotone`); convergence (`Convergence`,
+`LiveAgain`). With a shared key the master's sequence goes back in every
+variant (`f4-peer-shared-key`, F5).
+
+| Option | As modelled | Replica sequence | Data safety | Convergence |
+|---|---|---|---|---|
+| Code as is | one `"master_seq"` for both links | holds (54,108 states) | holds (54,108) | **fails** (50,464) |
+| Shared key, an old sequence raises (pre-`7fa550d` behaviour) | `DupPolicy = raise` | holds (54,108) | holds (54,108) | *pending* |
+| Shared key, a stale `DiffReady` during a round is adopted (T52 "support a restarted master") | `StalePolicy = adopt` | *pending* | *pending* | *pending* |
+| Shared key, a stale `DiffReady` during a round is an error (T52's acceptance) | `StalePolicy = error` | *pending* | *pending* | *pending* |
+| Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | *pending* | *pending* | *pending* |
+
+At these bounds a shared key never makes a Peer replica hold wrong rows
+or skip a changeset as a duplicate: the replica is never `Live` while
+its link is behind it, because a Peer reconnect always diffs and the
+stale `DiffReady` is refused. What it does is wedge the link (the
+probe's `client_a-state=2`, Diffing, and F5).
 
 The digest and epoch options are not in `Replication.tla`. The kept
 projections answer them: `DuplicatePolicy.tla` shows that no replica-side
