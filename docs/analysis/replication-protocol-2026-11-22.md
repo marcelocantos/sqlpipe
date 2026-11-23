@@ -576,12 +576,12 @@ format.
 | A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap` (safety) | `f1-overlap` | pass, 69,716 states |
 | same | `fix-overlap-live` (liveness) | — | *pending* |
 | same | `fix-dup-bh` | `f2-dup-bh` | pass, 8,752 states |
-| same | `fix-exclusive-dup` | `f7-exclusive-dup` | *pending* |
+| same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
 | A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
 | same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` | *pending* |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
-| The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | *pending* |
+| The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | *pending* |
 | Every guard, the master ignoring a replica's `ErrorMsg` (D9), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
 
