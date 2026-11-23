@@ -630,7 +630,12 @@ few lines. Built with the same flags and linked to the same probes
 | `like` (D12) | `sqlite3_cache="1=c" xsqlpipe_jobs="1=j"` |
 
 The four cases whose fixes are not in the copy still reproduce: `t54`
-and `t54-replica` (D2) and both new-table cases (D5). Whether the fixes
+and `t54-replica` (D2) and both new-table cases (D5).
+
+The kept seed replay against the same copy (pueue 1667): `seed=20262079
+reproduced=0` (both replicas `Live` at the master's sequence 8),
+`equal-sequence replay … diverged-after=0` (D10), and
+`duplicate-empty-NeedBuckets live-before=1 stuck-after=0` (D8). Whether the fixes
 break an existing test: section 6.4.
 
 ### 6.4 The repository's own tests against the fixed copy
