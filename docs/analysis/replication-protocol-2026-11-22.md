@@ -509,9 +509,10 @@ number in memory (`start_seq`, set in `init()`) and adds
 `last_seq > start_seq` to the three conditions at 1895, 1907 and 1979;
 it costs one full diff per replica after each master restart and nothing
 otherwise, needs no disk format change, and keeps the fast path and
-replay for every reconnect that does not cross a master restart. A'
-and C make every property hold at these bounds; C is the smaller change
-and is the one `repro/fixes.py` applies.
+replay for every reconnect that does not cross a master restart. B'',
+A' and C make every property hold at these bounds; C is the smallest
+change that keeps the fast path, and is the one `repro/fixes.py`
+applies.
 
 ### 6.2 T54: every link shares one sequence counter
 
@@ -583,7 +584,7 @@ projection has no changeset queue.
 - **T50.** Confirmed in the model (`f8-fanout-two-rounds`): replica 1's
   round is waiting for its `RowHashes` when replica 2's `BucketHashes`
   clears `pending_ranges` (1943); replica 1's `RowHashes` is answered
-  with `ErrorMsg(InvalidState)` (2131–2134) and it latches `Error`; both
+  with `ErrorMsg(InvalidState)` (2129–2132) and it latches `Error`; both
   converge again and the same interleaving repeats forever. Safety holds
   at the same bounds (`f8-fanout-two-rounds-safety`): T50 stalls, it does
   not corrupt. The fix is per-replica round state on the master (G2).
