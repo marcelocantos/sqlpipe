@@ -755,7 +755,11 @@ NoSilentDiscard == ~discarded
 \* replica's row never returns to an older version of itself.
 ReplicaSeqMonotone == [][\A i \in Replicas : rseq'[i] >= rseq[i]]_vars
 MasterSeqMonotone == [][\A l \in Links : mseq'[l] >= mseq[l]]_vars
-RowVersionMonotone == [][\A i \in Replicas, r \in Rows : rver'[i][r] >= rver[i][r]]_vars
+\* Only a change of the row's value counts: a DiffReady may restate the
+\* version of a row it does not change (an insert and a delete in between
+\* move mver without moving the value).
+RowVersionMonotone == [][\A i \in Replicas, r \in Rows :
+                          rd'[i][r] # rd[i][r] => rver'[i][r] >= rver[i][r]]_vars
 
 \* Liveness. Once writes, restarts and faults stop, every replica ends with
 \* the master's rows, schema and sequence, and is Live infinitely often.

@@ -233,6 +233,11 @@ config("fix-lossy", "pass", "f6-lossy-overlap with the DiffReady and RowHashes g
        Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
        FixDiffGuard="TRUE", FixRowGuard="TRUE",
        INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
+config("fix-lossy-exclusive", "action:RowVersionMonotone",
+       "fix-lossy on an exclusive master: a delayed DiffReady at an unchanged sequence",
+       Exclusive="TRUE", Net='"lossy"', MaxDrop="1", RoundGate='"none"', MaxNet="4",
+       FixDiffGuard="TRUE", FixRowGuard="TRUE",
+       INV="TypeOK QuiescentLiveIsExact NoSilentDiscard", PROPS="RowVersionMonotone")
 config("fix-exclusive-dup", "pass", "f7-exclusive-dup with the DiffReady guard (D10)",
        Exclusive="TRUE", Net='"lossy"', MaxDup="1", MaxNet="5", MaxWrites="2",
        FixDiffGuard="TRUE", INV="TypeOK", PROPS="RowVersionMonotone")
