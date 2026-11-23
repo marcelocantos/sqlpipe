@@ -591,7 +591,7 @@ format.
 | Fix (defect) | Case | Fails without it | Outcome with it |
 |---|---|---|---|
 | A replica applies a `DiffReady` only if its rows have not changed since the last `BucketHashes` it sent (D3, D10) | `fix-overlap` (safety) | `f1-overlap` | pass, 69,716 states |
-| same | `fix-overlap-live` (liveness) | — | *pending* |
+| same | `fix-overlap-live` (liveness) | — | pass, 69,716 states |
 | same | `fix-dup-bh` | `f2-dup-bh` | pass, 8,752 states |
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
