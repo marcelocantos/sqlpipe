@@ -602,7 +602,7 @@ format.
 | same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` | *pending* |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
-| `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | *pending* |
+| `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | no violation in 395,228 states (18 interim liveness checks, 19,814 states left) before the cap; incomplete |
 | Every guard, the master ignoring a replica's `ErrorMsg` (D9), a lossy network with a loss and a duplicate, and overlapping rounds | `fix-all-lossy` | — | *pending* |
 
 **The same fixes against the reproductions.** `repro/fixes.py` writes a
