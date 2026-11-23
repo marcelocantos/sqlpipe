@@ -13,42 +13,53 @@ run.
 
 **Not correct under the conditions it is documented for.** On a reliable
 ordered stream plus a lossy datagram channel, with callers that may call
-`converge()` at any time, processes that restart, Peer hubs and schema
-changes, the SQLite engine at `d8648a5` can end with a replica `Live` at
-the master's sequence holding different rows, so that every later hello
-takes the fast path and keeps the difference; and it can wedge a
-replica or a Peer link so that no further changeset applies. TLC finds
-each of these on a model of the code (`docs/analysis/Replication.tla`),
-and every one is reproduced against the real library (section 7): ten
-defects, of which six are new (D3–D9 less D8, which is T59's cause) and
-four are on targets already.
+`converge()` at any time (the shipped Go transport does so every 50 ms),
+processes that restart, Peer hubs and schema changes, the SQLite engine
+at `d8648a5` can leave a replica `Live` at the master's sequence holding
+different rows, after which every hello takes the fast path and keeps
+the difference; and it can wedge a replica or a Peer link so that no
+further changeset applies. TLC finds these on a model of the code
+(`docs/analysis/Replication.tla`), and every defect is reproduced
+against the real library (section 7): twelve, of which nine are new; D1
+is T53, D2 is T54 (now confirmed on the replica key too), D8 is the
+cause of T59.
 
 **It is correct, at the bounds checked, under these assumptions**
-(section 4.1):
+(section 4.1; every safety and liveness property holds):
 
-1. A replica starts a diff round only when the previous round's messages
-   have all been delivered or lost, and a fan-out master runs one round
-   at a time (T50).
-2. Best-effort messages may be lost but are never duplicated; reliable
-   messages arrive in order, once, while a connection lasts.
-3. A master that will see hello reconnects never exits with a committed,
-   unflushed row (T53).
-4. Each persisted sequence key has exactly one writer (T54; also Relay).
+1. A replica starts a diff round only when its previous round has no
+   message in flight, and a fan-out master serves one round at a time.
+2. Messages may be lost and reordered, but never duplicated.
+3. A master that will see hello reconnects never exits with a
+   committed, unflushed row, and its sequence write never fails.
+4. Each persisted sequence key has one writer.
 5. No table is created and written between two flushes, and no replica
-   receives changesets for a table it lacks (D5, D6).
-6. Only the owner writes a tracked table.
+   receives changesets for a table it lacks.
+6. Only the owner writes a tracked table, and no user table's name
+   matches `_sqlpipe_%`, `_sqlift_%` or `sqlite_%` with `_` as a
+   wildcard.
 7. The caller recovers: a periodic `converge()`, or reset and hello
    whenever the replica is not `Live` or an apply threw.
 
 Dropping any one of 1–5 gives a counterexample, mapped step by step to
-the code in section 5. The shipped Go transport breaks assumption 1 by
-design: it re-sends `Converge()` every 50 ms while not `Live` (D3).
+the code in section 5. Assumptions 3 and 6 are D11 and D12.
 
-**T53.** Both options written on the target still lose the row through
-queue replay after the restart; see section 6.1 for the variants that
-make every property hold. **T54.** Only one writer per key (the link-id
-option) makes the properties hold; raising on old sequences, or the
-digest, does not restore convergence. Section 6.2.
+**T53** (section 6.1). Both options written on the target fail in the
+model: queue replay, on the hello path or inside the diff a hello
+starts, skips the unflushed row. A dirty bit that bumps the sequence at
+startup works, and so does a smaller change with no disk state: the
+fast path and both replay paths apply only to a replica above the
+sequence the Master started at. **T54** (section 6.2). A shared key
+never corrupted a row at these bounds; it wedges the link. Raising on
+an old sequence does not restore convergence; adopting a stale
+`DiffReady` does but moves the replica's sequence back; one key per
+link makes every property hold.
+
+**Fixes.** Each defect but D2 and D5 has a fix of a few lines with no
+wire change; on a scratch copy of the core they turn all ten targeted
+reproductions off (section 6.3), and the model checks the ones it can
+express. The design gap behind five of them is that a diff round has
+no identity (G2).
 
 ## 1. What the system is
 
