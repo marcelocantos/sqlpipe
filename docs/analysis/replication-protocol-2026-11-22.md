@@ -57,7 +57,8 @@ link makes every property hold.
 
 **Fixes** (sections 6.3 and 6.4). Each defect but D2 and D5 has a fix
 of a few lines with no wire change. On a scratch copy of the core they
-turn all ten targeted reproductions off, the seeded convergence test
+turn every targeted reproduction off (nine probe cases and the three
+cases of the seed replay), the seeded convergence test
 then passes at T59's 1,024 seeds (it fails 7 on the code as is), and
 the repository's own suite changes only where a test asserts the old
 behaviour. The model confirms the fixes it can express, with one limit:
