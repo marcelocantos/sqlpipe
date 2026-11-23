@@ -259,9 +259,13 @@ carried a change the replica neither held nor had superseded.
   while it carries a change the replica does not hold (T54's acceptance).
 - `ReplicaSeqMonotone`, `MasterSeqMonotone` (safety, action properties).
   No sequence goes backwards, in memory or as read back after a restart.
-- `RowVersionMonotone` (safety). A replica's row never returns to an
-  older version of itself: no committed row value is lost after it
-  arrived.
+- `RowVersionMonotone` (safety). When a replica's row changes value, it
+  never changes to an older version: no committed row value is lost
+  after it arrived. (A `DiffReady` that leaves a row's value alone may
+  restate an older version of it; an insert and a delete in between move
+  the master's version without moving the value. An earlier form of the
+  property counted that, and `fix-lossy` failed on it with identical
+  data; the refined form is the one every final run uses.)
 - `Convergence` (liveness). Once writes, restarts and faults stop, every
   replica ends with the master's rows, schema and sequence and keeps
   them.
