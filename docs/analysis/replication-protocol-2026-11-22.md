@@ -6,8 +6,8 @@ Analysis of `master` at `d8648a5`, written 2026-11-22/23 on branch
 the runner and the C++ reproductions are beside this file in
 `docs/analysis/`.
 
-Status: in progress. Cells marked *pending* wait for a model-checking
-run.
+Status: complete. Model-checking runs that hit the 25-minute cap are
+reported as incomplete with the states they covered.
 
 ## Answer in brief
 
@@ -288,33 +288,36 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 
 ### 4.1 The assumption set under which every property holds
 
+Final specification, pueue 1654 (evidence
+`/Volumes/Storage/worktrees/sqlpipe-tlc-26x8mkn6`).
+
 | Case | What it adds to the base (fan-out, 1 replica, 1 row, 2 writes, ordered reliable channels, a round starts only when the replica has nothing in flight, periodic converge) | Outcome | States | Seconds |
 |---|---|---|---|---|
-| `ok-fanout-1` | — | pass | 698 | 17 |
-| `ok-fanout-2rows` | 2 rows, 3 writes | pass | 21,376 | 129 |
-| `ok-fanout-2rep` | 2 replicas, one round per master at a time | pass | 5,288 | 73 |
-| `ok-fanout-queue` | a 2-entry changeset queue, 2 hello reconnects, hello recovery | pass | 1,612 | 37 |
-| `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | pass | 28,634 | 528 |
-| `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | pass | 6,278 | 97 |
-| `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | pass | 1,882 | 25 |
-| `ok-lossy` | every message may be lost (2) and reordered; no duplicates | pass | 12,026 | 68 |
-| `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | pass | 35,766 | 362 |
+| `ok-fanout-1` | — | pass | 698 | 5 |
+| `ok-fanout-2rows` | 2 rows, 3 writes | pass | 21,376 | 38 |
+| `ok-fanout-2rep` | 2 replicas, one round per master at a time | pass | 5,288 | 31 |
+| `ok-fanout-queue` | a 2-entry changeset queue, 2 hello reconnects, hello recovery | pass | 1,612 | 13 |
+| `ok-hello-2rep` | 2 replicas, 2 hello reconnects, hello recovery | pass | 28,634 | 112 |
+| `ok-dual-drop` | dual channel; up to 2 best-effort messages lost | pass | 6,278 | 19 |
+| `ok-forward-errors` | the transport forwards the replica's `ErrorMsg` | pass | 1,910 | 11 |
+| `ok-lossy` | every message may be lost (2) and reordered; no duplicates | pass | 12,026 | 25 |
+| `ok-peer-2links` | 2 Peer links, one key each, 2 reconnects | pass | 39,580 | 111 |
 | `ok-peer-restart` | 2 Peer links, one key each, a server restart with unflushed rows | pass | 31,218 | 97 |
 
 ### 4.2 One assumption dropped at a time
 
 | Case | Assumption dropped | Outcome | States | Trace |
 |---|---|---|---|---|
-| `f1-overlap` | a round may start while the previous one is in flight | `QuiescentLiveIsExact` violated | 21,533 | F1 |
-| `f1-overlap-queue` | as f1, with a changeset queue; liveness only | *pending* | | |
-| `f2-dup-bh` | best-effort messages may be duplicated | `QuiescentLiveIsExact` violated | 7,050 | F2 |
-| `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | `Convergence` violated (stuttering) | 11,379 | F3 |
-| `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | `QuiescentLiveIsExact` violated | 233 | F4 |
+| `f1-overlap` | a round may start while the previous one is in flight | `QuiescentLiveIsExact` violated | 13,152 | F1 |
+| `f1-overlap-queue` | as f1, with a changeset queue; liveness only | `Convergence` violated (lasso: replay, abort, converge, replay) | 313,920 | — |
+| `f2-dup-bh` | best-effort messages may be duplicated | `QuiescentLiveIsExact` violated | 7,230 | F2 |
+| `f2-dup-mid` | as f2, under the test harness's round gate; liveness only | `Convergence` violated (stuttering) | 66,959 | F3 |
+| `f3-restart-hello` | the master restarts with a committed, unflushed row; hello reconnect | `QuiescentLiveIsExact` violated | 281 | F4 |
 | `f4-peer-shared-key` | two Peer links share one key | `MasterSeqMonotone` violated | 834 | F5 |
 | `f5-schema` | a table is created and written between flushes; safety only | `QuiescentLiveIsExact` violated | 7,995 | — |
-| `f5-schema-hello-live` | a schema change, hello-only recovery; liveness only | `Convergence` violated (stuttering) | 198 | — |
+| `f5-schema-hello-live` | a schema change, hello-only recovery; liveness only | `Convergence` violated (stuttering) | 3,166 | — |
 | `f6-lossy-overlap` | messages lost and reordered, and rounds may overlap; safety only | `QuiescentLiveIsExact` violated | 492,671 | — |
-| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated (refined property) | 5,997 | — |
+| `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 5,997 | — |
 | `f8-fanout-two-rounds` | fan-out, two replicas' rounds may overlap (T50); liveness only | `Convergence` violated (lasso) | 21,307 | — |
 | `f8-fanout-two-rounds-safety` | as f8; safety only | pass | 44,502 | — |
 
