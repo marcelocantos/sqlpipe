@@ -533,6 +533,9 @@ variant (`f4-peer-shared-key`, F5).
 | Shared key, a stale `DiffReady` during a round is an error (T52's acceptance) | `StalePolicy = error` | holds (54,108) | holds (54,108) | **fails** (51,838) |
 | Stable link id, one key per link (T54's main option; "refuse ambiguous default-key reuse" is the same model: one writer per key) | `SharedKey = FALSE` | holds (45,708) | holds (45,708) | **holds** (45,708) |
 
+With one key per link the master's sequence never goes back either
+(`t54-namespaced-mastermono`, 45,708 states).
+
 At these bounds a shared key never makes a Peer replica hold wrong rows
 or skip a changeset as a duplicate: the replica is never `Live` while
 its link is behind it, because a Peer reconnect always diffs and the
