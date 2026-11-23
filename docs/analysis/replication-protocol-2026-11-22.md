@@ -311,8 +311,8 @@ Evidence (TLC logs) is under the directories `run-checks.py` prints.
 | `f5-schema-hello-live` | a schema change, hello-only recovery; liveness only | `Convergence` violated (stuttering) | 198 | — |
 | `f6-lossy-overlap` | messages lost and reordered, and rounds may overlap; safety only | *pending* | | |
 | `f7-exclusive-dup` | exclusive master, a `DiffReady` delivered twice; row versions only | `RowVersionMonotone` violated | 2,543 | — |
-| `f8-fanout-two-rounds` | fan-out, two replicas' rounds may overlap (T50); liveness only | *pending* | | |
-| `f8-fanout-two-rounds-safety` | as f8; safety only | *pending* | | |
+| `f8-fanout-two-rounds` | fan-out, two replicas' rounds may overlap (T50); liveness only | `Convergence` violated (lasso) | 21,307 | — |
+| `f8-fanout-two-rounds-safety` | as f8; safety only | pass | 44,502 | — |
 
 `f5-schema-hello-live` is not a defect of its own: a master schema change
 reaches a `Live` replica only at its next hello or `converge()`, and a
@@ -481,7 +481,7 @@ repeats option C with two replicas and one round per master at a time.
 | Code as is | fast path on equal sequences, queue replay when inside the queue | `QuiescentLiveIsExact` violated (F4) | 2,141 |
 | B: "always compare on Hello" | no fast path; hello's queue replay kept | temporal violated: replay, abort, reconnect, forever | 13,817 |
 | B': B and no queue replay on hello | the hello always leads into the bucket comparison | temporal violated (F6): the bucket comparison replays | 13,649 |
-| B'': B' and the bucket comparison never replays either | every hello diffs | *pending* | |
+| B'': B' and the bucket comparison never replays either | every hello diffs | **pass** | 13,609 |
 | A: "persist a dirty bit transactionally with tracked writes", cleared with the sequence write | while the bit is set, no fast path and no replay on either path; the next stash clears it | temporal violated: the first post-restart flush clears the bit, then the replay | 13,366 |
 | A': A, and a startup that finds the bit set advances the sequence by one with no changeset | as A, plus the bump | **pass** | 8,680 |
 | C (mine): fast path and replay, on both paths, only for a replica whose sequence is above the one this Master instance started at | no disk state | **pass** | 11,468 |
@@ -580,8 +580,13 @@ projection has no changeset queue.
   sequence go backwards; "report an error" keeps the replica stuck, now
   visibly. Section 6.2 has both. Neither is needed once D2 is fixed
   unless a master database can be restored from a backup.
-- **T50.** `f8-fanout-two-rounds` (section 4.2) lets two replicas' rounds
-  overlap on one fan-out master.
+- **T50.** Confirmed in the model (`f8-fanout-two-rounds`): replica 1's
+  round is waiting for its `RowHashes` when replica 2's `BucketHashes`
+  clears `pending_ranges` (1943); replica 1's `RowHashes` is answered
+  with `ErrorMsg(InvalidState)` (2131–2134) and it latches `Error`; both
+  converge again and the same interleaving repeats forever. Safety holds
+  at the same bounds (`f8-fanout-two-rounds-safety`): T50 stalls, it does
+  not corrupt. The fix is per-replica round state on the master (G2).
 - **T51.** D3, D7, D8 and D10 are its instances. The local guards of
   6.3 close them without a round id; G2 is the wire-level answer.
 
@@ -599,7 +604,7 @@ format.
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
 | A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
-| same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` | *pending* |
+| same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` (fails, 24,253 states) | *pending* |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | no violation in 395,228 states (18 interim liveness checks, 19,814 states left) before the cap; incomplete |
