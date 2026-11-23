@@ -605,7 +605,7 @@ format.
 | same | `fix-exclusive-dup` | `f7-exclusive-dup` | pass, 13,108 states |
 | `handle_row_hashes` ignores a `RowHashes` whose ranges are not the pending ones, with the guard above (D7) | `fix-lossy` | `f6-lossy-overlap` | *pending* |
 | A `Live` replica ignores an empty `NeedBuckets` (D8) | `fix-dup-mid` | `f2-dup-mid` | no violation in 93,410 states (16 interim liveness checks) before the 25-minute cap; incomplete |
-| same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` (fails, 24,253 states) | *pending* |
+| same, one write and four messages | `fix-dup-mid-small` | `f2-dup-mid-small` (fails, 24,253 states) | no violation in 253,451 states (13 interim liveness checks), 24,267 left; incomplete. The C++ check below is the stronger evidence for D8 |
 | Sessions record every table from its first write, and a changeset or diff row for a missing table is an error (D5, D6) | `fix-schema` | `f5-schema` | pass, 24,692 states |
 | The first of those two alone | `fix-schema-newtable-only` | `f5-schema` | **fails**: `QuiescentLiveIsExact`, 7,670 states (both are needed) |
 | `converge()` never takes the queue-replay path, with the `DiffReady` guard (G1) | `fix-overlap-queue` | `f1-overlap-queue` | no violation in 395,228 states (18 interim liveness checks, 19,814 states left) before the cap; incomplete |
