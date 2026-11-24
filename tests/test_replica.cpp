@@ -28,6 +28,191 @@ struct DB {
 
 } // namespace
 
+TEST_CASE("replica: live foreign key actions are replayed only once") {
+    bool batch = false;
+    SUBCASE("single-message delivery") {}
+    SUBCASE("batched delivery") { batch = true; }
+    const struct {
+        const char* action;
+        const char* mutation;
+        const char* expected;
+    } scenarios[] = {
+        {"ON DELETE SET NULL", "DELETE FROM t WHERE id <= 2", "3:NULL"},
+        {"ON DELETE CASCADE", "DELETE FROM t WHERE id = 1", ""},
+        {"ON UPDATE CASCADE", "UPDATE t SET id = id + 10", "11:NULL,12:11,13:12"},
+        {"ON UPDATE SET NULL", "UPDATE t SET id = id + 10", "11:NULL,12:NULL,13:NULL"},
+    };
+    for (const auto& scenario : scenarios) {
+        CAPTURE(scenario.action);
+        DB source, target;
+        const auto schema = std::string("CREATE TABLE t (id INTEGER PRIMARY KEY, "
+            "parent_id INTEGER REFERENCES t(id) ") + scenario.action + ")";
+        for (auto* db : {&source, &target}) {
+            db->exec("PRAGMA foreign_keys = ON");
+            db->exec(schema.c_str());
+        }
+        Master master(source.db);
+        Replica replica(target.db);
+        sync_handshake(master, replica);
+        auto stream = [&] {
+            const auto messages = master.flush();
+            REQUIRE(messages.size() == 1);
+            if (batch) {
+                const Message batch_messages[] = {messages.front().msg};
+                replica.handle_messages(batch_messages);
+            } else {
+                replica.handle_message(messages.front().msg);
+            }
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(replica.current_seq() == master.current_seq());
+        };
+        source.exec("INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2)");
+        stream();
+        source.exec(scenario.mutation);
+        stream();
+        for (auto* db : {&source, &target}) {
+            const auto rows = query(db->db,
+                "SELECT COALESCE(group_concat(row_value, ','), '') FROM "
+                "(SELECT id || ':' || COALESCE(parent_id, 'NULL') AS row_value "
+                "FROM t ORDER BY id)");
+            CHECK(std::get<std::string>(rows.rows.at(0).at(0)) == scenario.expected);
+            CHECK(query(db->db, "PRAGMA foreign_key_check").rows.empty());
+            CHECK(std::get<std::int64_t>(query(db->db,
+                "PRAGMA foreign_keys").rows.at(0).at(0)) == 1);
+        }
+        // Enforcement still applies to subsequent local writes.
+        CHECK_THROWS(target.exec("INSERT INTO t VALUES (99, 999)"));
+    }
+}
+
+TEST_CASE("replica: live foreign key violations roll back rows and sequence") {
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("PRAGMA foreign_keys = ON");
+        db->exec("CREATE TABLE parent (id INTEGER PRIMARY KEY);"
+                 "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER "
+                 "REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE)");
+    }
+    Master master(source.db);
+    Replica replica(target.db);
+    sync_handshake(master, replica);
+    source.exec("INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1, 1)");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    const auto before_seq = replica.current_seq();
+    const auto before_parent = query(target.db, "SELECT id FROM parent").rows;
+    const auto before_child = query(target.db, "SELECT id, parent_id FROM child").rows;
+
+    // An incomplete batch (e.g. a filtered-out child table) must fail rather
+    // than use CASCADE to delete local rows that are absent from the wire.
+    source.exec("PRAGMA foreign_keys = OFF");
+    source.exec("DELETE FROM parent");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    CHECK_THROWS_AS(replica.handle_message(messages.front().msg), Error);
+    CHECK(query(target.db, "SELECT id FROM parent").rows == before_parent);
+    CHECK(query(target.db, "SELECT id, parent_id FROM child").rows == before_child);
+    CHECK(replica.current_seq() == before_seq);
+    CHECK(std::get<std::string>(query(target.db,
+        "SELECT value FROM _sqlpipe_meta WHERE key = 'seq'").rows.at(0).at(0)) ==
+        std::to_string(before_seq));
+    CHECK(sqlite3_get_autocommit(target.db) != 0);
+    CHECK(query(target.db, "PRAGMA foreign_key_check").rows.empty());
+    // FK actions are restored after an unsuccessful apply as well.
+    target.exec("DELETE FROM parent");
+    CHECK(query(target.db, "SELECT id FROM child").rows.empty());
+}
+
+TEST_CASE("replica: a cached foreign key action is not replayed over the changeset") {
+    DB source, target;
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, "
+        "parent_id INTEGER REFERENCES t(id) ON DELETE SET NULL)";
+    for (auto* db : {&source, &target}) {
+        db->exec("PRAGMA foreign_keys = ON");
+        db->exec(schema);
+    }
+    Master master(source.db);
+    Replica replica(target.db);
+    sync_handshake(master, replica);
+    source.exec("INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2)");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+
+    // A local delete compiles the ON DELETE trigger. A later apply must not
+    // fire that cached trigger over rows the changeset already describes.
+    target.exec("INSERT INTO t VALUES (100, NULL), (101, 100)");
+    target.exec("DELETE FROM t WHERE id = 100");
+    source.exec("DELETE FROM t WHERE id <= 2");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    replica.handle_message(messages.front().msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    const auto rows = query(target.db,
+        "SELECT COALESCE(group_concat(row_value, ','), '') FROM "
+        "(SELECT id || ':' || COALESCE(parent_id, 'NULL') AS row_value "
+        "FROM t ORDER BY id)");
+    CHECK(std::get<std::string>(rows.rows.at(0).at(0)) == "3:NULL,101:NULL");
+    CHECK(query(target.db, "PRAGMA foreign_key_check").rows.empty());
+}
+
+TEST_CASE("replica: a foreign key post-image already stored is not a conflict") {
+    DB source, target;
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, "
+        "parent_id INTEGER REFERENCES t(id) ON DELETE SET NULL)";
+    for (auto* db : {&source, &target}) {
+        db->exec("PRAGMA foreign_keys = ON");
+        db->exec(schema);
+    }
+    Master master(source.db);
+    Replica replica(target.db);
+    sync_handshake(master, replica);
+    source.exec("INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2)");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    target.exec("UPDATE t SET parent_id = NULL WHERE id = 3");
+    source.exec("DELETE FROM t WHERE id <= 2");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    replica.handle_message(messages.front().msg);
+    CHECK(replica.current_seq() == master.current_seq());
+    const auto rows = query(target.db,
+        "SELECT COALESCE(group_concat(row_value, ','), '') FROM "
+        "(SELECT id || ':' || COALESCE(parent_id, 'NULL') AS row_value "
+        "FROM t ORDER BY id)");
+    CHECK(std::get<std::string>(rows.rows.at(0).at(0)) == "3:NULL");
+    CHECK(query(target.db, "PRAGMA foreign_key_check").rows.empty());
+}
+
+TEST_CASE("replica: a cached cascade does not delete rows absent from the changeset") {
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("PRAGMA foreign_keys = ON");
+        db->exec("CREATE TABLE parent (id INTEGER PRIMARY KEY);"
+                 "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER "
+                 "REFERENCES parent(id) ON DELETE CASCADE)");
+    }
+    Master master(source.db);
+    Replica replica(target.db);
+    sync_handshake(master, replica);
+    source.exec("INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1, 1)");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    target.exec("INSERT INTO parent VALUES (9); INSERT INTO child VALUES (9, 9)");
+    target.exec("DELETE FROM parent WHERE id = 9");
+    const auto before_seq = replica.current_seq();
+    const auto before_parent = query(target.db, "SELECT id FROM parent").rows;
+    const auto before_child = query(target.db, "SELECT id, parent_id FROM child").rows;
+
+    source.exec("PRAGMA foreign_keys = OFF");
+    source.exec("DELETE FROM parent");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    CHECK_THROWS_AS(replica.handle_message(messages.front().msg), Error);
+    CHECK(query(target.db, "SELECT id FROM parent").rows == before_parent);
+    CHECK(query(target.db, "SELECT id, parent_id FROM child").rows == before_child);
+    CHECK(replica.current_seq() == before_seq);
+    CHECK(sqlite3_get_autocommit(target.db) != 0);
+    target.exec("DELETE FROM parent");
+    CHECK(query(target.db, "SELECT id FROM child").rows.empty());
+}
+
 TEST_CASE("replica: conflict omission compares stored float representations") {
     DB source, target;
     for (auto* db : {&source, &target}) {

@@ -5662,7 +5662,10 @@ struct Replica::Impl {
             }
         } tx_guard{db, &committed};
 
-        int rc = sqlite3changeset_apply(
+        // Sessions include rows changed by FK actions. Replaying the actions
+        // here can change a later entry's old values before it is checked.
+        // NO ACTION suppresses that second execution, not FK validation.
+        int rc = sqlite3changeset_apply_v2(
             db,
             static_cast<int>(data.size()),
             const_cast<void*>(static_cast<const void*>(data.data())),
@@ -5697,7 +5700,7 @@ struct Replica::Impl {
                 default:                      return SQLITE_CHANGESET_ABORT;
                 }
             },
-            &config);
+            &config, nullptr, nullptr, SQLITE_CHANGESETAPPLY_FKNOACTION);
 
         if (rc != SQLITE_OK) {
             throw Error(ErrorCode::SqliteError,

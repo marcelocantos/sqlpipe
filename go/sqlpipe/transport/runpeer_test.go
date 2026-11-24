@@ -29,6 +29,9 @@ type memTransport struct {
 	joinHold  atomic.Bool
 	release   chan struct{}
 	exits     atomic.Int32
+	// Optional entry notifications for an idle transport, with no messages
+	// queued. The cancellation test uses these instead of a startup delay.
+	receiving chan struct{}
 }
 
 func newMemPair() (*memTransport, *memTransport) {
@@ -62,6 +65,9 @@ func (m *memTransport) Send(ctx context.Context, data []byte) error {
 }
 
 func (m *memTransport) Recv(ctx context.Context) ([]byte, error) {
+	if m.receiving != nil {
+		m.receiving <- struct{}{}
+	}
 	select {
 	case <-ctx.Done():
 		m.gate()
@@ -80,6 +86,9 @@ func (m *memTransport) SendDatagram(data []byte) error {
 }
 
 func (m *memTransport) RecvDatagram(ctx context.Context) ([]byte, error) {
+	if m.receiving != nil {
+		m.receiving <- struct{}{}
+	}
 	select {
 	case <-ctx.Done():
 		m.gate()
@@ -135,6 +144,8 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 	}
 
 	sMem, cMem := newMemPair()
+	releaseClient := sync.OnceFunc(func() { close(cMem.release) })
+	t.Cleanup(releaseClient)
 	sLink := NewLink(sMem)
 	cLink := NewLink(cMem)
 	sLock := &pausingLock{}
@@ -300,7 +311,7 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 		t.Fatalf("RunPeer returned while receivers were still gated: %v", err)
 	default:
 	}
-	close(cMem.release)
+	releaseClient()
 	select {
 	case err = <-clientDone:
 		if err == nil || err.Error() != "transport down" {
@@ -355,15 +366,56 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 	sMem2, cMem2 := newMemPair()
 	sMem2.joinHold.Store(true)
 	cMem2.joinHold.Store(true)
+	sMem2.receiving = make(chan struct{}, 2)
+	cMem2.receiving = make(chan struct{}, 2)
 	sLink2 := NewLink(sMem2)
 	cLink2 := NewLink(cMem2)
 	sLink2.OwnerLock = &pausingLock{}
 	cLink2.OwnerLock = &pausingLock{}
 	flush2 := make(chan struct{})
 	done2 := make(chan error, 2)
-	go func() { done2 <- cLink2.RunPeer(ctx2, client2, true, flush2, nil) }()
-	go func() { done2 <- sLink2.RunPeer(ctx2, server2, false, flush2, nil) }()
-	time.Sleep(50 * time.Millisecond)
+	releaseCancel := sync.OnceFunc(func() { close(sMem2.release) })
+	t.Cleanup(func() {
+		cancel2()
+		releaseCancel()
+		runners.Wait()
+		if err := client2.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := server2.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := cDB2.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := sDB2.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	runners.Add(2)
+	// Do not initiate another handshake in this cancellation-only phase.
+	// With traffic in flight a receiver can be forwarding a message when
+	// cancelled, and then it exits without re-entering Recv's join gate.
+	go func() {
+		defer runners.Done()
+		done2 <- cLink2.RunPeer(ctx2, client2, false, flush2, nil)
+	}()
+	go func() {
+		defer runners.Done()
+		done2 <- sLink2.RunPeer(ctx2, server2, false, flush2, nil)
+	}()
+	ready := time.After(5 * time.Second)
+	for _, tr := range []*memTransport{sMem2, cMem2} {
+		for i := 0; i < 2; i++ {
+			select {
+			case <-tr.receiving:
+			case err := <-done2:
+				t.Fatalf("RunPeer returned before cancellation: %v", err)
+			case <-ready:
+				t.Fatal("receivers did not enter Recv before cancellation")
+			}
+		}
+	}
 	cancel2()
 	joined = time.After(5 * time.Second)
 	for sMem2.exits.Load() < 2 || cMem2.exits.Load() < 2 {
@@ -376,7 +428,7 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	close(sMem2.release)
+	releaseCancel()
 	for i := 0; i < 2; i++ {
 		select {
 		case err := <-done2:
@@ -387,12 +439,4 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 			t.Fatal("RunPeer did not return on cancel")
 		}
 	}
-	if err := client2.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := server2.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_ = cDB2.Close()
-	_ = sDB2.Close()
 }
