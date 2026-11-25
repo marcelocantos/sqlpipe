@@ -5757,12 +5757,18 @@ struct Replica::Impl {
     }
 
     HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
-        // The matching DiffReady was already applied. Dropping this
-        // delayed empty NeedBuckets keeps the replica in Live; stepping
-        // to DiffRows here rejects every later changeset while Peer::state
-        // stays Live.
-        if (m.ranges.empty() && unpaired_early_diff_ready > 0) {
-            --unpaired_early_diff_ready;
+        // An empty NeedBuckets while Live has no round left to open.
+        // converge() enters DiffBuckets before its own NeedBuckets is
+        // sent, so this is either the partner of a DiffReady that already
+        // arrived, or a duplicate of a NeedBuckets that round already
+        // consumed. Stepping to DiffRows rejects every later changeset,
+        // and a replica stuck there blocks the next converge(). A new
+        // round's empty NeedBuckets still arrives in DiffBuckets, where
+        // the counter drops one that belonged to a DiffReady applied
+        // before its NeedBuckets.
+        if (m.ranges.empty() &&
+            (unpaired_early_diff_ready > 0 || state == Replica::State::Live)) {
+            if (unpaired_early_diff_ready > 0) --unpaired_early_diff_ready;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "ignoring NeedBuckets already satisfied by DiffReady");
             return {};
@@ -5842,19 +5848,26 @@ struct Replica::Impl {
     }
 
     HandleResult handle_diff_ready(const DiffReadyMsg& m) {
-        // A resync captured before the replica's current sequence would put
-        // old row values back and move the sequence backwards. Refuse it
-        // outright; the replica stays where it is.
+        // Never apply an older history. A Live replica can ignore a late
+        // reply, but an active round must fail visibly rather than wait
+        // forever for a response the master has already sent.
         if (m.seq < seq) {
+            if (state == Replica::State::DiffBuckets ||
+                state == Replica::State::DiffRows) {
+                state = Replica::State::Error;
+                auto detail = "DiffReady sequence " + std::to_string(m.seq) +
+                    " is below replica sequence " + std::to_string(seq) +
+                    "; master history may have been restored or replaced";
+                SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
+                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
+                    std::move(detail)}})}, {}, {}};
+            }
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "ignoring stale DiffReady seq={} current={}", m.seq, seq);
             // A duplicate of a round that already applied arrives while
             // Live, and its empty NeedBuckets follows. Counting the
             // refusal keeps that NeedBuckets from entering DiffRows to
-            // wait for a DiffReady that was refused. A replica already
-            // inside a diff round is left there: leaving it is the
-            // restarted-master question, and this refusal does not
-            // answer it.
+            // wait for a DiffReady that was refused.
             if (state == Replica::State::Live) ++unpaired_early_diff_ready;
             return {};
         }

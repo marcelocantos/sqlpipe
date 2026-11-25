@@ -86,6 +86,115 @@ HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
 
 } // namespace
 
+// Known failure pending the T50 identity decision. Run explicitly with
+// --no-skip --test-case='*T50*'; do not count this as passing gate coverage.
+TEST_CASE("convergence: simultaneous fan-out rounds (T50)" * doctest::skip()) {
+    DB source, first, second;
+    for (auto* db : {&source, &first, &second}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    source.exec("INSERT INTO t VALUES (1, 'one'), (5000, 'five')");
+    SUBCASE("identical requested ranges") {}
+    SUBCASE("different requested ranges") {
+        first.exec("INSERT INTO t VALUES (5000, 'five')");
+        second.exec("INSERT INTO t VALUES (1, 'one')");
+    }
+    SUBCASE("second replica already matches") {
+        second.exec("INSERT INTO t VALUES (1, 'one'), (5000, 'five')");
+    }
+    Master master(source.db);
+    Replica a(first.db), b(second.db);
+    auto ah = a.converge();
+    auto bh = b.converge();
+    REQUIRE(ah.size() == 1);
+    REQUIRE(bh.size() == 1);
+    // Both bucket comparisons precede either row-hash response.
+    auto an = master.handle_message(ah.front().msg);
+    auto bn = master.handle_message(bh.front().msg);
+    auto ar = deliver(an, a);
+    auto br = deliver(bn, b);
+    for (auto* response : {&ar, &br}) {
+        auto& replica = response == &ar ? a : b;
+        for (const auto& message : response->messages) {
+            for (const auto& answer : master.handle_message(message.msg)) {
+                CHECK_FALSE(std::holds_alternative<ErrorMsg>(answer.msg));
+                replica.handle_message(answer.msg);
+            }
+        }
+    }
+    for (auto* replica : {&a, &b}) {
+        CHECK(replica->state() == Replica::State::Live);
+        CHECK(replica->current_seq() == master.current_seq());
+    }
+    for (auto* db : {&first, &second}) {
+        CHECK(db->count("t") == 2);
+        CHECK(db->query_val("SELECT val FROM t WHERE id = 1") == "one");
+        CHECK(db->query_val("SELECT val FROM t WHERE id = 5000") == "five");
+    }
+}
+
+// Known failure pending owner approval of round identity. Run explicitly
+// with --no-skip --test-case='*T51*'; this is not passing gate coverage.
+TEST_CASE("convergence: overlapping and delayed round messages (T51)" * doctest::skip()) {
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    MasterConfig config;
+    config.changeset_queue_size = 0;
+    Master master(source.db, config);
+    Replica replica(target.db);
+    sync_handshake(master, replica);
+    source.exec("INSERT INTO t VALUES (1, 'one')");
+    auto first_probe = replica.converge();
+    auto first_need = master.handle_message(first_probe.front().msg);
+    auto first_rows = deliver(first_need, replica);
+    REQUIRE(first_rows.messages.size() == 1);
+
+    SUBCASE("overlap with duplicated first BucketHashes and delayed Error") {
+        auto second_probe = replica.converge();
+        auto second_need = master.handle_message(second_probe.front().msg);
+        // Transport duplication: identical first BucketHashes, no new call.
+        master.handle_message(first_probe.front().msg);
+        auto second_rows = deliver(second_need, replica);
+        REQUIRE(second_rows.messages.size() == 1);
+        deliver(master.handle_message(first_rows.messages.front().msg), replica);
+        REQUIRE(replica.state() == Replica::State::Live);
+        deliver(master.handle_message(second_rows.messages.front().msg), replica);
+        CHECK(replica.state() == Replica::State::Live);
+    }
+    SUBCASE("old NeedBuckets arrives during the next row exchange") {
+        deliver(master.handle_message(first_rows.messages.front().msg), replica);
+        REQUIRE(replica.state() == Replica::State::Live);
+        source.exec("INSERT INTO t VALUES (5000, 'five')");
+        auto second_probe = replica.converge();
+        auto second_rows = deliver(
+            master.handle_message(second_probe.front().msg), replica);
+        REQUIRE(second_rows.messages.size() == 1);
+        REQUIRE(replica.state() == Replica::State::DiffRows);
+        deliver(first_need, replica);
+        CHECK(replica.state() == Replica::State::DiffRows);
+        deliver(master.handle_message(second_rows.messages.front().msg), replica);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(target.count("t") == source.count("t"));
+    }
+    SUBCASE("old DiffReady arrives after a new bucket snapshot") {
+        auto first_diff = master.handle_message(first_rows.messages.front().msg);
+        auto second_probe = replica.converge();
+        source.exec("DELETE FROM t WHERE id = 1");
+        // Old DiffReady changes the rows after the newer empty snapshot.
+        deliver(first_diff, replica);
+        deliver(master.handle_message(second_probe.front().msg), replica);
+        for (const auto& message : master.flush()) {
+            replica.handle_message(message.msg);
+        }
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(target.count("t") == source.count("t"));
+    }
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(target.count("t") == source.count("t"));
+}
+
 TEST_CASE("convergence: foreign keys are valid after applying the diff") {
     DB source, target;
     for (auto* db : {&source, &target}) {
@@ -123,6 +232,86 @@ TEST_CASE("convergence: foreign keys are valid after applying the diff") {
     CHECK(target.count("child") == 1);
     CHECK(target.query_val("PRAGMA foreign_keys") == "1");
     CHECK(replica.current_seq() == master.current_seq());
+}
+
+TEST_CASE("convergence: stale DiffReady reports an interrupted round (T52)") {
+    for (bool batch : {false, true}) {
+        for (auto state : {Replica::State::DiffBuckets,
+                           Replica::State::DiffRows, Replica::State::Live}) {
+            CAPTURE(batch);
+            CAPTURE(static_cast<int>(state));
+            DB source, target;
+            for (auto* db : {&source, &target}) {
+                db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+            }
+            // This real diff has an older row value and sequence zero.
+            source.exec("INSERT INTO t VALUES (1, 'old')");
+            Master master(source.db);
+            Replica replica(target.db);
+            auto probe = replica.converge();
+            auto rows = deliver(master.handle_message(probe.front().msg), replica);
+            REQUIRE(rows.messages.size() == 1);
+            auto old_diff = master.handle_message(rows.messages.front().msg);
+            REQUIRE(old_diff.size() == 1);
+            REQUIRE(std::holds_alternative<DiffReadyMsg>(old_diff.front().msg));
+            REQUIRE(std::get<DiffReadyMsg>(old_diff.front().msg).seq == 0);
+            deliver(old_diff, replica);
+            source.exec("UPDATE t SET val = 'current' WHERE id = 1");
+            deliver(master.flush(), replica);
+            source.exec("INSERT INTO t VALUES (2, 'two')");
+            deliver(master.flush(), replica);
+            REQUIRE(replica.current_seq() == 2);
+            REQUIRE(replica.state() == Replica::State::Live);
+            replica.subscribe("SELECT val FROM t WHERE id = 1");
+
+            if (state != Replica::State::Live) {
+                auto current_probe = replica.converge();
+                if (state == Replica::State::DiffRows) {
+                    auto need = master.handle_message(current_probe.front().msg);
+                    REQUIRE(!need.empty());
+                    REQUIRE(std::holds_alternative<NeedBucketsMsg>(need.front().msg));
+                    replica.handle_message(need.front().msg);
+                }
+            }
+            REQUIRE(replica.state() == state);
+            const std::vector<Message> stale{old_diff.front().msg};
+            auto result = batch ? replica.handle_messages(stale)
+                                : replica.handle_message(stale.front());
+            CHECK(result.changes.empty());
+            CHECK(result.subscriptions.empty());
+            CHECK(replica.current_seq() == 2);
+            CHECK(target.query_val("SELECT value FROM _sqlpipe_meta WHERE key = 'seq'") == "2");
+            CHECK(target.query_val("SELECT val FROM t WHERE id = 1") == "current");
+            CHECK(target.count("t") == 2);
+            if (state == Replica::State::Live) {
+                CHECK(result.messages.empty());
+                CHECK(replica.state() == Replica::State::Live);
+                // Preserve the existing late-empty-NeedBuckets protection.
+                replica.handle_message(NeedBucketsMsg{});
+                CHECK(replica.state() == Replica::State::Live);
+            } else {
+                CHECK(replica.state() == Replica::State::Error);
+                CHECK(replica.sync_status() == SyncStatus::Failed);
+                CHECK(result.messages.size() == 1);
+                if (result.messages.size() == 1) {
+                    REQUIRE(std::holds_alternative<ErrorMsg>(result.messages.front().msg));
+                    const auto& error = std::get<ErrorMsg>(result.messages.front().msg);
+                    CHECK(error.code == ErrorCode::ProtocolError);
+                    CHECK(error.detail.find("0") != std::string::npos);
+                    CHECK(error.detail.find("2") != std::string::npos);
+                }
+                // Recover explicitly against a master with intact history.
+                auto retry = replica.converge();
+                deliver(master.handle_message(retry.front().msg), replica);
+                CHECK(replica.state() == Replica::State::Live);
+            }
+            source.exec("INSERT INTO t VALUES (3, 'three')");
+            deliver(master.flush(), replica);
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(replica.current_seq() == 3);
+            CHECK(target.count("t") == 3);
+        }
+    }
 }
 
 TEST_CASE("diff sync: schema mismatch produces ErrorMsg") {
@@ -784,6 +973,35 @@ TEST_CASE("convergence: stale DiffReady keeps its NeedBuckets from waiting") {
     CHECK(replica.state() == Replica::State::Live);
     CHECK(replica.current_seq() == 2);
     CHECK(replica_db.count("t1") == 2);
+}
+
+// All-match round: NeedBuckets, then DiffReady. A second copy of that
+// empty NeedBuckets arrives after the round is Live. It must not enter
+// DiffRows, or the next changeset is refused.
+TEST_CASE("convergence: duplicate empty NeedBuckets does not wait") {
+    DB master_db, replica_db;
+    master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    sync_handshake(master, replica);
+
+    auto probe = replica.converge();
+    auto response = master.handle_message(probe.front().msg);
+    REQUIRE(response.size() == 2);
+    REQUIRE(std::holds_alternative<NeedBucketsMsg>(response[0].msg));
+    REQUIRE(std::holds_alternative<DiffReadyMsg>(response[1].msg));
+    REQUIRE(std::get<NeedBucketsMsg>(response[0].msg).ranges.empty());
+    replica.handle_message(response[0].msg);
+    replica.handle_message(response[1].msg);
+    replica.handle_message(response[0].msg);
+    CHECK(replica.state() == Replica::State::Live);
+
+    master_db.exec("INSERT INTO t1 VALUES (1, 'a')");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == 1);
+    CHECK(replica_db.count("t1") == 1);
 }
 
 TEST_CASE("convergence: schema mismatch via converge()") {

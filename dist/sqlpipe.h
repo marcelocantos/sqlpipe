@@ -939,6 +939,13 @@ public:
     /// - Periodic convergence checks (are we still in sync?)
     /// - Reconnection without full handshake
     /// - Loss-tolerant sync over unreliable channels
+    ///
+    /// A DiffReady below current_seq() during a round fails the round:
+    /// state() becomes Error and HandleResult::messages reports ProtocolError.
+    /// Rows and the persisted sequence are unchanged. A stale reply while
+    /// Live is ignored. Restoring/replacing a master with older history is
+    /// not automatically supported: restore its history or explicitly
+    /// rebuild the replica before syncing. reset() alone retains its sequence.
     std::vector<OutMessage> converge();
 
     /// Process an incoming message from the master.

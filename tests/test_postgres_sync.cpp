@@ -174,6 +174,117 @@ const char* kItems =
 
 } // namespace
 
+TEST_CASE("postgres stale DiffReady reports an interrupted round (T52)") {
+    if (!std::getenv("PGPORT")) {
+        MESSAGE("no isolated PGPORT — run with scripts/with-postgres.sh");
+        return;
+    }
+    REQUIRE(server_ready());
+    for (bool batch : {false, true}) {
+        for (auto state : {Replica::State::DiffBuckets,
+                           Replica::State::DiffRows, Replica::State::Live}) {
+            CAPTURE(batch);
+            CAPTURE(static_cast<int>(state));
+            Pg source("sqlpipe_m"), target("sqlpipe_r");
+            source.exec(kItems);
+            target.exec(kItems);
+            source.exec("INSERT INTO items VALUES (1, 'old', 1)");
+            Master master(source.conn);
+            Replica replica(target.conn);
+            auto probe = replica.converge();
+            auto rows = deliver(master.handle_message(probe.front().msg), replica);
+            REQUIRE(rows.messages.size() == 1);
+            auto old_diff = master.handle_message(rows.messages.front().msg);
+            REQUIRE(old_diff.size() == 1);
+            REQUIRE(std::holds_alternative<DiffReadyMsg>(old_diff.front().msg));
+            REQUIRE(std::get<DiffReadyMsg>(old_diff.front().msg).seq == 0);
+            deliver(old_diff, replica);
+            source.exec("UPDATE items SET name = 'current' WHERE id = 1");
+            deliver(master.flush(), replica);
+            source.exec("INSERT INTO items VALUES (2, 'two', 2)");
+            deliver(master.flush(), replica);
+            REQUIRE(replica.current_seq() == 2);
+            REQUIRE(replica.state() == Replica::State::Live);
+            if (state != Replica::State::Live) {
+                auto current_probe = replica.converge();
+                if (state == Replica::State::DiffRows) {
+                    auto need = master.handle_message(current_probe.front().msg);
+                    REQUIRE(!need.empty());
+                    REQUIRE(std::holds_alternative<NeedBucketsMsg>(need.front().msg));
+                    replica.handle_message(need.front().msg);
+                }
+            }
+            REQUIRE(replica.state() == state);
+            const std::vector<Message> stale{old_diff.front().msg};
+            auto result = batch ? replica.handle_messages(stale)
+                                : replica.handle_message(stale.front());
+            CHECK(result.changes.empty());
+            CHECK(result.subscriptions.empty());
+            CHECK(replica.current_seq() == 2);
+            CHECK(target.scalar("SELECT name FROM items WHERE id = 1") == "current");
+            CHECK(target.count("items") == 2);
+            if (state == Replica::State::Live) {
+                CHECK(result.messages.empty());
+                CHECK(replica.state() == Replica::State::Live);
+            } else {
+                CHECK(replica.state() == Replica::State::Error);
+                CHECK(replica.sync_status() == SyncStatus::Failed);
+                CHECK(result.messages.size() == 1);
+                if (result.messages.size() == 1) {
+                    REQUIRE(std::holds_alternative<ErrorMsg>(result.messages.front().msg));
+                    const auto& error = std::get<ErrorMsg>(result.messages.front().msg);
+                    CHECK(error.code == ErrorCode::ProtocolError);
+                    CHECK(error.detail.find("0") != std::string::npos);
+                    CHECK(error.detail.find("2") != std::string::npos);
+                }
+                auto retry = replica.converge();
+                deliver(master.handle_message(retry.front().msg), replica);
+                CHECK(replica.state() == Replica::State::Live);
+            }
+            source.exec("INSERT INTO items VALUES (3, 'three', 3)");
+            deliver(master.flush(), replica);
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(replica.current_seq() == 3);
+            CHECK(target.count("items") == 3);
+        }
+    }
+}
+
+// Same hole as the SQLite all-match round: a second copy of the empty
+// NeedBuckets arrives after DiffReady has already reached Live.
+TEST_CASE("postgres: duplicate empty NeedBuckets does not wait") {
+    if (!std::getenv("PGPORT")) {
+        MESSAGE("no isolated PGPORT — run with scripts/with-postgres.sh");
+        return;
+    }
+    REQUIRE(server_ready());
+    Pg source("sqlpipe_m"), target("sqlpipe_r");
+    source.exec(kItems);
+    target.exec(kItems);
+    Master master(source.conn);
+    Replica replica(target.conn);
+    handshake(master, replica);
+
+    auto probe = replica.converge();
+    auto response = master.handle_message(probe.front().msg);
+    REQUIRE(response.size() == 2);
+    REQUIRE(std::holds_alternative<NeedBucketsMsg>(response[0].msg));
+    REQUIRE(std::holds_alternative<DiffReadyMsg>(response[1].msg));
+    REQUIRE(std::get<NeedBucketsMsg>(response[0].msg).ranges.empty());
+    replica.handle_message(response[0].msg);
+    replica.handle_message(response[1].msg);
+    replica.handle_message(response[0].msg);
+    CHECK(replica.state() == Replica::State::Live);
+
+    if (replica.state() == Replica::State::Live) {
+        source.exec("INSERT INTO items VALUES (1, 'a', 1)");
+        deliver(master.flush(), replica);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == 1);
+        CHECK(target.count("items") == 1);
+    }
+}
+
 TEST_CASE("postgres fingerprint uses SqliftPgSha256 (T34.2)") {
     if (!server_ready()) {
         MESSAGE("no Postgres server — skipped");

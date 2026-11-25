@@ -650,11 +650,23 @@ TEST_CASE("convergence: a row changed after a resync copied it, before flush") {
 }
 
 // The same lossy run from more starting points than the one above.
+// 🎯T59 keeps this at 1,024 seeds (20261121–20262144).
 TEST_CASE("convergence: lossy runs over several seeds") {
-    constexpr int kSeeds = 32;
+    constexpr int kSeeds = 1024;
     for (std::uint32_t seed = World::kSeed + 1; seed <= World::kSeed + kSeeds; ++seed) {
         World world(seed);
         lossy_steps(world);
         check_after_lossy_run(world, seed);
     }
+}
+
+// Named wedge from the 1,024-seed run. A duplicated empty NeedBuckets
+// arrives after that round's DiffReady has already reached Live. It must
+// not re-enter DiffRows, or later changesets stay queued and repair cannot
+// start another round.
+TEST_CASE("convergence: lossy seed 20262079") {
+    constexpr std::uint32_t seed = 20262079;
+    World world(seed);
+    lossy_steps(world);
+    check_after_lossy_run(world, seed);
 }

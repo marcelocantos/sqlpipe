@@ -1050,6 +1050,15 @@ struct PgReplicaState {
     }
 
     HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
+        // converge() leaves Live before sending buckets, so an empty
+        // NeedBuckets that arrives while Live is a duplicate of a round
+        // that already finished. Entering DiffRows waits for a DiffReady
+        // that will not come and then refuses changesets.
+        if (m.ranges.empty() && state == Replica::State::Live) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "ignoring NeedBuckets already satisfied by DiffReady");
+            return {};
+        }
         if (state != Replica::State::DiffBuckets &&
             state != Replica::State::Live) {
             state = Replica::State::Error;
@@ -1095,6 +1104,16 @@ struct PgReplicaState {
 
     HandleResult handle_diff_ready(const DiffReadyMsg& m) {
         if (m.seq < seq) {
+            if (state == Replica::State::DiffBuckets ||
+                state == Replica::State::DiffRows) {
+                state = Replica::State::Error;
+                auto detail = "DiffReady sequence " + std::to_string(m.seq) +
+                    " is below replica sequence " + std::to_string(seq) +
+                    "; master history may have been restored or replaced";
+                SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
+                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
+                    std::move(detail)}})}, {}, {}};
+            }
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "ignoring stale DiffReady seq={} current={}", m.seq, seq);
             return {};
