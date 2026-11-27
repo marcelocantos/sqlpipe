@@ -317,9 +317,7 @@ TEST_CASE("fault-suite: interrupted apply does not commit partial state or seq")
     master_db.exec(kSchema);
     replica_db.exec(kSchema);
     replica_db.exec(
-        "CREATE TRIGGER guard BEFORE INSERT ON t "
-        "WHEN new.v = 'bad' "
-        "BEGIN SELECT RAISE(ABORT, 'bad'); END");
+        "CREATE UNIQUE INDEX guard ON t((1))");
 
     Master master(master_db.db);
     Replica replica(replica_db.db);
@@ -338,10 +336,13 @@ TEST_CASE("fault-suite: interrupted apply does not commit partial state or seq")
     CHECK(persisted_seq(replica_db.db) == 0);
     CHECK(dump(replica_db.db, kWatchSql) == "");
     CHECK(sqlite3_get_autocommit(replica_db.db) == 1);
-    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(replica.sync_status() == SyncStatus::Failed);
 
-    replica_db.exec("DROP TRIGGER guard");
-    for (const auto& msg : msgs) replica.handle_message(msg.msg);
+    replica_db.exec("DROP INDEX guard");
+    replica.reset();
+    pump(master, replica, {replica.hello()});
+    CHECK(replica.state() == Replica::State::Live);
     CHECK(replica.current_seq() == master.current_seq());
     CHECK(persisted_seq(replica_db.db) == master.current_seq());
     CHECK(dump(replica_db.db, kWatchSql) == "1|ok\n2|bad\n");
@@ -360,9 +361,11 @@ TEST_CASE("fault-suite: interrupted diff rolls back rows and sequence") {
 
     replica_db.exec("INSERT INTO t VALUES (1, 'a')");
     replica_db.exec("INSERT INTO t VALUES (2, 'extra')");
-    replica_db.exec(
-        "CREATE TRIGGER guard BEFORE DELETE ON t "
-        "BEGIN SELECT RAISE(ABORT, 'no deletes'); END");
+    REQUIRE(sqlite3_set_authorizer(replica_db.db,
+        [](void*, int action, const char* table, const char*, const char*, const char*) {
+            return action == SQLITE_DELETE && table && std::string_view(table) == "t"
+                ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr) == SQLITE_OK);
 
     {
         Replica replica(replica_db.db);
@@ -372,10 +375,11 @@ TEST_CASE("fault-suite: interrupted diff rolls back rows and sequence") {
         CHECK(persisted_seq(replica_db.db) == 0);
         CHECK(dump(replica_db.db, kWatchSql) == "1|a\n2|extra\n");
         CHECK(sqlite3_get_autocommit(replica_db.db) == 1);
-        CHECK(replica.sync_status() != SyncStatus::Live);
+        CHECK(replica.state() == Replica::State::Error);
+        CHECK(replica.sync_status() == SyncStatus::Failed);
     }
 
-    replica_db.exec("DROP TRIGGER guard");
+    REQUIRE(sqlite3_set_authorizer(replica_db.db, nullptr, nullptr) == SQLITE_OK);
     Replica replica(replica_db.db);
     pump(master, replica, {replica.hello()});
     REQUIRE(replica.state() == Replica::State::Live);

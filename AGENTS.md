@@ -145,8 +145,8 @@ ordered reliable channels and in-process tests.
 - **Row / bucket hashing**: 64-bit FNV-1a; buckets default 1024 rowids;
   bucket hash = XOR of `fnv1a(rowid || row_hash)`.
 - **Primary key**: every tracked table must have a single
-  `INTEGER PRIMARY KEY` (rowid alias). Other PK shapes →
-  `ErrorCode::WithoutRowidTable`.
+  ascending `INTEGER PRIMARY KEY` (rowid alias). Descending, composite,
+  and non-`INTEGER` keys → `ErrorCode::WithoutRowidTable`.
 - **Query subscriptions**: `Replica::subscribe(sql)` returns
   `SubscriptionId` and does **not** evaluate. Results arrive on
   `HandleResult::subscriptions`. `Database::subscribe` is different:

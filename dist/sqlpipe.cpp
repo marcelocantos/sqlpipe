@@ -7,8 +7,11 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
+#include <optional>
 #include <format>
 #include <lz4.h>
 #include <nlohmann/json.hpp>
@@ -931,6 +934,34 @@ std::vector<std::string> get_tracked_tables(
                         "PRIMARY KEY rowid alias (not supported)");
         }
 
+        // INTEGER PRIMARY KEY DESC is not a rowid alias. SQLite keeps the
+        // declared key apart from the physical rowid, while changesets,
+        // deletes, and bucket hashes all use that rowid. Two databases then
+        // store one logical row under different rowids and a diff inserts a
+        // second row. Treating the logical key as the identity would change
+        // which bucket ranges go on the wire, so the table is refused.
+        // A plain INTEGER PRIMARY KEY has no sqlite_autoindex; only a
+        // descending key shows up here with desc set.
+        auto idx_stmt = prepare(db,
+            "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'");
+        sqlite3_bind_text(idx_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(idx_stmt.get()) == SQLITE_ROW) {
+            const auto* idx_name = sqlite3_column_text(idx_stmt.get(), 0);
+            if (!idx_name) continue;
+            auto info = prepare(db,
+                "SELECT desc FROM pragma_index_xinfo(?1) WHERE key != 0");
+            sqlite3_bind_text(info.get(), 1,
+                reinterpret_cast<const char*>(idx_name), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(info.get()) == SQLITE_ROW) {
+                if (sqlite3_column_int(info.get(), 0) != 0) {
+                    throw Error(ErrorCode::WithoutRowidTable,
+                                "table '" + name + "' primary key is not an "
+                                "INTEGER PRIMARY KEY rowid alias (descending "
+                                "keys are not supported)");
+                }
+            }
+        }
+
         tables.push_back(std::move(name));
     }
 
@@ -1362,8 +1393,86 @@ std::vector<RowHashInfo> compute_row_hashes(
     return result;
 }
 
+// Disable trigger programs, including DELETE and RAISE bodies, without
+// replacing the caller's authorizer. Since SQLite 3.35 this setting leaves
+// TEMP triggers enabled. Refuse that connection rather than silently replay
+// one during apply; the caller can remove it before resetting/retrying.
+struct IgnoreTriggerWrites {
+    sqlite3* db;
+    int was_enabled = 0;
+    explicit IgnoreTriggerWrites(sqlite3* db_) : db(db_) {
+        auto stmt = prepare(db,
+            "SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' LIMIT 1");
+        int rc = sqlite3_step(stmt.get());
+        if (rc == SQLITE_ROW) {
+            throw Error(ErrorCode::InvalidState,
+                        "replication apply does not support TEMP triggers");
+        }
+        if (rc != SQLITE_DONE) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &was_enabled);
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr);
+        }
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError,
+                        std::string("disable triggers: ") + sqlite3_errmsg(db));
+        }
+    }
+    ~IgnoreTriggerWrites() {
+        sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, was_enabled, nullptr);
+    }
+    IgnoreTriggerWrites(const IgnoreTriggerWrites&) = delete;
+    IgnoreTriggerWrites& operator=(const IgnoreTriggerWrites&) = delete;
+};
+
+void require_positive_bucket_size(std::int64_t bucket_size) {
+    if (bucket_size <= 0) {
+        throw Error(ErrorCode::InvalidState, "bucket_size must be positive");
+    }
+}
+
+// Toward-zero division is not floor division for a negative rowid.
+// (n - d + 1) / d matches this for ordinary values and overflows near
+// INT64_MIN. d is positive.
+std::int64_t floor_div_bucket(std::int64_t n, std::int64_t d) {
+    auto q = n / d;
+    if (n % d != 0 && n < 0) --q;
+    return q;
+}
+
+// k * size overflows when the bucket start is not representable. Saturate
+// at the int64 ends rather than wrapping to a span that contains no rows.
+std::int64_t saturating_mul_bucket(std::int64_t k, std::int64_t size) {
+    if (k > 0 && k > std::numeric_limits<std::int64_t>::max() / size) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    if (k < 0 && k < std::numeric_limits<std::int64_t>::min() / size) {
+        return std::numeric_limits<std::int64_t>::min();
+    }
+    return k * size;
+}
+
+// blo + (size - 1) overflows for a rowid near INT64_MAX when size is not a
+// power of two. A wrapped upper bound is negative and the BETWEEN matches
+// nothing, so both sides omit the bucket and a diff reports the row in sync.
+std::int64_t bucket_hi_inclusive(std::int64_t blo, std::int64_t size) {
+    // When the mathematical start is below INT64_MIN, blo was clipped.
+    // Keep the original upper edge rather than shifting the whole bucket
+    // upward and overlapping the next bucket.
+    constexpr auto min = std::numeric_limits<std::int64_t>::min();
+    if (blo == min && min % size != 0) return min - (min % size) - 1;
+    auto span = size - 1;
+    if (blo >= 0 && blo > std::numeric_limits<std::int64_t>::max() - span) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    return blo + span;
+}
+
 std::vector<BucketInfo> compute_table_buckets(
         sqlite3* db, const std::string& table, std::int64_t bucket_size) {
+    require_positive_bucket_size(bucket_size);
     // Get min and max rowid.
     std::string minmax_sql = "SELECT MIN(rowid), MAX(rowid) FROM " + quote_ident(table);
     auto stmt = prepare(db, minmax_sql.c_str());
@@ -1374,25 +1483,26 @@ std::vector<BucketInfo> compute_table_buckets(
     std::int64_t min_rid = sqlite3_column_int64(stmt.get(), 0);
     std::int64_t max_rid = sqlite3_column_int64(stmt.get(), 1);
 
-    std::int64_t lo_bucket = min_rid / bucket_size;
-    if (min_rid < 0) lo_bucket = (min_rid - bucket_size + 1) / bucket_size;
-    std::int64_t hi_bucket = max_rid / bucket_size;
-    if (max_rid < 0) hi_bucket = (max_rid - bucket_size + 1) / bucket_size;
+    std::int64_t lo_bucket = floor_div_bucket(min_rid, bucket_size);
+    std::int64_t hi_bucket = floor_div_bucket(max_rid, bucket_size);
 
     std::vector<BucketInfo> buckets;
-    for (std::int64_t k = lo_bucket; k <= hi_bucket; ++k) {
-        std::int64_t blo = k * bucket_size;
-        std::int64_t bhi = blo + bucket_size - 1;
+    if (lo_bucket > hi_bucket) return buckets;
+    for (std::int64_t k = lo_bucket;;) {
+        std::int64_t blo = saturating_mul_bucket(k, bucket_size);
+        std::int64_t bhi = bucket_hi_inclusive(blo, bucket_size);
 
         auto rows = compute_row_hashes(db, table, blo, bhi);
-        if (rows.empty()) continue;
-
-        std::uint64_t bucket_hash = 0;
-        for (const auto& row : rows) {
-            bucket_hash ^= hash_bucket_entry(row.rowid, row.hash);
+        if (!rows.empty()) {
+            std::uint64_t bucket_hash = 0;
+            for (const auto& row : rows) {
+                bucket_hash ^= hash_bucket_entry(row.rowid, row.hash);
+            }
+            buckets.push_back({blo, bhi, bucket_hash,
+                               static_cast<std::int64_t>(rows.size())});
         }
-        buckets.push_back({blo, bhi, bucket_hash,
-                           static_cast<std::int64_t>(rows.size())});
+        if (k == hi_bucket) break;
+        ++k;
     }
     return buckets;
 }
@@ -1400,6 +1510,7 @@ std::vector<BucketInfo> compute_table_buckets(
 std::vector<BucketHashEntry> compute_all_buckets(
         sqlite3* db, const std::set<std::string>* filter,
         std::int64_t bucket_size) {
+    require_positive_bucket_size(bucket_size);
     auto tables = get_tracked_tables(db, filter);
     std::vector<BucketHashEntry> result;
     for (const auto& table : tables) {
@@ -2082,7 +2193,8 @@ struct Master::Impl {
                 // Use the widest transmitted upper bound for this bucket so a
                 // bucket_size mismatch never leaves part of a bucket un-diffed;
                 // fall back to our own bucket span if unknown (F3).
-                std::int64_t hi = key.lo + config.bucket_size - 1;
+                std::int64_t hi = detail::bucket_hi_inclusive(
+                    key.lo, config.bucket_size);
                 auto hi_it = hi_map.find(key);
                 if (hi_it != hi_map.end()) hi = std::max(hi, hi_it->second);
                 need.ranges.push_back(
@@ -5648,9 +5760,20 @@ struct Replica::Impl {
                         std::to_string(seq + 1) + ", got " +
                         std::to_string(new_seq));
         }
+        // A seq gap is a transport problem and leaves the state alone so the
+        // missing changeset can still be applied. A failure of this apply
+        // cannot: the caller may catch it and otherwise read the replica as Live.
+        struct LatchError {
+            Replica::State* state;
+            bool failed = true;
+            ~LatchError() { if (failed) *state = Replica::State::Error; }
+        } latch{&state};
         // One transaction for the rows and the sequence. A failure rolls
         // both back so a partial apply is not committed and the persisted
         // sequence does not move past unapplied data.
+        // The suppressor outlives the transaction guard so a rollback cannot
+        // run the same user triggers the apply just skipped.
+        detail::IgnoreTriggerWrites ignore_triggers(db);
         detail::exec(db, "BEGIN");
         bool committed = false;
         struct TxGuard {
@@ -5716,6 +5839,7 @@ struct Replica::Impl {
         committed = true;
         seq = new_seq;
         observed_remote_seq = new_seq;
+        latch.failed = false;
         return events;
     }
 
@@ -5907,14 +6031,19 @@ struct Replica::Impl {
             fk_was_on = sqlite3_column_int(fk_stmt.get(), 0) != 0;
         }
         fk_stmt = detail::StmtGuard{};
-        if (fk_was_on) {
-            detail::exec(db, "PRAGMA foreign_keys = OFF");
-        }
 
         // Roll back the transaction and restore foreign_keys on any failure
         // between BEGIN and COMMIT (delete loop, write_seq, etc.) so an
         // exception never leaves the caller's connection with an open
         // transaction and FK enforcement disabled (F7).
+        // User triggers must not run for the patchset or the rowid deletes.
+        // The name check above stays outside this latch: a hostile delete
+        // name is refused before the transaction and the replica stays Live.
+        struct LatchError {
+            Replica::State* state;
+            bool failed = true;
+            ~LatchError() { if (failed) *state = Replica::State::Error; }
+        } latch{&state};
         bool committed = false;
         struct TxGuard {
             sqlite3* db;
@@ -5929,6 +6058,10 @@ struct Replica::Impl {
                 }
             }
         } tx_guard{db, fk_was_on, &committed};
+        detail::IgnoreTriggerWrites ignore_triggers(db);
+        if (fk_was_on) {
+            detail::exec(db, "PRAGMA foreign_keys = OFF");
+        }
 
         detail::exec(db, "BEGIN");
 
@@ -6018,6 +6151,7 @@ struct Replica::Impl {
             detail::exec(db, "PRAGMA foreign_keys = ON");
         }
 
+        latch.failed = false;
         state = Replica::State::Live;
         if (arrived_before_need) ++unpaired_early_diff_ready;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff applied, entering live at seq={}", seq);
@@ -6695,6 +6829,7 @@ struct Peer::Impl {
     }
 
     void check_live() {
+        if (state == Peer::State::Error) return;
         if (master_handshake_done && replica_handshake_done) {
             state = Peer::State::Live;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
@@ -6806,7 +6941,7 @@ struct Peer::Impl {
                     PeerMessage{SenderRole::AsReplica, std::move(our_hello.msg)},
                     our_hello.delivery});
 
-                check_live();
+                note_forwarded_error(result, false);
                 return result;
             }
         }
@@ -6830,7 +6965,7 @@ struct Peer::Impl {
                 om.delivery});
         }
 
-        check_live();
+        note_forwarded_error(result, std::holds_alternative<ErrorMsg>(msg.payload));
         return result;
     }
 
@@ -6869,10 +7004,28 @@ struct Peer::Impl {
         // Check if replica just went live.
         if (replica->state() == Replica::State::Live) {
             replica_handshake_done = true;
-            check_live();
         }
+        note_forwarded_error(result, std::holds_alternative<ErrorMsg>(msg.payload));
 
         return result;
+    }
+
+    // An ErrorMsg, or an inner replica that has entered Error, is the
+    // peer's failure. check_live must not promote over it. The hello
+    // fingerprint rewrite stays: bucket hashes still carry the real one.
+    void note_forwarded_error(PeerHandleResult& result, bool inbound_error) {
+        bool failed = inbound_error ||
+            (replica && replica->state() == Replica::State::Error);
+        if (!failed) {
+            for (const auto& sent : result.messages) {
+                if (std::holds_alternative<ErrorMsg>(sent.msg.payload)) {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if (failed) state = Peer::State::Error;
+        else check_live();
     }
 };
 
@@ -6958,10 +7111,19 @@ std::vector<PeerOutMessage> Peer::flush() {
 }
 
 PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
-    if (msg.sender_role == SenderRole::AsReplica) {
-        return impl_->handle_as_replica(msg);
-    } else {
-        return impl_->handle_as_master(msg);
+    try {
+        if (msg.sender_role == SenderRole::AsReplica) {
+            return impl_->handle_as_replica(msg);
+        } else {
+            return impl_->handle_as_master(msg);
+        }
+    } catch (...) {
+        // Apply failures throw before note_forwarded_error can observe the
+        // inner replica. A recoverable sequence gap leaves it Live.
+        if (impl_->replica && impl_->replica->state() == Replica::State::Error) {
+            impl_->state = State::Error;
+        }
+        throw;
     }
 }
 
@@ -7020,18 +7182,31 @@ const std::set<std::string>& Peer::remote_tables() const {
 
 void sync_handshake(Master& master, Replica& replica) {
     auto pending = master.handle_message(replica.hello().msg);
+    std::optional<ErrorMsg> failure;
+    auto note = [&](const Message& msg) {
+        if (const auto* err = std::get_if<ErrorMsg>(&msg)) failure = *err;
+    };
     while (!pending.empty()) {
         std::vector<OutMessage> for_master;
         for (const auto& out : pending) {
+            note(out.msg);
             auto hr = replica.handle_message(out.msg);
             for_master.insert(for_master.end(),
                               hr.messages.begin(), hr.messages.end());
         }
         pending.clear();
         for (const auto& out : for_master) {
+            note(out.msg);
             auto resp = master.handle_message(out.msg);
             pending.insert(pending.end(), resp.begin(), resp.end());
         }
+    }
+    // Auto-migration resets the replica to Init and does not throw.
+    // The caller handshakes again once the schemas match.
+    if (replica.state() == Replica::State::Error) {
+        if (failure) throw Error(failure->code, failure->detail);
+        throw Error(ErrorCode::InvalidState,
+                    "handshake stopped while the replica is in Error");
     }
 }
 
@@ -7055,6 +7230,9 @@ struct Relay::Impl {
         MasterConfig mc;
         mc.table_filter = config.table_filter;
         mc.on_log = config.on_log;
+        // Downstream sequence. The replica on this same connection must not
+        // use this key: a flush after an upstream apply would overwrite it.
+        mc.seq_key = "relay_down_seq";
         return mc;
     }
 
@@ -7064,6 +7242,11 @@ struct Relay::Impl {
         rc.on_conflict = config.on_conflict;
         rc.on_schema_mismatch = config.on_schema_mismatch;
         rc.on_log = config.on_log;
+        // Upstream sequence. An older relay stored one value under "seq".
+        // That value is not migrated: the downstream side may already have
+        // overwritten it, and a healthy one-at-a-time relay will resync
+        // from 0 on the next handshake rather than trust the old key.
+        rc.seq_key = "relay_up_seq";
         return rc;
     }
 
@@ -7124,17 +7307,23 @@ void Relay::reset() {
 
 void sync_handshake(Peer& client, Peer& server) {
     auto pending_for_server = client.start();
+    std::optional<ErrorMsg> failure;
+    auto note = [&](const PeerMessage& msg) {
+        if (const auto* err = std::get_if<ErrorMsg>(&msg.payload)) failure = *err;
+    };
     while (!pending_for_server.empty() ||
            client.state() != Peer::State::Live ||
            server.state() != Peer::State::Live) {
         std::vector<PeerOutMessage> pending_for_client;
         for (const auto& pout : pending_for_server) {
+            note(pout.msg);
             auto hr = server.handle_message(pout.msg);
             pending_for_client.insert(pending_for_client.end(),
                                       hr.messages.begin(), hr.messages.end());
         }
         pending_for_server.clear();
         for (const auto& pout : pending_for_client) {
+            note(pout.msg);
             auto hr = client.handle_message(pout.msg);
             pending_for_server.insert(pending_for_server.end(),
                                       hr.messages.begin(), hr.messages.end());
@@ -7145,22 +7334,39 @@ void sync_handshake(Peer& client, Peer& server) {
             break;
         }
     }
+    if (client.state() == Peer::State::Live &&
+        server.state() == Peer::State::Live) {
+        return;
+    }
+    if (failure) throw Error(failure->code, failure->detail);
+    throw Error(ErrorCode::InvalidState,
+                "peer handshake stopped before both peers were live");
 }
 
 void sync_handshake(Master& master, Relay& relay) {
     auto pending = master.handle_message(relay.hello().msg);
+    std::optional<ErrorMsg> failure;
+    auto note = [&](const Message& msg) {
+        if (const auto* err = std::get_if<ErrorMsg>(&msg)) failure = *err;
+    };
     while (!pending.empty()) {
         std::vector<OutMessage> for_master;
         for (const auto& out : pending) {
+            note(out.msg);
             auto resp = relay.handle_upstream(out.msg);
             for_master.insert(for_master.end(), resp.begin(), resp.end());
         }
         pending.clear();
         for (const auto& out : for_master) {
+            note(out.msg);
             auto resp = master.handle_message(out.msg);
             pending.insert(pending.end(), resp.begin(), resp.end());
         }
     }
+    // Relay has no public replica state. A handshake that carried an
+    // ErrorMsg and then ran out of messages did not finish. Auto-migration
+    // through this overload is untested.
+    if (failure) throw Error(failure->code, failure->detail);
 }
 
 } // namespace sqlpipe

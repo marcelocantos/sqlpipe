@@ -3,7 +3,10 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <cstdint>
+#include <limits>
 #include <sqlite3.h>
+#include <string>
 
 using namespace sqlpipe;
 
@@ -70,6 +73,25 @@ void handshake(Master& master, Replica& replica) {
             }
         }
     }
+}
+
+// Pump converge() until the replica has nothing left to send.
+void converge(Master& master, Replica& replica) {
+    auto pending = replica.converge();
+    for (int guard = 0; guard < 8 && !pending.empty(); ++guard) {
+        std::vector<OutMessage> back;
+        for (const auto& message : pending) {
+            auto resp = master.handle_message(message.msg);
+            back.insert(back.end(), resp.begin(), resp.end());
+        }
+        pending.clear();
+        for (const auto& message : back) {
+            auto hr = replica.handle_message(message.msg);
+            pending.insert(pending.end(),
+                           hr.messages.begin(), hr.messages.end());
+        }
+    }
+    REQUIRE(pending.empty());
 }
 
 HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
@@ -1099,11 +1121,15 @@ TEST_CASE("diff sync: delete-loop failure rolls back and restores FK (T21/F7)") 
     master.flush();
 
     // Replica has an extra row (id=2) the master lacks → master emits a
-    // delete for it; a BEFORE DELETE trigger aborts that delete.
+    // delete for it; the caller's authorizer aborts that delete. User
+    // triggers are disabled during apply, so they cannot inject a failure.
     replica_db.exec("INSERT INTO t VALUES (1, 'a')");
     replica_db.exec("INSERT INTO t VALUES (2, 'b')");
-    replica_db.exec("CREATE TRIGGER guard BEFORE DELETE ON t "
-                    "BEGIN SELECT RAISE(ABORT, 'no deletes'); END");
+    REQUIRE(sqlite3_set_authorizer(replica_db.db,
+        [](void*, int action, const char* table, const char*, const char*, const char*) {
+            return action == SQLITE_DELETE && table && std::string_view(table) == "t"
+                ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr) == SQLITE_OK);
     replica_db.exec("PRAGMA foreign_keys = ON");
 
     Replica replica(replica_db.db);
@@ -1112,6 +1138,10 @@ TEST_CASE("diff sync: delete-loop failure rolls back and restores FK (T21/F7)") 
     // Transaction must be rolled back and FK enforcement restored.
     CHECK(sqlite3_get_autocommit(replica_db.db) == 1);
     CHECK(replica_db.query_val("PRAGMA foreign_keys") == "1");
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(replica.current_seq() == 0);
+    CHECK(replica_db.count("t") == 2);
+    REQUIRE(sqlite3_set_authorizer(replica_db.db, nullptr, nullptr) == SQLITE_OK);
 }
 
 // T22/F8: a throw inside build_insert_patchset must not leave its
@@ -1381,4 +1411,199 @@ TEST_CASE("converge covers a table created after the master") {
     CHECK(replica.state() == Replica::State::Live);
     CHECK(replica_db.query_val("SELECT val FROM later WHERE id = 1") == "new");
     CHECK(replica_db.count("later") == 1);
+}
+
+// INTEGER PRIMARY KEY DESC is not a rowid alias: the logical id and the
+// rowid diverge, and a diff then inserts the master's row beside the
+// replica's. Rejecting the table is the safe outcome.
+TEST_CASE("descending INTEGER PRIMARY KEY cannot finish live with both rows") {
+    DB src, dst;
+    const char* schema = "CREATE TABLE t(id INTEGER PRIMARY KEY DESC, v TEXT)";
+    src.exec(schema);
+    dst.exec(schema);
+    try {
+        Master master(src.db);
+        Replica replica(dst.db);
+        sync_handshake(master, replica);
+        src.exec("INSERT INTO t(id, v) VALUES (5, 'master')");
+        dst.exec("INSERT INTO t(id, v) VALUES (9, 'local')");
+        converge(master, replica);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(src.query_val(
+                  "SELECT group_concat(id || '=' || v, ',') "
+                  "FROM (SELECT id, v FROM t ORDER BY id)") ==
+              dst.query_val(
+                  "SELECT group_concat(id || '=' || v, ',') "
+                  "FROM (SELECT id, v FROM t ORDER BY id)"));
+        FAIL("descending INTEGER PRIMARY KEY was replicated");
+    } catch (const Error& e) {
+        CHECK(e.code() == ErrorCode::WithoutRowidTable);
+    }
+}
+
+TEST_CASE("top rowid bucket is diffed when bucket_size is not a power of two") {
+    const auto rid = std::to_string(std::numeric_limits<std::int64_t>::max() - 10);
+    MasterConfig mc;
+    ReplicaConfig rc;
+    mc.bucket_size = rc.bucket_size = 1000;
+    DB src, dst;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    Master master(src.db, mc);
+    Replica replica(dst.db, rc);
+    sync_handshake(master, replica);
+    src.exec(("INSERT INTO t(id, v) VALUES (" + rid + ", 'master')").c_str());
+    dst.exec(("INSERT INTO t(id, v) VALUES (" + rid + ", 'replica')").c_str());
+    converge(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(dst.query_val("SELECT v FROM t") == "master");
+    CHECK(src.query_val("SELECT count(*) FROM t") ==
+          dst.query_val("SELECT count(*) FROM t"));
+}
+
+TEST_CASE("default bucket size still diffs a rowid near INT64_MAX") {
+    const auto rid = std::to_string(std::numeric_limits<std::int64_t>::max() - 10);
+    DB src, dst;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    Master master(src.db);
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    src.exec(("INSERT INTO t(id, v) VALUES (" + rid + ", 'master')").c_str());
+    dst.exec(("INSERT INTO t(id, v) VALUES (" + rid + ", 'replica')").c_str());
+    converge(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(dst.query_val("SELECT v FROM t") == "master");
+}
+
+TEST_CASE("negative rowid is diffed when bucket_size is not a power of two") {
+    MasterConfig mc;
+    ReplicaConfig rc;
+    mc.bucket_size = rc.bucket_size = 1000;
+    DB src, dst;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    Master master(src.db, mc);
+    Replica replica(dst.db, rc);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO t(id, v) VALUES (-1500, 'master')");
+    dst.exec("INSERT INTO t(id, v) VALUES (-1500, 'replica')");
+    converge(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(dst.query_val("SELECT v FROM t") == "master");
+}
+
+TEST_CASE("bucket_size of zero is rejected when buckets are computed") {
+    DB src, dst;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    src.exec("INSERT INTO t VALUES (1, 'a')");
+    MasterConfig mc;
+    ReplicaConfig rc;
+    mc.bucket_size = rc.bucket_size = 0;
+    Master master(src.db, mc);
+    Replica replica(dst.db, rc);
+    CHECK_THROWS_AS(sync_handshake(master, replica), Error);
+}
+
+TEST_CASE("schema mismatch handshake does not return while the replica is in Error") {
+    // TEXT versus NUMERIC is a mismatch sqlift can migrate, and that path
+    // resets the replica to Init. A callback that refuses the migration is
+    // what leaves the replica in Error.
+    DB master_db, replica_db;
+    master_db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)");
+    replica_db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, val NUMERIC)");
+    Master master(master_db.db);
+    ReplicaConfig rc;
+    rc.on_schema_mismatch = [](const SchemaVersion&, const SchemaVersion&,
+                               const std::string&) { return false; };
+    Replica replica(replica_db.db, rc);
+    CHECK_THROWS_AS(sync_handshake(master, replica), Error);
+    CHECK(replica.state() == Replica::State::Error);
+}
+
+TEST_CASE("review: rowid alias validation covers every role") {
+    for (const char* ddl : {
+            "CREATE TABLE t(id INTEGER PRIMARY KEY DESC, v TEXT)",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY ASC, v TEXT)",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE TABLE t(id INTEGER, v TEXT, PRIMARY KEY(id DESC))"}) {
+        CAPTURE(ddl);
+        const bool rejected = std::string(ddl).find("KEY DESC") != std::string::npos;
+        for (const std::string role : {"master", "replica", "relay", "client", "server"}) {
+            CAPTURE(role);
+            DB db;
+            db.exec(ddl);
+            bool threw = false;
+            try {
+                if (role == "master") { Master value(db.db); }
+                if (role == "replica") { Replica value(db.db); }
+                if (role == "relay") { Relay value(db.db); }
+                if (role == "client") {
+                    PeerConfig cfg;
+                    cfg.owned_tables = {"t"};
+                    Peer value(db.db, cfg);
+                    value.start();
+                }
+                if (role == "server") {
+                    DB remote;
+                    remote.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+                    PeerConfig client_cfg;
+                    client_cfg.owned_tables = {"t"};
+                    Peer client(remote.db, client_cfg);
+                    PeerConfig server_cfg;
+                    server_cfg.role = PeerRole::Server;
+                    Peer server(db.db, server_cfg);
+                    server.handle_message(client.start().front().msg);
+                }
+            } catch (const Error& e) {
+                threw = true;
+                CHECK(e.code() == ErrorCode::WithoutRowidTable);
+            }
+            CHECK(threw == rejected);
+            if (!rejected) {
+                db.exec("INSERT INTO t VALUES (5, 'row')");
+                CHECK(db.query_val("SELECT rowid FROM t") == "5");
+            }
+        }
+    }
+}
+
+TEST_CASE("review: bucket ranges retain their rowid grid on the wire") {
+    const struct {
+        const char* rowid;
+        std::int64_t size, lo, hi;
+    } cases[] = {
+        {"-2000", 1000, -2000, -1001},
+        {"-1000", 1000, -1000, -1},
+        {"-1", 1000, -1000, -1},
+        {"0", 1000, 0, 999},
+        {"1000", 1000, 1000, 1999},
+        {"9223372036854775797", 1000, 9223372036854775000LL, INT64_MAX},
+        {"9223372036854775797", 1024, 9223372036854774784LL, INT64_MAX},
+        // Clip only the unrepresentable portion of the mathematical bucket.
+        {"-9223372036854775808", 1000, INT64_MIN, -9223372036854775001LL},
+        {"-9223372036854775808", 1024, INT64_MIN, -9223372036854774785LL},
+        {"-9223372036854775808", INT64_MAX, INT64_MIN, INT64_MIN},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.rowid);
+        CAPTURE(c.size);
+        DB db;
+        db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+        db.exec((std::string("INSERT INTO t VALUES (") + c.rowid + ", 'row')").c_str());
+        ReplicaConfig cfg;
+        cfg.bucket_size = c.size;
+        Replica replica(db.db, cfg);
+        auto msg = replica.converge();
+        REQUIRE(msg.size() == 1);
+        const auto wire = serialize(msg.front().msg);
+        const auto decoded = deserialize(wire);
+        const auto& buckets = std::get<BucketHashesMsg>(decoded).buckets;
+        REQUIRE(buckets.size() == 1);
+        CHECK(buckets.front().bucket_lo == c.lo);
+        CHECK(buckets.front().bucket_hi == c.hi);
+        CHECK(buckets.front().row_count == 1);
+    }
 }

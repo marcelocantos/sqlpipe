@@ -3,7 +3,11 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <filesystem>
+#include <memory>
 #include <sqlite3.h>
+#include <string>
+#include <unistd.h>
 
 using namespace sqlpipe;
 
@@ -2149,4 +2153,70 @@ TEST_CASE("integration: three-valued NULL semantics in predicates") {
     msgs = master.flush();
     result = deliver(msgs, replica);
     REQUIRE(result.subscriptions.size() == 1);
+}
+
+TEST_CASE("relay keeps the upstream sequence across reopen") {
+    auto path = std::filesystem::temp_directory_path() /
+        ("sqlpipe-relay-seq-" + std::to_string(static_cast<long long>(getpid())));
+    std::filesystem::remove(path);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::filesystem::remove(path); }
+    } cleanup{path};
+
+    auto exec = [](sqlite3* db, const char* sql) {
+        char* err = nullptr;
+        int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
+        if (rc != SQLITE_OK) {
+            std::string msg = err ? err : "error";
+            sqlite3_free(err);
+            throw std::runtime_error(msg);
+        }
+    };
+    auto cell = [](sqlite3* db, const char* sql) {
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+        std::string out;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (auto* text = sqlite3_column_text(stmt, 0)) {
+                out = reinterpret_cast<const char*>(text);
+            }
+        }
+        sqlite3_finalize(stmt);
+        return out;
+    };
+
+    DB src;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)");
+    Master master(src.db);
+    src.exec("INSERT INTO t VALUES (1, 1)");
+    master.flush();
+    src.exec("UPDATE t SET v = 2 WHERE id = 1");
+    master.flush();
+    src.exec("UPDATE t SET v = 3 WHERE id = 1");
+    master.flush();
+
+    {
+        sqlite3* raw = nullptr;
+        REQUIRE(sqlite3_open(path.c_str(), &raw) == SQLITE_OK);
+        exec(raw, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)");
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(raw, sqlite3_close);
+        Relay relay(raw);
+        sync_handshake(master, relay);
+        CHECK(cell(raw, "SELECT v FROM t WHERE id = 1") == "3");
+        CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_up_seq'") == "3");
+        CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_down_seq'") == "1");
+    }
+
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open(path.c_str(), &raw) == SQLITE_OK);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> reopened(raw, sqlite3_close);
+    Relay relay(raw);
+    sync_handshake(master, relay);
+    src.exec("UPDATE t SET v = 4 WHERE id = 1");
+    for (const auto& message : master.flush()) relay.handle_upstream(message.msg);
+    CHECK(cell(raw, "SELECT v FROM t WHERE id = 1") == "4");
+    CHECK(cell(src.db, "SELECT v FROM t WHERE id = 1") == "4");
+    CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_up_seq'") == "4");
+    CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_down_seq'") == "2");
 }

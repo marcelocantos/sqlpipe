@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <sqlite3.h>
+#include <string>
 
 using namespace sqlpipe;
 
@@ -325,4 +326,212 @@ TEST_CASE("replica: unsubscribe stops delivery") {
     // by subscribing again and getting a new ID.
     auto sub_id2 = r.subscribe("SELECT * FROM t1");
     CHECK(sub_id2 != sub_id);
+}
+
+std::string cell(sqlite3* db, const char* sql) {
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);
+    std::string out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (auto* text = sqlite3_column_text(stmt, 0)) {
+            out = reinterpret_cast<const char*>(text);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+TEST_CASE("user trigger does not run again when a changeset is applied") {
+    const char* schema =
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, n INTEGER);"
+        "CREATE TRIGGER bump AFTER INSERT ON item BEGIN "
+        "  UPDATE item SET n = n + 10 WHERE id = new.id; "
+        "END;";
+    bool batch = false;
+    SUBCASE("single-message delivery") {}
+    SUBCASE("batched delivery") { batch = true; }
+    DB src, dst;
+    src.exec(schema);
+    dst.exec(schema);
+    Master master(src.db);
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO item(id, n) VALUES (1, 1)");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    if (batch) {
+        const Message batch_messages[] = {messages.front().msg};
+        replica.handle_messages(batch_messages);
+    } else {
+        replica.handle_message(messages.front().msg);
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(cell(src.db, "SELECT n FROM item WHERE id = 1") == "11");
+    CHECK(cell(dst.db, "SELECT n FROM item WHERE id = 1") == "11");
+}
+
+TEST_CASE("user trigger does not run again when a diff is applied") {
+    const char* schema =
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, n INTEGER);"
+        "CREATE TRIGGER bump AFTER INSERT ON item BEGIN "
+        "  UPDATE item SET n = n + 10 WHERE id = new.id; "
+        "END;";
+    DB src, dst;
+    src.exec(schema);
+    dst.exec(schema);
+    Master master(src.db);
+    src.exec("INSERT INTO item(id, n) VALUES (1, 1)");
+    master.flush();
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(cell(src.db, "SELECT n FROM item WHERE id = 1") == "11");
+    CHECK(cell(dst.db, "SELECT n FROM item WHERE id = 1") == "11");
+}
+
+TEST_CASE("replica-only trigger does not add a row the master does not have") {
+    DB src, dst;
+    src.exec("CREATE TABLE item(id INTEGER PRIMARY KEY, n INTEGER);"
+             "CREATE TABLE alog(id INTEGER PRIMARY KEY, n INTEGER);");
+    dst.exec("CREATE TABLE item(id INTEGER PRIMARY KEY, n INTEGER);"
+             "CREATE TABLE alog(id INTEGER PRIMARY KEY, n INTEGER);"
+             "CREATE TRIGGER audit AFTER INSERT ON item BEGIN "
+             "  INSERT INTO alog(n) VALUES (new.n); "
+             "END;");
+    Master master(src.db);
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO item(id, n) VALUES (1, 7)");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(cell(src.db, "SELECT n FROM item WHERE id = 1") == "7");
+    CHECK(cell(dst.db, "SELECT n FROM item WHERE id = 1") == "7");
+    CHECK(cell(src.db, "SELECT count(*) FROM alog") == "0");
+    CHECK(cell(dst.db, "SELECT count(*) FROM alog") == "0");
+}
+
+TEST_CASE("changeset apply failure leaves the replica in Error") {
+    bool batch = false;
+    SUBCASE("single-message delivery") {}
+    SUBCASE("batched delivery") { batch = true; }
+    DB src, dst;
+    src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+             "CREATE UNIQUE INDEX t_v ON t(v);");
+    Master master(src.db);
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    src.exec("INSERT INTO t VALUES (1, 'a')");
+    for (const auto& message : master.flush()) replica.handle_message(message.msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == 1);
+    src.exec("INSERT INTO t VALUES (2, 'a')");
+    const auto messages = master.flush();
+    REQUIRE(messages.size() == 1);
+    if (batch) {
+        const Message batch_messages[] = {messages.front().msg};
+        CHECK_THROWS_AS(replica.handle_messages(batch_messages), Error);
+    } else {
+        CHECK_THROWS_AS(replica.handle_message(messages.front().msg), Error);
+    }
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(replica.current_seq() == 1);
+    CHECK(cell(dst.db, "SELECT count(*) FROM t") == "1");
+    CHECK(cell(src.db, "SELECT count(*) FROM t") == "2");
+}
+
+TEST_CASE("review: trigger DELETE is not replayed and caller authorizer survives") {
+    bool diff = false;
+    SUBCASE("live") {}
+    SUBCASE("diff") { diff = true; }
+    DB src, dst;
+    const char* schema =
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, n INTEGER);"
+        "CREATE TABLE audit(id INTEGER PRIMARY KEY);"
+        "INSERT INTO audit VALUES (1), (2);"
+        "CREATE TRIGGER prune AFTER INSERT ON item BEGIN "
+        "DELETE FROM audit WHERE id = (SELECT MIN(id) FROM audit); END;";
+    src.exec(schema);
+    dst.exec(schema);
+    Master master(src.db);
+    Replica replica(dst.db);
+    sync_handshake(master, replica);
+    int authorized = 0;
+    REQUIRE(sqlite3_set_authorizer(dst.db,
+        [](void* ctx, int, const char*, const char*, const char*, const char*) {
+            ++*static_cast<int*>(ctx);
+            return SQLITE_OK;
+        }, &authorized) == SQLITE_OK);
+    src.exec("INSERT INTO item VALUES (1, 7)");
+    if (diff) {
+        master.flush();
+        replica.reset();
+        sync_handshake(master, replica);
+    } else {
+        for (const auto& msg : master.flush()) replica.handle_message(msg.msg);
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(dst.db, "SELECT id FROM audit ORDER BY id", -1,
+                              &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(stmt, 0) == 2);
+    CHECK(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    authorized = 0;
+    dst.exec("SELECT id FROM item");
+    CHECK(authorized > 0);
+    sqlite3_set_authorizer(dst.db, nullptr, nullptr);
+    // Normal local writes still run the trigger after apply.
+    dst.exec("INSERT INTO item VALUES (2, 8)");
+    REQUIRE(sqlite3_prepare_v2(dst.db, "SELECT COUNT(*) FROM audit", -1,
+                              &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(stmt, 0) == 0);
+    sqlite3_finalize(stmt);
+}
+
+TEST_CASE("review: RAISE bodies are disabled and TEMP triggers fail closed") {
+    for (const std::string mode : {"live", "batch", "diff", "temp"}) {
+        CAPTURE(mode);
+        DB src, dst;
+        src.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+        dst.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+        Master master(src.db);
+        Replica replica(dst.db);
+        sync_handshake(master, replica);
+        dst.exec((std::string("CREATE ") + (mode == "temp" ? "TEMP " : "") +
+                  "TRIGGER guard BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE); END").c_str());
+        src.exec("INSERT INTO t VALUES (1, 'row')");
+        const auto msgs = master.flush();
+        REQUIRE(msgs.size() == 1);
+        if (mode == "temp") {
+            CHECK_THROWS_AS(replica.handle_message(msgs.front().msg), Error);
+            CHECK(replica.state() == Replica::State::Error);
+            CHECK(replica.current_seq() == 0);
+        } else {
+            if (mode == "diff") {
+                replica.reset();
+                sync_handshake(master, replica);
+            } else if (mode == "batch") {
+                const Message batch[] = {msgs.front().msg};
+                replica.handle_messages(batch);
+            } else {
+                replica.handle_message(msgs.front().msg);
+            }
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(replica.current_seq() == master.current_seq());
+        }
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(dst.db, "SELECT COUNT(*) FROM t", -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        CHECK(sqlite3_column_int(stmt, 0) == (mode == "temp" ? 0 : 1));
+        sqlite3_finalize(stmt);
+        int enabled = 0;
+        REQUIRE(sqlite3_db_config(dst.db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &enabled) == SQLITE_OK);
+        CHECK(enabled == 1);
+    }
 }

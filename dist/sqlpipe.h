@@ -1294,14 +1294,17 @@ std::string generate_migration(const std::string& old_ddl,
 
 /// Drive the Master/Replica handshake protocol to completion when both
 /// are in the same process. Exchanges messages until no more remain.
+/// Throws if the replica is in Error when the exchange stops. An
+/// auto-migration that resets the replica to Init does not throw.
 void sync_handshake(Master& master, Replica& replica);
 
 /// Drive the Peer handshake protocol to completion when both peers are
-/// in the same process. The client initiates; messages are exchanged
-/// until both peers reach Live state or no more messages remain.
+/// in the same process. The client initiates. Throws if the exchange
+/// stops before both peers are Live.
 void sync_handshake(Peer& client, Peer& server);
 
-/// Drive the Master/Relay handshake (upstream side).
+/// Drive the Master/Relay handshake (upstream side). Throws if the
+/// exchange includes an ErrorMsg. Relay has no public replica state.
 void sync_handshake(Master& master, Relay& relay);
 
 } // namespace sqlpipe

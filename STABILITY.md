@@ -316,9 +316,9 @@ class Subscription {
 | `Message deserialize(std::span<const uint8_t>)` | **Stable** |
 | `std::vector<uint8_t> serialize(const PeerMessage&)` | **Stable** |
 | `PeerMessage deserialize_peer(std::span<const uint8_t>)` | **Stable** |
-| `void sync_handshake(Master&, Replica&)` | **Stable** |
-| `void sync_handshake(Peer& client, Peer& server)` | **Stable** |
-| `void sync_handshake(Master&, Relay&)` | **Stable** |
+| `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
+| `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |
+| `void sync_handshake(Master&, Relay&)` | **Stable** (throws if the exchange includes an `ErrorMsg`) |
 | `QueryResult query(sqlite3* db, const std::string& sql)` | **Stable** |
 | `std::string generate_migration(const std::string&, const std::string&)` | **Fluid** (new in v0.19.0) |
 
@@ -359,7 +359,9 @@ The following C APIs are bundled into `dist/sqlpipe.h` and available to consumer
 |---|---|---|
 | `_sqlpipe_meta` | `CREATE TABLE _sqlpipe_meta(key TEXT PRIMARY KEY, value)` | **Stable** |
 
-Keys: `seq` (Master/Replica solo), `master_seq` / `replica_seq` (Peer mode).
+Keys: `seq` (Master/Replica solo), `master_seq` / `replica_seq` (Peer mode),
+`relay_up_seq` / `relay_down_seq` (Relay). An older relay's single `seq` key
+is not migrated; the next handshake resyncs.
 
 ## Recovery contract
 
@@ -394,6 +396,9 @@ The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.p
 
 ## Gaps
 
+- Replication apply refuses connections with TEMP triggers. SQLite's trigger
+  disable setting deliberately leaves TEMP triggers enabled; refusing the
+  connection prevents their side effects from silently diverging rows.
 - Database and Subscription APIs are new and marked Fluid — need real-world
   usage to validate the design before stabilising.
 - Database does not yet expose sqldeep FK-guided transpilation (only
@@ -405,9 +410,9 @@ The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.p
   for duplicate queries).
 - Multi-master replication (more than two peers).
 - WITHOUT ROWID tables, and any table whose primary key is not a single
-  `INTEGER PRIMARY KEY` rowid alias (composite or non-`INTEGER` PKs). Diff sync
-  is rowid-keyed and requires a rowid alias; such tables are rejected at
-  construction.
+  ascending `INTEGER PRIMARY KEY` rowid alias (composite, non-`INTEGER`, or
+  `INTEGER PRIMARY KEY DESC`). Diff sync is rowid-keyed and requires a rowid
+  alias; such tables are rejected at construction.
 - Incremental View Maintenance for subscriptions.
 
 

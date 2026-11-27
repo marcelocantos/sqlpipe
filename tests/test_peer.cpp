@@ -732,3 +732,43 @@ TEST_CASE("peer: subscribe receives updates through handle_message") {
     }
     CHECK(result2.subscriptions.empty());
 }
+
+TEST_CASE("peer schema mismatch does not finish the handshake in Diffing") {
+    DB client_db, server_db;
+    client_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
+                   "CREATE TABLE theirs(id INTEGER PRIMARY KEY, val TEXT);");
+    server_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
+                   "CREATE TABLE theirs(id INTEGER PRIMARY KEY, val NUMERIC);");
+    PeerConfig cc;
+    cc.role = PeerRole::Client;
+    cc.owned_tables = {"mine"};
+    PeerConfig sc;
+    sc.role = PeerRole::Server;
+    Peer client(client_db.db, cc);
+    Peer server(server_db.db, sc);
+    CHECK_THROWS_AS(sync_handshake(client, server), Error);
+    CHECK(client.state() == Peer::State::Error);
+    CHECK(server.state() == Peer::State::Error);
+}
+
+TEST_CASE("review: peer reflects a thrown inner replica failure") {
+    DB client_db, server_db;
+    for (auto* db : {&client_db, &server_db}) {
+        db->exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
+                 "CREATE TABLE theirs(id INTEGER PRIMARY KEY, v TEXT)");
+    }
+    PeerConfig cc;
+    cc.owned_tables = {"mine"};
+    PeerConfig sc;
+    sc.role = PeerRole::Server;
+    Peer client(client_db.db, cc);
+    Peer server(server_db.db, sc);
+    sync_handshake(client, server);
+    REQUIRE(server.state() == Peer::State::Live);
+    server_db.exec("CREATE UNIQUE INDEX mine_v ON mine(v)");
+    client_db.exec("INSERT INTO mine VALUES (1, 'same'), (2, 'same')");
+    const auto msgs = client.flush();
+    REQUIRE(msgs.size() == 1);
+    CHECK_THROWS_AS(server.handle_message(msgs.front().msg), Error);
+    CHECK(server.state() == Peer::State::Error);
+}

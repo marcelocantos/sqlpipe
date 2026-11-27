@@ -670,6 +670,7 @@ std::vector<detail::RowHashInfo> pg_row_hashes(PGconn* c, const PgTable& t,
 std::vector<BucketHashEntry> pg_all_buckets(PGconn* c,
                                             const std::vector<PgTable>& tables,
                                             std::int64_t bucket_size) {
+    detail::require_positive_bucket_size(bucket_size);
     std::vector<BucketHashEntry> out;
     for (const auto& t : tables) {
         auto* r = pg_query(c, "SELECT MIN(" + pg_quote_id(t.pk) + "), MAX(" +
@@ -682,19 +683,20 @@ std::vector<BucketHashEntry> pg_all_buckets(PGconn* c,
         auto min_pk = std::stoll(PQgetvalue(r, 0, 0));
         auto max_pk = std::stoll(PQgetvalue(r, 0, 1));
         PQclear(r);
-        auto lo_b = min_pk / bucket_size;
-        if (min_pk < 0) lo_b = (min_pk - bucket_size + 1) / bucket_size;
-        auto hi_b = max_pk / bucket_size;
-        if (max_pk < 0) hi_b = (max_pk - bucket_size + 1) / bucket_size;
-        for (auto k = lo_b; k <= hi_b; ++k) {
-            auto blo = k * bucket_size;
-            auto bhi = blo + bucket_size - 1;
+        auto lo_b = detail::floor_div_bucket(min_pk, bucket_size);
+        auto hi_b = detail::floor_div_bucket(max_pk, bucket_size);
+        if (lo_b > hi_b) continue;
+        for (auto k = lo_b;;) {
+            auto blo = detail::saturating_mul_bucket(k, bucket_size);
+            auto bhi = detail::bucket_hi_inclusive(blo, bucket_size);
             auto rows = pg_row_hashes(c, t, blo, bhi);
             std::uint64_t bh = 0;
             for (const auto& row : rows)
                 bh ^= detail::hash_bucket_entry(row.rowid, row.hash);
             out.push_back({t.name, blo, bhi, bh,
                            static_cast<std::int64_t>(rows.size())});
+            if (k == hi_b) break;
+            ++k;
         }
     }
     return out;

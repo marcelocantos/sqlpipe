@@ -17,8 +17,9 @@ Use the headers in `go/sqlpipe/internal/c/deepparser` and compile its
 `arena.c`, `liteparser.c`, `lp_tokenize.c`, `lp_unparse.c`, and `parse.c` as C.
 Requires SQLite 3 on the include path. All tables must have a single
 `INTEGER PRIMARY KEY` (a rowid alias). Composite primary keys, non-`INTEGER`
-primary keys (e.g. `TEXT`), and `WITHOUT ROWID` tables are not supported and are
-rejected at `Master`/`Replica` construction with `WithoutRowidTable`.
+primary keys (e.g. `TEXT`), `INTEGER PRIMARY KEY DESC` (not a rowid alias),
+and `WITHOUT ROWID` tables are not supported and are rejected at
+`Master`/`Replica` construction with `WithoutRowidTable`.
 
 ## API
 
@@ -73,6 +74,9 @@ master.schema_version();                     // schema fingerprint
 `MasterConfig`:
 - `table_filter` — `optional<set<string>>`. `nullopt` = all tables, empty = none.
 - `bucket_size` — rows per bucket for diff protocol (default 1024).
+  A non-positive size is rejected when buckets are computed. The last
+  bucket includes a rowid near the top of the int64 range for any
+  positive size, not only powers of two.
 - `exclusive_replica` — this Master serves exactly one replica (Peer sets
   it). The flush session restarts when the handshake diff is built, and
   rows it recorded ride in that diff, so a write committed mid-handshake
@@ -90,6 +94,7 @@ HandleResult r = replica.handle_message(incoming);
 replica.current_seq();
 replica.schema_version();
 replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (or Error)
+// A failed changeset or diff apply leaves Error. A sequence gap does not.
 
 // Preferred reconnect: converge() — no HelloMsg required
 auto buckets = replica.converge();             // vector<OutMessage> (BucketHashesMsg)
@@ -107,6 +112,7 @@ replica.reset();              // return to Init; subscriptions preserved
   Abort.
 - `table_filter` — `optional<set<string>>`. `nullopt` = all tables, empty = none.
 - `bucket_size` — rows per bucket for diff protocol (default 1024).
+  A non-positive size is rejected when buckets are computed.
 - `queue_while_predicting` — `bool`, default `false`. See **Optimistic
   prediction** below.
 
@@ -372,7 +378,10 @@ for (auto& om : peer_msgs) {
 - `PeerOutMessage` — `.msg` (`PeerMessage`) + `.delivery`
 - `PeerHandleResult` — `.messages` (`vector<PeerOutMessage>`), `.changes` (row events)
 - `Relay` — C++-only chain node (`hello` / `handle_upstream` /
-  `handle_downstream` return `OutMessage`). No C ABI.
+  `handle_downstream` return `OutMessage`). No C ABI. Upstream and
+  downstream sequences are `relay_up_seq` and `relay_down_seq` in
+  `_sqlpipe_meta`. An older database that stored one `seq` key is not
+  migrated; the next handshake resyncs.
 - `serialize(msg)` / `deserialize(buf)` — wire format:
   `[4B LE length][1B tag][payload]`. Changeset blobs within payloads use
   compression framing: `[u32 len][u8 type][data]` where type `0x00` =
@@ -436,8 +445,15 @@ the C-API prediction symbols. The owner gate runs `swift test`.
   reads from triggers re-evaluation. JOIN queries fire on either table.
 - Diff sync happens automatically during handshake: bucket hash exchange
   discovers differences, then only the delta is transferred.
+- User triggers do not run again while a changeset or a diff is applied.
+  The master's session already recorded their effects. Apply preserves the
+  caller's authorizer and trigger-enable setting. Connections with TEMP
+  triggers are refused: SQLite's disable switch leaves those triggers enabled.
 - Schema mismatch is an error (not auto-resolved). Migrate schemas before
   connecting, or use `Database` which handles migration automatically.
+  `sync_handshake` throws if two peers stop before both are Live, or if a
+  master/replica exchange stops with the replica in Error. The hello
+  fingerprint rewrite stays; bucket hashes still carry the real fingerprint.
 - Prediction is Replica-only (not on Master). With `queue_while_predicting`,
   you own the hold: end the prediction or truth stays frozen.
 - One prediction at a time; `reset()` drops any queued inbound messages

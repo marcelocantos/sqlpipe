@@ -564,4 +564,37 @@ TEST_CASE("postgres peer ownership handshake (T34.4)") {
     CHECK(b.scalar("SELECT v FROM left_t WHERE id = 1") == "from-a");
 }
 
+TEST_CASE("postgres: signed bucket limits retain mathematical ranges") {
+    if (!std::getenv("PGPORT")) {
+        MESSAGE("no isolated PGPORT — run with scripts/with-postgres.sh");
+        return;
+    }
+    REQUIRE(server_ready());
+    for (const auto rid : {INT64_MAX - 10, INT64_MIN}) {
+        CAPTURE(rid);
+        Pg source("sqlpipe_m"), target("sqlpipe_r");
+        source.exec("CREATE TABLE t(id BIGINT PRIMARY KEY, v TEXT)");
+        target.exec("CREATE TABLE t(id BIGINT PRIMARY KEY, v TEXT)");
+        source.exec(("INSERT INTO t VALUES (" + std::to_string(rid) + ", 'master')").c_str());
+        MasterConfig mc;
+        ReplicaConfig rc;
+        mc.bucket_size = rc.bucket_size = 1000;
+        Master master(source.conn, mc);
+        Replica replica(target.conn, rc);
+        auto probe = replica.converge();
+        REQUIRE(probe.size() == 1);
+        auto response = master.handle_message(probe.front().msg);
+        REQUIRE(response.size() == 1);
+        auto decoded = deserialize(serialize(response.front().msg));
+        const auto& ranges = std::get<NeedBucketsMsg>(decoded).ranges;
+        REQUIRE(ranges.size() == 1);
+        CHECK(ranges.front().lo == (rid < 0 ? INT64_MIN : 9223372036854775000LL));
+        CHECK(ranges.front().hi == (rid < 0 ? -9223372036854775001LL : INT64_MAX));
+        replica.reset();
+        sync_handshake(master, replica);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(target.scalar("SELECT v FROM t") == "master");
+    }
+}
+
 #endif
