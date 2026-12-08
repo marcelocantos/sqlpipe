@@ -6158,6 +6158,70 @@ struct Replica::Impl {
 
         return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
     }
+
+    // One phase visit for both Replica::handle_message and
+    // Replica::handle_messages. When changeset_for_notify is set and this
+    // message is a live ChangesetMsg, it receives that blob so the
+    // single-message path can pass it to QueryWatch::notify. The batch
+    // path leaves it null and notifies by affected table only.
+    HandleResult visit_master_message(const Message& msg,
+                                      const Changeset** changeset_for_notify = nullptr) {
+        return std::visit([&](const auto& m) -> HandleResult {
+            using T = std::decay_t<decltype(m)>;
+
+            if constexpr (std::is_same_v<T, HelloMsg>) {
+                return handle_hello_from_master(m);
+            }
+            else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
+                return handle_need_buckets(m);
+            }
+            else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
+                return handle_diff_ready(m);
+            }
+            else if constexpr (std::is_same_v<T, ChangesetMsg>) {
+                // Leave the state alone. A changeset that arrives during
+                // converge is early, not fatal: latching Error here makes the
+                // in-flight DiffReady refuse, and the replica stays wedged.
+                if (state != Replica::State::Live) {
+                    return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
+                        "received ChangesetMsg in unexpected state"}})}, {}, {}};
+                }
+                if (changeset_for_notify) *changeset_for_notify = &m.data;
+                auto events = apply_changeset(m.data, m.seq);
+                SQLPIPE_LOG(config.on_log, LogLevel::Debug, "applied changeset seq={}", m.seq);
+                return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
+            }
+            else if constexpr (std::is_same_v<T, ErrorMsg>) {
+                if (m.code == ErrorCode::SchemaMismatch) {
+                    bool resolved = false;
+                    if (config.on_schema_mismatch) {
+                        auto my_sv = detail::compute_schema_fingerprint(db, filter());
+                        resolved = config.on_schema_mismatch(
+                            m.remote_schema_version, my_sv,
+                            m.remote_schema_sql);
+                    } else if (!m.remote_schema_sql.empty()) {
+                        resolved = detail::auto_migrate_schema(
+                            db, m.remote_schema_sql, config.on_log);
+                    }
+                    if (resolved) {
+                        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                                    "schema mismatch resolved, "
+                                    "resetting to Init");
+                        state = Replica::State::Init;
+                        seq = detail::read_seq(db, config.seq_key);
+                        return {};
+                    }
+                }
+                state = Replica::State::Error;
+                SQLPIPE_LOG(config.on_log, LogLevel::Error, "received error from master: {}", m.detail);
+                return {};
+            }
+            else {
+                return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
+                    "unexpected message type from master"}})}, {}, {}};
+            }
+        }, msg);
+    }
 };
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -6275,65 +6339,7 @@ HandleResult Replica::handle_message(const Message& msg) {
 
     auto prev_state = impl_->state;
     const Changeset* changeset_data = nullptr;  // for predicate-aware notify
-    auto result = std::visit([&](const auto& m) -> HandleResult {
-        using T = std::decay_t<decltype(m)>;
-
-        if constexpr (std::is_same_v<T, HelloMsg>) {
-            return impl_->handle_hello_from_master(m);
-        }
-        else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
-            return impl_->handle_need_buckets(m);
-        }
-        else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
-            return impl_->handle_diff_ready(m);
-        }
-        else if constexpr (std::is_same_v<T, ChangesetMsg>) {
-            // Leave the state alone. A changeset that arrives during
-            // converge is early, not fatal: latching Error here makes the
-            // in-flight DiffReady refuse, and the replica stays wedged.
-            if (impl_->state != State::Live) {
-                return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                    "received ChangesetMsg in unexpected state"}})}, {}, {}};
-            }
-            changeset_data = &m.data;
-            auto events = impl_->apply_changeset(m.data, m.seq);
-            SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug, "applied changeset seq={}", m.seq);
-            return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
-        }
-        else if constexpr (std::is_same_v<T, ErrorMsg>) {
-            if (m.code == ErrorCode::SchemaMismatch) {
-                bool resolved = false;
-                if (impl_->config.on_schema_mismatch) {
-                    // User callback gets first shot.
-                    auto my_sv = schema_version();
-                    resolved = impl_->config.on_schema_mismatch(
-                        m.remote_schema_version, my_sv,
-                        m.remote_schema_sql);
-                } else if (!m.remote_schema_sql.empty()) {
-                    // Auto-migrate: use sqlift to adopt master's schema.
-                    resolved = detail::auto_migrate_schema(
-                        impl_->db, m.remote_schema_sql,
-                        impl_->config.on_log);
-                }
-                if (resolved) {
-                    SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info,
-                                "schema mismatch resolved, "
-                                "resetting to Init");
-                    impl_->state = State::Init;
-                    impl_->seq = detail::read_seq(
-                        impl_->db, impl_->config.seq_key);
-                    return {};
-                }
-            }
-            impl_->state = State::Error;
-            SQLPIPE_LOG(impl_->config.on_log, LogLevel::Error, "received error from master: {}", m.detail);
-            return {};
-        }
-        else {
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "unexpected message type from master"}})}, {}, {}};
-        }
-    }, msg);
+    auto result = impl_->visit_master_message(msg, &changeset_data);
 
     // Evaluate subscriptions only when Live — never during handshake or
     // diff sync, where schema may be incomplete or data in flux.
@@ -6401,59 +6407,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
     std::set<std::string> affected;
 
     for (const auto& msg : msgs) {
-        auto result = std::visit([&](const auto& m) -> HandleResult {
-            using T = std::decay_t<decltype(m)>;
-
-            if constexpr (std::is_same_v<T, HelloMsg>) {
-                return impl_->handle_hello_from_master(m);
-            }
-            else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
-                return impl_->handle_need_buckets(m);
-            }
-            else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
-                return impl_->handle_diff_ready(m);
-            }
-            else if constexpr (std::is_same_v<T, ChangesetMsg>) {
-                if (impl_->state != State::Live) {
-                    return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                        "received ChangesetMsg in unexpected state"}})}, {}, {}};
-                }
-                auto events = impl_->apply_changeset(m.data, m.seq);
-                SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug, "applied changeset seq={}", m.seq);
-                return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
-            }
-            else if constexpr (std::is_same_v<T, ErrorMsg>) {
-                if (m.code == ErrorCode::SchemaMismatch) {
-                    bool resolved = false;
-                    if (impl_->config.on_schema_mismatch) {
-                        auto my_sv = schema_version();
-                        resolved = impl_->config.on_schema_mismatch(
-                            m.remote_schema_version, my_sv,
-                            m.remote_schema_sql);
-                    } else if (!m.remote_schema_sql.empty()) {
-                        resolved = detail::auto_migrate_schema(
-                            impl_->db, m.remote_schema_sql,
-                            impl_->config.on_log);
-                    }
-                    if (resolved) {
-                        SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info,
-                                    "schema mismatch resolved, "
-                                    "resetting to Init");
-                        impl_->state = State::Init;
-                        impl_->seq = detail::read_seq(
-                            impl_->db, impl_->config.seq_key);
-                        return {};
-                    }
-                }
-                impl_->state = State::Error;
-                SQLPIPE_LOG(impl_->config.on_log, LogLevel::Error, "received error from master: {}", m.detail);
-                return {};
-            }
-            else {
-                return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                    "unexpected message type from master"}})}, {}, {}};
-            }
-        }, msg);
+        auto result = impl_->visit_master_message(msg);
 
         combined.messages.insert(combined.messages.end(),
                                  result.messages.begin(),
