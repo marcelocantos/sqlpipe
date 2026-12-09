@@ -229,6 +229,7 @@ Add new tests to the file matching the component:
 - `test_postgres_sync.cpp` — live Postgres engine replication and prediction
 - `test_peer_handshake_writes.cpp` — queued writes during peer handshake
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
+- `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
 Do not cite a frozen case count in docs; read `cv test` output.

@@ -43,13 +43,13 @@ Eligible: 2026-10-06.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.36.0. Items annotated with stability assessments.
+Snapshot as of v0.37.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.36.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.37.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
 | `SQLPIPE_VERSION_MINOR` | `36` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
