@@ -26,6 +26,78 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertGreaterThan(a.messages.count, afterClose)
     }
 
+    /// The messages in a packed reply: `[u32 count]` then, for each, the
+    /// length-prefixed message followed by one delivery byte. Anything
+    /// after the messages (changes, subscription results) is ignored.
+    private func messages(in packed: Data?) -> [Data] {
+        guard let packed, packed.count >= 4 else { return [] }
+        let bytes = [UInt8](packed)
+        func u32(_ at: Int) -> Int {
+            Int(bytes[at]) | Int(bytes[at + 1]) << 8 | Int(bytes[at + 2]) << 16 | Int(bytes[at + 3]) << 24
+        }
+        var out: [Data] = []
+        var pos = 4
+        for _ in 0..<u32(0) {
+            let n = u32(pos) + 4
+            out.append(Data(bytes[pos..<pos + n]))
+            pos += n + 1
+        }
+        return out
+    }
+
+    func testTruthReplicaConvergesWithoutHello() throws {
+        let schema = "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)"
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, schema + "; INSERT INTO items VALUES (1, 'a'), (2, 'b')", nil, nil, nil), SQLITE_OK)
+        var master: OpaquePointer?
+        XCTAssertEqual(sqlpipe_master_new(db, sqlpipe_master_config(), &master).code, 0)
+        defer { sqlpipe_master_free(master) }
+
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        try replica.execute(schema)
+
+        // Hand each message to the master, and the master's answers to the
+        // replica, until neither has more to say.
+        func pump(_ first: Data) throws {
+            var toMaster = [first]
+            for _ in 0..<32 {
+                if toMaster.isEmpty { return }
+                var next: [Data] = []
+                for message in toMaster {
+                    var buf = sqlpipe_buf()
+                    let error = message.withUnsafeBytes { raw in
+                        sqlpipe_master_handle_message(master, raw.bindMemory(to: UInt8.self).baseAddress, message.count, &buf)
+                    }
+                    XCTAssertEqual(error.code, 0)
+                    if error.code != 0 { sqlpipe_free_error(error); throw SqlpipeError.closed }
+                    defer { sqlpipe_free_buf(buf) }
+                    let replies = buf.data == nil ? nil : Data(bytes: buf.data!, count: buf.len)
+                    for reply in messages(in: replies) {
+                        next += messages(in: replica.handleMessage(reply))
+                    }
+                }
+                toMaster = next
+            }
+            XCTFail("converge did not quiesce")
+        }
+        // converge() returns the message followed by its delivery byte.
+        func converge() throws -> Data {
+            let probe = try XCTUnwrap(replica.converge())
+            return probe.dropLast()
+        }
+
+        // No hello first: converge alone brings the rows over.
+        try pump(converge())
+        XCTAssertEqual(replica.query("SELECT count(*) AS n FROM items")?.first?["n"] as? Int64, 2)
+
+        // A row lost on the replica is found by the next converge.
+        try replica.execute("DELETE FROM items WHERE id = 1")
+        try pump(converge())
+        XCTAssertEqual(replica.query("SELECT value FROM items WHERE id = 1")?.first?["value"] as? String, "a")
+    }
+
     func testPeerHandshakeAndLiveInsert() throws {
         let schema = "CREATE TABLE client_items(id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE server_items(id INTEGER PRIMARY KEY, value TEXT)"
         let client = try SyncPeer(dbPath: ":memory:", ownedTables: ["client_items"])

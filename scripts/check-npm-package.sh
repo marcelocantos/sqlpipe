@@ -27,5 +27,11 @@ mkdir "$work/app"
 cd "$work/app"
 printf '{"name":"app","private":true,"type":"module"}\n' >package.json
 npm install --silent --no-audit --no-fund --offline "$tarball"
-cp "$root/web/test-package.mjs" .
+cp "$root/web/test-package.mjs" "$root/web/quickstart.mjs" .
 node test-package.mjs
+# The README's quick start, as a user would run it.
+if ! node quickstart.mjs | grep -q "hello"; then
+    echo "error: web/quickstart.mjs did not print the replicated row" >&2
+    exit 1
+fi
+echo "quick start: ok"

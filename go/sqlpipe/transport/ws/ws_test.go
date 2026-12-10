@@ -1,0 +1,295 @@
+// Copyright 2026 The sqlpipe Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package ws_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sqlpipe "github.com/marcelocantos/sqlpipe/go/sqlpipe"
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws"
+)
+
+const schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+
+type fixture struct {
+	t        *testing.T
+	masterDB *sqlpipe.Database
+	server   *ws.Server
+	http     *httptest.Server
+	links    *droppableListener
+	url      string
+}
+
+// droppableListener remembers the connections it accepts so a test can cut
+// them. httptest's CloseClientConnections does not reach a connection once
+// the WebSocket upgrade has hijacked it.
+type droppableListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *droppableListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.mu.Lock()
+		l.conns = append(l.conns, c)
+		l.mu.Unlock()
+	}
+	return c, err
+}
+
+// drop cuts every connection accepted so far, as a failed network would.
+func (l *droppableListener) drop() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		c.Close()
+	}
+	l.conns = nil
+}
+
+func openDB(t *testing.T) *sqlpipe.Database {
+	t.Helper()
+	db, err := sqlpipe.OpenDatabase(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// newFixture serves a master over a real socket. gate, if set, runs
+// before each upgrade and may refuse it.
+func newFixture(t *testing.T, gate func(http.ResponseWriter) bool) *fixture {
+	t.Helper()
+	f := &fixture{t: t, masterDB: openDB(t)}
+	master, err := sqlpipe.NewMaster(f.masterDB, sqlpipe.MasterConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server = &ws.Server{Master: master}
+	t.Cleanup(func() {
+		f.server.Close()
+		master.Close()
+	})
+	f.http = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gate != nil && !gate(w) {
+			return
+		}
+		f.server.ServeHTTP(w, r)
+	}))
+	f.links = &droppableListener{Listener: f.http.Listener}
+	f.http.Listener = f.links
+	f.http.Start()
+	t.Cleanup(f.http.Close)
+	f.url = "ws" + strings.TrimPrefix(f.http.URL, "http")
+	return f
+}
+
+// write commits one row on the master and flushes it to whoever is there.
+func (f *fixture) write(id int, v string) {
+	f.t.Helper()
+	if err := f.masterDB.Exec("INSERT INTO t VALUES (?, ?)", id, v); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.server.Flush(context.Background()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+type replicaSide struct {
+	t       *testing.T
+	db      *sqlpipe.Database
+	replica *sqlpipe.Replica
+	mu      sync.Mutex // the Client's Lock
+	client  *ws.Client
+	done    chan error
+
+	connects    atomic.Int32
+	disconnects atomic.Int32
+}
+
+func startReplica(t *testing.T, url string) *replicaSide {
+	t.Helper()
+	r := &replicaSide{t: t, db: openDB(t), done: make(chan error, 1)}
+	var err error
+	r.replica, err = sqlpipe.NewReplica(r.db, sqlpipe.ReplicaConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.client = &ws.Client{
+		URL:                url,
+		Replica:            r.replica,
+		Lock:               &r.mu,
+		MinBackoff:         5 * time.Millisecond,
+		MaxBackoff:         50 * time.Millisecond,
+		ReConvergeInterval: 100 * time.Millisecond,
+		OnConnect:          func() { r.connects.Add(1) },
+		OnDisconnect:       func(error) { r.disconnects.Add(1) },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { r.done <- r.client.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-r.done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Run returned %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not return after cancel")
+		}
+		r.replica.Close()
+	})
+	return r
+}
+
+func (r *replicaSide) rows() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res, err := r.db.Query("SELECT count(*) FROM t")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return res.Rows[0][0].(int64)
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestInitialSyncAndLiveChanges(t *testing.T) {
+	f := newFixture(t, nil)
+	f.write(1, "before")
+	r := startReplica(t, f.url)
+	eventually(t, "the row written before connecting", func() bool { return r.rows() == 1 })
+
+	f.write(2, "live")
+	eventually(t, "the live row", func() bool { return r.rows() == 2 })
+}
+
+func TestTwoReplicasBothFollow(t *testing.T) {
+	f := newFixture(t, nil)
+	a := startReplica(t, f.url)
+	b := startReplica(t, f.url)
+	eventually(t, "both connected", func() bool { return f.server.Replicas() == 2 })
+	for i := 1; i <= 5; i++ {
+		f.write(i, fmt.Sprint("row", i))
+	}
+	eventually(t, "replica a", func() bool { return a.rows() == 5 })
+	eventually(t, "replica b", func() bool { return b.rows() == 5 })
+}
+
+func TestReconnectConverges(t *testing.T) {
+	var down atomic.Bool
+	f := newFixture(t, func(w http.ResponseWriter) bool {
+		if down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return false
+		}
+		return true
+	})
+	r := startReplica(t, f.url)
+	f.write(1, "first")
+	eventually(t, "the first row", func() bool { return r.rows() == 1 })
+	if got := r.connects.Load(); got != 1 {
+		t.Fatalf("connects = %d, want 1", got)
+	}
+
+	// The link drops and the server stays unreachable for a while. More
+	// than the changeset queue can replay is written meanwhile, so only a
+	// diff can bring the replica back.
+	down.Store(true)
+	f.links.drop()
+	eventually(t, "the server to see the replica leave", func() bool { return f.server.Replicas() == 0 })
+	for i := 2; i <= 200; i++ {
+		f.write(i, "while away")
+	}
+	if got := r.rows(); got != 1 {
+		t.Fatalf("rows while disconnected = %d, want 1", got)
+	}
+	down.Store(false)
+
+	eventually(t, "the rows written while disconnected", func() bool { return r.rows() == 200 })
+	if got := r.connects.Load(); got < 2 {
+		t.Errorf("connects = %d, want at least 2", got)
+	}
+	if got := r.disconnects.Load(); got < 1 {
+		t.Errorf("disconnects = %d, want at least 1", got)
+	}
+
+	// And it is following again.
+	f.write(201, "after")
+	eventually(t, "a live row after reconnecting", func() bool { return r.rows() == 201 })
+}
+
+func TestBacksOffUntilTheServerAccepts(t *testing.T) {
+	var refused atomic.Int32
+	f := newFixture(t, func(w http.ResponseWriter) bool {
+		if refused.Load() < 4 {
+			refused.Add(1)
+			http.Error(w, "not yet", http.StatusServiceUnavailable)
+			return false
+		}
+		return true
+	})
+	f.write(1, "waiting")
+	r := startReplica(t, f.url)
+	eventually(t, "the row once the server accepts", func() bool { return r.rows() == 1 })
+	if got := refused.Load(); got != 4 {
+		t.Errorf("refused dials = %d, want 4", got)
+	}
+	if got := r.disconnects.Load(); got < 4 {
+		t.Errorf("disconnects = %d, want at least 4", got)
+	}
+}
+
+func TestHandlerErrorEndsRun(t *testing.T) {
+	f := newFixture(t, nil)
+	db := openDB(t)
+	replica, err := sqlpipe.NewReplica(db, sqlpipe.ReplicaConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	stop := errors.New("stop")
+	client := &ws.Client{
+		URL:     f.url,
+		Replica: replica,
+		Handler: func(sqlpipe.HandleResult) error { return stop },
+	}
+	done := make(chan error, 1)
+	go func() { done <- client.Run(context.Background()) }()
+	eventually(t, "the replica to connect", func() bool { return f.server.Replicas() == 1 })
+	f.write(1, "x")
+	select {
+	case err := <-done:
+		if !errors.Is(err, stop) {
+			t.Fatalf("Run returned %v, want the handler's error", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return")
+	}
+}

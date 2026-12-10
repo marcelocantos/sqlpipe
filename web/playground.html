@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<!-- Copyright 2026 The sqlpipe Authors. SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>sqldeep playground</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 32px auto; padding: 0 20px; color: #222; }
+        h1 { font-size: 1.5em; margin-bottom: 4px; }
+        .subtitle { color: #666; margin-bottom: 20px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+        @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+        .panel { border: 1px solid #ddd; border-radius: 8px; padding: 14px; min-width: 0; }
+        .panel h2 { font-size: 1em; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+        textarea { width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.85em; resize: vertical; }
+        pre { font-family: ui-monospace, monospace; font-size: 0.85em; background: #f6f7f9; border-radius: 4px; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 3em; }
+        pre.err { background: #fee2e2; color: #991b1b; }
+        select { font-size: 0.85em; padding: 2px 6px; }
+        .examples { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+        .examples button { padding: 4px 10px; border: 1px solid #ccc; border-radius: 4px; background: #fff; cursor: pointer; font-size: 0.85em; }
+        .examples button:hover { background: #f3f4f6; }
+        .full { grid-column: 1 / -1; }
+        .version { font-size: 0.8em; color: #888; margin-top: 16px; }
+    </style>
+</head>
+<body>
+    <h1>sqldeep playground</h1>
+    <p class="subtitle">Nested SQL in, flat SQL out. Edits run as you type, against the sample data below.</p>
+
+    <div class="examples" id="examples"></div>
+
+    <div class="grid">
+        <div class="panel">
+            <h2>sqldeep</h2>
+            <textarea id="input" rows="12" spellcheck="false"></textarea>
+        </div>
+        <div class="panel">
+            <h2>
+                <span>Transpiled SQL</span>
+                <select id="backend" aria-label="Target database">
+                    <option value="0">SQLite</option>
+                    <option value="1">Postgres</option>
+                </select>
+            </h2>
+            <pre id="sql"></pre>
+        </div>
+        <div class="panel">
+            <h2>Sample data (SQLite)</h2>
+            <textarea id="data" rows="10" spellcheck="false"></textarea>
+        </div>
+        <div class="panel">
+            <h2>Result</h2>
+            <pre id="result"></pre>
+        </div>
+    </div>
+    <div class="version" id="version">Loading the Wasm module…</div>
+
+    <script type="module">
+        // Built by `cv wasm` and `npx tsc` in web/. Serve this directory
+        // over HTTP (for instance `python3 -m http.server -d web`): a
+        // browser will not load a module or Wasm from file://.
+        import { createSqlpipe } from './dist/index.js';
+
+        const $ = id => document.getElementById(id);
+
+        const examples = {
+            'Object': 'SELECT {id, name} FROM customers ORDER BY id',
+            'Nested list':
+`SELECT {
+    name,
+    orders: SELECT { id, total }
+            FROM orders
+            WHERE orders.customer_id = customers.id
+            ORDER BY id
+} FROM customers ORDER BY id`,
+            'Array of values':
+`SELECT {
+    name,
+    totals: SELECT [total] FROM orders
+            WHERE orders.customer_id = customers.id
+} FROM customers ORDER BY id`,
+            'Plain SQL': 'SELECT name, count(*) AS orders FROM customers JOIN orders ON customer_id = customers.id GROUP BY name',
+        };
+
+        $('data').value =
+`CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY,
+                     customer_id INTEGER REFERENCES customers(id),
+                     total REAL);
+INSERT INTO customers VALUES (1, 'Ada'), (2, 'Grace');
+INSERT INTO orders VALUES (10, 1, 12.5), (11, 1, 40), (12, 2, 7.25);`;
+        $('input').value = examples['Nested list'];
+
+        const sp = await createSqlpipe();
+        $('version').textContent = `sqldeep ${sp.sqldeepVersion} · sqlpipe ${sp.version}`;
+
+        function show(el, text, failed) {
+            el.textContent = text;
+            el.classList.toggle('err', failed);
+        }
+
+        // A value as JSON would print it; sqldeep results are JSON text.
+        function cell(v) {
+            if (v === null) return 'NULL';
+            if (typeof v === 'bigint') return v.toString();
+            // sqldeep marks its JSON so that nesting works; it arrives as bytes.
+            if (v instanceof Uint8Array) v = new TextDecoder().decode(v);
+            if (typeof v === 'string') {
+                try { return JSON.stringify(JSON.parse(v), null, 2); } catch { return v; }
+            }
+            return String(v);
+        }
+
+        function run() {
+            const input = $('input').value;
+            let transpiled;
+            try {
+                transpiled = sp.transpile(input, Number($('backend').value));
+                show($('sql'), transpiled, false);
+            } catch (e) {
+                show($('sql'), e.message, true);
+                show($('result'), '', false);
+                return;
+            }
+            // Results always come from SQLite, whichever dialect is shown.
+            const db = sp.openDatabase(':memory:');
+            try {
+                db.exec($('data').value);
+                const r = db.query(input);
+                const lines = r.rows.map(row => row.map(cell).join(' | '));
+                show($('result'), lines.length ? lines.join('\n') : '(no rows)', false);
+            } catch (e) {
+                show($('result'), e.message, true);
+            } finally {
+                db.close();
+            }
+        }
+
+        for (const [name, text] of Object.entries(examples)) {
+            const b = document.createElement('button');
+            b.textContent = name;
+            b.onclick = () => { $('input').value = text; run(); };
+            $('examples').appendChild(b);
+        }
+        for (const id of ['input', 'data']) $(id).addEventListener('input', run);
+        $('backend').addEventListener('change', run);
+        run();
+        document.body.dataset.ready = 'true';
+    </script>
+</body>
+</html>

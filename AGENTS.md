@@ -45,6 +45,15 @@ Sources live in `go/sqlpipe/internal/c/` so `go get` works standalone.
 Go retains `Serialize`/`Deserialize` for transport, ratcheted against a
 native-generated corpus in `testdata/wire.json`; both use vendored LZ4.
 
+`transport/` is the `Transport` interface and `Link` (stream plus datagram
+channels, for QUIC-like stacks). `transport/ws` is the one concrete
+transport: `ws.Server` serves a Master to many replicas and makes every
+call into it under its own lock (`Server.Flush`, not `Master.Flush`;
+`Server.Close` before `Master.Close`), and `ws.Client` keeps a Replica
+connected, redialling with backoff and converging on every connect. Its
+tests run over a real socket. It adds the module's second dependency,
+`github.com/coder/websocket`.
+
 When the core or bundled dependencies change, run `scripts/bundle-deps.sh`.
 All wrapper copies (including the Swift C shim and vendored libraries) are
 managed by `scripts/sync-wrappers.py`; `--check` fails on drift without writing.
@@ -97,7 +106,7 @@ cd web && npx tsc && node dist/test/smoke.test.js
 
 **Reduced surface:** no prediction API. All bindings share HandleResult
 framing: `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild Wasm and
-TS together. Smoke covers handshake + live insert + QueryWatch.
+TS together. Smoke covers handshake + live insert + QueryWatch + converge.
 
 `cv wasm` links the module twice: `build/wasm/sqlpipe.js` for a script
 tag (the demos), and `web/dist/sqlpipe.mjs`, an ES module that ships in
@@ -319,6 +328,8 @@ swift/                         SPM sources: CSqlpipe + Sqlpipe
 web/                           Wasm/TS (reduced surface)
   sqlpipe_wapi.cpp             Emscripten shim
   sqldeep_wapi.cpp             sqldeep transpiler shim
+  playground.html              sqldeep in the browser (serve web/ over HTTP)
+  quickstart.mjs               README quick start, run against the packed tarball
   src/                         TypeScript wrapper
 machines/                      Session machine definitions (the source)
 tools/machgen/                 Generator: machines/*.yaml -> C++ and TLA+

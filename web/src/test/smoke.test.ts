@@ -110,6 +110,45 @@ rWatch.close();
 restoredDb.close();
 console.log('serialize/deserialize round-trip OK');
 
+// ── converge ────────────────────────────────────────────────────
+
+// A replica that has never spoken to this master and holds none of its
+// rows. No hello: converge finds what differs and brings it over.
+const lateDb = sp.openDatabase(':memory:');
+lateDb.exec(schema);
+const late = sp.createReplica(lateDb);
+let toMaster = [late.converge()];
+for (let round = 0; round < 16 && toMaster.length > 0; round++) {
+  const next = [];
+  for (const out of toMaster) {
+    for (const reply of master.handleMessage(out.data)) {
+      next.push(...late.handleMessage(reply.data).messages);
+    }
+  }
+  toMaster = next;
+}
+assert(late.state === ReplicaState.Live, `converge: expected Live, got ${ReplicaState[late.state]}`);
+const lateRows = lateDb.query('SELECT count(*) FROM items').rows[0][0];
+const masterRows = masterDb.query('SELECT count(*) FROM items').rows[0][0];
+assert(lateRows === masterRows && typeof lateRows === 'bigint' && lateRows > 0n, `converge: replica has ${lateRows} rows, master ${masterRows}`);
+assert(late.currentSeq === master.currentSeq, `converge: seq ${late.currentSeq} vs ${master.currentSeq}`);
+// A row lost on the replica is found by the next converge, in any state.
+lateDb.exec('DELETE FROM items WHERE id = 1');
+toMaster = [late.converge()];
+for (let round = 0; round < 16 && toMaster.length > 0; round++) {
+  const next = [];
+  for (const out of toMaster) {
+    for (const reply of master.handleMessage(out.data)) {
+      next.push(...late.handleMessage(reply.data).messages);
+    }
+  }
+  toMaster = next;
+}
+assert(lateDb.query('SELECT count(*) FROM items').rows[0][0] === masterRows, 'converge: lost row not repaired');
+late.close();
+lateDb.close();
+console.log(`converge: ${lateRows} rows without a handshake, and a lost row repaired`);
+
 // ── sqldeep ─────────────────────────────────────────────────────
 
 const transpiled = sp.transpile('SELECT {name, value} FROM items');

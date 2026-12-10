@@ -505,6 +505,20 @@ int sqlpipe_replica_hello(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* e
       catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
 }
 
+// Start a convergence round: one serialized BucketHashesMsg. Needs no
+// handshake first, and may be called in any state.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
+    try {
+        auto msgs = r->impl.converge();
+        auto wire = sqlpipe::serialize(msgs.at(0).msg);
+        *out = to_buf(Buf(wire.begin(), wire.end()));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_handle_message(
     sqlpipe_replica* r,

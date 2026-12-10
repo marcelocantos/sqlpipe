@@ -105,9 +105,9 @@ but the SQLite fault matrix does not cover Postgres.
 | Language | Location | Install | Surface vs C++ |
 |---|---|---|---|
 | C++ | `dist/sqlpipe.h` + `dist/sqlpipe.cpp` | Copy two files (includes sqlpipe + sqlift + sqldeep) | Full API, including Relay and prediction |
-| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction present |
-| Swift | `swift/` | SPM package (`CSqlpipe` + `Sqlpipe`) | Prediction via `TruthReplica`; `make gate` runs `swift test` |
-| TypeScript/Wasm | `web/` | `cv wasm` then `npx tsc` in `web/` | **Reduced:** no prediction API; HandleResult shares the native delivery-byte framing |
+| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction present; WebSocket transport in `transport/ws` |
+| Swift | `Package.swift`, sources in `swift/` | SPM dependency on this repository (`Sqlpipe`, `CSqlpipe`) | `SyncPeer`; prediction and `converge()` via `TruthReplica`; `make gate` runs `swift test` |
+| TypeScript/Wasm | `web/` | `npm install sqlpipe` (built by `cv wasm` then `npx tsc` in `web/`) | **Reduced:** no prediction API; HandleResult shares the native delivery-byte framing |
 
 `scripts/bundle-deps.sh` copies `dist/` into the Go and Swift trees. The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.py --check`. Relay has no C ABI.
 
@@ -218,6 +218,152 @@ for (auto& om : msgs) {
 Working in-process patterns live in `tests/test_integration.cpp` (the
 doctest suite is the shipped C++ path). `cv example` runs a loopback
 handshake and live insert/update/delete, checks convergence, and runs in the owner gate.
+
+### Go
+
+`go get github.com/marcelocantos/sqlpipe/go/sqlpipe`. The module carries
+its own SQLite, so there is nothing else to install. `transport/ws` is a
+WebSocket transport: a `Server` that serves one master to any number of
+replicas, and a `Client` that redials with backoff and converges on every
+connect.
+
+```go
+schema := "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"
+
+// The master: a database, and a WebSocket endpoint that serves it to
+// any number of replicas.
+masterDB, err := sqlpipe.OpenDatabase(":memory:", schema)
+check(err)
+master, err := sqlpipe.NewMaster(masterDB, sqlpipe.MasterConfig{})
+check(err)
+server := &ws.Server{Master: master}
+httpServer := httptest.NewServer(server) // or http.Handle("/sync", server)
+
+// The replica. Run keeps it connected: it dials again when the link
+// drops, and converges on every connect, so nothing is missed.
+replicaDB, err := sqlpipe.OpenDatabase(":memory:", schema)
+check(err)
+replica, err := sqlpipe.NewReplica(replicaDB, sqlpipe.ReplicaConfig{})
+check(err)
+var mu sync.Mutex // held by the client around every use of the replica
+changed := make(chan struct{}, 16)
+client := &ws.Client{
+	URL:     "ws" + strings.TrimPrefix(httpServer.URL, "http"),
+	Replica: replica,
+	Lock:    &mu,
+	Handler: func(sqlpipe.HandleResult) error {
+		changed <- struct{}{}
+		return nil
+	},
+}
+ctx, cancel := context.WithCancel(context.Background())
+stopped := make(chan error, 1)
+go func() { stopped <- client.Run(ctx) }()
+
+// Write on the master, then flush to send the change to the replicas.
+check(masterDB.Exec("INSERT INTO notes VALUES (1, 'hello')"))
+check(server.Flush(ctx))
+
+<-changed
+mu.Lock()
+rows, err := replicaDB.Query("SELECT body FROM notes")
+mu.Unlock()
+check(err)
+fmt.Println(rows.Rows[0][0])
+
+// Stop the client and the server before closing what they use.
+cancel()
+<-stopped
+server.Close()
+httpServer.Close()
+```
+
+(`check` panics on an error. The program is `Example` in
+`go/sqlpipe/transport/ws/example_test.go`, which `go test` runs.)
+
+### TypeScript (browser or Node)
+
+`npm install sqlpipe`. The package carries the Wasm module.
+
+```js
+import { createSqlpipe } from 'sqlpipe';
+
+const sp = await createSqlpipe();
+const schema = 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)';
+const masterDb = sp.openDatabase(':memory:');
+const replicaDb = sp.openDatabase(':memory:');
+masterDb.exec(schema);
+replicaDb.exec(schema);
+const master = sp.createMaster(masterDb);
+const replica = sp.createReplica(replicaDb);
+
+// Transport is yours: each message's `data` is the bytes to put on the
+// wire. Here both ends are in one process.
+function toMaster(messages) {
+  for (const m of messages) toReplica(master.handleMessage(m.data));
+}
+function toReplica(messages) {
+  for (const m of messages) toMaster(replica.handleMessage(m.data).messages);
+}
+
+// Connect, and reconnect, with converge: it finds whatever differs.
+toMaster([replica.converge()]);
+
+// Write on the master, then flush to send the change.
+masterDb.exec("INSERT INTO notes VALUES (1, 'hello')");
+toReplica(master.flush());
+
+console.log(replicaDb.query('SELECT body FROM notes').rows); // [ [ 'hello' ] ]
+```
+
+`web/playground.html` is a sqldeep playground on the same module: nested
+SQL on the left, the SQL it becomes and its result on the right. Serve
+`web/` over HTTP after `cv wasm` and `npx tsc` (for instance
+`python3 -m http.server -d web`).
+
+The Wasm build has no prediction API. `createSqlpipe(factory)` takes a
+module factory when the `.wasm` file is hosted somewhere else.
+
+### Swift
+
+Add the repository as a package dependency and use the `Sqlpipe` product:
+
+```swift
+.package(url: "https://github.com/marcelocantos/sqlpipe", from: "0.38.0")
+```
+
+(0.38.0 is the first release with the manifest at the repository root.)
+
+`SyncPeer` is the bidirectional peer: it owns some tables and replicates
+the rest from the other side. `TruthReplica` is a one-way replica with
+prediction.
+
+```swift
+// A peer owns some tables and replicates the rest from the other side.
+let peer = try SyncPeer(dbPath: ":memory:", ownedTables: ["drafts"])
+try peer.execute(schema)
+
+// Transport is yours: `send` writes bytes to the other peer, and
+// whatever arrives from it goes to `receive`.
+func receive(_ data: Data) {
+    let result = peer.handleMessage(data)
+    if let response = result.response { send(response) }
+    for update in result.subscriptions { seen = update.rows }
+}
+
+if let hello = peer.start() { send(hello) }  // on connect
+_ = try peer.subscribe("SELECT body FROM notices ORDER BY id")
+
+// Write to a table this peer owns, then flush to send the change.
+try peer.execute("INSERT INTO drafts VALUES (1, 'hello')")
+if let changes = peer.flush() { send(changes) }
+```
+
+`schema` is the two `CREATE TABLE` statements, the same on both sides, and
+`seen` is wherever the application keeps the latest rows.
+
+Each of these three is a program the owner gate runs, and
+`scripts/check-docs.py` fails if this page and the program differ.
 
 ## Building
 

@@ -320,6 +320,20 @@ export class Replica {
     return { data };
   }
 
+  /**
+   * Start a convergence round: the message to send to the master. This is
+   * the preferred way to sync and to resync. It needs no handshake first,
+   * may be called in any state, and finds whatever differs between the two
+   * databases, so call it on connect, on reconnect, and whenever a message
+   * may have been lost.
+   */
+  converge(): WireMessage {
+    this.M._sqlpipe_replica_converge(this.ptr, this.bufPtr, this.errPtr);
+    checkError(this.M, this.errPtr);
+    const data = readBuf(this.M, this.bufPtr);
+    return { data };
+  }
+
   /** Handle a message from the master. */
   handleMessage(msg: Uint8Array): HandleResult {
     const msgPtr = this.M._malloc(msg.length);

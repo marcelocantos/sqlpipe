@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Guards for current instructions; historical audit reports are immutable evidence."""
 import re
+import textwrap
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -25,6 +26,19 @@ if any("spdlog" in flag.lower() for flag in flags):
     raise SystemExit("compile_flags.txt: obsolete logger reference")
 if re.search(r"(?m)^sqldeep\s*=", (root / "cvfile").read_text()):
     raise SystemExit("cvfile: unused sqldeep path assignment")
+# The README's Go, TypeScript and Swift quick starts are programs the gate
+# runs. The page must show them as they are.
+readme = (root / "README.md").read_text()
+for source in ("go/sqlpipe/transport/ws/example_test.go", "web/quickstart.mjs",
+               "swift/Tests/SqlpipeTests/QuickStartTests.swift"):
+    lines = (root / source).read_text().splitlines()
+    begin = [i for i, l in enumerate(lines) if l.strip() == "// quickstart:begin"]
+    end = [i for i, l in enumerate(lines) if l.strip() == "// quickstart:end"]
+    if len(begin) != 1 or len(end) != 1 or end[0] <= begin[0]:
+        raise SystemExit(f"{source}: expected one quickstart:begin/end pair")
+    body = textwrap.dedent("\n".join(lines[begin[0] + 1:end[0]]))
+    if "```\n" + body + "\n```" not in re.sub(r"```[a-z]+\n", "```\n", readme):
+        raise SystemExit(f"README.md: the quick start differs from {source}")
 if (root / "docs/TODO.md").exists():
     raise SystemExit("Followable work belongs in bullseye")
 print("current docs and test catalogue: checked")

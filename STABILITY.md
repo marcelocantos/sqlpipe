@@ -390,9 +390,9 @@ not a second stability contract:
 
 | Surface | vs C++ HEAD |
 |---|---|
-| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. |
-| Swift (`swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction via `TruthReplica`. The owner gate runs `swift test`, including independent logs and live replication. |
-| Wasm/TS (`web/`) | **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. |
+| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`) is new and **Fluid**. |
+| Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`. The owner gate runs `swift test`, including independent logs and live replication. |
+| Wasm/TS (`web/`) | `Replica.converge()` is present. **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. |
 | Relay | C++ only; no C ABI. |
 
 `scripts/bundle-deps.sh` copies `dist/sqlpipe.{h,cpp}` into Go and Swift.
