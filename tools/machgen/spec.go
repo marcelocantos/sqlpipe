@@ -45,19 +45,22 @@ func (o Ordered[T]) Has(key string) bool {
 
 // Machine is one session machine as written in machines/<name>.yaml.
 type Machine struct {
-	Name        string             `yaml:"name"`
-	StateType   string             `yaml:"state_type"`
-	States      []string           `yaml:"states"`
-	Initial     string             `yaml:"initial"`
-	Constants   Ordered[Constant]  `yaml:"constants"`
-	Vars        Ordered[Var]       `yaml:"vars"`
-	Input       Ordered[Field]     `yaml:"input"`
-	Operators   Ordered[Operator]  `yaml:"operators"`
-	Externs     Ordered[Field]     `yaml:"externs"`
-	Effects     Ordered[Effect]    `yaml:"effects"`
-	Commands    Ordered[Command]   `yaml:"commands"`
-	Events      Ordered[Described] `yaml:"events"`
-	Transitions []Transition       `yaml:"transitions"`
+	Name      string `yaml:"name"`
+	StateType string `yaml:"state_type"`
+	// OwnStateType is set when the definition names no existing C++ enum
+	// and the generator emits one.
+	OwnStateType bool               `yaml:"-"`
+	States       []string           `yaml:"states"`
+	Initial      string             `yaml:"initial"`
+	Constants    Ordered[Constant]  `yaml:"constants"`
+	Vars         Ordered[Var]       `yaml:"vars"`
+	Input        Ordered[Field]     `yaml:"input"`
+	Operators    Ordered[Operator]  `yaml:"operators"`
+	Externs      Ordered[Field]     `yaml:"externs"`
+	Effects      Ordered[Effect]    `yaml:"effects"`
+	Commands     Ordered[Command]   `yaml:"commands"`
+	Events       Ordered[Described] `yaml:"events"`
+	Transitions  []Transition       `yaml:"transitions"`
 }
 
 type Described struct {
@@ -123,12 +126,38 @@ type Log struct {
 	Text  string `yaml:"text"`
 }
 
-// Branch is where a transition, or one outcome of its effect, ends up.
+// Branch is one node of a transition's decision tree. It either ends the
+// step (to, updates, emits) or names an effect whose outcome picks among
+// further branches.
 type Branch struct {
-	To      string          `yaml:"to"`
-	Updates Ordered[string] `yaml:"updates"`
-	Emits   []Emit          `yaml:"emits"`
-	Log     *Log            `yaml:"log"`
+	Guard    string            `yaml:"guard"`
+	Effect   string            `yaml:"effect"`
+	Outcomes Ordered[Branches] `yaml:"outcomes"`
+	To       string            `yaml:"to"`
+	Updates  Ordered[string]   `yaml:"updates"`
+	Emits    []Emit            `yaml:"emits"`
+	Log      *Log              `yaml:"log"`
+}
+
+// Branches are tried in order; the first whose guard holds is taken. In
+// YAML a single branch may be written as a mapping instead of a list.
+type Branches []Branch
+
+func (bs *Branches) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.SequenceNode {
+		var list []Branch
+		if err := node.Decode(&list); err != nil {
+			return err
+		}
+		*bs = list
+		return nil
+	}
+	var one Branch
+	if err := node.Decode(&one); err != nil {
+		return err
+	}
+	*bs = Branches{one}
+	return nil
 }
 
 // From is a transition's source states: a list, or '*' for every state.
@@ -161,34 +190,11 @@ func (f From) Matches(state string) bool {
 }
 
 type Transition struct {
-	Name     string          `yaml:"name"`
-	On       string          `yaml:"on"`
-	From     From            `yaml:"from"`
-	Guard    string          `yaml:"guard"`
-	Effect   string          `yaml:"effect"`
-	Outcomes Ordered[Branch] `yaml:"outcomes"`
-	Desc     string          `yaml:"desc"`
-	Branch   `yaml:",inline"`
-}
-
-// Branches returns the transition's branches with the outcome that selects
-// each ("" for a transition without an effect).
-func (t Transition) Branches() []struct {
-	Outcome string
-	Branch  Branch
-} {
-	type pair = struct {
-		Outcome string
-		Branch  Branch
-	}
-	if t.Effect == "" {
-		return []pair{{"", t.Branch}}
-	}
-	var out []pair
-	for _, k := range t.Outcomes.Keys {
-		out = append(out, pair{k, t.Outcomes.Values[k]})
-	}
-	return out
+	Name   string `yaml:"name"`
+	On     string `yaml:"on"`
+	From   From   `yaml:"from"`
+	Desc   string `yaml:"desc"`
+	Branch `yaml:",inline"`
 }
 
 func loadMachine(path string) (*Machine, error) {
@@ -228,8 +234,13 @@ func (m *Machine) hasState(s string) bool {
 // Without that, some (state, event) would depend on a guard being true to
 // have any defined behaviour.
 func (m *Machine) validate() error {
-	if m.Name == "" || m.StateType == "" {
-		return fmt.Errorf("name and state_type are required")
+	if m.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	if m.StateType == "" {
+		// No public enum to reuse: machgen emits <Name>State.
+		m.StateType = m.Name + "State"
+		m.OwnStateType = true
 	}
 	if !m.hasState(m.Initial) {
 		return fmt.Errorf("initial state %q is not a state", m.Initial)
@@ -271,61 +282,8 @@ func (m *Machine) validate() error {
 		if !t.From.Any && len(t.From.States) == 0 {
 			return fmt.Errorf("%s: from is required", where)
 		}
-		if t.Guard != "" {
-			if _, err := parseExpr(t.Guard); err != nil {
-				return fmt.Errorf("%s: guard: %w", where, err)
-			}
-		}
-		if t.Effect == "" {
-			if len(t.Outcomes.Keys) > 0 {
-				return fmt.Errorf("%s: outcomes without an effect", where)
-			}
-		} else {
-			effect, ok := m.Effects.Values[t.Effect]
-			if !ok {
-				return fmt.Errorf("%s: unknown effect %q", where, t.Effect)
-			}
-			if t.To != "" || len(t.Emits) > 0 || len(t.Updates.Keys) > 0 {
-				return fmt.Errorf("%s: a transition with an effect puts to/updates/emits under outcomes", where)
-			}
-			want := append([]string(nil), effect.Outcomes...)
-			got := append([]string(nil), t.Outcomes.Keys...)
-			sort.Strings(want)
-			sort.Strings(got)
-			if fmt.Sprint(want) != fmt.Sprint(got) {
-				return fmt.Errorf("%s: outcomes %v do not match effect %s outcomes %v", where, got, t.Effect, want)
-			}
-		}
-		for _, b := range t.Branches() {
-			at := where
-			if b.Outcome != "" {
-				at += " outcome " + b.Outcome
-			}
-			if b.Branch.To != "same" && !m.hasState(b.Branch.To) {
-				return fmt.Errorf("%s: unknown target state %q", at, b.Branch.To)
-			}
-			for _, v := range b.Branch.Updates.Keys {
-				if !m.Vars.Has(v) {
-					return fmt.Errorf("%s: update of unknown var %q", at, v)
-				}
-				if _, err := parseExpr(b.Branch.Updates.Values[v]); err != nil {
-					return fmt.Errorf("%s: update %s: %w", at, v, err)
-				}
-			}
-			for _, e := range b.Branch.Emits {
-				cmd, ok := m.Commands.Values[e.Command]
-				if !ok {
-					return fmt.Errorf("%s: unknown command %q", at, e.Command)
-				}
-				if len(cmd.Args) != len(e.Args) {
-					return fmt.Errorf("%s: command %s takes arguments %v", at, e.Command, cmd.Args)
-				}
-				for _, a := range cmd.Args {
-					if _, ok := e.Args[a]; !ok {
-						return fmt.Errorf("%s: command %s is missing argument %q", at, e.Command, a)
-					}
-				}
-			}
+		if err := m.validateBranch(where, t.Branch); err != nil {
+			return err
 		}
 	}
 	for _, name := range m.Operators.Keys {
@@ -345,6 +303,75 @@ func (m *Machine) validate() error {
 			}
 			if !total {
 				return fmt.Errorf("event %s in state %s can fall through every transition: add one with no guard", event, state)
+			}
+		}
+	}
+	return nil
+}
+
+// validateBranch checks one node of a decision tree and, below an effect,
+// that each outcome's branches end with one that has no guard.
+func (m *Machine) validateBranch(where string, b Branch) error {
+	if b.Guard != "" {
+		if _, err := parseExpr(b.Guard); err != nil {
+			return fmt.Errorf("%s: guard: %w", where, err)
+		}
+	}
+	if b.Effect == "" {
+		if len(b.Outcomes.Keys) > 0 {
+			return fmt.Errorf("%s: outcomes without an effect", where)
+		}
+		if b.To != "same" && !m.hasState(b.To) {
+			return fmt.Errorf("%s: unknown target state %q", where, b.To)
+		}
+		for _, v := range b.Updates.Keys {
+			if !m.Vars.Has(v) {
+				return fmt.Errorf("%s: update of unknown var %q", where, v)
+			}
+			if _, err := parseExpr(b.Updates.Values[v]); err != nil {
+				return fmt.Errorf("%s: update %s: %w", where, v, err)
+			}
+		}
+		for _, e := range b.Emits {
+			cmd, ok := m.Commands.Values[e.Command]
+			if !ok {
+				return fmt.Errorf("%s: unknown command %q", where, e.Command)
+			}
+			if len(cmd.Args) != len(e.Args) {
+				return fmt.Errorf("%s: command %s takes arguments %v", where, e.Command, cmd.Args)
+			}
+			for _, a := range cmd.Args {
+				if _, ok := e.Args[a]; !ok {
+					return fmt.Errorf("%s: command %s is missing argument %q", where, e.Command, a)
+				}
+			}
+		}
+		return nil
+	}
+
+	effect, ok := m.Effects.Values[b.Effect]
+	if !ok {
+		return fmt.Errorf("%s: unknown effect %q", where, b.Effect)
+	}
+	if b.To != "" || len(b.Emits) > 0 || len(b.Updates.Keys) > 0 {
+		return fmt.Errorf("%s: a branch with an effect puts to/updates/emits under outcomes", where)
+	}
+	want := append([]string(nil), effect.Outcomes...)
+	got := append([]string(nil), b.Outcomes.Keys...)
+	sort.Strings(want)
+	sort.Strings(got)
+	if fmt.Sprint(want) != fmt.Sprint(got) {
+		return fmt.Errorf("%s: outcomes %v do not match effect %s outcomes %v", where, got, b.Effect, want)
+	}
+	for _, outcome := range b.Outcomes.Keys {
+		branches := b.Outcomes.Values[outcome]
+		at := where + " outcome " + outcome
+		if len(branches) == 0 || branches[len(branches)-1].Guard != "" {
+			return fmt.Errorf("%s: the last branch must have no guard", at)
+		}
+		for _, sub := range branches {
+			if err := m.validateBranch(at, sub); err != nil {
+				return err
 			}
 		}
 	}

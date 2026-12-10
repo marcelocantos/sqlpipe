@@ -1,0 +1,226 @@
+# Copyright 2026 The sqlpipe Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Master session machine. This file is the source: see replica.yaml
+# for how the definition is read and what is generated from it.
+#
+# A master holds one instance of this machine per diff round, keyed by the
+# round id the replica chose (machines/replica.yaml, `round`). That is what
+# lets several replicas' rounds be in flight at once. Protocol-7 replicas
+# send no id and share the instance for id 0. An instance in Idle carries
+# no data and is not stored.
+#
+# HelloMsg, AckMsg and stray messages belong to no round; they are stepped
+# against the instance for id 0 and leave it as it is.
+
+name: Master
+states: [Idle, AwaitingRowHashes]
+initial: Idle
+
+constants:
+  current_version: {cpp: kProtocolVersion, tla: '9', desc: newest protocol version}
+  base_version: {cpp: kBaseProtocolVersion, tla: '7', desc: oldest protocol version still spoken}
+
+vars:
+  version:
+    type: u32
+    initial: base_version
+    desc: Protocol version of this round, as offered by its replica.
+
+input:
+  version: {type: u32, desc: 'protocol version the message offers (0 = a sender that predates the field)'}
+  version_supported: {type: bool, desc: 'this build speaks that version'}
+  last_seq: {type: seq, desc: 'sequence the replica reports'}
+  round: {type: round, desc: 'round id the message carries'}
+
+externs:
+  master_seq: {type: seq, desc: the master's current sequence}
+  replayable: {type: bool, desc: 'the changeset queue holds everything after the replica''s sequence, and at least one changeset'}
+  chunking: {type: bool, desc: 'MasterConfig::diff_chunk_bytes is non-zero'}
+
+effects:
+  check_schema:
+    outcomes: [match, mismatch]
+    desc: >-
+      Compare the replica's schema fingerprint with this database's, asking
+      the application's on_schema_mismatch first if they differ. A message
+      that carries no fingerprint matches.
+  compare_buckets:
+    outcomes: [all_match, differ]
+    desc: Hash every bucket and compare with the replica's.
+  build_bounded_diff:
+    outcomes: [complete, partial, untracked, failed]
+    desc: >-
+      Build the diff for this round's ranges in batches, stopping at
+      diff_chunk_bytes. partial: what did not fit is left for the next
+      round. untracked: the hashes name a table this master does not track.
+      failed: the build threw; the round stays open so it can be retried.
+  build_whole_diff:
+    outcomes: [complete, untracked, failed]
+    desc: Build the whole diff for this round's ranges in one message.
+
+commands:
+  reply_version_refusal: {desc: 'send ErrorMsg naming the versions this side speaks'}
+  reply_schema_mismatch: {desc: 'send ErrorMsg carrying this side''s fingerprint and schema'}
+  reply_error: {args: [code, text], desc: send ErrorMsg to the replica}
+  send_hello_synced: {desc: 'send HelloMsg with this master''s sequence: the replica is already there'}
+  send_hello_replay: {desc: 'send HelloMsg echoing the replica''s sequence, then the queued changesets after it'}
+  send_hello_unknown: {desc: 'send HelloMsg with no sequence: the replica must diff'}
+  send_replay: {desc: 'send an empty NeedBuckets and DiffReady at the replica''s sequence, then the queued changesets after it'}
+  restart_session: {desc: 'close what the change-capture session has recorded: everything in it is now on this replica'}
+  send_all_match: {desc: 'send an empty NeedBuckets and an empty DiffReady at the current sequence'}
+  open_round: {desc: remember the ranges asked for; rows flushed while waiting are added to them}
+  send_need_buckets: {desc: send NeedBucketsMsg for the buckets that differ}
+  send_diff: {desc: 'send the complete DiffReady at the current sequence'}
+  send_partial_diff: {desc: 'send DiffReady marked partial'}
+  rethrow: {desc: rethrow the error the effect reported}
+
+events:
+  recv_hello: {desc: HelloMsg from a replica}
+  recv_bucket_hashes: {desc: BucketHashesMsg}
+  recv_row_hashes: {desc: RowHashesMsg}
+  recv_ack: {desc: AckMsg}
+  recv_other: {desc: a message a replica never sends}
+  evict: {desc: 'the master holds too many open rounds and drops the oldest'}
+
+transitions:
+  # ── HelloMsg ────────────────────────────────────────────────────────
+  - name: hello_unsupported_version
+    on: recv_hello
+    from: '*'
+    guard: '!msg.version_supported'
+    to: same
+    emits: [reply_version_refusal]
+    desc: The session runs at the version the replica offers.
+
+  - name: hello
+    on: recv_hello
+    from: '*'
+    effect: check_schema
+    outcomes:
+      mismatch: {to: same, emits: [reply_schema_mismatch]}
+      match:
+        - guard: 'msg.last_seq > 0 && msg.last_seq == master_seq()'
+          to: same
+          emits: [send_hello_synced]
+          log: {level: Info, text: 'hello ok, seq match, skipping diff sync'}
+        - guard: 'msg.last_seq > 0 && replayable()'
+          to: same
+          emits: [send_hello_replay]
+          log: {level: Info, text: 'hello ok, replaying queued changesets'}
+        - to: same
+          emits: [send_hello_unknown]
+          log: {level: Info, text: 'hello ok, waiting for bucket hashes'}
+
+  # ── BucketHashesMsg ─────────────────────────────────────────────────
+  # Accepted in any state: a replica may start a round at any time. Every
+  # branch that does not open the round leaves it Idle, so a duplicate
+  # BucketHashes, or a protocol-7 replica converging again, starts the
+  # round over rather than mixing two.
+  - name: buckets_unsupported_version
+    on: recv_bucket_hashes
+    from: '*'
+    guard: 'msg.version != 0 && !msg.version_supported'
+    to: Idle
+    emits: [reply_version_refusal]
+
+  - name: buckets
+    on: recv_bucket_hashes
+    from: '*'
+    effect: check_schema
+    outcomes:
+      mismatch: {to: Idle, emits: [reply_schema_mismatch]}
+      match:
+        - guard: 'msg.last_seq > 0 && msg.last_seq < master_seq() && replayable()'
+          to: Idle
+          emits: [send_replay]
+          log: {level: Info, text: 'converge: replaying queued changesets'}
+          desc: >-
+            The replica is behind but within the changeset queue: replay
+            from the queue instead of diffing.
+        - effect: compare_buckets
+          outcomes:
+            all_match:
+              to: Idle
+              emits: [restart_session, send_all_match]
+              log: {level: Info, text: 'all buckets match, entering live'}
+            differ:
+              to: AwaitingRowHashes
+              updates: {version: 'msg.version != 0 ? msg.version : base_version'}
+              emits: [open_round, send_need_buckets]
+
+  # ── RowHashesMsg ────────────────────────────────────────────────────
+  - name: rows_for_closed_round
+    on: recv_row_hashes
+    from: [Idle]
+    guard: 'msg.round != 0'
+    to: same
+    log: {level: Debug, text: ignoring row hashes for a round that is not open}
+    desc: >-
+      With a round id, hashes for a round that is not open are a duplicate
+      or a straggler. Answering with an error would stop a replica that has
+      already finished that round.
+
+  - name: rows_without_round
+    on: recv_row_hashes
+    from: [Idle]
+    to: same
+    emits: [{reply_error: {code: InvalidState, text: RowHashesMsg without pending ranges}}]
+
+  - name: rows_bounded
+    on: recv_row_hashes
+    from: [AwaitingRowHashes]
+    guard: 'version >= current_version && chunking()'
+    effect: build_bounded_diff
+    outcomes:
+      complete:
+        to: Idle
+        emits: [restart_session, send_diff]
+        log: {level: Info, text: 'diff computed, entering live'}
+      partial:
+        to: Idle
+        emits: [send_partial_diff]
+        log: {level: Info, text: 'partial diff sent, awaiting next round'}
+      untracked:
+        to: same
+        emits: [{reply_error: {code: ProtocolError, text: row hash names an untracked table}}]
+      failed: {to: same, emits: [rethrow]}
+    desc: >-
+      Only a protocol-9 replica understands a partial diff. The capture
+      session keeps recording across a partial answer; the next
+      BucketHashes from this replica opens a fresh round.
+
+  - name: rows_whole
+    on: recv_row_hashes
+    from: [AwaitingRowHashes]
+    effect: build_whole_diff
+    outcomes:
+      complete:
+        to: Idle
+        emits: [restart_session, send_diff]
+        log: {level: Info, text: 'diff computed, entering live'}
+      untracked:
+        to: same
+        emits: [{reply_error: {code: ProtocolError, text: row hash names an untracked table}}]
+      failed: {to: same, emits: [rethrow]}
+
+  # ── Everything else ─────────────────────────────────────────────────
+  - name: ack
+    on: recv_ack
+    from: '*'
+    to: same
+    log: {level: Debug, text: replica acked}
+
+  - name: unexpected_message
+    on: recv_other
+    from: '*'
+    to: same
+    emits: [{reply_error: {code: InvalidState, text: unexpected message from replica}}]
+
+  - name: evicted
+    on: evict
+    from: '*'
+    to: Idle
+    desc: >-
+      A replica that vanishes mid-round leaves its round behind. Its
+      replica, if it returns, simply converges again.

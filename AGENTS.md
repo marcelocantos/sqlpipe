@@ -154,8 +154,13 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   new state is committed after the commands run.
 - Guards and updates are written once in a small expression form that
   the generator prints as both C++ and TLA+.
-- Generated so far: Replica. Master, Peer and the Postgres engine's
-  sessions are still hand-written (🎯T123).
+- Generated so far: Replica and Master (one Master instance per diff
+  round, keyed by round id). Peer's ownership handshake and the Postgres
+  engine's sessions are still hand-written (🎯T123).
+- A branch below an effect outcome may name another effect, so one
+  transition can chain decisions (schema check, then bucket comparison).
+  Each list of branches ends with one that has no guard, and machgen
+  refuses a definition where some (state, event) could fall through.
 
 ### Key internals
 
@@ -174,7 +179,7 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Round ids** (protocol 9): the replica stamps each diff round with a
   `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
   `DiffReady` and round errors, and keeps per-round state (`Master::Impl::
-  rounds`) keyed by it. A replica drops an answer whose id is not its
+  rounds`, one `machines/master.yaml` instance each) keyed by it. A replica drops an answer whose id is not its
   current round or whose round is finished; the master ignores row hashes
   for a round that is not open. 0 means no id (protocol 7), and such
   replicas share one round. The id is on the wire only when non-zero.

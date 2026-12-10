@@ -1822,6 +1822,334 @@ void require_tables(const Changeset& data,
 
 namespace sqlpipe::machine {
 
+// Master session machine. Generated from machines/master.yaml.
+
+enum class MasterState : std::uint8_t { Idle, AwaitingRowHashes };
+
+enum class MasterEvent : std::uint8_t {
+    recv_hello,  ///< HelloMsg from a replica
+    recv_bucket_hashes,  ///< BucketHashesMsg
+    recv_row_hashes,  ///< RowHashesMsg
+    recv_ack,  ///< AckMsg
+    recv_other,  ///< a message a replica never sends
+    evict,  ///< the master holds too many open rounds and drops the oldest
+};
+
+/// Which transition a step took. `none` means the event had no
+/// transition and was dropped.
+enum class MasterTransition : std::uint8_t {
+    none,
+    hello_unsupported_version,
+    hello,
+    buckets_unsupported_version,
+    buckets,
+    rows_for_closed_round,
+    rows_without_round,
+    rows_bounded,
+    rows_whole,
+    ack,
+    unexpected_message,
+    evicted,
+};
+
+inline const char* transition_name(MasterTransition t) {
+    switch (t) {
+    case MasterTransition::none: return "none";
+    case MasterTransition::hello_unsupported_version: return "hello_unsupported_version";
+    case MasterTransition::hello: return "hello";
+    case MasterTransition::buckets_unsupported_version: return "buckets_unsupported_version";
+    case MasterTransition::buckets: return "buckets";
+    case MasterTransition::rows_for_closed_round: return "rows_for_closed_round";
+    case MasterTransition::rows_without_round: return "rows_without_round";
+    case MasterTransition::rows_bounded: return "rows_bounded";
+    case MasterTransition::rows_whole: return "rows_whole";
+    case MasterTransition::ack: return "ack";
+    case MasterTransition::unexpected_message: return "unexpected_message";
+    case MasterTransition::evicted: return "evicted";
+    }
+    return "?";
+}
+
+/// The Master machine's variables.
+struct MasterVars {
+    /// Protocol version of this round, as offered by its replica.
+    std::uint32_t version = kBaseProtocolVersion;
+};
+
+/// Facts about an event that the Master machine's guards read.
+struct MasterInput {
+    std::uint32_t version{};  ///< protocol version the message offers (0 = a sender that predates the field)
+    bool version_supported{};  ///< this build speaks that version
+    Seq last_seq{};  ///< sequence the replica reports
+    RoundId round{};  ///< round id the message carries
+};
+
+/// Compare the replica's schema fingerprint with this database's, asking
+/// the application's on_schema_mismatch first if they differ. A message
+/// that carries no fingerprint matches.
+enum class MasterCheckSchemaOutcome : std::uint8_t { match, mismatch };
+
+/// Hash every bucket and compare with the replica's.
+enum class MasterCompareBucketsOutcome : std::uint8_t { all_match, differ };
+
+/// Build the diff for this round's ranges in batches, stopping at
+/// diff_chunk_bytes. partial: what did not fit is left for the next round.
+/// untracked: the hashes name a table this master does not track. failed:
+/// the build threw; the round stays open so it can be retried.
+enum class MasterBuildBoundedDiffOutcome : std::uint8_t { complete, partial, untracked, failed };
+
+/// Build the whole diff for this round's ranges in one message.
+enum class MasterBuildWholeDiffOutcome : std::uint8_t { complete, untracked, failed };
+
+enum class MasterCmdKind : std::uint8_t {
+    reply_version_refusal,  ///< send ErrorMsg naming the versions this side speaks
+    reply_schema_mismatch,  ///< send ErrorMsg carrying this side's fingerprint and schema
+    reply_error,  ///< send ErrorMsg to the replica
+    send_hello_synced,  ///< send HelloMsg with this master's sequence: the replica is already there
+    send_hello_replay,  ///< send HelloMsg echoing the replica's sequence, then the queued changesets after it
+    send_hello_unknown,  ///< send HelloMsg with no sequence: the replica must diff
+    send_replay,  ///< send an empty NeedBuckets and DiffReady at the replica's sequence, then the queued changesets after it
+    restart_session,  ///< close what the change-capture session has recorded: everything in it is now on this replica
+    send_all_match,  ///< send an empty NeedBuckets and an empty DiffReady at the current sequence
+    open_round,  ///< remember the ranges asked for; rows flushed while waiting are added to them
+    send_need_buckets,  ///< send NeedBucketsMsg for the buckets that differ
+    send_diff,  ///< send the complete DiffReady at the current sequence
+    send_partial_diff,  ///< send DiffReady marked partial
+    rethrow,  ///< rethrow the error the effect reported
+};
+
+/// A command the executor must carry out after a step.
+struct MasterCmd {
+    MasterCmdKind kind;
+    ErrorCode code{};
+    const char* text{};
+};
+
+/// The result of one step: where the machine goes and what the executor
+/// must do. Nothing is committed until the executor has run `cmds`.
+struct MasterStep {
+    MasterState next{};
+    MasterVars vars;
+    MasterTransition transition = MasterTransition::none;
+    std::vector<MasterCmd> cmds;
+    LogLevel log_level = LogLevel::Debug;
+    const char* log = nullptr;
+};
+
+/// One step of the Master machine. `fx` supplies the effects and externs the
+/// definition names; everything else is decided here.
+template <class Fx>
+MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event,
+                       const MasterInput& msg, Fx& fx) {
+    using S = MasterState;
+    MasterStep step;
+    step.next = state;
+    step.vars = v;
+    (void)msg; (void)fx;
+    switch (event) {
+    case MasterEvent::recv_hello:
+        if (!(msg.version_supported)) {
+            step.transition = MasterTransition::hello_unsupported_version;
+            step.cmds.push_back({MasterCmdKind::reply_version_refusal});
+            return step;
+        }
+        {
+            switch (fx.check_schema()) {
+            case MasterCheckSchemaOutcome::mismatch:
+                {
+                    step.transition = MasterTransition::hello;
+                    step.cmds.push_back({MasterCmdKind::reply_schema_mismatch});
+                    return step;
+                }
+                break;
+            case MasterCheckSchemaOutcome::match:
+                if ((msg.last_seq > 0) && (msg.last_seq == fx.master_seq())) {
+                    step.transition = MasterTransition::hello;
+                    step.cmds.push_back({MasterCmdKind::send_hello_synced});
+                    step.log_level = LogLevel::Info;
+                    step.log = "hello ok, seq match, skipping diff sync";
+                    return step;
+                }
+                if ((msg.last_seq > 0) && fx.replayable()) {
+                    step.transition = MasterTransition::hello;
+                    step.cmds.push_back({MasterCmdKind::send_hello_replay});
+                    step.log_level = LogLevel::Info;
+                    step.log = "hello ok, replaying queued changesets";
+                    return step;
+                }
+                {
+                    step.transition = MasterTransition::hello;
+                    step.cmds.push_back({MasterCmdKind::send_hello_unknown});
+                    step.log_level = LogLevel::Info;
+                    step.log = "hello ok, waiting for bucket hashes";
+                    return step;
+                }
+                break;
+            }
+        }
+        break;
+    case MasterEvent::recv_bucket_hashes:
+        if ((msg.version != 0) && !(msg.version_supported)) {
+            step.transition = MasterTransition::buckets_unsupported_version;
+            step.next = S::Idle;
+            step.cmds.push_back({MasterCmdKind::reply_version_refusal});
+            return step;
+        }
+        {
+            switch (fx.check_schema()) {
+            case MasterCheckSchemaOutcome::mismatch:
+                {
+                    step.transition = MasterTransition::buckets;
+                    step.next = S::Idle;
+                    step.cmds.push_back({MasterCmdKind::reply_schema_mismatch});
+                    return step;
+                }
+                break;
+            case MasterCheckSchemaOutcome::match:
+                if (((msg.last_seq > 0) && (msg.last_seq < fx.master_seq())) && fx.replayable()) {
+                    step.transition = MasterTransition::buckets;
+                    step.next = S::Idle;
+                    step.cmds.push_back({MasterCmdKind::send_replay});
+                    step.log_level = LogLevel::Info;
+                    step.log = "converge: replaying queued changesets";
+                    return step;
+                }
+                {
+                    switch (fx.compare_buckets()) {
+                    case MasterCompareBucketsOutcome::all_match:
+                        {
+                            step.transition = MasterTransition::buckets;
+                            step.next = S::Idle;
+                            step.cmds.push_back({MasterCmdKind::restart_session});
+                            step.cmds.push_back({MasterCmdKind::send_all_match});
+                            step.log_level = LogLevel::Info;
+                            step.log = "all buckets match, entering live";
+                            return step;
+                        }
+                        break;
+                    case MasterCompareBucketsOutcome::differ:
+                        {
+                            step.transition = MasterTransition::buckets;
+                            step.next = S::AwaitingRowHashes;
+                            step.vars.version = ((msg.version != 0) ? msg.version : kBaseProtocolVersion);
+                            step.cmds.push_back({MasterCmdKind::open_round});
+                            step.cmds.push_back({MasterCmdKind::send_need_buckets});
+                            return step;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        break;
+    case MasterEvent::recv_row_hashes:
+        if ((state == S::Idle) && (msg.round != 0)) {
+            step.transition = MasterTransition::rows_for_closed_round;
+            step.log_level = LogLevel::Debug;
+            step.log = "ignoring row hashes for a round that is not open";
+            return step;
+        }
+        if (state == S::Idle) {
+            step.transition = MasterTransition::rows_without_round;
+            step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::InvalidState, "RowHashesMsg without pending ranges"});
+            return step;
+        }
+        if ((state == S::AwaitingRowHashes) && ((v.version >= kProtocolVersion) && fx.chunking())) {
+            switch (fx.build_bounded_diff()) {
+            case MasterBuildBoundedDiffOutcome::complete:
+                {
+                    step.transition = MasterTransition::rows_bounded;
+                    step.next = S::Idle;
+                    step.cmds.push_back({MasterCmdKind::restart_session});
+                    step.cmds.push_back({MasterCmdKind::send_diff});
+                    step.log_level = LogLevel::Info;
+                    step.log = "diff computed, entering live";
+                    return step;
+                }
+                break;
+            case MasterBuildBoundedDiffOutcome::partial:
+                {
+                    step.transition = MasterTransition::rows_bounded;
+                    step.next = S::Idle;
+                    step.cmds.push_back({MasterCmdKind::send_partial_diff});
+                    step.log_level = LogLevel::Info;
+                    step.log = "partial diff sent, awaiting next round";
+                    return step;
+                }
+                break;
+            case MasterBuildBoundedDiffOutcome::untracked:
+                {
+                    step.transition = MasterTransition::rows_bounded;
+                    step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::ProtocolError, "row hash names an untracked table"});
+                    return step;
+                }
+                break;
+            case MasterBuildBoundedDiffOutcome::failed:
+                {
+                    step.transition = MasterTransition::rows_bounded;
+                    step.cmds.push_back({MasterCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        if (state == S::AwaitingRowHashes) {
+            switch (fx.build_whole_diff()) {
+            case MasterBuildWholeDiffOutcome::complete:
+                {
+                    step.transition = MasterTransition::rows_whole;
+                    step.next = S::Idle;
+                    step.cmds.push_back({MasterCmdKind::restart_session});
+                    step.cmds.push_back({MasterCmdKind::send_diff});
+                    step.log_level = LogLevel::Info;
+                    step.log = "diff computed, entering live";
+                    return step;
+                }
+                break;
+            case MasterBuildWholeDiffOutcome::untracked:
+                {
+                    step.transition = MasterTransition::rows_whole;
+                    step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::ProtocolError, "row hash names an untracked table"});
+                    return step;
+                }
+                break;
+            case MasterBuildWholeDiffOutcome::failed:
+                {
+                    step.transition = MasterTransition::rows_whole;
+                    step.cmds.push_back({MasterCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        break;
+    case MasterEvent::recv_ack:
+        {
+            step.transition = MasterTransition::ack;
+            step.log_level = LogLevel::Debug;
+            step.log = "replica acked";
+            return step;
+        }
+        break;
+    case MasterEvent::recv_other:
+        {
+            step.transition = MasterTransition::unexpected_message;
+            step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::InvalidState, "unexpected message from replica"});
+            return step;
+        }
+        break;
+    case MasterEvent::evict:
+        {
+            step.transition = MasterTransition::evicted;
+            step.next = S::Idle;
+            return step;
+        }
+        break;
+    }
+    return step;
+}
+
 // Replica session machine. Generated from machines/replica.yaml.
 
 enum class ReplicaEvent : std::uint8_t {
@@ -2137,49 +2465,65 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if ((state == S::DiffRows) && msg.partial) {
             switch (fx.apply_partial_diff()) {
             case ReplicaApplyPartialDiffOutcome::ok:
-                step.transition = ReplicaTransition::diff_partial;
-                step.next = S::DiffBuckets;
-                step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
-                step.vars.round_open = true;
-                step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
-                step.log_level = LogLevel::Info;
-                step.log = "partial diff applied, starting next round";
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_partial;
+                    step.next = S::DiffBuckets;
+                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round_open = true;
+                    step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                    step.log_level = LogLevel::Info;
+                    step.log = "partial diff applied, starting next round";
+                    return step;
+                }
+                break;
             case ReplicaApplyPartialDiffOutcome::refused:
-                step.transition = ReplicaTransition::diff_partial;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_partial;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             case ReplicaApplyPartialDiffOutcome::failed:
-                step.transition = ReplicaTransition::diff_partial;
-                step.next = S::Error;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_partial;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             }
-            break;
         }
         if (state == S::DiffRows || state == S::DiffBuckets || state == S::Live) {
             switch (fx.apply_diff()) {
             case ReplicaApplyDiffOutcome::ok:
-                step.transition = ReplicaTransition::diff_complete;
-                step.next = S::Live;
-                step.vars.seq = msg.seq;
-                step.vars.round_open = false;
-                step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
-                step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
-                step.log_level = LogLevel::Info;
-                step.log = "diff applied, entering live";
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_complete;
+                    step.next = S::Live;
+                    step.vars.seq = msg.seq;
+                    step.vars.round_open = false;
+                    step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
+                    step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                    step.log_level = LogLevel::Info;
+                    step.log = "diff applied, entering live";
+                    return step;
+                }
+                break;
             case ReplicaApplyDiffOutcome::refused:
-                step.transition = ReplicaTransition::diff_complete;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_complete;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             case ReplicaApplyDiffOutcome::failed:
-                step.transition = ReplicaTransition::diff_complete;
-                step.next = S::Error;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::diff_complete;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             }
-            break;
         }
         break;
     case ReplicaEvent::recv_changeset:
@@ -2196,21 +2540,29 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if (state == S::Live) {
             switch (fx.apply_changeset()) {
             case ReplicaApplyChangesetOutcome::ok:
-                step.transition = ReplicaTransition::changeset_apply;
-                step.vars.seq = msg.seq;
-                step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
-                return step;
+                {
+                    step.transition = ReplicaTransition::changeset_apply;
+                    step.vars.seq = msg.seq;
+                    step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                    return step;
+                }
+                break;
             case ReplicaApplyChangesetOutcome::refused:
-                step.transition = ReplicaTransition::changeset_apply;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::changeset_apply;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             case ReplicaApplyChangesetOutcome::failed:
-                step.transition = ReplicaTransition::changeset_apply;
-                step.next = S::Error;
-                step.cmds.push_back({ReplicaCmdKind::rethrow});
-                return step;
+                {
+                    step.transition = ReplicaTransition::changeset_apply;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
             }
-            break;
         }
         {
             step.transition = ReplicaTransition::changeset_early;
@@ -2228,20 +2580,25 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if (msg.schema_mismatch) {
             switch (fx.resolve_schema()) {
             case ReplicaResolveSchemaOutcome::resolved:
-                step.transition = ReplicaTransition::error_schema_mismatch;
-                step.next = S::Init;
-                step.vars.seq = fx.stored_seq();
-                step.log_level = LogLevel::Info;
-                step.log = "schema mismatch resolved, resetting to Init";
-                return step;
+                {
+                    step.transition = ReplicaTransition::error_schema_mismatch;
+                    step.next = S::Init;
+                    step.vars.seq = fx.stored_seq();
+                    step.log_level = LogLevel::Info;
+                    step.log = "schema mismatch resolved, resetting to Init";
+                    return step;
+                }
+                break;
             case ReplicaResolveSchemaOutcome::unresolved:
-                step.transition = ReplicaTransition::error_schema_mismatch;
-                step.next = S::Error;
-                step.log_level = LogLevel::Error;
-                step.log = "received error from master";
-                return step;
+                {
+                    step.transition = ReplicaTransition::error_schema_mismatch;
+                    step.next = S::Error;
+                    step.log_level = LogLevel::Error;
+                    step.log = "received error from master";
+                    return step;
+                }
+                break;
             }
-            break;
         }
         if ((state == S::Handshake) && (msg.version_refusal && (v.wire_version != kBaseProtocolVersion))) {
             step.transition = ReplicaTransition::error_version_refused_hello;
@@ -2330,13 +2687,14 @@ struct Master::Impl {
     /// lands on its own round or on none (T51). Protocol-7 replicas send no
     /// id and share round 0, as they always did.
     struct Round {
+        machine::MasterState state = machine::MasterState::Idle;
+        machine::MasterVars  vars;
         /// The ranges the replica was asked to hash.
         std::vector<NeedBucketRange> pending;
         /// Rows in changesets closed while this round waited. The bucket
         /// comparison has already run, so a row here in a bucket that
         /// matched is in no requested range; the diff carries it instead.
         std::map<std::string, std::set<std::int64_t>> closed;
-        std::uint32_t version = kBaseProtocolVersion;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
     };
     std::map<RoundId, Round> rounds;
@@ -2521,170 +2879,83 @@ struct Master::Impl {
         return sqlite3_step(stmt.get()) == SQLITE_ROW;
     }
 
-    std::vector<OutMessage> handle_hello(const HelloMsg& hello) {
-        // The session runs at the version the replica offers (T115).
-        if (!protocol_supported(hello.protocol_version)) {
-            return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version: " +
-                std::to_string(hello.protocol_version) + " (this side speaks " +
-                std::to_string(kBaseProtocolVersion) + " and " +
-                std::to_string(kProtocolVersion) + ")"}})};
-        }
-        const std::uint32_t round_version = hello.protocol_version;
+    // ── Session ─────────────────────────────────────────────────────
+    // Every session decision is made by machine::master_step, generated
+    // from machines/master.yaml, one instance per diff round. The code
+    // here supplies the facts it reads (classify), performs the effects it
+    // names (Fx), and carries out the commands it emits (handle). It
+    // decides nothing: to change what the master does, edit the
+    // definition and regenerate.
 
-        auto my_sv = detail::compute_schema_fingerprint(db, filter());
+    /// The products of the effects of one step, kept for its commands.
+    struct Fx {
+        Impl&          self;
+        const Message* msg;
+        const Round*   round;  ///< The round's data, or null when it is Idle.
 
-        // Schema mismatch → invoke callback or error.
-        if (hello.schema_version != my_sv) {
-            if (config.on_schema_mismatch &&
-                config.on_schema_mismatch(hello.schema_version, my_sv, "")) {
-                // Callback may have modified the schema. Recompute without
-                // dropping rows the session had not flushed yet.
-                note_schema();
-                my_sv = cached_sv;
-            }
-            if (hello.schema_version != my_sv) {
-                SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                            "schema mismatch (replica={}, master={})",
-                            detail::fingerprint_hex(hello.schema_version),
-                            detail::fingerprint_hex(my_sv));
-                return {tagged(Message{ErrorMsg{ErrorCode::SchemaMismatch,
-                    "schema mismatch: replica=" +
-                    detail::fingerprint_hex(hello.schema_version) +
-                    " master=" + detail::fingerprint_hex(my_sv),
-                    my_sv,
-                    detail::get_schema_sql(db, filter())}})};
-            }
+        SchemaVersion             my_sv;
+        NeedBucketsMsg            need;
+        Changeset                 patchset;
+        std::vector<TableDeletes> deletes;
+        std::size_t               built_bytes = 0;
+        std::exception_ptr        error;
+
+        Seq master_seq() { return self.seq; }
+        bool chunking() { return self.config.diff_chunk_bytes > 0; }
+
+        /// The sequence the replica reported in a Hello or BucketHashes.
+        Seq replica_seq() const {
+            if (auto* h = std::get_if<HelloMsg>(msg)) return h->last_seq;
+            if (auto* b = std::get_if<BucketHashesMsg>(msg)) return b->last_seq;
+            return -1;
         }
 
-        // Fast reconnect: if replica's seq matches ours and both > 0,
-        // skip diff sync entirely.
-        if (hello.last_seq > 0 && hello.last_seq == seq) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "hello ok, seq match ({}), skipping diff sync", seq);
-            return {tagged(Message{HelloMsg{round_version, my_sv, {}, seq}})};
+        /// Whether the changeset queue reaches back to the replica's
+        /// sequence and holds something after it.
+        bool replayable() {
+            const auto& queue = self.changeset_queue;
+            Seq last = replica_seq();
+            if (queue.empty() || last < queue.front().seq - 1) return false;
+            return queue.back().seq > last;
         }
 
-        // Queue replay: if replica's seq is behind but still within our
-        // changeset queue, replay the queued changesets instead of
-        // running full diff sync. Send HelloMsg with last_seq matching
-        // the replica's seq so it triggers fast reconnect to Live,
-        // then the queued changesets apply in Live state.
-        if (hello.last_seq > 0 && !changeset_queue.empty() &&
-            hello.last_seq >= changeset_queue.front().seq - 1) {
-            // Find the first changeset after the replica's seq.
-            std::vector<OutMessage> result;
-            result.push_back(tagged(Message{
-                HelloMsg{round_version, my_sv, {}, hello.last_seq}}));
-            std::size_t replayed = 0;
-            for (const auto& qc : changeset_queue) {
-                if (qc.seq > hello.last_seq) {
-                    result.push_back(tagged(Message{
-                        ChangesetMsg{qc.seq, qc.data}}));
-                    ++replayed;
-                }
+        machine::MasterCheckSchemaOutcome check_schema() {
+            using O = machine::MasterCheckSchemaOutcome;
+            const SchemaVersion* theirs = nullptr;
+            if (auto* h = std::get_if<HelloMsg>(msg)) {
+                theirs = &h->schema_version;
+            } else if (auto* b = std::get_if<BucketHashesMsg>(msg)) {
+                // A sender that predates the field sends no fingerprint.
+                if (b->schema_version.empty()) return O::match;
+                theirs = &b->schema_version;
             }
-            if (replayed > 0) {
-                SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                            "queue replay: {} changesets (seq {}→{})",
-                            replayed, hello.last_seq + 1, seq);
-                return result;
+            my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
+            if (*theirs == my_sv) return O::match;
+            if (self.config.on_schema_mismatch &&
+                self.config.on_schema_mismatch(*theirs, my_sv, "")) {
+                // The callback may have changed the schema. Recompute
+                // without dropping rows the session had not flushed yet.
+                self.note_schema();
+                my_sv = self.cached_sv;
             }
+            if (*theirs == my_sv) return O::match;
+            SQLPIPE_LOG(self.config.on_log, LogLevel::Info,
+                        "schema mismatch (replica={}, master={})",
+                        detail::fingerprint_hex(*theirs),
+                        detail::fingerprint_hex(my_sv));
+            return O::mismatch;
         }
 
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "hello ok, waiting for bucket hashes");
-        return {tagged(Message{HelloMsg{round_version, my_sv, {}, -1}})};
-    }
-
-    std::vector<OutMessage> handle_bucket_hashes(const BucketHashesMsg& msg) {
-        // Accept BucketHashes in any state — enables convergence loop
-        // where the replica can initiate diff sync at any time, including
-        // re-convergence checks while already Live.
-        //
-        // Clear any pending state this round id left behind: a duplicate
-        // BucketHashes, or a protocol-7 replica converging again, starts
-        // the round over rather than mixing two.
-        rounds.erase(msg.round);
-        // Every answer carries the round id back.
-        auto answer = [&](auto m) {
-            m.round = msg.round;
-            return tagged(Message{std::move(m)});
-        };
-
-        // Protocol version check (if provided).
-        if (msg.protocol_version != 0 &&
-            !protocol_supported(msg.protocol_version)) {
-            return {answer(ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version: " +
-                std::to_string(msg.protocol_version) + " (this side speaks " +
-                std::to_string(kBaseProtocolVersion) + " and " +
-                std::to_string(kProtocolVersion) + ")"})};
-        }
-        // 0 is a sender that predates the field.
-        const std::uint32_t round_version =
-            msg.protocol_version != 0 ? msg.protocol_version
-                                      : kBaseProtocolVersion;
-
-        // Schema check (if provided).
-        if (!msg.schema_version.empty()) {
-            auto my_sv = detail::compute_schema_fingerprint(db, filter());
-            if (msg.schema_version != my_sv) {
-                if (config.on_schema_mismatch &&
-                    config.on_schema_mismatch(msg.schema_version, my_sv, "")) {
-                    note_schema();
-                    my_sv = cached_sv;
-                }
-                if (msg.schema_version != my_sv) {
-                    SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                                "schema mismatch (replica={}, master={})",
-                                detail::fingerprint_hex(msg.schema_version),
-                                detail::fingerprint_hex(my_sv));
-                    return {answer(ErrorMsg{ErrorCode::SchemaMismatch,
-                        "schema mismatch: replica=" +
-                        detail::fingerprint_hex(msg.schema_version) +
-                        " master=" + detail::fingerprint_hex(my_sv),
-                        my_sv,
-                        detail::get_schema_sql(db, filter())})};
-                }
-            }
-        }
-
-        // Fast path: if the replica's seq is behind but within the
-        // changeset queue, replay from the queue instead of diffing.
-        if (msg.last_seq > 0 && msg.last_seq < seq &&
-            !changeset_queue.empty() &&
-            msg.last_seq >= changeset_queue.front().seq - 1) {
-            std::vector<OutMessage> result;
-            std::size_t replayed = 0;
-            for (const auto& qc : changeset_queue) {
-                if (qc.seq > msg.last_seq) {
-                    result.push_back(tagged(Message{
-                        ChangesetMsg{qc.seq, qc.data}}));
-                    ++replayed;
-                }
-            }
-            if (replayed > 0) {
-                // Send an empty DiffReady first to transition the replica
-                // from DiffBuckets to Live, then the queued changesets.
-                std::vector<OutMessage> out;
-                out.push_back(answer(NeedBucketsMsg{}));
-                out.push_back(answer(DiffReadyMsg{msg.last_seq, {}, {}}));
-                out.insert(out.end(), result.begin(), result.end());
-                SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                            "converge: queue replay {} changesets (seq {}→{})",
-                            replayed, msg.last_seq + 1, seq);
-                return out;
-            }
-        }
-
+        machine::MasterCompareBucketsOutcome compare_buckets() {
+            const auto& msg = std::get<BucketHashesMsg>(*this->msg);
         // Compute our own bucket hashes.
-        report(DiffPhase::ComputingBuckets, {},
-               0, static_cast<std::int64_t>(tracked_tables.size()));
+        self.report(DiffPhase::ComputingBuckets, {},
+               0, static_cast<std::int64_t>(self.tracked_tables.size()));
         auto my_buckets = detail::compute_all_buckets(
-            db, filter(), config.bucket_size);
-        report(DiffPhase::ComputingBuckets, {},
-               static_cast<std::int64_t>(tracked_tables.size()),
-               static_cast<std::int64_t>(tracked_tables.size()));
+            self.db, self.filter(), self.config.bucket_size);
+        self.report(DiffPhase::ComputingBuckets, {},
+               static_cast<std::int64_t>(self.tracked_tables.size()),
+               static_cast<std::int64_t>(self.tracked_tables.size()));
 
         // Build lookup: (table, lo) → hash for our buckets.
         struct BucketKey {
@@ -2731,7 +3002,7 @@ struct Master::Impl {
         }
 
         // Find mismatched buckets.
-        NeedBucketsMsg need;
+        need = NeedBucketsMsg{};
 
         // Buckets on master or replica (union of both key sets).
         std::unordered_set<BucketKey, BucketKeyHash> all_keys;
@@ -2755,7 +3026,7 @@ struct Master::Impl {
                 // bucket_size mismatch never leaves part of a bucket un-diffed;
                 // fall back to our own bucket span if unknown (F3).
                 std::int64_t hi = detail::bucket_hi_inclusive(
-                    key.lo, config.bucket_size);
+                    key.lo, self.config.bucket_size);
                 auto hi_it = hi_map.find(key);
                 if (hi_it != hi_map.end()) hi = std::max(hi, hi_it->second);
                 need.ranges.push_back(
@@ -2763,7 +3034,7 @@ struct Master::Impl {
             }
         }
 
-        report(DiffPhase::ComparingBuckets, {},
+        self.report(DiffPhase::ComparingBuckets, {},
                static_cast<std::int64_t>(need.ranges.size()),
                static_cast<std::int64_t>(all_keys.size()));
 
@@ -2774,57 +3045,17 @@ struct Master::Impl {
                 return a.lo < b.lo;
             });
 
-        if (need.ranges.empty()) {
-            // All buckets match. Skip row-hash exchange. Everything the
-            // session recorded is already on the replica, so for a
-            // single-replica master the session restarts here: a later
-            // flush must not send those rows again. A fan-out master closes
-            // them as the next changeset and sends the diff at its sequence.
-            if (config.exclusive_replica) recreate_session();
-            else stash_session();
-            SQLPIPE_LOG(config.on_log, LogLevel::Info, "all buckets match, entering live at seq={}", seq);
-            return {answer(NeedBucketsMsg{}),
-                    answer(DiffReadyMsg{seq, {}, {}})};
+        return need.ranges.empty()
+            ? machine::MasterCompareBucketsOutcome::all_match
+            : machine::MasterCompareBucketsOutcome::differ;
         }
 
-        if (rounds.size() >= kMaxOpenRounds) {
-            auto oldest = std::min_element(rounds.begin(), rounds.end(),
-                [](const auto& a, const auto& b) {
-                    return a.second.opened < b.second.opened;
-                });
-            rounds.erase(oldest);
-        }
-        rounds[msg.round] = Round{need.ranges, {}, round_version, ++rounds_opened};
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "{} mismatched bucket ranges", need.ranges.size());
-        return {answer(std::move(need))};
-    }
+        enum class Build { complete, partial, untracked };
 
-    std::vector<OutMessage> handle_row_hashes(const RowHashesMsg& msg) {
-        // Accept RowHashes when we have pending ranges (from a prior
-        // BucketHashes comparison). This enables convergence loop
-        // without strict state gating.
-        auto open = rounds.find(msg.round);
-        if (open == rounds.end()) {
-            // With a round id, hashes for a round that is no longer open are
-            // a duplicate or a straggler: answering with an error would stop
-            // a replica that has already finished that round (T51).
-            if (msg.round != 0) {
-                SQLPIPE_LOG(config.on_log, LogLevel::Debug,
-                            "ignoring row hashes for a round that is not open");
-                return {};
-            }
-            return {tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "RowHashesMsg without pending ranges"}})};
-        }
-        // A copy: closing the session below adds to every open round. The
-        // round stays open until its answer is built, so a failure part-way
-        // (a table dropped under it) can be retried.
-        const Round round = open->second;
-        auto answer = [&](auto m) {
-            m.round = msg.round;
-            return tagged(Message{std::move(m)});
-        };
-
+        /// Work out what this round's replica lacks and build it, stopping
+        /// at the byte budget when `bounded`.
+        Build build_diff(bool bounded) {
+            const auto& msg = std::get<RowHashesMsg>(*this->msg);
         // Build map of replica's rows: table → (rowid → hash).
         std::map<std::string,
                  std::map<std::int64_t, std::uint64_t>> replica_rows;
@@ -2845,7 +3076,7 @@ struct Master::Impl {
         // Group the round's ranges by table.
         std::map<std::string, std::vector<std::pair<std::int64_t, std::int64_t>>>
             table_ranges;
-        for (const auto& r : round.pending) {
+        for (const auto& r : round->pending) {
             table_ranges[r.table].push_back({r.lo, r.hi});
         }
 
@@ -2854,14 +3085,13 @@ struct Master::Impl {
 
         // The bucket hashes came from the tables present now, which can
         // include one created since tracked_tables was scanned.
-        const auto live_tables = detail::get_tracked_tables(db, filter());
+        const auto live_tables = detail::get_tracked_tables(self.db, self.filter());
         const std::set<std::string> known(live_tables.begin(), live_tables.end());
         for (const auto& [table, ranges] : table_ranges) {
             if (!known.contains(table)) {
-                return {answer(ErrorMsg{ErrorCode::ProtocolError,
-                    "row hash names an untracked table"})};
+                return Build::untracked;
             }
-            report(DiffPhase::ComputingRowHashes, table,
+            self.report(DiffPhase::ComputingRowHashes, table,
                    tables_done, tables_total);
 
             std::vector<std::int64_t> insert_rowids;
@@ -2872,7 +3102,7 @@ struct Master::Impl {
 
             for (const auto& [lo, hi] : ranges) {
                 // Compute master's row hashes for this range.
-                auto master_rows = detail::compute_row_hashes(db, table, lo, hi);
+                auto master_rows = detail::compute_row_hashes(self.db, table, lo, hi);
 
                 // Build replica's row hash map for this range.
                 std::map<std::int64_t, std::uint64_t> rep_range;
@@ -2918,15 +3148,15 @@ struct Master::Impl {
         // row written since then in a bucket that matched is not in the
         // ranges above, and without this it would be in neither the diff
         // nor any later changeset.
-        auto touched = session_rowids();
-        for (const auto& [table, rowids] : round.closed) {
+        auto touched = self.session_rowids();
+        for (const auto& [table, rowids] : round->closed) {
             touched[table].insert(rowids.begin(), rowids.end());
         }
         for (const auto& [table, rowids] : touched) {
             // A table dropped since those writes has nothing to send.
             if (!known.contains(table)) continue;
             for (auto rid : rowids) {
-                if (row_exists(table, rid)) {
+                if (self.row_exists(table, rid)) {
                     table_upserts[table].insert(rid);
                 } else {
                     table_deletes[table].insert(rid);
@@ -2939,10 +3169,8 @@ struct Master::Impl {
         // (T107). What does not fit is left for the replica's next round,
         // which finds it by hash. Only a version-9 replica understands a
         // partial diff; an older one gets everything in one message.
-        const bool bounded = round.version >= kProtocolVersion &&
-                             config.diff_chunk_bytes > 0;
         const std::size_t budget = bounded
-            ? config.diff_chunk_bytes
+            ? self.config.diff_chunk_bytes
             : std::numeric_limits<std::size_t>::max();
         constexpr std::size_t kFirstBatchRows = 16;
         constexpr std::size_t kMaxBatchRows = 4096;
@@ -2955,7 +3183,7 @@ struct Master::Impl {
         for (const auto& [table, rowids] : table_upserts) {
             if (rowids.empty()) continue;
             std::vector<std::int64_t> all(rowids.begin(), rowids.end());
-            report(DiffPhase::BuildingPatchset, table,
+            self.report(DiffPhase::BuildingPatchset, table,
                    static_cast<std::int64_t>(all.size()), 0);
             for (std::size_t i = 0; i < all.size();) {
                 if (used >= budget) { partial = true; break; }
@@ -2970,7 +3198,7 @@ struct Master::Impl {
                 if (!bounded) batch = all.size();
                 std::size_t n = std::min(batch, all.size() - i);
                 auto ps = detail::build_insert_patchset(
-                    db, table,
+                    self.db, table,
                     std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
                 used += ps.size();
                 rows_built += n;
@@ -2979,7 +3207,7 @@ struct Master::Impl {
             }
             if (partial) break;
         }
-        std::vector<TableDeletes> deletes;
+        deletes.clear();
         for (const auto& [table, rowids] : table_deletes) {
             if (rowids.empty()) continue;
             if (used >= budget) { partial = true; break; }
@@ -2994,34 +3222,209 @@ struct Master::Impl {
         }
 
         // Combine all per-table patchsets.
-        Changeset combined = detail::combine_patchsets(patchsets);
+        patchset = detail::combine_patchsets(patchsets);
+        built_bytes = used;
+        return partial ? Build::partial : Build::complete;
 
-        // The answer is built; the round is over, complete or partial.
-        rounds.erase(msg.round);
-
-        if (partial) {
-            // The session keeps recording, and the next BucketHashes from
-            // this replica opens a fresh round.
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "partial diff sent ({} bytes), awaiting next round", used);
-            return {answer(DiffReadyMsg{
-                seq, std::move(combined), std::move(deletes), true})};
         }
 
-        // The diff is complete. A single-replica master restarts its session
-        // here, at the instant the diff is built, so a later flush sends only
-        // what is written after it.
-        //
-        // A fan-out master closes the session as the next changeset instead
-        // of discarding it: the replicas already live still need those rows,
-        // and this diff is sent at that changeset's sequence, so this
-        // replica skips it.
-        if (config.exclusive_replica) recreate_session();
-        else stash_session();
+        machine::MasterBuildBoundedDiffOutcome build_bounded_diff() {
+            using O = machine::MasterBuildBoundedDiffOutcome;
+            try {
+                switch (build_diff(true)) {
+                case Build::complete: return O::complete;
+                case Build::partial: return O::partial;
+                case Build::untracked: return O::untracked;
+                }
+            } catch (...) {
+                error = std::current_exception();
+            }
+            return O::failed;
+        }
 
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff computed, entering live at seq={}", seq);
+        machine::MasterBuildWholeDiffOutcome build_whole_diff() {
+            using O = machine::MasterBuildWholeDiffOutcome;
+            try {
+                // An unbounded build is never partial.
+                return build_diff(false) == Build::untracked ? O::untracked
+                                                             : O::complete;
+            } catch (...) {
+                error = std::current_exception();
+            }
+            return O::failed;
+        }
+    };
 
-        return {answer(DiffReadyMsg{seq, std::move(combined), std::move(deletes)})};
+    /// The event a message is, and the facts about it the guards read.
+    static std::pair<machine::MasterEvent, machine::MasterInput>
+    classify(const Message& msg) {
+        using E = machine::MasterEvent;
+        machine::MasterInput in;
+        E event = std::visit([&](const auto& m) -> E {
+            using T = std::decay_t<decltype(m)>;
+            if constexpr (std::is_same_v<T, HelloMsg>) {
+                in.version = m.protocol_version;
+                in.version_supported = protocol_supported(m.protocol_version);
+                in.last_seq = m.last_seq;
+                return E::recv_hello;
+            } else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
+                in.version = m.protocol_version;
+                in.version_supported = protocol_supported(m.protocol_version);
+                in.last_seq = m.last_seq;
+                in.round = m.round;
+                return E::recv_bucket_hashes;
+            } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
+                in.round = m.round;
+                return E::recv_row_hashes;
+            } else if constexpr (std::is_same_v<T, AckMsg>) {
+                return E::recv_ack;
+            } else {
+                return E::recv_other;
+            }
+        }, msg);
+        return {event, in};
+    }
+
+    /// The queued changesets after `last`, for a replica that is behind
+    /// but within the queue.
+    void append_queued_after(Seq last, std::vector<OutMessage>& out) const {
+        for (const auto& qc : changeset_queue) {
+            if (qc.seq > last) {
+                out.push_back(tagged(Message{ChangesetMsg{qc.seq, qc.data}}));
+            }
+        }
+    }
+
+    /// Step the machine for one round on one event and carry out what it
+    /// decides. The round's new state is committed only after the commands
+    /// have run.
+    std::vector<OutMessage> step_round(RoundId id, machine::MasterEvent event,
+                                       const machine::MasterInput& in,
+                                       const Message* msg) {
+        using K = machine::MasterCmdKind;
+        using S = machine::MasterState;
+        auto slot = rounds.find(id);
+        const bool open = slot != rounds.end();
+        Fx fx{*this, msg, open ? &slot->second : nullptr, {}, {}, {}, {}, 0, {}};
+        auto step = machine::master_step(
+            open ? slot->second.state : S::Idle,
+            open ? slot->second.vars : machine::MasterVars{}, event, in, fx);
+
+        std::vector<OutMessage> out;
+        // Every answer carries the round id back.
+        auto answer = [&](auto m) {
+            m.round = id;
+            out.push_back(tagged(Message{std::move(m)}));
+        };
+        std::optional<Round> opened;
+        std::exception_ptr raise;
+        for (const auto& cmd : step.cmds) {
+            switch (cmd.kind) {
+            case K::reply_version_refusal:
+                answer(ErrorMsg{ErrorCode::ProtocolError,
+                    "unsupported protocol version: " +
+                    std::to_string(in.version) + " (this side speaks " +
+                    std::to_string(kBaseProtocolVersion) + " and " +
+                    std::to_string(kProtocolVersion) + ")"});
+                break;
+            case K::reply_schema_mismatch: {
+                const auto& theirs = std::holds_alternative<HelloMsg>(*msg)
+                    ? std::get<HelloMsg>(*msg).schema_version
+                    : std::get<BucketHashesMsg>(*msg).schema_version;
+                answer(ErrorMsg{ErrorCode::SchemaMismatch,
+                    "schema mismatch: replica=" + detail::fingerprint_hex(theirs) +
+                    " master=" + detail::fingerprint_hex(fx.my_sv),
+                    fx.my_sv, detail::get_schema_sql(db, filter())});
+                break;
+            }
+            case K::reply_error:
+                answer(ErrorMsg{cmd.code, cmd.text});
+                break;
+            case K::send_hello_synced:
+                out.push_back(tagged(Message{HelloMsg{in.version, fx.my_sv, {}, seq}}));
+                break;
+            case K::send_hello_replay:
+                // The echoed sequence makes the replica go straight to
+                // Live, where the queued changesets then apply.
+                out.push_back(tagged(Message{HelloMsg{in.version, fx.my_sv, {}, in.last_seq}}));
+                append_queued_after(in.last_seq, out);
+                break;
+            case K::send_hello_unknown:
+                out.push_back(tagged(Message{HelloMsg{in.version, fx.my_sv, {}, -1}}));
+                break;
+            case K::send_replay:
+                // An empty diff moves the replica to Live at its own
+                // sequence; the queued changesets follow.
+                answer(NeedBucketsMsg{});
+                answer(DiffReadyMsg{in.last_seq, {}, {}});
+                append_queued_after(in.last_seq, out);
+                break;
+            case K::restart_session:
+                // Everything the session recorded is on this replica now.
+                // A single-replica master restarts it, so a later flush
+                // sends only what is written afterwards. A fan-out master
+                // closes it as the next changeset instead: the replicas
+                // already live still need those rows, and the diff is sent
+                // at that changeset's sequence, so this replica skips it.
+                if (config.exclusive_replica) recreate_session();
+                else stash_session();
+                break;
+            case K::send_all_match:
+                answer(NeedBucketsMsg{});
+                answer(DiffReadyMsg{seq, {}, {}});
+                break;
+            case K::open_round:
+                opened = Round{};
+                opened->pending = fx.need.ranges;
+                opened->opened = ++rounds_opened;
+                SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                            "{} mismatched bucket ranges", fx.need.ranges.size());
+                break;
+            case K::send_need_buckets:
+                answer(std::move(fx.need));
+                break;
+            case K::send_diff:
+                answer(DiffReadyMsg{seq, std::move(fx.patchset), std::move(fx.deletes)});
+                break;
+            case K::send_partial_diff:
+                answer(DiffReadyMsg{seq, std::move(fx.patchset),
+                                    std::move(fx.deletes), true});
+                break;
+            case K::rethrow:
+                raise = fx.error;
+                break;
+            }
+        }
+
+        // Commit. An Idle round carries no data and is not stored.
+        if (step.next == S::Idle) {
+            rounds.erase(id);
+        } else {
+            Round& round = rounds[id];
+            if (opened) round = std::move(*opened);
+            round.state = step.next;
+            round.vars = step.vars;
+        }
+        if (step.log) {
+            SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, seq);
+        }
+        if (raise) std::rethrow_exception(raise);
+        return out;
+    }
+
+    std::vector<OutMessage> handle(const Message& msg) {
+        auto [event, in] = classify(msg);
+        // A replica that vanishes mid-round leaves its round behind. Before
+        // another can open, the oldest is dropped.
+        if (event == machine::MasterEvent::recv_bucket_hashes &&
+            !rounds.contains(in.round) && rounds.size() >= kMaxOpenRounds) {
+            auto oldest = std::min_element(rounds.begin(), rounds.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second.opened < b.second.opened;
+                });
+            step_round(oldest->first, machine::MasterEvent::evict, {}, nullptr);
+        }
+        return step_round(in.round, event, in, &msg);
     }
 };
 
@@ -3101,27 +3504,7 @@ std::vector<OutMessage> Master::handle_message(const Message& msg) {
     if (impl_->pg) return impl_->pg->handle_message(msg);
 #endif
 #endif
-    return std::visit([&](const auto& m) -> std::vector<OutMessage> {
-        using T = std::decay_t<decltype(m)>;
-
-        if constexpr (std::is_same_v<T, HelloMsg>) {
-            return impl_->handle_hello(m);
-        }
-        else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
-            return impl_->handle_bucket_hashes(m);
-        }
-        else if constexpr (std::is_same_v<T, RowHashesMsg>) {
-            return impl_->handle_row_hashes(m);
-        }
-        else if constexpr (std::is_same_v<T, AckMsg>) {
-            SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug, "replica acked seq={}", m.seq);
-            return {};
-        }
-        else {
-            return {tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "unexpected message from replica"}})};
-        }
-    }, msg);
+    return impl_->handle(msg);
 }
 
 Seq Master::current_seq() const {

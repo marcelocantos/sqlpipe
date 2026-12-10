@@ -139,6 +139,10 @@ func emitCpp(m *Machine) (string, error) {
 
 	fmt.Fprintf(&b, "// %s session machine. Generated from machines/%s.yaml.\n\n", n, lower)
 
+	if m.OwnStateType {
+		fmt.Fprintf(&b, "enum class %s : std::uint8_t { %s };\n\n", m.StateType, strings.Join(m.States, ", "))
+	}
+
 	fmt.Fprintf(&b, "enum class %sEvent : std::uint8_t {\n", n)
 	for _, e := range m.Events.Keys {
 		fmt.Fprintf(&b, "    %s,  ///< %s\n", e, m.Events.Values[e].Desc)
@@ -231,7 +235,8 @@ func emitCpp(m *Machine) (string, error) {
 	b.WriteString("    (void)msg; (void)fx;\n")
 	b.WriteString("    switch (event) {\n")
 
-	branch := func(t Transition, br Branch, indent string) error {
+	// leaf writes the end of a step: target state, updates, commands, log.
+	leaf := func(t Transition, br Branch, indent string) error {
 		fmt.Fprintf(&b, "%sstep.transition = %sTransition::%s;\n", indent, n, t.Name)
 		if br.To != "same" {
 			fmt.Fprintf(&b, "%sstep.next = S::%s;\n", indent, br.To)
@@ -271,6 +276,39 @@ func emitCpp(m *Machine) (string, error) {
 		return nil
 	}
 
+	// node writes one node of a decision tree: a leaf, or an effect call
+	// and, per outcome, its branches in order.
+	var node func(t Transition, br Branch, indent string) error
+	node = func(t Transition, br Branch, indent string) error {
+		if br.Effect == "" {
+			return leaf(t, br, indent)
+		}
+		outcome := n + camel(br.Effect) + "Outcome"
+		fmt.Fprintf(&b, "%sswitch (fx.%s()) {\n", indent, br.Effect)
+		for _, key := range br.Outcomes.Keys {
+			fmt.Fprintf(&b, "%scase %s::%s:\n", indent, outcome, key)
+			for _, sub := range br.Outcomes.Values[key] {
+				in := indent + "    "
+				if sub.Guard != "" {
+					text, err := scope.print(sub.Guard)
+					if err != nil {
+						return fmt.Errorf("transition %s guard: %w", t.Name, err)
+					}
+					fmt.Fprintf(&b, "%sif (%s) {\n", in, stripOuterParens(text))
+				} else {
+					fmt.Fprintf(&b, "%s{\n", in)
+				}
+				if err := node(t, sub, in+"    "); err != nil {
+					return err
+				}
+				fmt.Fprintf(&b, "%s}\n", in)
+			}
+			fmt.Fprintf(&b, "%s    break;\n", indent)
+		}
+		fmt.Fprintf(&b, "%s}\n", indent)
+		return nil
+	}
+
 	for _, event := range m.Events.Keys {
 		fmt.Fprintf(&b, "    case %sEvent::%s:\n", n, event)
 		for _, t := range m.Transitions {
@@ -292,33 +330,17 @@ func emitCpp(m *Machine) (string, error) {
 				}
 				conds = append(conds, text)
 			}
-			indent := "        "
 			if len(conds) > 0 {
 				cond := strings.Join(conds, " && ")
 				if len(conds) == 1 {
 					cond = stripOuterParens(cond)
 				}
 				fmt.Fprintf(&b, "        if (%s) {\n", cond)
-				indent = "            "
 			} else {
 				b.WriteString("        {\n")
-				indent = "            "
 			}
-			if t.Effect == "" {
-				if err := branch(t, t.Branch, indent); err != nil {
-					return "", err
-				}
-			} else {
-				outcome := n + camel(t.Effect) + "Outcome"
-				fmt.Fprintf(&b, "%sswitch (fx.%s()) {\n", indent, t.Effect)
-				for _, br := range t.Branches() {
-					fmt.Fprintf(&b, "%scase %s::%s:\n", indent, outcome, br.Outcome)
-					if err := branch(t, br.Branch, indent+"    "); err != nil {
-						return "", err
-					}
-				}
-				fmt.Fprintf(&b, "%s}\n", indent)
-				fmt.Fprintf(&b, "%sbreak;\n", indent)
+			if err := node(t, t.Branch, "            "); err != nil {
+				return "", err
 			}
 			b.WriteString("        }\n")
 		}
