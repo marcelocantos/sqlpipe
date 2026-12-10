@@ -54,10 +54,15 @@ transform of the Go shim. Swift's public headers live under `include/`.
 ### Swift wrapper
 
 ```sh
-cd swift && swift test
+swift test
 ```
 
-SPM package: `CSqlpipe` (C/C++) + `Sqlpipe` (Swift). `SyncPeer` is
+SPM package: `CSqlpipe` (C/C++) + `Sqlpipe` (Swift). The manifest is
+`Package.swift` at the repository root, where SwiftPM looks for a
+dependency's manifest; the sources are under `swift/`. It must not use
+`unsafeFlags`, which SwiftPM refuses in a versioned dependency:
+`scripts/check-swift-package.sh` builds an empty package against a clean
+clone of HEAD by URL and version, and runs in the gate. `SyncPeer` is
 bidirectional sync; `TruthReplica` is the prediction-capable replica.
 `make gate` runs `swift test`; a machine without `swift` must name the
 skip (`SQLPIPE_GATE_SKIP=swift`). Tests cover independent
@@ -93,6 +98,12 @@ cd web && npx tsc && node dist/test/smoke.test.js
 **Reduced surface:** no prediction API. All bindings share HandleResult
 framing: `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild Wasm and
 TS together. Smoke covers handshake + live insert + QueryWatch.
+
+`cv wasm` links the module twice: `build/wasm/sqlpipe.js` for a script
+tag (the demos), and `web/dist/sqlpipe.mjs`, an ES module that ships in
+the npm package and is what `createSqlpipe()` imports by default.
+`scripts/check-npm-package.sh` packs `web/`, installs the tarball in an
+empty project and runs `web/test-package.mjs` against it; the gate runs it.
 
 Native and Wasm builds link the patched deepparser sources in
 `go/sqlpipe/internal/c/deepparser`, refreshed by `scripts/bundle-deps.sh`.
@@ -303,7 +314,8 @@ tests/                         doctest files + fuzz_deserialize.cpp
 examples/loopback.cpp          Owner-gated loopback replication
 vendor/                        sqlite3, lz4, json, doctest, submodules
 go/sqlpipe/                    Go CGo wrapper + C-API
-swift/                         SPM: CSqlpipe + Sqlpipe
+Package.swift                  SPM manifest (sources under swift/)
+swift/                         SPM sources: CSqlpipe + Sqlpipe
 web/                           Wasm/TS (reduced surface)
   sqlpipe_wapi.cpp             Emscripten shim
   sqldeep_wapi.cpp             sqldeep transpiler shim
@@ -354,8 +366,8 @@ which runs, in order: the docs and generated-code checks; TLC on the
 session machines (`scripts/run-tlc.sh`); `cv test` with live Postgres;
 `cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
-Postgres binding; `govulncheck`; Swift tests; Wasm with the TypeScript
-smoke; and `cv test` plus Go tests on Ubuntu in Docker. A suite whose
+Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the
+TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker. A suite whose
 toolchain is missing fails the gate unless `SQLPIPE_GATE_SKIP` names it
 (`swift`, `wasm`, `linux`); the attestation lists what ran and what was
 skipped. Security scans are declared in `hygiene.yaml`.

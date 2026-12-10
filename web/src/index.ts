@@ -695,12 +695,13 @@ export async function createSqlpipe(
   if (wasmModuleFactory) {
     M = await wasmModuleFactory();
   } else {
-    // Default: import the Emscripten-generated JS glue.
-    // The caller should provide a factory if the .js/.wasm files
-    // are hosted at a custom path.
+    // Default: the Emscripten-generated ES module that ships beside this
+    // file in the package (`cv wasm` builds it into dist/). It loads
+    // sqlpipe.wasm from its own directory. Provide a factory if the files
+    // are hosted somewhere else.
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore — Emscripten-generated JS module
-    const mod = await import('../../build/wasm/sqlpipe.js');
+    const mod = await import('./sqlpipe.mjs');
     M = await mod.default();
   }
   return new Sqlpipe(M);

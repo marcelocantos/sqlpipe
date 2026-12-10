@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright 2026 The sqlpipe Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pack web/ as npm would publish it, install the tarball in an empty
+# project, and run a program that imports it by name. Catches a package
+# that works in the repository only because of files outside it.
+#
+# Needs `cv wasm` and `npx tsc` to have run (scripts/gate.sh does both).
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+(cd "$root/web" && npm pack --silent --pack-destination "$work" >/dev/null)
+tarball="$(ls "$work"/sqlpipe-*.tgz)"
+
+for required in package/dist/index.js package/dist/index.d.ts \
+                package/dist/sqlpipe.mjs package/dist/sqlpipe.wasm; do
+    if ! tar -tzf "$tarball" | grep -qx "$required"; then
+        echo "error: the npm package lacks ${required#package/}" >&2
+        exit 1
+    fi
+done
+
+mkdir "$work/app"
+cd "$work/app"
+printf '{"name":"app","private":true,"type":"module"}\n' >package.json
+npm install --silent --no-audit --no-fund --offline "$tarball"
+cp "$root/web/test-package.mjs" .
+node test-package.mjs

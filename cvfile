@@ -45,7 +45,7 @@ build/libsqlpipe.a: build/sqlite3.o build/lz4.o build/sqlpipe.o $dp_objs
     mkdir -p build/fuzz-corpus
     ./$input build/fuzz-corpus -artifact_prefix=build/fuzz-corpus/ -max_total_time=60
 
-!wasm: build/wasm/sqlpipe.js
+!wasm: build/wasm/sqlpipe.js web/dist/sqlpipe.mjs
 
 !clean:
     rm -rf build/ .cv/
@@ -80,8 +80,17 @@ wasm_emflags = -sMODULARIZE=1 -sEXPORT_NAME=createSqlpipeModule \
 
 wasm_dp_objs = $[patsubst %,build/wasm/deepparser/%.o,$dp_srcs]
 
-build/wasm/sqlpipe.js: build/wasm/sqlpipe_wapi.o build/wasm/sqldeep_wapi.o build/wasm/sqlpipe.o build/wasm/sqlite3.o build/wasm/lz4.o $wasm_dp_objs
+wasm_objs = build/wasm/sqlpipe_wapi.o build/wasm/sqldeep_wapi.o build/wasm/sqlpipe.o build/wasm/sqlite3.o build/wasm/lz4.o $wasm_dp_objs
+
+# A script for a <script> tag or a CommonJS import (the demos).
+build/wasm/sqlpipe.js: $wasm_objs
     em++ -std=c++23 $wasm_emflags -o $target $inputs
+
+# The npm package's copy: an ES module beside web/dist/index.js, which
+# finds sqlpipe.wasm next to itself. createSqlpipe() imports it by default,
+# so it has to ship inside the package.
+web/dist/sqlpipe.mjs: $wasm_objs
+    em++ -std=c++23 $wasm_emflags -sEXPORT_ES6=1 -o $target $inputs
 
 build/wasm/sqlpipe_wapi.o: web/sqlpipe_wapi.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
     em++ -std=c++23 $cxxflags $incflags -c $input -o $target

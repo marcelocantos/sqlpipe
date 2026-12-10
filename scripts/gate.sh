@@ -98,7 +98,8 @@ echo "✓ Go vulnerability scan"
 
 if need swift swift; then
     echo "→ swift test"
-    (cd swift && swift test)
+    swift test
+    ./scripts/check-swift-package.sh
     echo "✓ swift test"
     ran swift
 fi
@@ -114,6 +115,7 @@ if need wasm emcc node; then
         node test-ffi.mjs
         node dist/test/smoke.test.js
     )
+    ./scripts/check-npm-package.sh
     echo "✓ wasm"
     ran wasm
 fi
