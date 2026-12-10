@@ -176,6 +176,17 @@ func emitCpp(m *Machine) (string, error) {
 	}
 	b.WriteString("};\n\n")
 
+	for _, name := range m.Derived.Keys {
+		d := m.Derived.Values[name]
+		text, err := scope.print(d.Expr)
+		if err != nil {
+			return "", fmt.Errorf("derived %s: %w", name, err)
+		}
+		comment(&b, "", d.Desc)
+		fmt.Fprintf(&b, "inline %s %s_%s(const %sVars& v) {\n    return %s;\n}\n\n",
+			varTypes[d.Type], lower, name, n, stripOuterParens(text))
+	}
+
 	fmt.Fprintf(&b, "/// Facts about an event that the %s machine's guards read.\n", n)
 	fmt.Fprintf(&b, "struct %sInput {\n", n)
 	for _, name := range m.Input.Keys {

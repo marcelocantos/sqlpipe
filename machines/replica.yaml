@@ -56,6 +56,15 @@ vars:
       Protocol version this replica is offering. Starts at
       ReplicaConfig::protocol_version and drops to base_version when a
       master refuses it.
+  dirty:
+    type: bool
+    initial: 'false'
+    desc: >-
+      The rows have moved without the sequence: a partial diff was applied.
+      Until a complete diff lands, `seq` no longer says what this replica
+      holds, so it must not be offered to the master as a place to resume
+      from (found by TLC, formal/Sync.tla: the master replayed queued
+      changesets onto rows that were already past them).
   unpaired:
     type: int
     initial: '0'
@@ -89,6 +98,16 @@ operators:
     expr: 'wire_version >= current_version ? fresh_round() : 0'
     desc: A new id for every round, never 0. Protocol 7 has no round ids.
 
+# Values the executor reads from the variables after a step. They are
+# decisions, so they are written here rather than in the executor.
+derived:
+  claimed_seq:
+    type: seq
+    expr: 'dirty ? 0 - 1 : seq'
+    desc: >-
+      The sequence to report in HelloMsg and BucketHashesMsg: `seq`, or -1
+      (unknown) while the rows do not correspond to it.
+
 # Values only the executor can supply.
 externs:
   fresh_round: {type: round, desc: a round id this replica has not used before}
@@ -115,8 +134,8 @@ effects:
       SchemaMismatch.
 
 commands:
-  send_hello: {desc: send HelloMsg at wire_version}
-  send_bucket_hashes: {desc: hash every bucket and send BucketHashesMsg for the current round}
+  send_hello: {desc: 'send HelloMsg at wire_version, reporting claimed_seq'}
+  send_bucket_hashes: {desc: 'hash every bucket and send BucketHashesMsg for the current round, reporting claimed_seq'}
   send_row_hashes: {desc: send RowHashesMsg for the ranges NeedBuckets asked for}
   send_ack_seq: {desc: 'send AckMsg{seq}'}
   send_ack_msg: {desc: 'send AckMsg{msg.seq}'}
@@ -291,7 +310,7 @@ transitions:
     outcomes:
       ok:
         to: DiffBuckets
-        updates: {round: begin_round(), round_open: 'true'}
+        updates: {round: begin_round(), round_open: 'true', dirty: 'true'}
         emits: [send_bucket_hashes]
         log: {level: Info, text: 'partial diff applied, starting next round'}
       refused: {to: same, emits: [rethrow]}
@@ -311,6 +330,7 @@ transitions:
         updates:
           seq: msg.seq
           round_open: 'false'
+          dirty: 'false'
           unpaired: 'state != DiffRows && msg.round == 0 ? unpaired + 1 : unpaired'
         emits: [send_ack_msg]
         log: {level: Info, text: 'diff applied, entering live'}

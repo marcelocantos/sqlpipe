@@ -26,7 +26,9 @@ SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 
 `cv example` runs a handshake and live insert/update/delete, checks final
 convergence, and runs in the owner gate. Fuzz uses an instrumented core
-and a 60-second budget. TLC remains manual (see `hygiene.yaml`).
+and a 60-second budget. `scripts/run-tlc.sh` model-checks the session
+machines and runs in the owner gate (Java required; it fetches a pinned
+`tla2tools.jar`).
 
 Logging is `SQLPIPE_LOG` → `LogCallback`.
 
@@ -154,6 +156,15 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   new state is committed after the commands run.
 - Guards and updates are written once in a small expression form that
   the generator prints as both C++ and TLA+.
+- **The model.** `formal/Sync.tla` is the TLA+ counterpart of the
+  executor: it wraps the generated `ReplicaStep`/`MasterStep` operators
+  with a network that loses, duplicates and reorders, and tables as row
+  sets. `scripts/run-tlc.sh` checks `LiveMatchesHistory` (a Live replica
+  holds exactly the master's rows as of the sequence it claims) and pairs
+  each configuration with a mutant that must violate it. When you change
+  a definition, run it; when you add an effect, command, input or extern,
+  give it its meaning in `Sync.tla` too. What the model leaves out is
+  listed at the top of that file: do not cite a green run for those.
 - Generated so far: Replica and Master (one Master instance per diff
   round, keyed by round id). Peer's ownership handshake and the Postgres
   engine's sessions are still hand-written (🎯T123).
@@ -251,7 +262,10 @@ web/                           Wasm/TS (reduced surface)
   src/                         TypeScript wrapper
 machines/                      Session machine definitions (the source)
 tools/machgen/                 Generator: machines/*.yaml -> C++ and TLA+
-formal/Convergence.tla         Abstract convergence model (manual)
+formal/Sync.tla                Model: master, replicas, lossy network (hand-written)
+formal/*Machine.tla            Generated step operators (from machines/*.yaml)
+formal/Sync*.cfg               TLC configurations run by scripts/run-tlc.sh
+formal/Convergence.tla         Older abstract convergence model (manual)
 cvfile                         Build system
 ```
 
@@ -288,7 +302,7 @@ Do not cite a frozen case count in docs; read `cv test` output.
 There is no GitHub Actions workflow. The owner oracle is local `make gate`:
 live Postgres, C++ tests, example, fuzz smoke, Go tests, wrapper and docs checks,
 plus Swift tests and Wasm+TS smoke when those toolchains are installed.
-TLC is manual. Security scans are declared in `hygiene.yaml`.
+TLC runs in the gate (`scripts/run-tlc.sh`). Security scans are declared in `hygiene.yaml`.
 
 ## Conventions
 

@@ -1686,3 +1686,71 @@ TEST_CASE("convergence: three replicas converge at once while the master writes"
               == "one,three,five");
     }
 }
+
+TEST_CASE("convergence: a duplicate BucketHashes does not restart an open round") {
+    // Found by TLC (formal/Sync.tla). The master used to restart the round
+    // on the duplicate and ask for ranges computed from its rows now, while
+    // the replica's RowHashes, already sent, answered the first ranges.
+    // Rows the stale answer did not cover were read as absent on the
+    // replica, their deletes were skipped, and the replica went Live at the
+    // master's sequence holding a row the master had deleted.
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    target.exec("INSERT INTO t VALUES (1, 'stays?'), (5000, 'extra')");
+    source.exec("INSERT INTO t VALUES (1, 'stays?')");
+    Master master(source.db);
+    Replica replica(target.db);
+
+    auto probe = replica.converge();
+    auto need = master.handle_message(probe.front().msg);   // asks about row 5000's bucket
+    source.exec("DELETE FROM t WHERE id = 1");               // now bucket 0 differs too
+    for (const auto& m : master.flush()) (void)m;            // closed while the round waits
+    auto rows = deliver(need, replica);
+    REQUIRE(rows.messages.size() == 1);
+
+    // The transport delivers the first BucketHashes a second time.
+    auto again = master.handle_message(probe.front().msg);
+    CHECK(again.empty());
+
+    deliver(master.handle_message(rows.messages.front().msg), replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(target.count("t") == 0);
+}
+
+TEST_CASE("convergence: row hashes for other ranges are ignored (protocol 7)") {
+    // Without round ids a second BucketHashes still restarts the round, so
+    // the RowHashes that answered the first NeedBuckets must not be read
+    // against the second one's ranges.
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    target.exec("INSERT INTO t VALUES (1, 'gone'), (5000, 'extra')");
+    source.exec("INSERT INTO t VALUES (1, 'gone')");
+    Master master(source.db);
+    ReplicaConfig rc;
+    rc.protocol_version = kBaseProtocolVersion;
+    Replica replica(target.db, rc);
+
+    auto probe = replica.converge();
+    auto first_need = master.handle_message(probe.front().msg);
+    auto first_rows = deliver(first_need, replica);
+    REQUIRE(first_rows.messages.size() == 1);
+    source.exec("DELETE FROM t WHERE id = 1");
+    auto second_need = master.handle_message(probe.front().msg);  // duplicate restarts
+    REQUIRE(std::get<NeedBucketsMsg>(second_need.front().msg).ranges.size() == 2);
+
+    // The stale answer covers one range of the two now asked for.
+    CHECK(master.handle_message(first_rows.messages.front().msg).empty());
+    CHECK(target.count("t") == 2);
+
+    // A fresh round finishes the job.
+    auto retry = replica.converge();
+    auto rows = deliver(master.handle_message(retry.front().msg), replica);
+    deliver(master.handle_message(rows.messages.front().msg), replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(target.count("t") == 0);
+}

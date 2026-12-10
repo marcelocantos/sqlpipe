@@ -1841,10 +1841,12 @@ enum class MasterTransition : std::uint8_t {
     none,
     hello_unsupported_version,
     hello,
+    buckets_duplicate,
     buckets_unsupported_version,
     buckets,
     rows_for_closed_round,
     rows_without_round,
+    rows_for_other_ranges,
     rows_bounded,
     rows_whole,
     ack,
@@ -1857,10 +1859,12 @@ inline const char* transition_name(MasterTransition t) {
     case MasterTransition::none: return "none";
     case MasterTransition::hello_unsupported_version: return "hello_unsupported_version";
     case MasterTransition::hello: return "hello";
+    case MasterTransition::buckets_duplicate: return "buckets_duplicate";
     case MasterTransition::buckets_unsupported_version: return "buckets_unsupported_version";
     case MasterTransition::buckets: return "buckets";
     case MasterTransition::rows_for_closed_round: return "rows_for_closed_round";
     case MasterTransition::rows_without_round: return "rows_without_round";
+    case MasterTransition::rows_for_other_ranges: return "rows_for_other_ranges";
     case MasterTransition::rows_bounded: return "rows_bounded";
     case MasterTransition::rows_whole: return "rows_whole";
     case MasterTransition::ack: return "ack";
@@ -1882,6 +1886,7 @@ struct MasterInput {
     bool version_supported{};  ///< this build speaks that version
     Seq last_seq{};  ///< sequence the replica reports
     RoundId round{};  ///< round id the message carries
+    bool ranges_match{};  ///< a RowHashes covers exactly the ranges this round asked for
 };
 
 /// Compare the replica's schema fingerprint with this database's, asking
@@ -1989,6 +1994,12 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
         }
         break;
     case MasterEvent::recv_bucket_hashes:
+        if ((state == S::AwaitingRowHashes) && (msg.round != 0)) {
+            step.transition = MasterTransition::buckets_duplicate;
+            step.log_level = LogLevel::Debug;
+            step.log = "ignoring a duplicate BucketHashes for an open round";
+            return step;
+        }
         if ((msg.version != 0) && !(msg.version_supported)) {
             step.transition = MasterTransition::buckets_unsupported_version;
             step.next = S::Idle;
@@ -2053,6 +2064,12 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
         if (state == S::Idle) {
             step.transition = MasterTransition::rows_without_round;
             step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::InvalidState, "RowHashesMsg without pending ranges"});
+            return step;
+        }
+        if ((state == S::AwaitingRowHashes) && !(msg.ranges_match)) {
+            step.transition = MasterTransition::rows_for_other_ranges;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring row hashes that answer a different NeedBuckets";
             return step;
         }
         if ((state == S::AwaitingRowHashes) && ((v.version >= kProtocolVersion) && fx.chunking())) {
@@ -2253,12 +2270,24 @@ struct ReplicaVars {
     /// ReplicaConfig::protocol_version and drops to base_version when a
     /// master refuses it.
     std::uint32_t wire_version = kProtocolVersion;
+    /// The rows have moved without the sequence: a partial diff was
+    /// applied. Until a complete diff lands, `seq` no longer says what this
+    /// replica holds, so it must not be offered to the master as a place to
+    /// resume from (found by TLC, formal/Sync.tla: the master replayed
+    /// queued changesets onto rows that were already past them).
+    bool dirty = false;
     /// Complete diffs applied before their paired empty NeedBuckets
     /// arrived, in a session without round ids. Each such NeedBuckets is
     /// ignored so the replica stays Live. With round ids the trailing
     /// NeedBuckets is dropped as stale instead.
     int unpaired = 0;
 };
+
+/// The sequence to report in HelloMsg and BucketHashesMsg: `seq`, or -1
+/// (unknown) while the rows do not correspond to it.
+inline Seq replica_claimed_seq(const ReplicaVars& v) {
+    return v.dirty ? (0 - 1) : v.seq;
+}
 
 /// Facts about an event that the Replica machine's guards read.
 struct ReplicaInput {
@@ -2289,8 +2318,8 @@ enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
 enum class ReplicaResolveSchemaOutcome : std::uint8_t { resolved, unresolved };
 
 enum class ReplicaCmdKind : std::uint8_t {
-    send_hello,  ///< send HelloMsg at wire_version
-    send_bucket_hashes,  ///< hash every bucket and send BucketHashesMsg for the current round
+    send_hello,  ///< send HelloMsg at wire_version, reporting claimed_seq
+    send_bucket_hashes,  ///< hash every bucket and send BucketHashesMsg for the current round, reporting claimed_seq
     send_row_hashes,  ///< send RowHashesMsg for the ranges NeedBuckets asked for
     send_ack_seq,  ///< send AckMsg{seq}
     send_ack_msg,  ///< send AckMsg{msg.seq}
@@ -2470,6 +2499,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::DiffBuckets;
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
+                    step.vars.dirty = true;
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
                     step.log = "partial diff applied, starting next round";
@@ -2501,6 +2531,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::Live;
                     step.vars.seq = msg.seq;
                     step.vars.round_open = false;
+                    step.vars.dirty = false;
                     step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
                     step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
                     step.log_level = LogLevel::Info;
@@ -3256,8 +3287,8 @@ struct Master::Impl {
     };
 
     /// The event a message is, and the facts about it the guards read.
-    static std::pair<machine::MasterEvent, machine::MasterInput>
-    classify(const Message& msg) {
+    std::pair<machine::MasterEvent, machine::MasterInput>
+    classify(const Message& msg) const {
         using E = machine::MasterEvent;
         machine::MasterInput in;
         E event = std::visit([&](const auto& m) -> E {
@@ -3275,6 +3306,18 @@ struct Master::Impl {
                 return E::recv_bucket_hashes;
             } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
                 in.round = m.round;
+                // The replica sends one entry per range it was asked for.
+                using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
+                std::set<Range> asked, answered;
+                if (auto slot = rounds.find(m.round); slot != rounds.end()) {
+                    for (const auto& r : slot->second.pending) {
+                        asked.emplace(r.table, r.lo, r.hi);
+                    }
+                }
+                for (const auto& e : m.entries) {
+                    answered.emplace(e.table, e.lo, e.hi);
+                }
+                in.ranges_match = asked == answered;
                 return E::recv_row_hashes;
             } else if constexpr (std::is_same_v<T, AckMsg>) {
                 return E::recv_ack;
@@ -7128,7 +7171,8 @@ struct Replica::Impl {
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
                     "sending {} bucket hashes (seq={})", buckets.size(), v.seq);
         return tagged(Message{BucketHashesMsg{
-            std::move(buckets), v.seq, v.wire_version, sv, v.round}});
+            std::move(buckets), machine::replica_claimed_seq(v),
+            v.wire_version, sv, v.round}});
     }
 
     OutMessage row_hashes_msg(const NeedBucketsMsg& m, RoundId round) {
@@ -7245,7 +7289,7 @@ struct Replica::Impl {
                 out.messages.push_back(tagged(Message{HelloMsg{
                     step.vars.wire_version,
                     detail::compute_schema_fingerprint(db, filter()), {},
-                    step.vars.seq}}));
+                    machine::replica_claimed_seq(step.vars)}}));
                 break;
             case K::send_bucket_hashes:
                 out.messages.push_back(bucket_hashes_msg(step.vars));

@@ -118,12 +118,12 @@ items:
 
   - id: correctness.tlc-ci
     dim: correctness
-    desc: TLC model and configuration are available; execution remains manual
-    state: present
-    cadence: periodic:quarterly
-    enforce: informational
+    desc: TLC checks the generated session machines in the owner gate, each run paired with a mutant that must fail
+    state: enforced
+    cadence: continuous
+    enforce: blocking
     tier: 3
-    evidence: {file: {path: formal/Convergence.cfg}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'run-tlc.sh'}}
 
   - id: correctness.postgres-live
     dim: correctness
@@ -513,12 +513,12 @@ items:
 
   - id: docs.formal-tla
     dim: docs
-    desc: Abstract convergence loop is specified in TLA+
+    desc: The session machines are specified in TLA+, generated from the same definitions as the shipped code
     state: present
     cadence: once-must-hold
     enforce: informational
     tier: 3
-    evidence: {file: {path: formal/Convergence.tla, matches: 'MODULE Convergence'}}
+    evidence: {file: {path: formal/Sync.tla, matches: 'MODULE Sync'}}
 
   - id: docs.todo-md
     dim: docs

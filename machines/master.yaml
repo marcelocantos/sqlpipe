@@ -32,6 +32,7 @@ input:
   version_supported: {type: bool, desc: 'this build speaks that version'}
   last_seq: {type: seq, desc: 'sequence the replica reports'}
   round: {type: round, desc: 'round id the message carries'}
+  ranges_match: {type: bool, desc: 'a RowHashes covers exactly the ranges this round asked for'}
 
 externs:
   master_seq: {type: seq, desc: the master's current sequence}
@@ -117,6 +118,19 @@ transitions:
   # branch that does not open the round leaves it Idle, so a duplicate
   # BucketHashes, or a protocol-7 replica converging again, starts the
   # round over rather than mixing two.
+  - name: buckets_duplicate
+    on: recv_bucket_hashes
+    from: [AwaitingRowHashes]
+    guard: 'msg.round != 0'
+    to: same
+    log: {level: Debug, text: ignoring a duplicate BucketHashes for an open round}
+    desc: >-
+      A replica takes a new id for every round, so a second BucketHashes
+      with the id of an open round is a transport duplicate. Restarting the
+      round on it would ask for ranges computed from the master's rows now,
+      while the replica's RowHashes, already on its way, answers the ranges
+      asked the first time (found by TLC, formal/Sync.tla).
+
   - name: buckets_unsupported_version
     on: recv_bucket_hashes
     from: '*'
@@ -166,6 +180,18 @@ transitions:
     from: [Idle]
     to: same
     emits: [{reply_error: {code: InvalidState, text: RowHashesMsg without pending ranges}}]
+
+  - name: rows_for_other_ranges
+    on: recv_row_hashes
+    from: [AwaitingRowHashes]
+    guard: '!msg.ranges_match'
+    to: same
+    log: {level: Info, text: ignoring row hashes that answer a different NeedBuckets}
+    desc: >-
+      A protocol-7 replica has no round ids, so a round restarted by a
+      second BucketHashes can still receive the RowHashes that answered
+      the first NeedBuckets. Rows it does not cover would be read as
+      absent on the replica, and the diff would skip their deletes.
 
   - name: rows_bounded
     on: recv_row_hashes

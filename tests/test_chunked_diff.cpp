@@ -264,3 +264,48 @@ TEST_CASE("chunked diff: a partial diff outside a row-hash round is ignored") {
     CHECK(r.one("SELECT v FROM small WHERE id = 1") == "new");
     CHECK(replica.state() == Replica::State::Live);
 }
+
+TEST_CASE("chunked diff: after a partial diff the replica stops claiming its sequence") {
+    // Found by TLC (formal/Sync.tla). A replica at sequence s applied a
+    // partial diff, which moves its rows and not its sequence. Its next
+    // BucketHashes still said s, and a master whose queue reached back to
+    // s answered with an empty diff at s and the queued changesets: the
+    // replica went Live at s holding rows that were already past s.
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    MasterConfig mc;
+    mc.diff_chunk_bytes = 32 * 1024;
+    Master master(m.db, mc);
+    Replica replica(r.db);
+
+    // Bring the replica to a non-zero sequence.
+    m.exec("INSERT INTO small VALUES (1, 'one')");
+    pump(master, replica, replica.converge());
+    REQUIRE(replica.state() == Replica::State::Live);
+    const Seq synced = replica.current_seq();
+    REQUIRE(synced > 0);
+
+    // The master changes a lot without flushing, so the next round's diff
+    // is partial; then it flushes, so its queue now reaches back to
+    // `synced`.
+    fill(m, 100, 4096);
+    m.exec("UPDATE small SET v = 'two' WHERE id = 1");
+    auto t = pump(master, replica, replica.converge(), /*stop_after_partials=*/1);
+    REQUIRE(t.partial_diffs == 1);
+    REQUIRE(replica.current_seq() == synced);
+    for (const auto& out : master.flush()) (void)out;  // the link is down
+
+    // The next round must not offer `synced` as a place to resume from.
+    auto probe = replica.converge();
+    CHECK(std::get<BucketHashesMsg>(probe.at(0).msg).last_seq == -1);
+    pump(master, replica, probe);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(digest(r) == digest(m));
+    CHECK(r.one("SELECT v FROM small WHERE id = 1") == "two");
+    CHECK(replica.current_seq() == master.current_seq());
+
+    // A complete diff restores the claim.
+    CHECK(std::get<BucketHashesMsg>(replica.converge().at(0).msg).last_seq ==
+          master.current_seq());
+}

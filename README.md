@@ -77,8 +77,11 @@ lost and recovered by the next convergence round.
 - **LZ4 changeset compression** — automatic, with uncompressed fallback
 - **Schema fingerprinting** via structural hashing (sqlift) to detect mismatches
 - **Single header + source** (`sqlpipe.h` / `sqlpipe.cpp`) for easy integration
-- **Convergence model** — the abstract convergence loop is specified in
-  [TLA+](formal/Convergence.tla). TLC is not run in the owner gate.
+- **Model-checked sessions** — the replica and master session logic is
+  defined once as state machines ([machines/](machines/)); the shipped C++
+  and a [TLA+ model](formal/Sync.tla) are both generated from those
+  definitions, and TLC checks the model over a network that loses,
+  duplicates and reorders messages on every gate run.
 
 ## Optional Postgres backend
 
@@ -228,8 +231,9 @@ cv wasm     # Wasm module (requires emscripten); reduced TS surface, see above
 
 `make gate` runs C++ tests with live Postgres, the loopback example,
 a 60-second instrumented fuzz smoke, Go tests, Swift tests, and Wasm+TS smoke
-when those toolchains are installed. TLC is a manual oracle; see `hygiene.yaml`. The owner gate requires
-`govulncheck` and an LLVM compiler with libFuzzer. On macOS, install LLVM;
+when those toolchains are installed. It also checks that the generated session
+machines are up to date and model-checks them with TLC. The owner gate requires
+Java, `govulncheck` and an LLVM compiler with libFuzzer. On macOS, install LLVM;
 Apple Xcode clang does not ship the libFuzzer runtime.
 
 If you use an agentic coding tool (Claude Code, Cursor, Copilot, etc.), include

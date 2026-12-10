@@ -56,6 +56,7 @@ type Machine struct {
 	Vars         Ordered[Var]       `yaml:"vars"`
 	Input        Ordered[Field]     `yaml:"input"`
 	Operators    Ordered[Operator]  `yaml:"operators"`
+	Derived      Ordered[Derived]   `yaml:"derived"`
 	Externs      Ordered[Field]     `yaml:"externs"`
 	Effects      Ordered[Effect]    `yaml:"effects"`
 	Commands     Ordered[Command]   `yaml:"commands"`
@@ -85,6 +86,14 @@ type Field struct {
 }
 
 type Operator struct {
+	Expr string `yaml:"expr"`
+	Desc string `yaml:"desc"`
+}
+
+// Derived is a value computed from the variables after a step, for the
+// executor to read.
+type Derived struct {
+	Type string `yaml:"type"`
 	Expr string `yaml:"expr"`
 	Desc string `yaml:"desc"`
 }
@@ -284,6 +293,15 @@ func (m *Machine) validate() error {
 		}
 		if err := m.validateBranch(where, t.Branch); err != nil {
 			return err
+		}
+	}
+	for _, name := range m.Derived.Keys {
+		d := m.Derived.Values[name]
+		if _, ok := varTypes[d.Type]; !ok {
+			return fmt.Errorf("derived %s: unknown type %q", name, d.Type)
+		}
+		if _, err := parseExpr(d.Expr); err != nil {
+			return fmt.Errorf("derived %s: %w", name, err)
 		}
 	}
 	for _, name := range m.Operators.Keys {
