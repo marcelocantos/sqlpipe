@@ -96,6 +96,36 @@ build/wasm/sqlite3.o: $vendor/src/sqlite3.c
 build/wasm/lz4.o: $vendor/src/lz4.c
     emcc $cflags -I$vendor/include -c $input -o $target
 
+# ── Sanitized test build (ASan + UBSan) ──────────────────────────────
+# The same suite, with every object including SQLite built under the
+# sanitizers. Runs in the owner gate. A report is a failure.
+san_flags = -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1
+san_test_objs = $[patsubst %.cpp,build/san/%.o,$test_srcs]
+san_dp_objs = $[patsubst %,build/san/deepparser/%.o,$dp_srcs]
+
+# An impossible allocation must come back as null, as it does without ASan,
+# so the code under test can report it.
+!test-sanitize: build/san/sqlpipe_tests
+    ASAN_OPTIONS=allocator_may_return_null=1 ./$input
+
+build/san/sqlpipe_tests: $san_test_objs build/san/sqlpipe.o build/san/sqlite3.o build/san/lz4.o $san_dp_objs
+    $cxx $cxxflags $san_flags -o $target $inputs $pq_libs
+
+build/san/sqlite3.o: $vendor/src/sqlite3.c
+    $cc $cflags $san_flags -c $input -o $target
+
+build/san/lz4.o: $vendor/src/lz4.c
+    $cc $cflags $san_flags -I$vendor/include -c $input -o $target
+
+build/san/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe_pg.cpp dist/sqlpipe.h
+    $cxx $cxxflags $san_flags $incflags $pq_cflags $pq_def -c $input -o $target
+
+build/san/tests/{name}.o: tests/{name}.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
+    $cxx $cxxflags $san_flags $incflags $pq_cflags $pq_def -c $input -o $target
+
+build/san/deepparser/{name}.o: $deepparser/{name}.c
+    $cc -w $san_flags -I$deepparser -c $input -o $target
+
 # ── Compilation rules ────────────────────────────────────────────────
 build/sqlite3.o: $vendor/src/sqlite3.c
     $cc $cflags -c $input -o $target

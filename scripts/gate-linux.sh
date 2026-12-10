@@ -2,7 +2,8 @@
 # Copyright 2026 The sqlpipe Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Optional Linux verification in Docker. Not part of `make gate`.
+# Linux verification in Docker. Part of `make gate` (scripts/gate.sh);
+# `make gate-linux` runs it alone.
 # Live Postgres stays on the host gate (ephemeral postgres:16).
 # Usage: make gate-linux
 set -euo pipefail

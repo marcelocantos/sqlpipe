@@ -61,15 +61,12 @@ items:
 
   - id: correctness.os-matrix
     dim: correctness
-    desc: C++/Go suite is re-run on Linux (Docker) as well as the host
-    state: planned
+    desc: C++/Go suite is re-run on Linux (Docker) as well as the host, as a stage of the owner gate
+    state: enforced
     cadence: continuous
-    enforce: informational
+    enforce: blocking
     tier: 2
-    reason: >-
-      Owner gate is local make gate (host + docker Postgres).
-      make gate-linux exists but is opt-in, not part of the owner gate.
-    evidence: {absent: {file: {path: .github/workflows/ci.yml}}}
+    evidence: {file: {path: scripts/gate.sh, matches: 'gate-linux.sh'}}
 
   - id: correctness.wasm
     dim: correctness

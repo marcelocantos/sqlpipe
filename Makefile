@@ -1,5 +1,6 @@
 # Owner gate (`make gate`) is the CI oracle. /release B.7 runs it.
-# `gate-linux` / `gate-windows` are optional extra OS checks.
+# `gate-linux` is one of its stages and can be run alone; `gate-windows`
+# is an optional extra OS check.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
 .PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security

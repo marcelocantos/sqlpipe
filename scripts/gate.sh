@@ -17,6 +17,34 @@ if [ "$(uname -s)" = Darwin ]; then
     done
 fi
 
+# Every suite below runs, or the gate fails. A suite whose toolchain is not
+# on this machine is not skipped quietly: name it to run without it, e.g.
+#   SQLPIPE_GATE_SKIP="swift wasm linux" make gate
+# The attestation records what ran and what was skipped.
+suites_ran=""
+suites_skipped=""
+ran() { suites_ran="${suites_ran:+$suites_ran,}$1"; }
+# need SUITE TOOL...: succeed if every tool is present. Otherwise the suite
+# must be named in SQLPIPE_GATE_SKIP; it is then recorded as skipped and
+# `need` fails so the caller steps over it.
+need() {
+    local suite="$1" tool missing=""
+    shift
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || missing="${missing:+$missing, }$tool"
+    done
+    [ -z "$missing" ] && return 0
+    case " ${SQLPIPE_GATE_SKIP:-} " in
+        *" $suite "*)
+            echo "· $suite skipped by SQLPIPE_GATE_SKIP (missing: $missing)"
+            suites_skipped="${suites_skipped:+$suites_skipped,}$suite"
+            return 1 ;;
+    esac
+    echo "✗ $suite cannot run: missing $missing." >&2
+    echo "  Install it, or run with SQLPIPE_GATE_SKIP=\"$suite\" to gate without it." >&2
+    exit 1
+}
+
 python3 scripts/check-docs.py
 
 echo "→ session machines generated from machines/*.yaml"
@@ -25,12 +53,19 @@ echo "→ session machines generated from machines/*.yaml"
 echo "→ TLC: session machines model-checked, with mutants that must fail"
 /bin/bash scripts/run-tlc.sh
 echo "✓ TLC"
+ran tlc
 
 echo "→ generated wrapper lockstep"
 python3 scripts/sync-wrappers.py --check
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"
 cv test
 echo "✓ cv test"
+ran cpp
+
+echo "→ cv test-sanitize (the same suite under ASan and UBSan)"
+cv test-sanitize
+echo "✓ cv test-sanitize"
+ran cpp-sanitize
 
 echo "→ loopback example"
 cv example
@@ -49,24 +84,26 @@ echo "→ go test"
 (
     cd go/sqlpipe
     GOWORK=off go test -count=1 ./...
+    echo "→ go test -race"
+    GOWORK=off go test -race -count=1 ./...
     echo "→ Go Postgres binding (live)"
     SQLPIPE_TEST_POSTGRES=1 GOWORK=off go test -tags postgres -count=1 ./...
 )
 echo "✓ go test"
+ran go
 
 echo "→ Go vulnerability scan"
 (cd go/sqlpipe && GOWORK=off govulncheck ./...)
 echo "✓ Go vulnerability scan"
 
-if command -v swift >/dev/null 2>&1; then
+if need swift swift; then
     echo "→ swift test"
     (cd swift && swift test)
     echo "✓ swift test"
-else
-    echo "· swift test skipped (no swift)"
+    ran swift
 fi
 
-if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+if need wasm emcc node; then
     echo "→ cv wasm + TypeScript smoke"
     cv wasm
     (
@@ -78,8 +115,13 @@ if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
         node dist/test/smoke.test.js
     )
     echo "✓ wasm"
-else
-    echo "· wasm skipped (need emcc + node)"
+    ran wasm
+fi
+
+if need linux docker gh; then
+    echo "→ Linux (Ubuntu in Docker): cv test + go test"
+    /bin/bash scripts/gate-linux.sh
+    ran linux
 fi
 
 # The hook checks this record instead of keeping an idle git transport open
@@ -93,5 +135,8 @@ dirty_count=0
 if [ -n "$gate_dirty" ]; then
     dirty_count=$(printf '%s\n' "$gate_dirty" | wc -l | tr -d ' ')
 fi
-printf '%s %s %s\n' "$gate_tree" "$dirty_count" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$record"
+# Fields: tree, dirty count, time, suites that ran, suites skipped by name.
+printf '%s %s %s ran=%s skipped=%s\n' "$gate_tree" "$dirty_count" \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$suites_ran" "${suites_skipped:-none}" > "$record"
+echo "gate: ran $suites_ran; skipped ${suites_skipped:-none}"
 mv "$record" "$attestation"

@@ -16,12 +16,16 @@ override:
   - pr-workflow: skip
   - ci-green: skip
 
-The owner gate is local `make gate` (ephemeral Docker Postgres +
-`cv test` + Go tests (including the live Postgres binding) + Swift/Wasm
-when those toolchains are on PATH).
+The owner gate is local `make gate`: generated-code and docs checks, TLC
+on the session machines, `cv test` against an ephemeral Docker Postgres,
+the same suite under ASan and UBSan, Go tests (with `-race`, and the live
+Postgres binding), Swift, Wasm with the TypeScript smoke, and the suite
+again on Linux in Docker. A suite whose toolchain is missing fails the
+gate; `SQLPIPE_GATE_SKIP="swift wasm linux"` names the ones to run
+without, and the attestation records what ran.
 `/release` runs that gate. There are no GitHub Actions workflows.
-`make gate-linux` (Docker Ubuntu) and `make gate-windows` (Parallels
-`hms-vm`) are optional extra OS checks; they are not part of `make gate`.
+`make gate-windows` (Parallels `hms-vm`) is an optional extra OS check
+and is not part of `make gate`.
 `cv test` alone still runs the SQLite suite and skips live Postgres if
 `PG*` does not point at a server.
 

@@ -359,7 +359,11 @@ TEST_CASE("checked_malloc throws on allocation failure (T23/F9)") {
     CHECK(p != nullptr);
     std::free(p);
     // SIZE_MAX bytes cannot be allocated → malloc returns nullptr → must throw.
-    CHECK_THROWS_AS(detail::checked_malloc(SIZE_MAX), std::bad_alloc);
+    // The result is stored where the optimizer must keep it: a malloc whose
+    // result is unused may be removed altogether, and then nothing throws.
+    void* volatile huge = nullptr;
+    CHECK_THROWS_AS(huge = detail::checked_malloc(SIZE_MAX), std::bad_alloc);
+    std::free(huge);
 }
 
 TEST_CASE("peer frame lengths are rejected before allocation (fuzz regression)") {

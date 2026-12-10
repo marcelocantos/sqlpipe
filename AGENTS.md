@@ -11,7 +11,8 @@ not bare `Message`. `serialize` / `handle_message` take the inner
 ## Build
 
 ```sh
-make gate   # owner oracle: docker Postgres + cv test + go test (+ swift/wasm)
+make gate   # owner oracle: see "Tests" below for its stages
+cv test-sanitize  # the C++ suite under ASan + UBSan
 cv test     # C++ doctest suite (tests/test_*.cpp)
 cv wasm     # Wasm module (requires emscripten)
 cv clean    # remove build/
@@ -58,7 +59,8 @@ cd swift && swift test
 
 SPM package: `CSqlpipe` (C/C++) + `Sqlpipe` (Swift). `SyncPeer` is
 bidirectional sync; `TruthReplica` is the prediction-capable replica.
-`make gate` runs `swift test` when `swift` is on PATH. Tests cover independent
+`make gate` runs `swift test`; a machine without `swift` must name the
+skip (`SQLPIPE_GATE_SKIP=swift`). Tests cover independent
 peer log contexts and a native peer handshake followed by live insertion.
 
 ### Version strings
@@ -326,10 +328,16 @@ Add new tests to the file matching the component:
 
 Do not cite a frozen case count in docs; read `cv test` output.
 
-There is no GitHub Actions workflow. The owner oracle is local `make gate`:
-live Postgres, C++ tests, example, fuzz smoke, Go tests, wrapper and docs checks,
-plus Swift tests and Wasm+TS smoke when those toolchains are installed.
-TLC runs in the gate (`scripts/run-tlc.sh`). Security scans are declared in `hygiene.yaml`.
+There is no GitHub Actions workflow. The owner oracle is local `make gate`,
+which runs, in order: the docs and generated-code checks; TLC on the
+session machines (`scripts/run-tlc.sh`); `cv test` with live Postgres;
+`cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
+fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
+Postgres binding; `govulncheck`; Swift tests; Wasm with the TypeScript
+smoke; and `cv test` plus Go tests on Ubuntu in Docker. A suite whose
+toolchain is missing fails the gate unless `SQLPIPE_GATE_SKIP` names it
+(`swift`, `wasm`, `linux`); the attestation lists what ran and what was
+skipped. Security scans are declared in `hygiene.yaml`.
 
 ## Conventions
 
