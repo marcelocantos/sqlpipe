@@ -4041,23 +4041,50 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
 
 // ── GENERATED SESSION MACHINES: end ──
 
+// ── The Postgres engine's operations ────────────────────────────
+// The session executors below (Master::Impl, Replica::Impl) run both
+// engines on the generated machines. Where one touches the database it
+// asks `pg` when that is set and SQLite otherwise.
+#if defined(SQLPIPE_HAVE_POSTGRES) && !defined(EMSCRIPTEN)
+#include "sqlpipe_pg.cpp"
+#else
+// This build has no Postgres engine. These stand in for it so the
+// executors read the same either way. Neither is ever created.
+namespace sqlpipe {
+struct PgMasterState {
+    SchemaVersion fingerprint() { return {}; }
+    Seq read_seq() { return 0; }
+    void write_seq(Seq) {}
+    void exec(const std::string&) {}
+    bool tracks(const std::string&) const { return false; }
+    std::vector<BucketHashEntry> buckets() { return {}; }
+    Changeset capture() { return {}; }
+    void build_diff(const RowHashesMsg&, Changeset&, std::vector<TableDeletes>&) {}
+};
+struct PgReplicaState {
+    SchemaVersion fingerprint() { return {}; }
+    Seq read_seq() { return 0; }
+    void rescan() {}
+    std::set<std::string> tracked() const { return {}; }
+    std::vector<BucketHashEntry> buckets() { return {}; }
+    RowHashesMsg row_hashes(const NeedBucketsMsg&) { return {}; }
+    void check_changeset(const Changeset&) const {}
+    std::vector<ChangeEvent> apply_changeset(const Changeset&, Seq) { return {}; }
+    void check_diff(const DiffReadyMsg&) const {}
+    std::vector<ChangeEvent> apply_diff(const DiffReadyMsg&) { return {}; }
+    void begin_prediction() {}
+    void rollback_prediction() {}
+};
+} // namespace sqlpipe
+#endif
+
 // ── master.cpp ──────────────────────────────────────────────────
 namespace sqlpipe {
 
-#ifndef EMSCRIPTEN
-#ifdef SQLPIPE_HAVE_POSTGRES
-struct PgMasterState;
-struct PgReplicaState;
-#endif
-#endif
-
 struct Master::Impl {
     sqlite3*                 db = nullptr;
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
+    /// Set when this master is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgMasterState> pg;
-#endif
-#endif
     MasterConfig             config;
     detail::SessionGuard     session;
     std::vector<std::string> tracked_tables;
@@ -4136,6 +4163,31 @@ struct Master::Impl {
         if (config.on_progress) {
             config.on_progress(DiffProgress{phase, table, done, total});
         }
+    }
+
+    /// Postgres: close what the outbox has recorded as the next changeset,
+    /// give it its sequence number and keep it for the next flush, as
+    /// stash_session does for SQLite. Run before a hello or a round is
+    /// answered, so the sequence in the answer covers every committed row.
+    void pg_capture() {
+        auto cs = pg->capture();
+        if (cs.empty()) return;
+        seq++;
+        pg->write_seq(seq);
+        enqueue_changeset(seq, cs);
+        withheld.push_back(Withheld{seq, std::move(cs)});
+    }
+
+    std::vector<OutMessage> pg_flush() {
+        pg_capture();
+        std::vector<OutMessage> out;
+        for (auto& w : withheld) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Debug,
+                        "pg flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
+            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
+        }
+        withheld.clear();
+        return out;
     }
 
     bool flush_pending = false;
@@ -4361,7 +4413,8 @@ struct Master::Impl {
         std::exception_ptr        error;
 
         Seq master_seq() { return self.seq; }
-        bool chunking() { return self.config.diff_chunk_bytes > 0; }
+        /// The Postgres engine sends every diff whole.
+        bool chunking() { return !self.pg && self.config.diff_chunk_bytes > 0; }
 
         /// The sequence the replica reported in a Hello or BucketHashes.
         Seq replica_seq() const {
@@ -4389,6 +4442,12 @@ struct Master::Impl {
                 if (b->schema_version.empty()) return O::match;
                 theirs = &b->schema_version;
             }
+            if (self.pg) {
+                // No on_schema_mismatch on this engine: the schemas match
+                // or the replica is told they do not.
+                my_sv = self.pg->fingerprint();
+                return *theirs == my_sv ? O::match : O::mismatch;
+            }
             my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
             if (*theirs == my_sv) return O::match;
             if (self.config.on_schema_mismatch &&
@@ -4413,7 +4472,8 @@ struct Master::Impl {
                0, static_cast<std::int64_t>(self.tracked_tables.size()));
         // A scope's hashes are of the rows it admits and are not kept:
         // the cache is of whole tables.
-        auto my_buckets = self.active_scope
+        auto my_buckets = self.pg ? self.pg->buckets()
+            : self.active_scope
             ? detail::compute_scoped_buckets(
                   self.db, self.filter(), *self.active_scope,
                   self.config.bucket_size)
@@ -4523,6 +4583,18 @@ struct Master::Impl {
         /// at the byte budget when `bounded`.
         Build build_diff(bool bounded) {
             const auto& msg = std::get<RowHashesMsg>(*this->msg);
+            if (self.pg) {
+                // The ranges are the ones this round asked for (the machine
+                // checked). Rows written since sit in the outbox and follow
+                // as the next changeset.
+                for (const auto& e : msg.entries) {
+                    if (!self.pg->tracks(e.table)) return Build::untracked;
+                }
+                deletes.clear();
+                self.pg->build_diff(msg, patchset, deletes);
+                built_bytes = patchset.size();
+                return Build::complete;
+            }
             const detail::ScopeSql* scope =
                 round->scope ? &*round->scope : nullptr;
         // Build map of replica's rows: table → (rowid → hash).
@@ -4753,13 +4825,17 @@ struct Master::Impl {
             using T = std::decay_t<decltype(m)>;
             if constexpr (std::is_same_v<T, HelloMsg>) {
                 in.version = m.protocol_version;
-                in.version_supported = protocol_supported(m.protocol_version);
+                in.version_supported = pg
+                    ? m.protocol_version == kPostgresProtocolVersion
+                    : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
                 in.trusted = m.last_seq > untrusted_through;
                 return E::recv_hello;
             } else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
                 in.version = m.protocol_version;
-                in.version_supported = protocol_supported(m.protocol_version);
+                in.version_supported = pg
+                    ? m.protocol_version == kPostgresProtocolVersion
+                    : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
                 in.trusted = m.last_seq > untrusted_through;
                 in.round = m.round;
@@ -4829,8 +4905,9 @@ struct Master::Impl {
                 answer(ErrorMsg{ErrorCode::ProtocolError,
                     "unsupported protocol version: " +
                     std::to_string(in.version) + " (this side speaks " +
-                    std::to_string(kBaseProtocolVersion) + " and " +
-                    std::to_string(kProtocolVersion) + ")"});
+                    (pg ? std::to_string(kPostgresProtocolVersion)
+                        : std::to_string(kBaseProtocolVersion) + " and " +
+                          std::to_string(kProtocolVersion)) + ")"});
                 break;
             case K::reply_schema_mismatch: {
                 const auto& theirs = std::holds_alternative<HelloMsg>(*msg)
@@ -4843,7 +4920,8 @@ struct Master::Impl {
                     "schema mismatch: replica=" + detail::fingerprint_hex(theirs) +
                     " master=" + detail::fingerprint_hex(fx.my_sv),
                     fx.my_sv,
-                    in.version >= kProtocolVersion
+                    pg ? std::string()
+                    : in.version >= kProtocolVersion
                         ? detail::get_adoptable_schema_sql(db, filter())
                         : detail::get_schema_sql(db, filter())});
                 break;
@@ -4878,6 +4956,10 @@ struct Master::Impl {
                 // closes it as the next changeset instead: the replicas
                 // already live still need those rows, and the diff is sent
                 // at that changeset's sequence, so this replica skips it.
+                // On Postgres the outbox was closed before this round was
+                // answered (pg_capture), and what is written since stays in
+                // it for the next flush.
+                if (pg) break;
                 if (config.exclusive_replica) recreate_session();
                 else stash_session();
                 break;
@@ -5064,6 +5146,10 @@ struct Master::Impl {
             ~Active() { self.active_scope = nullptr; }
         } active{*this};
         active_scope = scope;
+        if (pg && (std::holds_alternative<HelloMsg>(msg) ||
+                   std::holds_alternative<BucketHashesMsg>(msg))) {
+            pg_capture();
+        }
         auto [event, in] = classify(msg);
         if (scope) in.trusted = false;
         if ((event == machine::MasterEvent::recv_hello ||
@@ -5087,12 +5173,6 @@ struct Master::Impl {
 
 } // namespace sqlpipe
 
-#ifndef EMSCRIPTEN
-#ifdef SQLPIPE_HAVE_POSTGRES
-#include "sqlpipe_pg.cpp"
-#endif
-#endif
-
 namespace sqlpipe {
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -5102,6 +5182,13 @@ Master::Master(PGconn* conn, const MasterConfig& config) {
 #ifdef SQLPIPE_HAVE_POSTGRES
     impl_ = std::make_unique<Impl>();
     impl_->pg = std::make_unique<PgMasterState>(conn, config);
+    impl_->config = config;
+    impl_->seq = impl_->pg->read_seq();
+    // The outbox is written in the same transaction as the rows, by any
+    // connection, and survives a restart. Nothing reaches this master's
+    // tables without passing through it, so a replica's sequence can
+    // always be trusted (compare untrusted_through on SQLite).
+    impl_->untrusted_through = -1;
 #else
     (void)conn;
     (void)config;
@@ -5127,14 +5214,14 @@ Master::Master(Master&&) noexcept = default;
 Master& Master::operator=(Master&&) noexcept = default;
 
 void Master::exec(const std::string& sql) {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
     if (impl_->pg) {
         impl_->pg->exec(sql);
+        if (impl_->config.on_flush) {
+            auto msgs = impl_->pg_flush();
+            if (!msgs.empty()) impl_->config.on_flush(msgs);
+        }
         return;
     }
-#endif
-#endif
     detail::exec(impl_->db, sql.c_str());
     // Auto-flush only after a real commit: flush_pending was set by the commit
     // hook (which fires on COMMIT, not ROLLBACK), and the connection must be
@@ -5147,20 +5234,12 @@ void Master::exec(const std::string& sql) {
 }
 
 std::vector<OutMessage> Master::flush() {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->flush();
-#endif
-#endif
+    if (impl_->pg) return impl_->pg_flush();
     return impl_->emit_pending();
 }
 
 std::vector<OutMessage> Master::handle_message(const Message& msg) {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->handle_message(msg);
-#endif
-#endif
+    // One executor for both engines: machine::master_step decides.
     return impl_->handle(msg);
 }
 
@@ -5193,14 +5272,10 @@ struct MasterView::Impl {
 
 MasterView::MasterView(Master& master, MasterViewConfig config)
     : impl_(std::make_unique<Impl>()) {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
     if (master.impl_->pg) {
         throw Error(ErrorCode::InvalidState,
                     "MasterView is not supported on the Postgres engine");
     }
-#endif
-#endif
     impl_->master = &master;
     impl_->config = std::move(config);
     // A scope written into the server's own configuration that does not
@@ -5240,20 +5315,11 @@ std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushe
 }
 
 Seq Master::current_seq() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->seq;
-#endif
-#endif
     return impl_->seq;
 }
 
 SchemaVersion Master::schema_version() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
     if (impl_->pg) return impl_->pg->fingerprint();
-#endif
-#endif
     return detail::compute_schema_fingerprint(impl_->db, impl_->filter());
 }
 
@@ -9058,11 +9124,8 @@ bool change_already_present(int conflict, sqlite3_changeset_iter* iter) {
 
 struct Replica::Impl {
     sqlite3*       db = nullptr;
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
+    /// Set when this replica is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgReplicaState> pg;
-#endif
-#endif
     ReplicaConfig  config;
     QueryWatch     watch;
     detail::BucketCache bucket_cache;
@@ -9120,6 +9183,10 @@ struct Replica::Impl {
         : db(nullptr), config(cfg), watch(conn) {
         pg = std::make_unique<PgReplicaState>(conn, std::move(cfg));
         config = pg->config;
+        // The one version this engine speaks. Being below
+        // kProtocolVersion, it also means no round ids and no fallback.
+        vars.wire_version = kPostgresProtocolVersion;
+        vars.seq = pg->read_seq();
     }
 #endif
 #endif
@@ -9148,8 +9215,14 @@ struct Replica::Impl {
     }
 
     std::set<std::string> tracked_set() {
+        if (pg) return pg->tracked();
         auto tracked = detail::get_tracked_tables(db, filter());
         return {tracked.begin(), tracked.end()};
+    }
+
+    SchemaVersion fingerprint() {
+        if (pg) return pg->fingerprint();
+        return detail::compute_schema_fingerprint(db, filter());
     }
 
 
@@ -9392,6 +9465,7 @@ struct Replica::Impl {
         }
 
         Seq stored_seq() {
+            if (self.pg) return self.pg->read_seq();
             return detail::read_seq(self.db, self.config.seq_key);
         }
 
@@ -9419,6 +9493,11 @@ struct Replica::Impl {
             const auto& m = std::get<DiffReadyMsg>(*msg);
             self.report(DiffPhase::ApplyingPatchset, {},
                         0, static_cast<std::int64_t>(m.deletes.size()) + 1);
+            if (self.pg) {
+                return guarded<machine::ReplicaApplyDiffOutcome>(
+                    [&] { self.pg->check_diff(m); },
+                    [&] { return self.pg->apply_diff(m); });
+            }
             return guarded<machine::ReplicaApplyDiffOutcome>(
                 [&] { self.check_diff_tables(m); },
                 [&] { return self.apply_diff_rows(m); });
@@ -9426,6 +9505,11 @@ struct Replica::Impl {
 
         machine::ReplicaApplyPartialDiffOutcome apply_partial_diff() {
             const auto& m = std::get<DiffReadyMsg>(*msg);
+            if (self.pg) {
+                return guarded<machine::ReplicaApplyPartialDiffOutcome>(
+                    [&] { self.pg->check_diff(m); },
+                    [&] { return self.pg->apply_diff(m); });
+            }
             return guarded<machine::ReplicaApplyPartialDiffOutcome>(
                 [&] { self.check_diff_tables(m); },
                 [&] { return self.apply_diff_rows(m); });
@@ -9433,6 +9517,11 @@ struct Replica::Impl {
 
         machine::ReplicaApplyChangesetOutcome apply_changeset() {
             const auto& m = std::get<ChangesetMsg>(*msg);
+            if (self.pg) {
+                return guarded<machine::ReplicaApplyChangesetOutcome>(
+                    [&] { self.pg->check_changeset(m.data); },
+                    [&] { return self.pg->apply_changeset(m.data, m.seq); });
+            }
             if (m.scoped) {
                 // Rows as they now stand, and rows to drop: what a diff
                 // carries, applied the way a diff is.
@@ -9453,7 +9542,10 @@ struct Replica::Impl {
         machine::ReplicaResolveSchemaOutcome resolve_schema() {
             const auto& m = std::get<ErrorMsg>(*msg);
             bool resolved = false;
-            if (self.config.on_schema_mismatch) {
+            if (self.pg) {
+                // This engine neither asks the application nor adopts: a
+                // schema mismatch stops the replica.
+            } else if (self.config.on_schema_mismatch) {
                 auto my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
                 resolved = self.config.on_schema_mismatch(
                     m.remote_schema_version, my_sv, m.remote_schema_sql);
@@ -9471,6 +9563,11 @@ struct Replica::Impl {
     // ── Commands: what the machine tells the executor to do ─────────
 
     OutMessage bucket_hashes_msg(const machine::ReplicaVars& v) {
+        if (pg) {
+            return tagged(Message{BucketHashesMsg{
+                pg->buckets(), machine::replica_claimed_seq(v),
+                v.wire_version, pg->fingerprint(), v.round, {}}});
+        }
         if (config.scope_from_subscriptions) {
             Scope wanted;
             for (const auto& [id, s] : subscription_scopes) {
@@ -9504,6 +9601,11 @@ struct Replica::Impl {
     }
 
     OutMessage row_hashes_msg(const NeedBucketsMsg& m, RoundId round) {
+        if (pg) {
+            auto hashes = pg->row_hashes(m);
+            hashes.round = round;
+            return tagged(Message{std::move(hashes)});
+        }
         RowHashesMsg rh;
         rh.round = round;
         std::int64_t ranges_done = 0;
@@ -9587,8 +9689,10 @@ struct Replica::Impl {
                 in.schema_mismatch = m.code == ErrorCode::SchemaMismatch;
                 in.resync_needed = m.code == ErrorCode::ResyncNeeded;
                 // A master that predates this build's version refuses the
-                // offer by name (T115).
-                in.version_refusal = m.code == ErrorCode::ProtocolError &&
+                // offer by name (T115). The Postgres engine speaks one
+                // version and has nothing to fall back to.
+                in.version_refusal = !pg &&
+                    m.code == ErrorCode::ProtocolError &&
                     m.detail.starts_with("unsupported protocol version");
                 return E::recv_error;
             } else {
@@ -9617,8 +9721,7 @@ struct Replica::Impl {
             switch (cmd.kind) {
             case K::send_hello:
                 out.messages.push_back(tagged(Message{HelloMsg{
-                    step.vars.wire_version,
-                    detail::compute_schema_fingerprint(db, filter()), {},
+                    step.vars.wire_version, fingerprint(), {},
                     machine::replica_claimed_seq(step.vars)}}));
                 break;
             case K::send_bucket_hashes:
@@ -9758,21 +9861,11 @@ Replica::Replica(Replica&&) noexcept = default;
 Replica& Replica::operator=(Replica&&) noexcept = default;
 
 OutMessage Replica::hello() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->hello();
-#endif
-#endif
     return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
         .messages.front();
 }
 
 std::vector<OutMessage> Replica::converge() {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->converge();
-#endif
-#endif
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
@@ -9780,34 +9873,6 @@ std::vector<OutMessage> Replica::converge() {
 }
 
 HandleResult Replica::handle_message(const Message& msg) {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) {
-        if (impl_->config.queue_while_predicting &&
-            impl_->prediction != Impl::PredictionState::None) {
-            impl_->prediction_queue.push_back(msg);
-            return {};
-        }
-        if (impl_->prediction == Impl::PredictionState::Committed) {
-            impl_->pg->rollback_prediction();
-            impl_->prediction = Impl::PredictionState::None;
-        }
-        auto result = impl_->pg->handle_message(msg);
-        impl_->state = impl_->pg->state;
-        impl_->vars.seq = impl_->pg->seq;
-        if (impl_->state == State::Live && !impl_->watch.empty() &&
-            !result.changes.empty()) {
-            std::set<std::string> affected;
-            for (const auto& ev : result.changes) {
-                if (!ev.table.empty()) affected.insert(ev.table);
-            }
-            result.subscriptions = impl_->watch.notify(affected);
-        }
-        impl_->announce(result);
-        return result;
-    }
-#endif
-#endif
     // Optional: hold inbound truth while a prediction sandbox is open.
     if (impl_->config.queue_while_predicting &&
         impl_->prediction != Impl::PredictionState::None) {
@@ -9820,16 +9885,23 @@ HandleResult Replica::handle_message(const Message& msg) {
 
     // Default: auto-rollback a committed prediction before applying.
     if (impl_->prediction == Impl::PredictionState::Committed) {
-        detail::exec(impl_->db, "ROLLBACK TO _sqlpipe_prediction");
-        detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
+        if (impl_->pg) {
+            impl_->pg->rollback_prediction();
+        } else {
+            detail::exec(impl_->db, "ROLLBACK TO _sqlpipe_prediction");
+            detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
+        }
         impl_->prediction = Impl::PredictionState::None;
         SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
                     "prediction auto-rolled back (server response)");
     }
 
     auto prev_state = impl_->state;
-    const Changeset* changeset_data = nullptr;  // for predicate-aware notify
-    auto result = impl_->visit_master_message(msg, &changeset_data);
+    // For predicate-aware notify. A Postgres changeset is not in SQLite's
+    // format, so that engine notifies by table.
+    const Changeset* changeset_data = nullptr;
+    auto result = impl_->visit_master_message(
+        msg, impl_->pg ? nullptr : &changeset_data);
 
     // Evaluate subscriptions only when Live — never during handshake or
     // diff sync, where schema may be incomplete or data in flux.
@@ -9849,10 +9921,7 @@ HandleResult Replica::handle_message(const Message& msg) {
             // Just entered Live (e.g., diff sync found no differences).
             // Force-evaluate all subscriptions so clients that subscribed
             // before sync get current data.
-            auto all_tables = detail::get_tracked_tables(
-                impl_->db, impl_->filter());
-            std::set<std::string> all(all_tables.begin(), all_tables.end());
-            result.subscriptions = impl_->watch.notify(all);
+            result.subscriptions = impl_->watch.notify(impl_->tracked_set());
         }
     }
 
@@ -10049,9 +10118,8 @@ void Replica::reset() {
             impl_->prediction = Impl::PredictionState::None;
         }
         impl_->prediction_queue.clear();
-        impl_->pg->reset();
-        impl_->state = impl_->pg->state;
-        impl_->vars.seq = impl_->pg->seq;
+        impl_->pg->rescan();
+        impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
         return;
     }
 #endif
@@ -10083,11 +10151,6 @@ void Replica::set_scope(std::optional<Scope> scope) {
 const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
 
 Seq Replica::current_seq() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->seq;
-#endif
-#endif
     return impl_->vars.seq;
 }
 
@@ -10112,22 +10175,13 @@ std::size_t Replica::subscription_count() const {
 }
 
 SchemaVersion Replica::schema_version() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
     if (impl_->pg) return impl_->pg->fingerprint();
-#endif
-#endif
     const auto* f = impl_->config.table_filter
         ? &*impl_->config.table_filter : nullptr;
     return detail::compute_schema_fingerprint(impl_->db, f);
 }
 
 Replica::State Replica::state() const {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->pg) return impl_->pg->state;
-#endif
-#endif
     return impl_->state;
 }
 

@@ -98,7 +98,10 @@ Swift and Wasm do not expose it. `Database::query` on Postgres runs sqldeep
 JSON objects, join paths, and `RECURSE`. XML, JSONML, and JSX stay
 SQLite-only. Schema fingerprints use sqlift's Postgres extract
 (`SqliftPgSha256`). `make gate` exercises live C++ Postgres replication,
-but the SQLite fault matrix does not cover Postgres.
+but the SQLite fault matrix does not cover Postgres. Both engines run the
+same generated session machines, so a Postgres replica holds a changeset
+that arrives before it is Live, refuses a diff it did not ask for, and
+drops a duplicate changeset, as a SQLite one does.
 
 ## Language bindings
 

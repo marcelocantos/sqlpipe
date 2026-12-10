@@ -191,8 +191,18 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   listed at the top of that file: do not cite a green run for those.
 - Generated: Replica, Master (one instance per diff round, keyed by
   round id) and Peer (ownership, and when the pair counts as Live; it
-  forwards to the two inner machines through effects). The Postgres
-  engine's sessions in `dist/sqlpipe_pg.cpp` are still hand-written.
+  forwards to the two inner machines through effects). Both engines run
+  them: `Master::Impl` and `Replica::Impl` are the only executors, and
+  where one touches the database it asks `pg` (the engine operations in
+  `dist/sqlpipe_pg.cpp`: read and write the sequence, hash, capture,
+  build, apply) when that is set and SQLite otherwise. Do not put a
+  session decision in `sqlpipe_pg.cpp`. What differs for Postgres is in
+  the facts the executor supplies: one protocol version (8, so no round
+  ids, partial diffs or version fallback), a sequence that is always
+  trusted (the outbox is transactional and durable), no schema
+  resolution, and diffs sent whole. `tests/test_session_ratchet.cpp`
+  holds a Postgres replica to the SQLite cell for the same state and
+  event.
   `formal/Sync.tla` models Replica and Master; `PeerMachine.tla` is
   generated and syntax-checked but not model-checked.
 - A branch below an effect outcome may name another effect, so one

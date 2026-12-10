@@ -1326,6 +1326,15 @@ void pg_reach(Replica& replica, Replica::State phase) {
     }
 }
 
+// Live at sequence 1, by the one changeset that takes it there. A changeset
+// or diff is applied only where the machine expects one.
+void pg_live_at_seq_1(Replica& replica) {
+    pg_reach(replica, Replica::State::Live);
+    replica.handle_message(Message{ChangesetMsg{1, {}}});
+    REQUIRE(replica.state() == Replica::State::Live);
+    REQUIRE(replica.current_seq() == 1);
+}
+
 Message pg_stimulus(Replica& replica, Event ev) {
     switch (ev) {
     case Event::HelloMsg:
@@ -1389,8 +1398,21 @@ Seen pg_drive(PGconn* conn, const Cell& cell) {
     return seen;
 }
 
-// Postgres has no schema-mismatch resolve. Event::SchemaResolve is the
-// ErrorMsg the handler does implement: it always enters Error.
+// Both engines run machine::replica_step, so a Postgres replica is held to
+// the SQLite cell for the same state and event (kReplicaCells). Two events
+// are driven differently here and keep cells of their own:
+//   SchemaResolve  This engine has no on_schema_mismatch and no adoption,
+//                  so its resolve_schema effect is always `unresolved`.
+//   ApplyFail      The drive is a patchset that cannot be decoded, which
+//                  the check refuses before anything is applied (the
+//                  `refused` outcome: thrown, state kept). SQLite's drive
+//                  makes the apply itself fail.
+// For every other event the expectations written in this table are not
+// read: it is the list of cells to drive.
+bool pg_differs(Event ev) {
+    return ev == Event::SchemaResolve || ev == Event::ApplyFail;
+}
+
 const Cell kPgReplicaCells[] = {
     {"pg-Init/hello-call", St::Init, Event::HelloCall, false, St::Handshake, kNone, kNone, false},
     {"pg-Handshake/hello-call", St::Handshake, Event::HelloCall, false, St::Handshake, kNone, kNone, false},
@@ -1480,25 +1502,31 @@ const Cell kPgReplicaCells[] = {
     {"pg-Live/unexpected", St::Live, Event::Unexpected, false, St::Error, Ec::InvalidState, kNone, false},
     {"pg-Error/unexpected", St::Error, Event::Unexpected, false, St::Error, Ec::InvalidState, kNone, false},
 
-    // A bad patchset throws and does not latch Error. State stays.
-    {"pg-Init/apply-fail", St::Init, Event::ApplyFail, false, St::Init, kNone, Ec::ProtocolError, false},
-    {"pg-Handshake/apply-fail", St::Handshake, Event::ApplyFail, false, St::Handshake, kNone, Ec::ProtocolError, false},
+    // A DiffReady is not expected in Init, Handshake or Error, whatever
+    // it carries. Where one is expected, a patchset that cannot be decoded
+    // is refused: it throws and the state stays.
+    {"pg-Init/apply-fail", St::Init, Event::ApplyFail, false, St::Error, Ec::InvalidState, kNone, false},
+    {"pg-Handshake/apply-fail", St::Handshake, Event::ApplyFail, false, St::Error, Ec::InvalidState, kNone, false},
     {"pg-DiffBuckets/apply-fail", St::DiffBuckets, Event::ApplyFail, false, St::DiffBuckets, kNone, Ec::ProtocolError, false},
     {"pg-DiffRows/apply-fail", St::DiffRows, Event::ApplyFail, false, St::DiffRows, kNone, Ec::ProtocolError, false},
     {"pg-Live/apply-fail", St::Live, Event::ApplyFail, false, St::Live, kNone, Ec::ProtocolError, false},
-    {"pg-Error/apply-fail", St::Error, Event::ApplyFail, false, St::Error, kNone, Ec::ProtocolError, false},
+    {"pg-Error/apply-fail", St::Error, Event::ApplyFail, false, St::Error, Ec::InvalidState, kNone, false},
 };
 
 } // namespace
 
 TEST_CASE("session ratchet: postgres replica cells") {
-    // A schema-mismatch callback that returns true is not a postgres
-    // transition. handle_message sets Error for every ErrorMsg and does
-    // not read on_schema_mismatch (dist/sqlpipe_pg.cpp:1203). The six
-    // "resolves" cells are omitted. The schema-mismatch rows above record
-    // the Error stay that the handler implements instead.
+    // Each cell is checked against the SQLite cell for the same state and
+    // event, except the two event classes pg_differs names. Before 🎯T124
+    // this engine had hand-written sessions and its own table; the cells
+    // that changed when it moved onto the generated machine are:
+    //   Changeset before Live   was applied in any state; now held until
+    //                           Live, as on SQLite.
+    //   DiffReady in Init, Handshake, Error   was applied; now refused.
+    //   An unexpected message   stopped the replica; now answered with an
+    //                           error and the state kept.
     // handle_messages on a postgres replica calls handle_message once per
-    // message (dist/sqlpipe.cpp:6369), so the phase visit is not a second copy.
+    // message, so the batch entry point is not a second copy.
     if (!std::getenv("PGPORT")) {
         MESSAGE("no isolated PGPORT — run with scripts/with-postgres.sh");
         return;
@@ -1510,8 +1538,13 @@ TEST_CASE("session ratchet: postgres replica cells") {
         pg.reset();
         pg.exec(kPgSchema);
         Seen seen = pg_drive(pg.conn, cell);
-        check_seen(cell.name, seen, cell.state, cell.returned, cell.thrown,
-                   cell.seq_moves);
+        const Cell* sqlite = nullptr;
+        for (const auto& c : kReplicaCells) {
+            if (c.phase == cell.phase && c.ev == cell.ev && !c.batch) sqlite = &c;
+        }
+        const Cell& want = (sqlite && !pg_differs(cell.ev)) ? *sqlite : cell;
+        check_seen(cell.name, seen, want.state, want.returned, want.thrown,
+                   want.seq_moves);
     }
 }
 
@@ -1558,9 +1591,7 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         pg.reset();
         pg.exec(kPgSchema);
         Replica replica(pg.conn);
-        replica.handle_message(Message{ChangesetMsg{1, {}}});
-        REQUIRE(replica.state() == St::Live);
-        REQUIRE(replica.current_seq() == 1);
+        pg_live_at_seq_1(replica);
         replica.reset();
         replica.hello();
         REQUIRE(replica.state() == St::Handshake);
@@ -1575,7 +1606,7 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         pg.reset();
         pg.exec(kPgSchema);
         Replica replica(pg.conn);
-        replica.handle_message(Message{ChangesetMsg{1, {}}});
+        pg_live_at_seq_1(replica);
         replica.reset();
         replica.hello();
         auto hr = replica.handle_message(Message{HelloMsg{8, {}, {}, 1}});
@@ -1595,10 +1626,12 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         } catch (const Error& err) {
             thrown = err.code();
         }
+        // As on SQLite: a changeset at or below the current sequence is a
+        // duplicate and is dropped. (It used to throw a sequence gap.)
         check_seen("pg-Live/Changeset/seq-equal",
                    Seen{replica.state(), std::nullopt, thrown,
                         replica.current_seq() != 0},
-                   St::Live, kNone, Ec::ProtocolError, false);
+                   St::Live, kNone, kNone, false);
     }
     {
         pg.reset();
@@ -1611,16 +1644,33 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         } catch (const Error& err) {
             thrown = err.code();
         }
+        // Before Live a changeset is held, whatever its sequence; the gap
+        // is judged when it is released.
         check_seen("pg-Init/Changeset/seq-plus-2",
                    Seen{replica.state(), std::nullopt, thrown, false},
-                   St::Init, kNone, Ec::ProtocolError, false);
+                   St::Init, kNone, kNone, false);
     }
     {
         pg.reset();
         pg.exec(kPgSchema);
         Replica replica(pg.conn);
-        replica.handle_message(Message{DiffReadyMsg{1, {}, {}}});
-        REQUIRE(replica.current_seq() == 1);
+        pg_reach(replica, St::Live);
+        std::optional<ErrorCode> thrown;
+        try {
+            replica.handle_message(Message{ChangesetMsg{2, {}}});
+        } catch (const Error& err) {
+            thrown = err.code();
+        }
+        check_seen("pg-Live/Changeset/seq-plus-2",
+                   Seen{replica.state(), std::nullopt, thrown,
+                        replica.current_seq() != 0},
+                   St::Live, kNone, Ec::ProtocolError, false);
+    }
+    {
+        pg.reset();
+        pg.exec(kPgSchema);
+        Replica replica(pg.conn);
+        pg_live_at_seq_1(replica);
         replica.converge();
         REQUIRE(replica.state() == St::DiffBuckets);
         auto hr = replica.handle_message(Message{DiffReadyMsg{1, {}, {}}});
@@ -1633,7 +1683,7 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         pg.reset();
         pg.exec(kPgSchema);
         Replica replica(pg.conn);
-        replica.handle_message(Message{DiffReadyMsg{1, {}, {}}});
+        pg_live_at_seq_1(replica);
         replica.converge();
         auto hr = replica.handle_message(Message{DiffReadyMsg{0, {}, {}}});
         check_seen("pg-DiffBuckets/DiffReady/seq-0-at-1",
@@ -1641,8 +1691,10 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
                         replica.current_seq() != 1},
                    St::Error, Ec::ProtocolError, kNone, false);
     }
-    // No unpaired counter. An empty NeedBuckets after an early DiffReady
-    // enters DiffRows. The SQLite machine stays in DiffBuckets.
+    // As on SQLite: the empty NeedBuckets that pairs with an early
+    // DiffReady is recognised and the replica stays in DiffBuckets. (This
+    // engine had no such counter and entered DiffRows, to wait for a
+    // DiffReady that had already come.)
     {
         pg.reset();
         pg.exec(kPgSchema);
@@ -1655,7 +1707,7 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         auto hr = replica.handle_message(Message{NeedBucketsMsg{}});
         check_seen("pg-DiffBuckets/empty-NeedBuckets/after-early-diffready",
                    Seen{replica.state(), first_error(hr), std::nullopt, false},
-                   St::DiffRows, kNone, kNone, false);
+                   St::DiffBuckets, kNone, kNone, false);
     }
 }
 
@@ -1770,11 +1822,12 @@ TEST_CASE("session ratchet: postgres master replies") {
         auto bad = master.handle_message(
             Message{buckets_of(master, 7, master.schema_version(), false)});
         auto rows = master.handle_message(Message{RowHashesMsg{}});
-        // Row hashes do not consult pending_ranges. The clear is not a
-        // rejection. The reply that follows a failed bucket check is DiffReady.
+        // As on SQLite: the refused BucketHashes closed the round, and row
+        // hashes for no round are an error. (Before 🎯T124 this engine
+        // built a diff from any RowHashes, round or not.)
         INFO("pg-buckets/version-7-while-row-round-open");
         CHECK(reply_shape(bad) == "Error:ProtocolError");
-        CHECK(reply_shape(rows) == "DiffReady");
+        CHECK(reply_shape(rows) == "Error:InvalidState");
     });
     with_master([&](Pg&, Master& master) {
         auto open = master.handle_message(
@@ -1785,12 +1838,12 @@ TEST_CASE("session ratchet: postgres master replies") {
         auto rows = master.handle_message(Message{RowHashesMsg{}});
         INFO("pg-buckets/schema-mismatch-while-row-round-open");
         CHECK(reply_shape(bad) == "Error:SchemaMismatch");
-        CHECK(reply_shape(rows) == "DiffReady");
+        CHECK(reply_shape(rows) == "Error:InvalidState");
     });
     with_master([&](Pg&, Master& master) {
         auto msgs = master.handle_message(Message{RowHashesMsg{}});
         INFO("pg-row-hashes/without-pending");
-        CHECK(reply_shape(msgs) == "DiffReady");
+        CHECK(reply_shape(msgs) == "Error:InvalidState");
     });
 }
 

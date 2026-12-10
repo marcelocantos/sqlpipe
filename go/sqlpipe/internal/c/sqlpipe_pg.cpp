@@ -721,28 +721,28 @@ inline std::vector<std::string> pg_list_user_tables(
     return names;
 }
 
+// ── Engine operations ───────────────────────────────────────────
+//
+// What the Postgres engine does for a session: read and write the
+// sequence, hash, capture, build and apply. It decides nothing. Which
+// message follows which, and in what state, is machine::master_step and
+// machine::replica_step for both engines; the executors in sqlpipe.cpp
+// (Master::Impl, Replica::Impl) call these in place of their SQLite
+// counterparts.
+
 struct PgMasterState {
     PGconn* pg;
     MasterConfig config;
     std::vector<PgTable> tables;
-    Seq seq = 0;
     SchemaVersion cached_sv;
-    enum class HSState : std::uint8_t {
-        Idle, WaitBucketHashes, WaitRowHashes, Live
-    };
-    HSState hs_state = HSState::Idle;
-    std::vector<NeedBucketRange> pending_ranges;
-    struct Queued { Seq seq; Changeset data; };
-    std::deque<Queued> changeset_queue;
 
     explicit PgMasterState(PGconn* c, const MasterConfig& cfg)
         : pg(c), config(cfg) {
         pg_ensure_catalog(pg);
-        seq = pg_read_seq(pg, config.seq_key);
         rescan();
         cached_sv = fingerprint();
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                    "pg master initialized at seq={}", seq);
+                    "pg master initialized at seq={}", read_seq());
     }
 
     const std::set<std::string>* filter() const {
@@ -758,11 +758,15 @@ struct PgMasterState {
         return detail::compute_schema_fingerprint_pg(make_sqlift_exec(pg));
     }
 
-    void enqueue(Seq s, const Changeset& data) {
-        if (config.changeset_queue_size == 0) return;
-        changeset_queue.push_back({s, data});
-        while (changeset_queue.size() > config.changeset_queue_size)
-            changeset_queue.pop_front();
+    Seq read_seq() { return pg_read_seq(pg, config.seq_key); }
+    void write_seq(Seq seq) { pg_write_seq(pg, seq, config.seq_key); }
+    void exec(const std::string& sql) { pg_exec(pg, sql); }
+    bool tracks(const std::string& table) const {
+        return find_table(tables, table) != nullptr;
+    }
+
+    std::vector<BucketHashEntry> buckets() {
+        return pg_all_buckets(pg, tables, config.bucket_size);
     }
 
     Changeset drain_outbox() {
@@ -792,123 +796,23 @@ struct PgMasterState {
         return encode_pg_ops(ops);
     }
 
-    std::vector<OutMessage> flush() {
+    /// What the outbox has recorded since it was last drained, as one
+    /// changeset (empty if nothing). The outbox is written in the same
+    /// transaction as the rows, by any connection, so nothing committed
+    /// is ever missing from it.
+    Changeset capture() {
         auto sv = fingerprint();
         if (sv != cached_sv) {
             cached_sv = sv;
             rescan();
         }
-        auto cs = drain_outbox();
-        if (cs.empty()) return {};
-        seq++;
-        pg_write_seq(pg, seq, config.seq_key);
-        enqueue(seq, cs);
-        SQLPIPE_LOG(config.on_log, LogLevel::Debug,
-                    "pg flushed changeset seq={} ({} bytes)", seq, cs.size());
-        return {tagged(Message{ChangesetMsg{seq, std::move(cs)}})};
+        return drain_outbox();
     }
 
-    void exec(const std::string& sql) {
-        pg_exec(pg, sql);
-        if (config.on_flush) {
-            auto msgs = flush();
-            if (!msgs.empty()) config.on_flush(msgs);
-        }
-    }
-
-    void absorb_outbox() {
-        auto cs = drain_outbox();
-        if (cs.empty()) return;
-        seq++;
-        pg_write_seq(pg, seq, config.seq_key);
-        enqueue(seq, cs);
-    }
-
-    std::vector<OutMessage> handle_hello(const HelloMsg& hello) {
-        absorb_outbox();
-        if (hello.protocol_version != kPostgresProtocolVersion) {
-            return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version: " +
-                std::to_string(hello.protocol_version)}})};
-        }
-        auto my_sv = fingerprint();
-        if (hello.schema_version != my_sv) {
-            return {tagged(Message{ErrorMsg{ErrorCode::SchemaMismatch,
-                "schema mismatch", my_sv, ""}})};
-        }
-        if (hello.last_seq > 0 && hello.last_seq == seq) {
-            hs_state = HSState::Live;
-            return {tagged(Message{HelloMsg{kPostgresProtocolVersion, my_sv, {}, seq}})};
-        }
-        if (hello.last_seq > 0 && !changeset_queue.empty() &&
-            hello.last_seq >= changeset_queue.front().seq - 1) {
-            std::vector<OutMessage> result;
-            result.push_back(tagged(Message{
-                HelloMsg{kPostgresProtocolVersion, my_sv, {}, hello.last_seq}}));
-            std::size_t replayed = 0;
-            for (const auto& qc : changeset_queue) {
-                if (qc.seq > hello.last_seq) {
-                    result.push_back(tagged(Message{ChangesetMsg{qc.seq, qc.data}}));
-                    ++replayed;
-                }
-            }
-            if (replayed > 0) {
-                hs_state = HSState::Live;
-                return result;
-            }
-        }
-        hs_state = HSState::WaitBucketHashes;
-        return {tagged(Message{HelloMsg{kPostgresProtocolVersion, my_sv, {}, -1}})};
-    }
-
-    std::vector<OutMessage> handle_bucket_hashes(const BucketHashesMsg& msg) {
-        absorb_outbox();
-        pending_ranges.clear();
-        if (msg.protocol_version != 0 &&
-            msg.protocol_version != kPostgresProtocolVersion) {
-            return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version: " +
-                std::to_string(msg.protocol_version)}})};
-        }
-        if (!msg.schema_version.empty() && msg.schema_version != fingerprint()) {
-            return {tagged(Message{ErrorMsg{ErrorCode::SchemaMismatch,
-                "schema mismatch", fingerprint(), ""}})};
-        }
-        auto mine = pg_all_buckets(pg, tables, config.bucket_size);
-        std::map<std::tuple<std::string, std::int64_t, std::int64_t>,
-                 BucketHashEntry> theirs;
-        for (const auto& b : msg.buckets)
-            theirs[{b.table, b.bucket_lo, b.bucket_hi}] = b;
-        std::vector<NeedBucketRange> need;
-        for (const auto& b : mine) {
-            auto it = theirs.find({b.table, b.bucket_lo, b.bucket_hi});
-            if (it == theirs.end() || it->second.hash != b.hash)
-                need.push_back({b.table, b.bucket_lo, b.bucket_hi});
-        }
-        for (const auto& [key, b] : theirs) {
-            bool found = false;
-            for (const auto& m : mine)
-                if (m.table == b.table && m.bucket_lo == b.bucket_lo &&
-                    m.bucket_hi == b.bucket_hi) {
-                    found = true;
-                    break;
-                }
-            if (!found)
-                need.push_back({b.table, b.bucket_lo, b.bucket_hi});
-        }
-        pending_ranges = need;
-        if (need.empty()) {
-            hs_state = HSState::Live;
-            return {tagged(Message{NeedBucketsMsg{}}),
-                    tagged(Message{DiffReadyMsg{seq, {}, {}}})};
-        }
-        hs_state = HSState::WaitRowHashes;
-        return {tagged(Message{NeedBucketsMsg{std::move(need)}})};
-    }
-
-    std::vector<OutMessage> handle_row_hashes(const RowHashesMsg& msg) {
-        std::vector<Changeset> patch_ops;
-        std::vector<TableDeletes> deletes;
+    /// The diff for the ranges the replica hashed: rows to insert or
+    /// replace, and rowids to delete.
+    void build_diff(const RowHashesMsg& msg, Changeset& patchset,
+                    std::vector<TableDeletes>& deletes) {
         std::vector<PgOp> upserts;
         for (const auto& e : msg.entries) {
             auto* tbl = find_table(tables, e.table);
@@ -940,27 +844,7 @@ struct PgMasterState {
             if (!del.empty())
                 deletes.push_back({e.table, std::move(del)});
         }
-        hs_state = HSState::Live;
-        pending_ranges.clear();
-        return {tagged(Message{DiffReadyMsg{
-            seq, encode_pg_ops(upserts), std::move(deletes)}})};
-    }
-
-    std::vector<OutMessage> handle_message(const Message& msg) {
-        return std::visit([&](const auto& m) -> std::vector<OutMessage> {
-            using T = std::decay_t<decltype(m)>;
-            if constexpr (std::is_same_v<T, HelloMsg>)
-                return handle_hello(m);
-            else if constexpr (std::is_same_v<T, BucketHashesMsg>)
-                return handle_bucket_hashes(m);
-            else if constexpr (std::is_same_v<T, RowHashesMsg>)
-                return handle_row_hashes(m);
-            else if constexpr (std::is_same_v<T, AckMsg>)
-                return {};
-            else
-                return {tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                    "unexpected message from replica"}})};
-        }, msg);
+        patchset = encode_pg_ops(upserts);
     }
 };
 
@@ -968,120 +852,41 @@ struct PgReplicaState {
     PGconn* pg;
     ReplicaConfig config;
     std::vector<PgTable> tables;
-    Seq seq = 0;
-    Replica::State state = Replica::State::Init;
 
     explicit PgReplicaState(PGconn* c, ReplicaConfig cfg)
         : pg(c), config(std::move(cfg)) {
         pg_ensure_catalog(pg);
-        seq = pg_read_seq(pg, config.seq_key);
+        rescan();
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "pg replica initialized at seq={}", read_seq());
+    }
+
+    /// Same triggers as the master so sqlift fingerprints match. Apply
+    /// uses session_replication_role = replica so these do not fire.
+    void rescan() {
         tables = pg_discover(pg, config.table_filter ? &*config.table_filter
                                                      : nullptr);
-        // Same triggers as the master so sqlift fingerprints match. Apply
-        // uses session_replication_role = replica so these do not fire.
         pg_install_triggers(pg, tables);
-        SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                    "pg replica initialized at seq={}", seq);
     }
 
     SchemaVersion fingerprint() {
         return detail::compute_schema_fingerprint_pg(make_sqlift_exec(pg));
     }
 
-    OutMessage hello() {
-        state = Replica::State::Handshake;
-        return tagged(Message{HelloMsg{kPostgresProtocolVersion, fingerprint(),
-                                       {}, seq}});
+    Seq read_seq() { return pg_read_seq(pg, config.seq_key); }
+
+    std::set<std::string> tracked() const {
+        std::set<std::string> names;
+        for (const auto& t : tables) names.insert(t.name);
+        return names;
     }
 
-    std::vector<OutMessage> converge() {
-        auto buckets = pg_all_buckets(pg, tables, config.bucket_size);
-        state = Replica::State::DiffBuckets;
-        return {tagged(Message{BucketHashesMsg{
-            std::move(buckets), seq, kPostgresProtocolVersion, fingerprint()}})};
+    std::vector<BucketHashEntry> buckets() {
+        return pg_all_buckets(pg, tables, config.bucket_size);
     }
 
-    // The sender may only change tables this replica takes from it (T106).
-    void require_tables(const std::vector<PgOp>& ops, const char* what) const {
-        for (const auto& op : ops) {
-            if (!find_table(tables, op.table)) {
-                throw Error(ErrorCode::ProtocolError,
-                            std::string(what) + " names a table this side "
-                            "does not replicate from the sender: " + op.table);
-            }
-        }
-    }
-
-    std::vector<ChangeEvent> apply_ops(const std::vector<PgOp>& ops, Seq new_seq,
-                                       bool check_seq) {
-        if (check_seq && new_seq != seq + 1) {
-            throw Error(ErrorCode::ProtocolError,
-                        "changeset seq gap: expected " +
-                        std::to_string(seq + 1) + ", got " +
-                        std::to_string(new_seq));
-        }
-        require_tables(ops, "changeset");
-        pg_exec(pg, "BEGIN");
-        try {
-            pg_exec(pg, "SET LOCAL session_replication_role = replica");
-            for (const auto& op : ops)
-                apply_pg_op(pg, op, config, tables);
-            if (check_seq) {
-                seq = new_seq;
-                pg_write_seq(pg, seq, config.seq_key);
-            }
-            pg_exec(pg, "COMMIT");
-        } catch (...) {
-            try { pg_exec(pg, "ROLLBACK"); } catch (...) {}
-            throw;
-        }
-        std::vector<ChangeEvent> evs;
-        for (const auto& op : ops)
-            evs.push_back(event_from_op(op));
-        return evs;
-    }
-
-    HandleResult handle_hello_from_master(const HelloMsg& m) {
-        if (state != Replica::State::Handshake) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "received HelloMsg in unexpected state"}})}, {}, {}};
-        }
-        if (m.protocol_version != kPostgresProtocolVersion) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version"}})}, {}, {}};
-        }
-        if (m.last_seq > 0 && m.last_seq == seq) {
-            state = Replica::State::Live;
-            return {{tagged(Message{AckMsg{seq}})}, {}, {}};
-        }
-        auto buckets = pg_all_buckets(pg, tables, config.bucket_size);
-        state = Replica::State::DiffBuckets;
-        return {{tagged(Message{BucketHashesMsg{
-            std::move(buckets), seq, kPostgresProtocolVersion,
-            fingerprint()}})}, {}, {}};
-    }
-
-    HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
-        // converge() leaves Live before sending buckets, so an empty
-        // NeedBuckets that arrives while Live is a duplicate of a round
-        // that already finished. Entering DiffRows waits for a DiffReady
-        // that will not come and then refuses changesets.
-        if (m.ranges.empty() && state == Replica::State::Live) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "ignoring NeedBuckets already satisfied by DiffReady");
-            return {};
-        }
-        if (state != Replica::State::DiffBuckets &&
-            state != Replica::State::Live) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "received NeedBucketsMsg in unexpected state"}})}, {}, {}};
-        }
-        state = Replica::State::DiffRows;
-        if (m.ranges.empty())
-            return {};
+    /// Row hashes for the ranges a NeedBuckets asks for, run-length encoded.
+    RowHashesMsg row_hashes(const NeedBucketsMsg& m) {
         RowHashesMsg rh;
         for (const auto& range : m.ranges) {
             auto* tbl = find_table(tables, range.table);
@@ -1113,33 +918,62 @@ struct PgReplicaState {
             }
             rh.entries.push_back(std::move(entry));
         }
-        return {{tagged(Message{std::move(rh)})}, {}, {}};
+        return rh;
     }
 
-    HandleResult handle_diff_ready(const DiffReadyMsg& m) {
-        if (m.seq < seq) {
-            if (state == Replica::State::DiffBuckets ||
-                state == Replica::State::DiffRows) {
-                state = Replica::State::Error;
-                auto detail = "DiffReady sequence " + std::to_string(m.seq) +
-                    " is below replica sequence " + std::to_string(seq) +
-                    "; master history may have been restored or replaced";
-                SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
-                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                    std::move(detail)}})}, {}, {}};
+    // The sender may only change tables this replica takes from it (T106).
+    void require_tables(const std::vector<PgOp>& ops, const char* what) const {
+        for (const auto& op : ops) {
+            if (!find_table(tables, op.table)) {
+                throw Error(ErrorCode::ProtocolError,
+                            std::string(what) + " names a table this side "
+                            "does not replicate from the sender: " + op.table);
             }
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "ignoring stale DiffReady seq={} current={}", m.seq, seq);
-            return {};
         }
+    }
+
+    /// Throws if the changeset cannot be read or names a table this side
+    /// does not take from the sender. Changes nothing.
+    void check_changeset(const Changeset& data) const {
+        require_tables(decode_pg_ops(data), "changeset");
+    }
+
+    /// Rows and sequence of one live changeset, in one transaction.
+    std::vector<ChangeEvent> apply_changeset(const Changeset& data, Seq new_seq) {
+        auto ops = decode_pg_ops(data);
+        pg_exec(pg, "BEGIN");
+        try {
+            pg_exec(pg, "SET LOCAL session_replication_role = replica");
+            for (const auto& op : ops)
+                apply_pg_op(pg, op, config, tables);
+            pg_write_seq(pg, new_seq, config.seq_key);
+            pg_exec(pg, "COMMIT");
+        } catch (...) {
+            try { pg_exec(pg, "ROLLBACK"); } catch (...) {}
+            throw;
+        }
+        std::vector<ChangeEvent> evs;
+        for (const auto& op : ops)
+            evs.push_back(event_from_op(op));
+        return evs;
+    }
+
+    /// Throws if the diff names a table this side does not take from the
+    /// sender. Changes nothing.
+    void check_diff(const DiffReadyMsg& m) const {
         for (const auto& td : m.deletes) {
             if (!find_table(tables, td.table)) {
                 throw Error(ErrorCode::ProtocolError,
                             "diff delete names an untracked table");
             }
         }
+        require_tables(decode_pg_ops(m.patchset), "diff patchset");
+    }
+
+    /// The upserts and deletes of a diff, in one transaction. A complete
+    /// diff also stores its sequence.
+    std::vector<ChangeEvent> apply_diff(const DiffReadyMsg& m) {
         auto ops = decode_pg_ops(m.patchset);
-        require_tables(ops, "diff patchset");
         pg_exec(pg, "BEGIN");
         try {
             pg_exec(pg, "SET CONSTRAINTS ALL DEFERRED");
@@ -1154,33 +988,16 @@ struct PgReplicaState {
                                     " WHERE " + pg_quote_id(pk) + " = " +
                                     std::to_string(rid));
             }
-            seq = m.seq;
-            pg_write_seq(pg, seq, config.seq_key);
+            if (!m.partial) pg_write_seq(pg, m.seq, config.seq_key);
             pg_exec(pg, "COMMIT");
         } catch (...) {
             try { pg_exec(pg, "ROLLBACK"); } catch (...) {}
             throw;
         }
-        state = Replica::State::Live;
         std::vector<ChangeEvent> evs;
-        for (const auto& op : decode_pg_ops(m.patchset))
+        for (const auto& op : ops)
             evs.push_back(event_from_op(op));
-        return {{tagged(Message{AckMsg{m.seq}})}, std::move(evs), {}};
-    }
-
-    HandleResult handle_changeset(const ChangesetMsg& m) {
-        auto ops = decode_pg_ops(m.data);
-        auto evs = apply_ops(ops, m.seq, true);
-        state = Replica::State::Live;
-        return {{tagged(Message{AckMsg{m.seq}})}, std::move(evs), {}};
-    }
-
-    void reset() {
-        state = Replica::State::Init;
-        seq = pg_read_seq(pg, config.seq_key);
-        tables = pg_discover(pg, config.table_filter ? &*config.table_filter
-                                                     : nullptr);
-        pg_install_triggers(pg, tables);
+        return evs;
     }
 
     bool in_caller_txn() const {
@@ -1200,28 +1017,6 @@ struct PgReplicaState {
         try { pg_exec(pg, "ROLLBACK TO SAVEPOINT _sqlpipe_prediction"); }
         catch (...) {}
         try { pg_exec(pg, "ROLLBACK"); } catch (...) {}
-    }
-
-    HandleResult handle_message(const Message& msg) {
-        return std::visit([&](const auto& m) -> HandleResult {
-            using T = std::decay_t<decltype(m)>;
-            if constexpr (std::is_same_v<T, HelloMsg>)
-                return handle_hello_from_master(m);
-            else if constexpr (std::is_same_v<T, NeedBucketsMsg>)
-                return handle_need_buckets(m);
-            else if constexpr (std::is_same_v<T, DiffReadyMsg>)
-                return handle_diff_ready(m);
-            else if constexpr (std::is_same_v<T, ChangesetMsg>)
-                return handle_changeset(m);
-            else if constexpr (std::is_same_v<T, ErrorMsg>) {
-                state = Replica::State::Error;
-                return {};
-            } else {
-                state = Replica::State::Error;
-                return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                    "unexpected message from master"}})}, {}, {}};
-            }
-        }, msg);
     }
 };
 
