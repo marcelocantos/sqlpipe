@@ -66,7 +66,9 @@ build/fuzz_deserialize: build/tests/fuzz_deserialize.o build/fuzz/sqlpipe.o buil
 build/fuzz/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h dist/sqlpipe_pg.cpp
     $fuzz_cxx $cxxflags $incflags $pq_cflags $pq_def -fsanitize=fuzzer-no-link,address -g -c $input -o $target
 
-build/tests/fuzz_deserialize.o: tests/fuzz_deserialize.cpp
+# The harness holds a Message by value, so it must be rebuilt whenever the
+# header changes its layout, or it and the library disagree about its size.
+build/tests/fuzz_deserialize.o: tests/fuzz_deserialize.cpp dist/sqlpipe.h
     $fuzz_cxx $cxxflags $incflags -fsanitize=fuzzer,address -c $input -o $target
 
 # ── Wasm (Emscripten) ──────────────────────────────────────────
