@@ -78,6 +78,65 @@ inline StmtGuard prepare(sqlite3* db, const char* sql) {
     return StmtGuard(stmt);
 }
 
+/// Bind `params` in order to the statement's placeholders, or throw.
+inline void bind_values(sqlite3* db, sqlite3_stmt* stmt,
+                        const std::vector<Value>& params) {
+    const int expected = sqlite3_bind_parameter_count(stmt);
+    if (expected != static_cast<int>(params.size())) {
+        throw Error(ErrorCode::SqliteError,
+                    "statement has " + std::to_string(expected) +
+                    " parameters, " + std::to_string(params.size()) + " given");
+    }
+    for (int i = 0; i < expected; ++i) {
+        const int at = i + 1;  // SQLite numbers parameters from 1
+        int rc = std::visit([&](const auto& v) -> int {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, std::monostate>) {
+                return sqlite3_bind_null(stmt, at);
+            } else if constexpr (std::is_same_v<T, std::int64_t>) {
+                return sqlite3_bind_int64(stmt, at, v);
+            } else if constexpr (std::is_same_v<T, double>) {
+                return sqlite3_bind_double(stmt, at, v);
+            } else if constexpr (std::is_same_v<T, std::string>) {
+                return sqlite3_bind_text64(stmt, at, v.data(), v.size(),
+                                           SQLITE_TRANSIENT, SQLITE_UTF8);
+            } else {
+                // A zero-length blob needs a non-null pointer, or SQLite
+                // binds NULL.
+                const void* bytes = v.empty() ? static_cast<const void*>("")
+                                              : static_cast<const void*>(v.data());
+                return sqlite3_bind_blob64(stmt, at, bytes, v.size(),
+                                           SQLITE_TRANSIENT);
+            }
+        }, params[static_cast<std::size_t>(i)]);
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+    }
+}
+
+/// Prepare the single statement in `sql`, or throw if there is more than one.
+inline StmtGuard prepare_single(sqlite3* db, const std::string& sql) {
+    sqlite3_stmt* raw = nullptr;
+    const char* tail = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, &tail) != SQLITE_OK) {
+        sqlite3_finalize(raw);
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    StmtGuard stmt(raw);
+    if (!raw) throw Error(ErrorCode::SqliteError, "no statement to execute");
+    // Anything but whitespace and comments after it is a second statement.
+    sqlite3_stmt* next = nullptr;
+    int rc = sqlite3_prepare_v2(db, tail, -1, &next, nullptr);
+    const bool more = next != nullptr;
+    sqlite3_finalize(next);
+    if (rc != SQLITE_OK || more) {
+        throw Error(ErrorCode::SqliteError,
+                    "bound parameters need a single statement");
+    }
+    return stmt;
+}
+
 /// Step a statement expecting SQLITE_DONE, or throw.
 inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
     int rc = sqlite3_step(stmt);
@@ -6504,9 +6563,18 @@ QueryWatch::QueryWatch(QueryWatch&&) noexcept = default;
 QueryWatch& QueryWatch::operator=(QueryWatch&&) noexcept = default;
 
 SubscriptionId QueryWatch::subscribe(const std::string& sql) {
+    return subscribe(sql, {});
+}
+
+SubscriptionId QueryWatch::subscribe(const std::string& sql,
+                                     std::vector<Value> params) {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg && !impl_->db) {
+        if (!params.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "bound parameters are not supported on the Postgres engine");
+        }
         detail::SchemaMap empty;
         detail::RAPtr ra;
         std::vector<detail::ResolvedPredicate> predicates;
@@ -6527,12 +6595,21 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql) {
     detail::RAPtr ra;
     std::vector<detail::ResolvedPredicate> predicates;
     auto tables = impl_->analyze_query(sql, ra, predicates);
+    if (!params.empty()) {
+        // The predicates were extracted from text whose placeholders have
+        // no value yet. Without them the subscription is re-evaluated on
+        // any change to a table it reads, which is always correct.
+        ra.reset();
+        predicates.clear();
+    }
     auto id = impl_->next_sub_id++;
 
-    // Prepare statement once and cache column names.
+    // Prepare statement once and cache column names. Bindings last as long
+    // as the statement, across every reset.
     detail::StmtGuard stmt;
     try {
         stmt = detail::prepare(impl_->db, sql.c_str());
+        detail::bind_values(impl_->db, stmt.get(), params);
     } catch (const Error& e) {
         throw Error(ErrorCode::QueryFailed, e.what());
     }
@@ -6600,20 +6677,21 @@ std::size_t QueryWatch::subscription_count() const {
 
 // ── query (one-shot) ────────────────────────────────────────────
 
-QueryResult query(sqlite3* db, const std::string& sql) {
-    auto stmt = detail::prepare(db, sql.c_str());
-    int ncols = sqlite3_column_count(stmt.get());
+namespace {
+
+QueryResult run_query(sqlite3* db, sqlite3_stmt* stmt) {
+    int ncols = sqlite3_column_count(stmt);
 
     QueryResult result;
     result.id = 0;
     result.columns.reserve(static_cast<std::size_t>(ncols));
     for (int i = 0; i < ncols; ++i) {
-        const char* name = sqlite3_column_name(stmt.get(), i);
+        const char* name = sqlite3_column_name(stmt, i);
         result.columns.push_back(name ? name : "");
     }
 
     while (true) {
-        int rc = sqlite3_step(stmt.get());
+        int rc = sqlite3_step(stmt);
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_ROW) {
             throw Error(ErrorCode::QueryFailed,
@@ -6622,12 +6700,25 @@ QueryResult query(sqlite3* db, const std::string& sql) {
         std::vector<Value> row;
         row.reserve(static_cast<std::size_t>(ncols));
         for (int i = 0; i < ncols; ++i) {
-            row.push_back(detail::to_value(
-                sqlite3_column_value(stmt.get(), i)));
+            row.push_back(detail::to_value(sqlite3_column_value(stmt, i)));
         }
         result.rows.push_back(std::move(row));
     }
     return result;
+}
+
+} // namespace
+
+QueryResult query(sqlite3* db, const std::string& sql) {
+    auto stmt = detail::prepare(db, sql.c_str());
+    return run_query(db, stmt.get());
+}
+
+QueryResult query(sqlite3* db, const std::string& sql,
+                  const std::vector<Value>& params) {
+    auto stmt = detail::prepare_single(db, sql);
+    detail::bind_values(db, stmt.get(), params);
+    return run_query(db, stmt.get());
 }
 
 } // namespace sqlpipe
@@ -7066,6 +7157,36 @@ void Database::exec(const std::string& sql) {
     }
 }
 
+void Database::exec(const std::string& sql, const std::vector<Value>& params) {
+    if (impl_->engine != Engine::Sqlite) {
+        throw Error(ErrorCode::InvalidState,
+                    "bound parameters are not supported on the Postgres engine");
+    }
+    auto tsql = Impl::transpile(sql, impl_->engine);
+    impl_->dirty_tables.clear();
+    auto stmt = detail::prepare_single(impl_->db, tsql);
+    detail::bind_values(impl_->db, stmt.get(), params);
+    int rc;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {}
+    if (rc != SQLITE_DONE) {
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(impl_->db));
+    }
+    if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
+        auto results = impl_->watch.notify(impl_->dirty_tables);
+        impl_->dispatch(results);
+        impl_->dirty_tables.clear();
+    }
+}
+
+QueryResult Database::query(const std::string& sql,
+                            const std::vector<Value>& params) const {
+    if (impl_->engine != Engine::Sqlite) {
+        throw Error(ErrorCode::InvalidState,
+                    "bound parameters are not supported on the Postgres engine");
+    }
+    return sqlpipe::query(impl_->db, Impl::transpile(sql), params);
+}
+
 QueryResult Database::query(const std::string& sql) const {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -7104,8 +7225,14 @@ QueryResult Database::query(const std::string& sql) const {
 
 Subscription Database::subscribe(const std::string& sql,
                                   SubscriptionCallback cb) {
+    return subscribe(sql, {}, std::move(cb));
+}
+
+Subscription Database::subscribe(const std::string& sql,
+                                  std::vector<Value> params,
+                                  SubscriptionCallback cb) {
     auto tsql = Impl::transpile(sql, impl_->engine);
-    auto id = impl_->watch.subscribe(tsql);
+    auto id = impl_->watch.subscribe(tsql, std::move(params));
     impl_->callbacks[id] = std::move(cb);
 
     std::vector<QueryResult> results;

@@ -352,6 +352,11 @@ using SchemaMismatchCallback = std::function<bool(
 /// Throws Error on SQL errors.
 QueryResult query(sqlite3* db, const std::string& sql);
 
+/// The same, with `params` bound in order to the statement's `?`
+/// placeholders. Throws if their number differs from the placeholders'.
+QueryResult query(sqlite3* db, const std::string& sql,
+                  const std::vector<Value>& params);
+
 /// Callback for subscription results.
 using SubscriptionCallback = std::function<void(const QueryResult&)>;
 
@@ -405,17 +410,34 @@ public:
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
 
-    /// Execute DDL/DML SQL. Subscriptions fire if data changes.
+    /// Execute DDL/DML SQL: every statement in the text, in order.
+    /// Subscriptions fire if data changes.
     void exec(const std::string& sql);
+
+    /// Execute one statement with `params` bound in order to its `?`
+    /// placeholders. Never build SQL by pasting values into it: bind them.
+    /// Throws if the text holds more than one statement or the number of
+    /// parameters differs from the placeholders'. Not available on the
+    /// Postgres engine.
+    void exec(const std::string& sql, const std::vector<Value>& params);
 
     /// Execute a query and return the full result set.
     QueryResult query(const std::string& sql) const;
+
+    /// The same, with bound parameters (see exec).
+    QueryResult query(const std::string& sql,
+                      const std::vector<Value>& params) const;
 
     /// Subscribe to a query. The callback fires whenever the query's
     /// result set changes — from local exec(), replication, or any
     /// other source of writes to the underlying database.
     /// The callback fires once immediately with the initial result.
     Subscription subscribe(const std::string& sql, SubscriptionCallback cb);
+
+    /// The same, with parameters bound for the life of the subscription
+    /// (see QueryWatch::subscribe).
+    Subscription subscribe(const std::string& sql, std::vector<Value> params,
+                           SubscriptionCallback cb);
 
     /// Fire subscriptions for changes to the given tables. Called
     /// automatically by exec(); call manually after Master/Replica/Peer
@@ -505,6 +527,13 @@ public:
     /// Register a query subscription. Returns the subscription ID.
     /// Results arrive via notify() — subscribe does not evaluate the query.
     SubscriptionId subscribe(const std::string& sql);
+
+    /// The same, with `params` bound to the query's `?` placeholders for
+    /// the life of the subscription. A parameterised subscription is
+    /// re-evaluated whenever a table it reads changes: the predicate
+    /// filter that lets an unparameterised one skip unrelated rows is not
+    /// applied. Not available on the Postgres engine.
+    SubscriptionId subscribe(const std::string& sql, std::vector<Value> params);
 
     /// Remove a subscription.
     void unsubscribe(SubscriptionId id);

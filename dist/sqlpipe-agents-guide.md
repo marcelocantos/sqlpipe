@@ -38,6 +38,11 @@ Database db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
 
 // exec/query auto-transpile sqldeep syntax.
 db.exec("INSERT INTO t VALUES (1, 'hello')");
+
+// Bind values; never paste them into the SQL text. Value is a variant of
+// monostate (NULL), int64_t, double, std::string and vector<uint8_t>.
+db.exec("INSERT INTO t VALUES (?, ?)", {Value{std::int64_t{2}}, Value{name}});
+auto one = db.query("SELECT val FROM t WHERE id = ?", {Value{std::int64_t{2}}});
 auto r = db.query("SELECT {id, val} FROM t");  // sqldeep → json_object(...)
 // r.id=0, r.columns, r.rows
 
@@ -46,6 +51,11 @@ auto sub = db.subscribe("SELECT count(*) FROM t", [](const QueryResult& r) {
     // r.rows[0][0] is the count
 });
 db.exec("INSERT INTO t VALUES (2, 'world')");  // callback fires
+
+// A subscription can bind parameters too; they hold for its lifetime.
+auto mine = db.subscribe("SELECT val FROM t WHERE id > ?",
+                         {Value{std::int64_t{10}}},
+                         [](const QueryResult& r) { /* ... */ });
 
 // For replication: expose the sqlite3* handle (Database retains ownership).
 Master master(db.handle());

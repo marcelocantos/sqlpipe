@@ -4,6 +4,7 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 #include <string>
+#include <vector>
 
 using namespace sqlpipe;
 
@@ -491,4 +492,61 @@ TEST_CASE("database: a migration that fails partway changes nothing") {
     auto r = db.query("SELECT count(*) FROM pragma_table_info('a')");
     CHECK(std::get<int64_t>(r.rows[0][0]) == 3);
     std::remove(path);
+}
+
+TEST_CASE("database: exec, query and subscribe bind parameters") {
+    // 🎯T110.
+    Database db(":memory:",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, b BLOB)");
+    const std::vector<std::uint8_t> blob{0, 1, 255};
+    const std::string hostile = "x'); DROP TABLE t; --";
+    db.exec("INSERT INTO t VALUES (?, ?, ?, ?, ?)",
+            {Value{std::int64_t{1}}, Value{std::int64_t{-7}}, Value{2.5},
+             Value{hostile}, Value{blob}});
+    db.exec("INSERT INTO t VALUES (?, ?, ?, ?, ?)",
+            {Value{std::int64_t{2}}, Value{}, Value{}, Value{std::string{}},
+             Value{std::vector<std::uint8_t>{}}});
+
+    auto r = db.query("SELECT i, r, s, b FROM t WHERE s = ?", {Value{hostile}});
+    REQUIRE(r.rows.size() == 1);
+    CHECK(std::get<std::int64_t>(r.rows[0][0]) == -7);
+    CHECK(std::get<double>(r.rows[0][1]) == doctest::Approx(2.5));
+    CHECK(std::get<std::string>(r.rows[0][2]) == hostile);
+    CHECK(std::get<std::vector<std::uint8_t>>(r.rows[0][3]) == blob);
+
+    // NULL binds as NULL; an empty string and an empty blob stay what they are.
+    r = db.query("SELECT typeof(i), typeof(s), typeof(b) FROM t WHERE id = ?",
+                 {Value{std::int64_t{2}}});
+    CHECK(std::get<std::string>(r.rows[0][0]) == "null");
+    CHECK(std::get<std::string>(r.rows[0][1]) == "text");
+    CHECK(std::get<std::string>(r.rows[0][2]) == "blob");
+
+    // The wrong number of parameters, or a second statement, is refused.
+    CHECK_THROWS_AS(db.exec("INSERT INTO t (id) VALUES (?)", {}), Error);
+    CHECK_THROWS_AS(db.query("SELECT 1", {Value{std::int64_t{1}}}), Error);
+    CHECK_THROWS_AS(
+        db.exec("INSERT INTO t (id) VALUES (?); DELETE FROM t",
+                {Value{std::int64_t{9}}}),
+        Error);
+    CHECK(std::get<std::int64_t>(db.query("SELECT count(*) FROM t").rows[0][0]) == 2);
+
+    // A subscription keeps its bindings across notifications and sees
+    // parameterised writes.
+    std::vector<std::int64_t> counts;
+    auto sub = db.subscribe("SELECT count(*) FROM t WHERE i > ?",
+                            {Value{std::int64_t{0}}},
+                            [&](const QueryResult& q) {
+        counts.push_back(std::get<std::int64_t>(q.rows[0][0]));
+    });
+    db.exec("INSERT INTO t (id, i) VALUES (?, ?)",
+            {Value{std::int64_t{3}}, Value{std::int64_t{5}}});
+    db.exec("INSERT INTO t (id, i) VALUES (?, ?)",
+            {Value{std::int64_t{4}}, Value{std::int64_t{-5}}});
+    db.exec("UPDATE t SET i = ? WHERE id = ?",
+            {Value{std::int64_t{6}}, Value{std::int64_t{4}}});
+    CHECK(counts == std::vector<std::int64_t>{0, 1, 2});
+
+    // sqldeep syntax goes through with its placeholders in order.
+    r = db.query("SELECT {id, s} FROM t WHERE id = ?", {Value{std::int64_t{1}}});
+    REQUIRE(r.rows.size() == 1);
 }
