@@ -298,10 +298,39 @@ enum class Delivery : std::uint8_t {
 using SubscriptionId = std::uint64_t;
 
 /// Full result set of a subscribed query.
+/// What changed in a subscription's result since it was last delivered.
+/// Present only for a subscription made with SubscribeOptions::deltas.
+struct QueryDelta {
+    using Row = std::vector<Value>;
+    std::vector<Row> added;    ///< Rows now in the result that were not.
+    std::vector<Row> removed;  ///< Rows no longer in it, as last delivered.
+    /// Rows with the same key whose other columns differ: {before, after}.
+    /// Always empty when the subscription names no key.
+    std::vector<std::pair<Row, Row>> changed;
+};
+
 struct QueryResult {
     SubscriptionId                  id;
     std::vector<std::string>        columns;  ///< Column names.
     std::vector<std::vector<Value>> rows;     ///< Result rows.
+    /// The difference from the previous delivery; the first delivery
+    /// reports every row as added.
+    std::optional<QueryDelta>       delta = std::nullopt;
+};
+
+/// How to subscribe to a query.
+struct SubscribeOptions {
+    /// Values for the query's `?` placeholders, held for the subscription's
+    /// life.
+    std::vector<Value> params;
+    /// Also report what changed since the last delivery (QueryResult::delta),
+    /// so a consumer can patch what it shows instead of rebuilding it. The
+    /// previous result is kept in memory to compare against.
+    bool deltas = false;
+    /// The result columns that identify a row, for telling a changed row
+    /// from one removed and another added. Leave empty and a row's identity
+    /// is the whole row: an update then shows as a removal and an addition.
+    std::vector<std::string> key;
 };
 
 // ── Diff sync progress ──────────────────────────────────────────
@@ -461,6 +490,11 @@ public:
     Subscription subscribe(const std::string& sql, std::vector<Value> params,
                            SubscriptionCallback cb);
 
+    /// The same, with every option (see SubscribeOptions): bound parameters
+    /// and row deltas.
+    Subscription subscribe(const std::string& sql, SubscribeOptions options,
+                           SubscriptionCallback cb);
+
     /// Fire subscriptions for changes to the given tables. Called
     /// automatically by exec(); call manually after Master/Replica/Peer
     /// operations that modify the database.
@@ -565,6 +599,9 @@ public:
     /// filter that lets an unparameterised one skip unrelated rows is not
     /// applied. Not available on the Postgres engine.
     SubscriptionId subscribe(const std::string& sql, std::vector<Value> params);
+
+    /// The same, with every option (see SubscribeOptions).
+    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);
 
     /// Remove a subscription.
     void unsubscribe(SubscriptionId id);
@@ -1081,6 +1118,9 @@ public:
     /// Before Live state, evaluation is deferred until sync completes.
     /// After Live, the subscription is evaluated on the next handle_message.
     SubscriptionId subscribe(const std::string& sql);
+
+    /// The same, with bound parameters and row deltas (see SubscribeOptions).
+    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);
 
     /// Remove a subscription.
     void unsubscribe(SubscriptionId id);

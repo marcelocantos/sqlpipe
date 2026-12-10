@@ -57,6 +57,18 @@ auto mine = db.subscribe("SELECT val FROM t WHERE id > ?",
                          {Value{std::int64_t{10}}},
                          [](const QueryResult& r) { /* ... */ });
 
+// Row deltas: what changed since the last delivery, matched by key columns.
+// r.rows is still the full result; r.delta has added / removed / changed.
+SubscribeOptions opts;
+opts.deltas = true;
+opts.key = {"id"};        // omit and an update shows as removed + added
+auto patching = db.subscribe("SELECT id, val FROM t ORDER BY id", opts,
+                             [](const QueryResult& r) {
+    for (auto& row : r.delta->added) { /* insert */ }
+    for (auto& [before, after] : r.delta->changed) { /* update in place */ }
+    for (auto& row : r.delta->removed) { /* delete */ }
+});
+
 // Replication on the same database. A Replica or Peer made by the
 // Database fires the Database's subscriptions whenever it applies changes.
 Master master(db.handle());              // local writes already fire them

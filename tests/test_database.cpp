@@ -678,3 +678,37 @@ TEST_CASE("database: sqldeep joins follow declared foreign keys") {
     REQUIRE(r.rows.size() == 1);
     CHECK(text(r.rows[0][0]) == R"({"name":"ada","notes":[{"body":"vip"}]})");
 }
+
+TEST_CASE("database and replica subscriptions can deliver row deltas") {
+    // 🎯T114: the mode is reachable through Database::subscribe and
+    // Replica::subscribe.
+    const char* ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)";
+    Database source(":memory:", ddl);
+    Database target(":memory:", ddl);
+    Master master(source.handle());
+    Replica replica = target.replica();
+
+    SubscribeOptions keyed;
+    keyed.deltas = true;
+    keyed.key = {"id"};
+    std::vector<QueryDelta> seen;
+    auto sub = target.subscribe("SELECT id, val FROM t ORDER BY id", keyed,
+                                [&](const QueryResult& r) { seen.push_back(*r.delta); });
+    auto replica_sub = replica.subscribe("SELECT id, val FROM t ORDER BY id", keyed);
+
+    source.exec("INSERT INTO t VALUES (1, 'one')");
+    sync_handshake(master, replica);
+    source.exec("UPDATE t SET val = 'ONE' WHERE id = 1");
+    HandleResult last;
+    for (const auto& out : master.flush()) last = replica.handle_message(out.msg);
+
+    REQUIRE(seen.size() == 3);           // initial (empty), the diff, the update
+    CHECK(seen[1].added.size() == 1);
+    REQUIRE(seen[2].changed.size() == 1);
+    CHECK(std::get<std::string>(seen[2].changed[0].second[1]) == "ONE");
+
+    REQUIRE(last.subscriptions.size() == 1);
+    CHECK(last.subscriptions[0].id == replica_sub);
+    REQUIRE(last.subscriptions[0].delta.has_value());
+    CHECK(last.subscriptions[0].delta->changed.size() == 1);
+}

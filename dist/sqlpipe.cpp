@@ -6425,7 +6425,54 @@ struct QueryWatch::Impl {
         detail::StmtGuard            stmt;     // cached prepared statement
         std::vector<std::string>     columns;  // cached column names
         std::uint64_t                result_hash = 0;  // hash of last delivered result
+        // Row deltas (SubscribeOptions::deltas): the positions of the key
+        // columns, and the rows last delivered to compare against.
+        bool                         deltas = false;
+        std::vector<std::size_t>     key;
+        std::vector<std::vector<Value>> last_rows;
     };
+
+    using Row = std::vector<Value>;
+
+    /// What changed between two results. With a key, rows are matched by
+    /// it and a match whose other columns differ is `changed`; without
+    /// one a row's identity is the whole row.
+    static QueryDelta diff_rows(const std::vector<Row>& before,
+                                const std::vector<Row>& after,
+                                const std::vector<std::size_t>& key) {
+        auto key_of = [&](const Row& row) {
+            if (key.empty()) return row;
+            Row k;
+            k.reserve(key.size());
+            for (auto i : key) k.push_back(row[i]);
+            return k;
+        };
+        // Rows last delivered, by key. A key that repeats is matched one
+        // for one, in order.
+        std::map<Row, std::deque<const Row*>> old_rows;
+        for (const auto& row : before) old_rows[key_of(row)].push_back(&row);
+
+        QueryDelta delta;
+        for (const auto& row : after) {
+            auto it = old_rows.find(key_of(row));
+            if (it == old_rows.end() || it->second.empty()) {
+                delta.added.push_back(row);
+                continue;
+            }
+            const Row* old = it->second.front();
+            it->second.pop_front();
+            if (*old != row) delta.changed.emplace_back(*old, row);
+        }
+        // What was not matched is gone. Report in the order it was delivered.
+        std::set<const Row*> unmatched;
+        for (const auto& [k, rows] : old_rows) {
+            unmatched.insert(rows.begin(), rows.end());
+        }
+        for (const auto& row : before) {
+            if (unmatched.contains(&row)) delta.removed.push_back(row);
+        }
+        return delta;
+    }
     std::map<SubscriptionId, Subscription> subscriptions;
     // Reverse index: table name → subscription IDs that depend on it.
     std::unordered_map<std::string, std::set<SubscriptionId>> table_subs;
@@ -6645,6 +6692,9 @@ struct QueryWatch::Impl {
             auto [result, hash] = evaluate_query(sub);
             if (hash != sub.result_hash) {
                 hashes.emplace_back(id, hash);
+                if (sub.deltas) {
+                    result.delta = diff_rows(sub.last_rows, result.rows, sub.key);
+                }
                 results.push_back(std::move(result));
             }
         }
@@ -6652,6 +6702,10 @@ struct QueryWatch::Impl {
         // throws before pending_new is cleared, so a failed initial delivery
         // stays pending and a later notify can repair it.
         for (const auto& [id, hash] : hashes) subscriptions.at(id).result_hash = hash;
+        for (const auto& result : results) {
+            auto& sub = subscriptions.at(result.id);
+            if (sub.deltas) sub.last_rows = result.rows;
+        }
         pending_new.clear();
         return results;
     }
@@ -6680,11 +6734,38 @@ QueryWatch::QueryWatch(QueryWatch&&) noexcept = default;
 QueryWatch& QueryWatch::operator=(QueryWatch&&) noexcept = default;
 
 SubscriptionId QueryWatch::subscribe(const std::string& sql) {
-    return subscribe(sql, {});
+    return subscribe(sql, SubscribeOptions{});
 }
 
 SubscriptionId QueryWatch::subscribe(const std::string& sql,
                                      std::vector<Value> params) {
+    SubscribeOptions options;
+    options.params = std::move(params);
+    return subscribe(sql, std::move(options));
+}
+
+SubscriptionId QueryWatch::subscribe(const std::string& sql,
+                                     SubscribeOptions options) {
+    auto& params = options.params;
+    // Resolve the key columns against the result's, once it is known.
+    auto finish = [&](SubscriptionId id) {
+        auto& sub = impl_->subscriptions.at(id);
+        sub.deltas = options.deltas;
+        for (const auto& name : options.key) {
+            auto at = std::find(sub.columns.begin(), sub.columns.end(), name);
+            if (at == sub.columns.end()) {
+                impl_->subscriptions.erase(id);
+                impl_->pending_new.erase(id);
+                for (auto& [table, ids] : impl_->table_subs) ids.erase(id);
+                impl_->rebuild_prog_index();
+                throw Error(ErrorCode::QueryFailed,
+                            "subscription key column not in the result: " + name);
+            }
+            sub.key.push_back(
+                static_cast<std::size_t>(at - sub.columns.begin()));
+        }
+        return id;
+    };
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg && !impl_->db) {
@@ -6705,6 +6786,15 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
         impl_->subscriptions[id] = {id, sql, std::move(tables), std::move(ra),
                                     std::move(predicates), {}, {}, 0};
         impl_->pending_new.insert(id);
+        // The result's columns are not known here until the query runs.
+        if (!options.key.empty()) {
+            impl_->subscriptions.erase(id);
+            impl_->pending_new.erase(id);
+            for (auto& [table, ids] : impl_->table_subs) ids.erase(id);
+            throw Error(ErrorCode::InvalidState,
+                        "keyed deltas are not supported on the Postgres engine");
+        }
+        impl_->subscriptions.at(id).deltas = options.deltas;
         return id;
     }
 #endif
@@ -6750,7 +6840,7 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
                                 std::move(columns), 0};
     impl_->pending_new.insert(id);
     impl_->rebuild_prog_index();
-    return id;
+    return finish(id);
 }
 
 void QueryWatch::unsubscribe(SubscriptionId id) {
@@ -7456,14 +7546,22 @@ QueryResult Database::query(const std::string& sql) const {
 
 Subscription Database::subscribe(const std::string& sql,
                                   SubscriptionCallback cb) {
-    return subscribe(sql, {}, std::move(cb));
+    return subscribe(sql, SubscribeOptions{}, std::move(cb));
 }
 
 Subscription Database::subscribe(const std::string& sql,
                                   std::vector<Value> params,
                                   SubscriptionCallback cb) {
+    SubscribeOptions options;
+    options.params = std::move(params);
+    return subscribe(sql, std::move(options), std::move(cb));
+}
+
+Subscription Database::subscribe(const std::string& sql,
+                                  SubscribeOptions options,
+                                  SubscriptionCallback cb) {
     auto tsql = impl_->transpile(sql);
-    auto id = impl_->watch.subscribe(tsql, std::move(params));
+    auto id = impl_->watch.subscribe(tsql, std::move(options));
     impl_->callbacks[id] = std::move(cb);
 
     std::vector<QueryResult> results;
@@ -8546,6 +8644,11 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 
 SubscriptionId Replica::subscribe(const std::string& sql) {
     return impl_->watch.subscribe(sql);
+}
+
+SubscriptionId Replica::subscribe(const std::string& sql,
+                                  SubscribeOptions options) {
+    return impl_->watch.subscribe(sql, std::move(options));
 }
 
 void Replica::unsubscribe(SubscriptionId id) {

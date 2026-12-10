@@ -162,3 +162,94 @@ TEST_CASE("QueryWatch standalone — empty() reflects state") {
     w.unsubscribe(sub_id);
     CHECK(w.empty());
 }
+
+TEST_CASE("query watch: row deltas by key") {
+    // 🎯T114.
+    sqlite3* db = nullptr;
+    sqlite3_open(":memory:", &db);
+    auto exec = [&](const char* sql) {
+        REQUIRE(sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)");
+    exec("INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 3)");
+
+    using Row = std::vector<Value>;
+    auto row = [](std::int64_t id, const char* name, std::int64_t score) {
+        return Row{Value{id}, Value{std::string(name)}, Value{score}};
+    };
+
+    QueryWatch watch(db);
+    SubscribeOptions keyed;
+    keyed.deltas = true;
+    keyed.key = {"id"};
+    keyed.params = {Value{std::int64_t{5}}};
+    auto id = watch.subscribe(
+        "SELECT id, name, score FROM t WHERE score >= ? ORDER BY id", keyed);
+
+    // First delivery: everything is added, and the full result is there too.
+    auto first = watch.notify({"t"});
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].id == id);
+    CHECK(first[0].rows == std::vector<Row>{row(1, "a", 10)});
+    REQUIRE(first[0].delta.has_value());
+    CHECK(first[0].delta->added == std::vector<Row>{row(1, "a", 10)});
+    CHECK(first[0].delta->removed.empty());
+    CHECK(first[0].delta->changed.empty());
+
+    // Insert a matching row; update one in place; move one into the filter.
+    exec("INSERT INTO t VALUES (3, 'c', 7);"
+         "UPDATE t SET name = 'A' WHERE id = 1;"
+         "UPDATE t SET score = 6 WHERE id = 2");
+    auto second = watch.notify({"t"});
+    REQUIRE(second.size() == 1);
+    REQUIRE(second[0].delta.has_value());
+    CHECK(second[0].delta->added == std::vector<Row>{row(2, "b", 6), row(3, "c", 7)});
+    CHECK(second[0].delta->removed.empty());
+    REQUIRE(second[0].delta->changed.size() == 1);
+    CHECK(second[0].delta->changed[0].first == row(1, "a", 10));
+    CHECK(second[0].delta->changed[0].second == row(1, "A", 10));
+    CHECK(second[0].rows.size() == 3);
+
+    // Delete one; move one out of the filter.
+    exec("DELETE FROM t WHERE id = 3; UPDATE t SET score = 1 WHERE id = 2");
+    auto third = watch.notify({"t"});
+    REQUIRE(third.size() == 1);
+    CHECK(third[0].delta->added.empty());
+    CHECK(third[0].delta->changed.empty());
+    CHECK(third[0].delta->removed == std::vector<Row>{row(2, "b", 6), row(3, "c", 7)});
+
+    // A write that leaves the result as it was delivers nothing.
+    exec("UPDATE t SET score = 2 WHERE id = 2");
+    CHECK(watch.notify({"t"}).empty());
+
+    // Without a key a row's identity is the whole row: an update is a
+    // removal and an addition.
+    SubscribeOptions whole;
+    whole.deltas = true;
+    auto whole_id = watch.subscribe("SELECT id, name FROM t ORDER BY id", whole);
+    for (const auto& r : watch.notify({"t"})) {
+        if (r.id == whole_id) CHECK(r.delta->added.size() == 2);
+    }
+    exec("UPDATE t SET name = 'B' WHERE id = 2");
+    for (const auto& r : watch.notify({"t"})) {
+        if (r.id != whole_id) continue;
+        CHECK(r.delta->changed.empty());
+        CHECK(r.delta->removed == std::vector<Row>{{Value{std::int64_t{2}}, Value{std::string("b")}}});
+        CHECK(r.delta->added == std::vector<Row>{{Value{std::int64_t{2}}, Value{std::string("B")}}});
+    }
+
+    // A subscription that did not ask for deltas gets none.
+    auto plain = watch.subscribe("SELECT count(*) FROM t");
+    for (const auto& r : watch.notify({"t"})) {
+        if (r.id == plain) CHECK_FALSE(r.delta.has_value());
+    }
+
+    // A key that is not a result column is refused, and leaves nothing behind.
+    SubscribeOptions bad;
+    bad.deltas = true;
+    bad.key = {"nope"};
+    auto before = watch.subscription_count();
+    CHECK_THROWS_AS(watch.subscribe("SELECT id FROM t", bad), Error);
+    CHECK(watch.subscription_count() == before);
+    sqlite3_close(db);
+}
