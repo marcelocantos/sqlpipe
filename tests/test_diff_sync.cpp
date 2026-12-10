@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <vector>
 #include <sqlite3.h>
 #include <string>
 
@@ -108,9 +110,8 @@ HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
 
 } // namespace
 
-// Known failure pending the T50 identity decision. Run explicitly with
-// --no-skip --test-case='*T50*'; do not count this as passing gate coverage.
-TEST_CASE("convergence: simultaneous fan-out rounds (T50)" * doctest::skip()) {
+// Each replica's round has its own id, so the master keeps their ranges apart.
+TEST_CASE("convergence: simultaneous fan-out rounds (T50)") {
     DB source, first, second;
     for (auto* db : {&source, &first, &second}) {
         db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
@@ -155,9 +156,9 @@ TEST_CASE("convergence: simultaneous fan-out rounds (T50)" * doctest::skip()) {
     }
 }
 
-// Known failure pending owner approval of round identity. Run explicitly
-// with --no-skip --test-case='*T51*'; this is not passing gate coverage.
-TEST_CASE("convergence: overlapping and delayed round messages (T51)" * doctest::skip()) {
+// Answers carry the id of the round they belong to; a replica that has
+// moved on to another round ignores them.
+TEST_CASE("convergence: overlapping and delayed round messages (T51)") {
     DB source, target;
     for (auto* db : {&source, &target}) {
         db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
@@ -180,8 +181,10 @@ TEST_CASE("convergence: overlapping and delayed round messages (T51)" * doctest:
         master.handle_message(first_probe.front().msg);
         auto second_rows = deliver(second_need, replica);
         REQUIRE(second_rows.messages.size() == 1);
+        // The first round's diff answers a round the replica abandoned
+        // when it converged again: it is ignored, not applied.
         deliver(master.handle_message(first_rows.messages.front().msg), replica);
-        REQUIRE(replica.state() == Replica::State::Live);
+        CHECK(replica.state() == Replica::State::DiffRows);
         deliver(master.handle_message(second_rows.messages.front().msg), replica);
         CHECK(replica.state() == Replica::State::Live);
     }
@@ -286,8 +289,14 @@ TEST_CASE("convergence: stale DiffReady reports an interrupted round (T52)") {
             REQUIRE(replica.state() == Replica::State::Live);
             replica.subscribe("SELECT val FROM t WHERE id = 1");
 
+            // The stale diff is one a master with restored history sends in
+            // answer to the current round, so it carries that round's id.
+            // The same bytes under their own, finished round are ignored,
+            // which is the Live case.
             if (state != Replica::State::Live) {
                 auto current_probe = replica.converge();
+                std::get<DiffReadyMsg>(old_diff.front().msg).round =
+                    std::get<BucketHashesMsg>(current_probe.front().msg).round;
                 if (state == Replica::State::DiffRows) {
                     auto need = master.handle_message(current_probe.front().msg);
                     REQUIRE(!need.empty());
@@ -1605,5 +1614,75 @@ TEST_CASE("review: bucket ranges retain their rowid grid on the wire") {
         CHECK(buckets.front().bucket_lo == c.lo);
         CHECK(buckets.front().bucket_hi == c.hi);
         CHECK(buckets.front().row_count == 1);
+    }
+}
+
+TEST_CASE("convergence: a duplicate NeedBuckets after the round finished is ignored") {
+    // Found while adding round ids: the duplicate sent a Live replica back
+    // to DiffRows, and the master, having closed the round, never answered.
+    DB source, target;
+    for (auto* db : {&source, &target}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    source.exec("INSERT INTO t VALUES (1, 'one')");
+    Master master(source.db);
+    Replica replica(target.db);
+    auto need = master.handle_message(replica.converge().front().msg);
+    REQUIRE(std::holds_alternative<NeedBucketsMsg>(need.front().msg));
+    auto rows = deliver(need, replica);
+    auto diff = master.handle_message(rows.messages.front().msg);
+    deliver(diff, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    auto again = deliver(need, replica);       // transport duplicate
+    CHECK(again.messages.empty());
+    CHECK(replica.state() == Replica::State::Live);
+    deliver(diff, replica);                    // and of the diff
+    CHECK(replica.state() == Replica::State::Live);
+    // The master does not answer hashes for a round it has closed.
+    CHECK(master.handle_message(rows.messages.front().msg).empty());
+
+    source.exec("INSERT INTO t VALUES (2, 'two')");
+    deliver(master.flush(), replica);
+    CHECK(target.count("t") == 2);
+}
+
+TEST_CASE("convergence: three replicas converge at once while the master writes") {
+    DB source;
+    source.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    source.exec("INSERT INTO t VALUES (1, 'one'), (2000, 'two'), (5000, 'five')");
+    std::vector<std::unique_ptr<DB>> dbs;
+    std::vector<std::unique_ptr<Replica>> replicas;
+    Master master(source.db);
+    for (int i = 0; i < 3; ++i) {
+        dbs.push_back(std::make_unique<DB>());
+        dbs.back()->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+        if (i == 1) dbs.back()->exec("INSERT INTO t VALUES (1, 'stale'), (9, 'extra')");
+        replicas.push_back(std::make_unique<Replica>(dbs.back()->db));
+    }
+    // Every bucket comparison first, then a write, then the row hashes in
+    // reverse order.
+    std::vector<std::vector<OutMessage>> needs;
+    for (auto& r : replicas) needs.push_back(master.handle_message(r->converge().front().msg));
+    source.exec("INSERT INTO t VALUES (3, 'three'); DELETE FROM t WHERE id = 2000");
+    std::vector<std::vector<OutMessage>> pending;
+    for (int i = 2; i >= 0; --i) {
+        auto rows = deliver(needs[i], *replicas[i]);
+        for (const auto& m : rows.messages) {
+            for (const auto& answer : master.handle_message(m.msg)) {
+                CHECK_FALSE(std::holds_alternative<ErrorMsg>(answer.msg));
+                replicas[i]->handle_message(answer.msg);
+            }
+        }
+    }
+    auto live = master.flush();
+    for (int i = 0; i < 3; ++i) {
+        CAPTURE(i);
+        for (const auto& m : live) replicas[i]->handle_message(m.msg);
+        CHECK(replicas[i]->state() == Replica::State::Live);
+        CHECK(replicas[i]->current_seq() == master.current_seq());
+        CHECK(dbs[i]->count("t") == 3);
+        CHECK(dbs[i]->query_val("SELECT group_concat(val, ',') FROM (SELECT val FROM t ORDER BY id)")
+              == "one,three,five");
     }
 }

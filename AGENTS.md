@@ -146,6 +146,13 @@ ordered reliable channels and in-process tests.
   offers 7 by itself. Version 9 adds partial diffs. Anything a 7 peer
   cannot read must be gated on the session's version (`round_version` on
   the master, `wire_version` on the replica).
+- **Round ids** (protocol 9): the replica stamps each diff round with a
+  `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
+  `DiffReady` and round errors, and keeps per-round state (`Master::Impl::
+  rounds`) keyed by it. A replica drops an answer whose id is not its
+  current round or whose round is finished; the master ignores row hashes
+  for a round that is not open. 0 means no id (protocol 7), and such
+  replicas share one round. The id is on the wire only when non-zero.
 - **Session extension**: `sqlite3session_*` / `sqlite3changeset_apply`.
 - **Pimpl**: `Master`, `Replica`, `Peer`, `Relay`, `Database`,
   `QueryWatch` hide `Impl`. The public header is **not**

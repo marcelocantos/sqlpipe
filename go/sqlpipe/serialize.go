@@ -42,6 +42,7 @@ func Serialize(msg Message) []byte {
 		buf = putString(buf, m.Detail)
 		buf = putFingerprint(buf, m.RemoteSchemaVersion)
 		buf = putString(buf, m.RemoteSchemaSQL)
+		buf = putRound(buf, m.Round)
 
 	case BucketHashesMsg:
 		buf = append(buf, byte(TagBucketHashes))
@@ -56,6 +57,7 @@ func Serialize(msg Message) []byte {
 			buf = putU64(buf, b.Hash)
 			buf = putI64(buf, b.RowCount)
 		}
+		buf = putRound(buf, m.Round)
 
 	case NeedBucketsMsg:
 		buf = append(buf, byte(TagNeedBuckets))
@@ -65,6 +67,7 @@ func Serialize(msg Message) []byte {
 			buf = putI64(buf, r.Lo)
 			buf = putI64(buf, r.Hi)
 		}
+		buf = putRound(buf, m.Round)
 
 	case RowHashesMsg:
 		buf = append(buf, byte(TagRowHashes))
@@ -82,6 +85,7 @@ func Serialize(msg Message) []byte {
 				}
 			}
 		}
+		buf = putRound(buf, m.Round)
 
 	case DiffReadyMsg:
 		buf = append(buf, byte(TagDiffReady))
@@ -95,9 +99,15 @@ func Serialize(msg Message) []byte {
 				buf = putI64(buf, rid)
 			}
 		}
-		// Present only when set, so a complete diff keeps its protocol-7 bytes.
-		if m.Partial {
-			buf = append(buf, 1)
+		// A flags byte and the round id, present only when either is set,
+		// so a protocol-7 diff keeps its encoding.
+		if m.Partial || m.Round != 0 {
+			var flags byte
+			if m.Partial {
+				flags = diffReadyPartial
+			}
+			buf = append(buf, flags)
+			buf = putU64(buf, uint64(m.Round))
 		}
 	}
 
@@ -168,4 +178,16 @@ func compactTables(tables []string) []string {
 		}
 	}
 	return tables[:n]
+}
+
+// diffReadyPartial is a bit of the optional flags byte after a DiffReady's deletes.
+const diffReadyPartial byte = 1
+
+// putRound appends a round id when there is one. Messages without one keep
+// their protocol-7 encoding.
+func putRound(buf []byte, round RoundID) []byte {
+	if round == 0 {
+		return buf
+	}
+	return putU64(buf, uint64(round))
 }

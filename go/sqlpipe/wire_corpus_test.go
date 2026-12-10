@@ -16,15 +16,23 @@ func TestWireCorpus(t *testing.T) {
 	for i := range large {
 		large[i] = byte(i % 7)
 	}
+	const round RoundID = 0x1122334455667788
 	cases := []Message{
 		HelloMsg{ProtocolVersion, SchemaVersion{1, 3}, []string{"z", "a", "z"}, -1},
 		ChangesetMsg{7, Changeset{1, 2, 255}}, ChangesetMsg{99, large}, AckMsg{55},
-		ErrorMsg{ErrSchemaMismatch, "schema differs", SchemaVersion{1, 42}, "CREATE TABLE t(id INTEGER PRIMARY KEY)"},
-		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}},
-		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}},
-		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}},
-		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true},
+		ErrorMsg{ErrSchemaMismatch, "schema differs", SchemaVersion{1, 42}, "CREATE TABLE t(id INTEGER PRIMARY KEY)", 0},
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, 0},
+		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, 0},
+		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, 0},
+		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false, 0},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, 0},
+		// Protocol 9: the same messages carrying a round id.
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round},
+		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, round},
+		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, round},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round},
+		ErrorMsg{ErrInvalidState, "round", nil, "", round},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {

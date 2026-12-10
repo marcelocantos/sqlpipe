@@ -53,9 +53,16 @@ type ErrorMsg struct {
 	Detail              string
 	RemoteSchemaVersion SchemaVersion // SchemaMismatch only.
 	RemoteSchemaSQL     string        // SchemaMismatch only.
+	Round               RoundID       // Diff round this error answers (0 = none).
 }
 
 func (ErrorMsg) messageTag() MessageTag { return TagError }
+
+// RoundID identifies one diff round. The replica picks it when it sends
+// BucketHashesMsg and the master echoes it in every answer. 0 means no round
+// id, which is what a protocol-7 session carries; the id is on the wire only
+// when non-zero.
+type RoundID uint64
 
 // BucketHashEntry is one bucket's hash in a BucketHashesMsg.
 type BucketHashEntry struct {
@@ -72,6 +79,7 @@ type BucketHashesMsg struct {
 	LastSeq         Seq           // Sender's last applied seq (-1 = unknown).
 	ProtocolVersion uint32        // Sender's protocol version (0 = legacy).
 	SchemaVersion   SchemaVersion // Sender's schema fingerprint (0 = legacy).
+	Round           RoundID       // This round's id (protocol 9; 0 otherwise).
 }
 
 func (BucketHashesMsg) messageTag() MessageTag { return TagBucketHashes }
@@ -86,6 +94,7 @@ type NeedBucketRange struct {
 // NeedBucketsMsg lists the buckets that differ and need row-level detail.
 type NeedBucketsMsg struct {
 	Ranges []NeedBucketRange
+	Round  RoundID // Echo of BucketHashesMsg.Round.
 }
 
 func (NeedBucketsMsg) messageTag() MessageTag { return TagNeedBuckets }
@@ -108,6 +117,7 @@ type RowHashesEntry struct {
 // RowHashesMsg is sent by replica with per-row hashes for requested buckets.
 type RowHashesMsg struct {
 	Entries []RowHashesEntry
+	Round   RoundID // The round these hashes belong to.
 }
 
 func (RowHashesMsg) messageTag() MessageTag { return TagRowHashes }
@@ -127,6 +137,7 @@ type DiffReadyMsg struct {
 	// large for one message. The replica applies it and starts another
 	// round. Sent only in a session at protocol version 9 or later.
 	Partial bool
+	Round   RoundID // Echo of BucketHashesMsg.Round.
 }
 
 func (DiffReadyMsg) messageTag() MessageTag { return TagDiffReady }

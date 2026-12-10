@@ -23,6 +23,16 @@ func (r *reader) check(n int) error {
 
 func (r *reader) atEnd() bool { return r.pos >= len(r.data) }
 
+// readRound reads the round id that ends a diff-round message, or 0 when
+// the message ends without one.
+func (r *reader) readRound() (RoundID, error) {
+	if r.atEnd() {
+		return 0, nil
+	}
+	id, err := r.readU64()
+	return RoundID(id), err
+}
+
 func (r *reader) readU8() (byte, error) {
 	if err := r.check(1); err != nil {
 		return 0, err
@@ -277,11 +287,16 @@ func deserializeError(r *reader) (ErrorMsg, error) {
 	if err != nil {
 		return ErrorMsg{}, err
 	}
+	round, err := r.readRound()
+	if err != nil {
+		return ErrorMsg{}, err
+	}
 	return ErrorMsg{
 		Code:                ErrorCode(code),
 		Detail:              detail,
 		RemoteSchemaVersion: rsv,
 		RemoteSchemaSQL:     rsql,
+		Round:               round,
 	}, nil
 }
 
@@ -331,11 +346,16 @@ func deserializeBucketHashes(r *reader) (BucketHashesMsg, error) {
 			Table: table, BucketLo: lo, BucketHi: hi, Hash: hash, RowCount: rc,
 		}
 	}
+	round, err := r.readRound()
+	if err != nil {
+		return BucketHashesMsg{}, err
+	}
 	return BucketHashesMsg{
 		Buckets:         buckets,
 		LastSeq:         Seq(lastSeq),
 		ProtocolVersion: protoVer,
 		SchemaVersion:   schemaVer,
+		Round:           round,
 	}, nil
 }
 
@@ -363,7 +383,11 @@ func deserializeNeedBuckets(r *reader) (NeedBucketsMsg, error) {
 		}
 		ranges[i] = NeedBucketRange{Table: table, Lo: lo, Hi: hi}
 	}
-	return NeedBucketsMsg{Ranges: ranges}, nil
+	round, err := r.readRound()
+	if err != nil {
+		return NeedBucketsMsg{}, err
+	}
+	return NeedBucketsMsg{Ranges: ranges, Round: round}, nil
 }
 
 func deserializeRowHashes(r *reader) (RowHashesMsg, error) {
@@ -424,7 +448,11 @@ func deserializeRowHashes(r *reader) (RowHashesMsg, error) {
 		}
 		entries[i] = RowHashesEntry{Table: table, Lo: lo, Hi: hi, Runs: runs}
 	}
-	return RowHashesMsg{Entries: entries}, nil
+	round, err := r.readRound()
+	if err != nil {
+		return RowHashesMsg{}, err
+	}
+	return RowHashesMsg{Entries: entries, Round: round}, nil
 }
 
 func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
@@ -466,16 +494,22 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 		}
 		deletes[i] = TableDeletes{Table: table, Rowids: rowids}
 	}
-	partial := false
+	var partial bool
+	var round RoundID
 	if !r.atEnd() {
-		flag, err := r.readU8()
+		flags, err := r.readU8()
 		if err != nil {
 			return DiffReadyMsg{}, err
 		}
-		if flag != 1 {
-			return DiffReadyMsg{}, errorf(ErrProtocol, "DiffReady partial flag must be 1 when present")
+		if flags&^diffReadyPartial != 0 {
+			return DiffReadyMsg{}, errorf(ErrProtocol, "unknown DiffReady flags")
 		}
-		partial = true
+		partial = flags&diffReadyPartial != 0
+		id, err := r.readU64()
+		if err != nil {
+			return DiffReadyMsg{}, err
+		}
+		round = RoundID(id)
 	}
-	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial}, nil
+	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial, Round: round}, nil
 }

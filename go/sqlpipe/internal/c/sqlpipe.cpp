@@ -15,6 +15,7 @@
 #include <format>
 #include <lz4.h>
 #include <nlohmann/json.hpp>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -452,6 +453,9 @@ private:
 
 } // namespace
 
+/// Bits of the optional flags byte that follows a DiffReady's deletes.
+constexpr std::uint8_t kDiffReadyPartial = 1;
+
 // ── serialize ───────────────────────────────────────────────────────
 
 std::vector<std::uint8_t> serialize(const Message& msg) {
@@ -487,6 +491,7 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             put_string(buf, m.detail);
             put_fingerprint(buf, m.remote_schema_version);
             put_string(buf, m.remote_schema_sql);
+            if (m.round != 0) put_u64(buf, m.round);
         }
         else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::BucketHashes));
@@ -501,6 +506,7 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                 put_u64(buf, b.hash);
                 put_i64(buf, b.row_count);
             }
+            if (m.round != 0) put_u64(buf, m.round);
         }
         else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::NeedBuckets));
@@ -510,6 +516,7 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                 put_i64(buf, r.lo);
                 put_i64(buf, r.hi);
             }
+            if (m.round != 0) put_u64(buf, m.round);
         }
         else if constexpr (std::is_same_v<T, RowHashesMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::RowHashes));
@@ -527,6 +534,7 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                     }
                 }
             }
+            if (m.round != 0) put_u64(buf, m.round);
         }
         else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::DiffReady));
@@ -540,9 +548,12 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                     put_i64(buf, rid);
                 }
             }
-            // Present only when set, so a complete diff is byte-identical
-            // to its protocol-7 encoding.
-            if (m.partial) put_u8(buf, 1);
+            // A flags byte and the round id, present only when either is
+            // set, so a protocol-7 diff keeps its encoding.
+            if (m.partial || m.round != 0) {
+                put_u8(buf, m.partial ? kDiffReadyPartial : 0);
+                put_u64(buf, m.round);
+            }
         }
     }, msg);
 
@@ -617,6 +628,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             m.detail = r.read_string();
             m.remote_schema_version = r.read_fingerprint();
             m.remote_schema_sql = r.read_string();
+            if (!r.at_end()) m.round = r.read_u64();
             return m;
         }
         case MessageTag::BucketHashes: {
@@ -634,6 +646,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 m.buckets[i].hash = r.read_u64();
                 m.buckets[i].row_count = r.read_i64();
             }
+            if (!r.at_end()) m.round = r.read_u64();
             return m;
         }
         case MessageTag::NeedBuckets: {
@@ -646,6 +659,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 m.ranges[i].lo = r.read_i64();
                 m.ranges[i].hi = r.read_i64();
             }
+            if (!r.at_end()) m.round = r.read_u64();
             return m;
         }
         case MessageTag::RowHashes: {
@@ -681,6 +695,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                     }
                 }
             }
+            if (!r.at_end()) m.round = r.read_u64();
             return m;
         }
         case MessageTag::DiffReady: {
@@ -700,11 +715,13 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 }
             }
             if (!r.at_end()) {
-                if (r.read_u8() != 1) {
+                auto flags = r.read_u8();
+                if (flags & ~kDiffReadyPartial) {
                     throw Error(ErrorCode::ProtocolError,
-                                "DiffReady partial flag must be 1 when present");
+                                "unknown DiffReady flags");
                 }
-                m.partial = true;
+                m.partial = (flags & kDiffReadyPartial) != 0;
+                m.round = r.read_u64();
             }
             return m;
         }
@@ -1839,10 +1856,26 @@ struct Master::Impl {
         Changeset data;
     };
     std::vector<Withheld> withheld;
-    // Rows in changesets closed while a diff waits for row hashes. The
-    // bucket comparison has already run, so a row here in a bucket that
-    // matched is in no requested range; the diff carries it instead.
-    std::map<std::string, std::set<std::int64_t>> closed_during_diff;
+    /// A diff round waiting for its replica's row hashes. Each replica's
+    /// round is separate, keyed by the id the replica chose, so two rounds
+    /// in flight do not share ranges (T50) and a duplicate or late message
+    /// lands on its own round or on none (T51). Protocol-7 replicas send no
+    /// id and share round 0, as they always did.
+    struct Round {
+        /// The ranges the replica was asked to hash.
+        std::vector<NeedBucketRange> pending;
+        /// Rows in changesets closed while this round waited. The bucket
+        /// comparison has already run, so a row here in a bucket that
+        /// matched is in no requested range; the diff carries it instead.
+        std::map<std::string, std::set<std::int64_t>> closed;
+        std::uint32_t version = kBaseProtocolVersion;
+        std::uint64_t opened = 0;  ///< Order of opening, for eviction.
+    };
+    std::map<RoundId, Round> rounds;
+    std::uint64_t rounds_opened = 0;
+    /// A replica that vanishes mid-round leaves its round behind. Past this
+    /// many, the oldest is dropped; its replica simply converges again.
+    static constexpr std::size_t kMaxOpenRounds = 64;
 
     void enqueue_changeset(Seq s, const Changeset& data) {
         if (config.changeset_queue_size == 0) return;
@@ -1851,20 +1884,6 @@ struct Master::Impl {
             changeset_queue.pop_front();
         }
     }
-
-    // Diff handshake state.
-    enum class HSState : std::uint8_t {
-        Idle,
-        WaitBucketHashes,
-        WaitRowHashes,
-        Live,
-    };
-    HSState hs_state = HSState::Idle;
-    /// Protocol version of the round in progress, as offered by its replica.
-    std::uint32_t round_version = kBaseProtocolVersion;
-
-    // Stored between rounds: the ranges we asked for row hashes.
-    std::vector<NeedBucketRange> pending_ranges;
 
     const std::set<std::string>* filter() const {
         return config.table_filter ? &*config.table_filter : nullptr;
@@ -1894,9 +1913,12 @@ struct Master::Impl {
     // replica that takes the diff skips the changeset as already applied,
     // and the replicas that did not resync still receive it.
     void stash_session() {
-        if (hs_state == HSState::WaitRowHashes) {
-            for (auto& [table, rowids] : session_rowids()) {
-                closed_during_diff[table].insert(rowids.begin(), rowids.end());
+        if (!rounds.empty()) {
+            auto recorded = session_rowids();
+            for (auto& [id, round] : rounds) {
+                for (const auto& [table, rowids] : recorded) {
+                    round.closed[table].insert(rowids.begin(), rowids.end());
+                }
             }
         }
         auto cs = extract_changeset();
@@ -2040,7 +2062,7 @@ struct Master::Impl {
                 std::to_string(kBaseProtocolVersion) + " and " +
                 std::to_string(kProtocolVersion) + ")"}})};
         }
-        round_version = hello.protocol_version;
+        const std::uint32_t round_version = hello.protocol_version;
 
         auto my_sv = detail::compute_schema_fingerprint(db, filter());
 
@@ -2070,7 +2092,6 @@ struct Master::Impl {
         // Fast reconnect: if replica's seq matches ours and both > 0,
         // skip diff sync entirely.
         if (hello.last_seq > 0 && hello.last_seq == seq) {
-            hs_state = HSState::Live;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "hello ok, seq match ({}), skipping diff sync", seq);
             return {tagged(Message{HelloMsg{round_version, my_sv, {}, seq}})};
@@ -2096,7 +2117,6 @@ struct Master::Impl {
                 }
             }
             if (replayed > 0) {
-                hs_state = HSState::Live;
                 SQLPIPE_LOG(config.on_log, LogLevel::Info,
                             "queue replay: {} changesets (seq {}→{})",
                             replayed, hello.last_seq + 1, seq);
@@ -2104,7 +2124,6 @@ struct Master::Impl {
             }
         }
 
-        hs_state = HSState::WaitBucketHashes;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "hello ok, waiting for bucket hashes");
         return {tagged(Message{HelloMsg{round_version, my_sv, {}, -1}})};
     }
@@ -2114,23 +2133,29 @@ struct Master::Impl {
         // where the replica can initiate diff sync at any time, including
         // re-convergence checks while already Live.
         //
-        // Clear any pending state from a previous round. If the replica
-        // calls converge() while a previous round is in flight, this
-        // ensures the master starts fresh rather than mixing rounds.
-        pending_ranges.clear();
+        // Clear any pending state this round id left behind: a duplicate
+        // BucketHashes, or a protocol-7 replica converging again, starts
+        // the round over rather than mixing two.
+        rounds.erase(msg.round);
+        // Every answer carries the round id back.
+        auto answer = [&](auto m) {
+            m.round = msg.round;
+            return tagged(Message{std::move(m)});
+        };
 
         // Protocol version check (if provided).
         if (msg.protocol_version != 0 &&
             !protocol_supported(msg.protocol_version)) {
-            return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
+            return {answer(ErrorMsg{ErrorCode::ProtocolError,
                 "unsupported protocol version: " +
                 std::to_string(msg.protocol_version) + " (this side speaks " +
                 std::to_string(kBaseProtocolVersion) + " and " +
-                std::to_string(kProtocolVersion) + ")"}})};
+                std::to_string(kProtocolVersion) + ")"})};
         }
         // 0 is a sender that predates the field.
-        round_version = msg.protocol_version != 0 ? msg.protocol_version
-                                                  : kBaseProtocolVersion;
+        const std::uint32_t round_version =
+            msg.protocol_version != 0 ? msg.protocol_version
+                                      : kBaseProtocolVersion;
 
         // Schema check (if provided).
         if (!msg.schema_version.empty()) {
@@ -2146,12 +2171,12 @@ struct Master::Impl {
                                 "schema mismatch (replica={}, master={})",
                                 detail::fingerprint_hex(msg.schema_version),
                                 detail::fingerprint_hex(my_sv));
-                    return {tagged(Message{ErrorMsg{ErrorCode::SchemaMismatch,
+                    return {answer(ErrorMsg{ErrorCode::SchemaMismatch,
                         "schema mismatch: replica=" +
                         detail::fingerprint_hex(msg.schema_version) +
                         " master=" + detail::fingerprint_hex(my_sv),
                         my_sv,
-                        detail::get_schema_sql(db, filter())}})};
+                        detail::get_schema_sql(db, filter())})};
                 }
             }
         }
@@ -2174,12 +2199,9 @@ struct Master::Impl {
                 // Send an empty DiffReady first to transition the replica
                 // from DiffBuckets to Live, then the queued changesets.
                 std::vector<OutMessage> out;
-                out.push_back(tagged(Message{
-                    NeedBucketsMsg{}}));
-                out.push_back(tagged(Message{
-                    DiffReadyMsg{msg.last_seq, {}, {}}}));
+                out.push_back(answer(NeedBucketsMsg{}));
+                out.push_back(answer(DiffReadyMsg{msg.last_seq, {}, {}}));
                 out.insert(out.end(), result.begin(), result.end());
-                hs_state = HSState::Live;
                 SQLPIPE_LOG(config.on_log, LogLevel::Info,
                             "converge: queue replay {} changesets (seq {}→{})",
                             replayed, msg.last_seq + 1, seq);
@@ -2292,27 +2314,48 @@ struct Master::Impl {
             // them as the next changeset and sends the diff at its sequence.
             if (config.exclusive_replica) recreate_session();
             else stash_session();
-            hs_state = HSState::Live;
             SQLPIPE_LOG(config.on_log, LogLevel::Info, "all buckets match, entering live at seq={}", seq);
-            return {tagged(Message{NeedBucketsMsg{}}),
-                    tagged(Message{DiffReadyMsg{seq, {}, {}}})};
+            return {answer(NeedBucketsMsg{}),
+                    answer(DiffReadyMsg{seq, {}, {}})};
         }
 
-        pending_ranges = need.ranges;
-        hs_state = HSState::WaitRowHashes;
-        closed_during_diff.clear();
+        if (rounds.size() >= kMaxOpenRounds) {
+            auto oldest = std::min_element(rounds.begin(), rounds.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second.opened < b.second.opened;
+                });
+            rounds.erase(oldest);
+        }
+        rounds[msg.round] = Round{need.ranges, {}, round_version, ++rounds_opened};
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "{} mismatched bucket ranges", need.ranges.size());
-        return {tagged(Message{std::move(need)})};
+        return {answer(std::move(need))};
     }
 
     std::vector<OutMessage> handle_row_hashes(const RowHashesMsg& msg) {
         // Accept RowHashes when we have pending ranges (from a prior
         // BucketHashes comparison). This enables convergence loop
         // without strict state gating.
-        if (pending_ranges.empty()) {
+        auto open = rounds.find(msg.round);
+        if (open == rounds.end()) {
+            // With a round id, hashes for a round that is no longer open are
+            // a duplicate or a straggler: answering with an error would stop
+            // a replica that has already finished that round (T51).
+            if (msg.round != 0) {
+                SQLPIPE_LOG(config.on_log, LogLevel::Debug,
+                            "ignoring row hashes for a round that is not open");
+                return {};
+            }
             return {tagged(Message{ErrorMsg{ErrorCode::InvalidState,
                 "RowHashesMsg without pending ranges"}})};
         }
+        // A copy: closing the session below adds to every open round. The
+        // round stays open until its answer is built, so a failure part-way
+        // (a table dropped under it) can be retried.
+        const Round round = open->second;
+        auto answer = [&](auto m) {
+            m.round = msg.round;
+            return tagged(Message{std::move(m)});
+        };
 
         // Build map of replica's rows: table → (rowid → hash).
         std::map<std::string,
@@ -2331,10 +2374,10 @@ struct Master::Impl {
         std::map<std::string, std::set<std::int64_t>> table_upserts;
         std::map<std::string, std::set<std::int64_t>> table_deletes;
 
-        // Group pending_ranges by table.
+        // Group the round's ranges by table.
         std::map<std::string, std::vector<std::pair<std::int64_t, std::int64_t>>>
             table_ranges;
-        for (const auto& r : pending_ranges) {
+        for (const auto& r : round.pending) {
             table_ranges[r.table].push_back({r.lo, r.hi});
         }
 
@@ -2347,8 +2390,8 @@ struct Master::Impl {
         const std::set<std::string> known(live_tables.begin(), live_tables.end());
         for (const auto& [table, ranges] : table_ranges) {
             if (!known.contains(table)) {
-                return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                    "row hash names an untracked table"}})};
+                return {answer(ErrorMsg{ErrorCode::ProtocolError,
+                    "row hash names an untracked table"})};
             }
             report(DiffPhase::ComputingRowHashes, table,
                    tables_done, tables_total);
@@ -2408,7 +2451,7 @@ struct Master::Impl {
         // ranges above, and without this it would be in neither the diff
         // nor any later changeset.
         auto touched = session_rowids();
-        for (auto& [table, rowids] : closed_during_diff) {
+        for (const auto& [table, rowids] : round.closed) {
             touched[table].insert(rowids.begin(), rowids.end());
         }
         for (const auto& [table, rowids] : touched) {
@@ -2428,7 +2471,7 @@ struct Master::Impl {
         // (T107). What does not fit is left for the replica's next round,
         // which finds it by hash. Only a version-9 replica understands a
         // partial diff; an older one gets everything in one message.
-        const bool bounded = round_version >= kProtocolVersion &&
+        const bool bounded = round.version >= kProtocolVersion &&
                              config.diff_chunk_bytes > 0;
         const std::size_t budget = bounded
             ? config.diff_chunk_bytes
@@ -2484,16 +2527,17 @@ struct Master::Impl {
 
         // Combine all per-table patchsets.
         Changeset combined = detail::combine_patchsets(patchsets);
-        pending_ranges.clear();
+
+        // The answer is built; the round is over, complete or partial.
+        rounds.erase(msg.round);
 
         if (partial) {
-            // The round is not finished: the session keeps recording, and
-            // the next BucketHashes from this replica starts a fresh round.
-            hs_state = HSState::WaitBucketHashes;
+            // The session keeps recording, and the next BucketHashes from
+            // this replica opens a fresh round.
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "partial diff sent ({} bytes), awaiting next round", used);
-            return {tagged(Message{DiffReadyMsg{
-                seq, std::move(combined), std::move(deletes), true}})};
+            return {answer(DiffReadyMsg{
+                seq, std::move(combined), std::move(deletes), true})};
         }
 
         // The diff is complete. A single-replica master restarts its session
@@ -2504,14 +2548,12 @@ struct Master::Impl {
         // of discarding it: the replicas already live still need those rows,
         // and this diff is sent at that changeset's sequence, so this
         // replica skips it.
-        closed_during_diff.clear();
         if (config.exclusive_replica) recreate_session();
         else stash_session();
 
-        hs_state = HSState::Live;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff computed, entering live at seq={}", seq);
 
-        return {tagged(Message{DiffReadyMsg{seq, std::move(combined), std::move(deletes)}})};
+        return {answer(DiffReadyMsg{seq, std::move(combined), std::move(deletes)})};
     }
 };
 
@@ -5872,6 +5914,25 @@ struct Replica::Impl {
     /// config.protocol_version and drops to kBaseProtocolVersion when a
     /// master refuses it.
     std::uint32_t wire_version = kProtocolVersion;
+    /// Id of the diff round in progress, or of the last one. 0 before the
+    /// first round, after reset(), and in a protocol-7 session.
+    RoundId round = 0;
+    /// Round ids count up from a random start, so two replicas of one
+    /// master do not pick the same id.
+    RoundId next_round = std::random_device{}() |
+                         (static_cast<RoundId>(std::random_device{}()) << 32);
+
+    /// False once the round's complete diff has been applied. A duplicate
+    /// of that round's NeedBuckets arriving afterwards must not send the
+    /// replica back to hash rows for a round the master has closed.
+    bool round_open = false;
+
+    /// True for an answer to a round this replica has moved on from or
+    /// already finished. An answer with no id comes from a protocol-7
+    /// master and is taken as current, as it always was.
+    bool stale(RoundId answered) const {
+        return answered != 0 && (answered != round || !round_open);
+    }
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
         : db(db_), config(std::move(cfg)), watch(db_) {
@@ -5913,10 +5974,17 @@ struct Replica::Impl {
                static_cast<std::int64_t>(buckets.size()));
         auto sv = detail::compute_schema_fingerprint(db, filter());
         state = Replica::State::DiffBuckets;
+        // A new id for every round, never 0. Protocol 7 has no round ids.
+        round = 0;
+        round_open = true;
+        if (wire_version >= kProtocolVersion) {
+            if (++next_round == 0) ++next_round;
+            round = next_round;
+        }
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
                     "sending {} bucket hashes (seq={})", buckets.size(), seq);
         return tagged(Message{BucketHashesMsg{
-            std::move(buckets), seq, wire_version, sv}});
+            std::move(buckets), seq, wire_version, sv, round}});
     }
 
     OutMessage hello_msg() {
@@ -6066,6 +6134,14 @@ struct Replica::Impl {
         return {{begin_round()}, {}, {}};
     }
 
+    /// An answer to a round this replica abandoned (it converged again, or
+    /// was reset) changes nothing: not the rows, not the state (T51).
+    HandleResult ignore_stale(const char* what) {
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "ignoring {} from an earlier diff round", what);
+        return {};
+    }
+
     HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
         // An empty NeedBuckets while Live has no round left to open.
         // converge() enters DiffBuckets before its own NeedBuckets is
@@ -6111,6 +6187,7 @@ struct Replica::Impl {
 
         // Compute row hashes for requested ranges.
         RowHashesMsg rh;
+        rh.round = round;
         std::int64_t ranges_done = 0;
         auto ranges_total = static_cast<std::int64_t>(m.ranges.size());
         for (const auto& range : m.ranges) {
@@ -6366,7 +6443,10 @@ struct Replica::Impl {
 
         latch.failed = false;
         state = Replica::State::Live;
-        if (arrived_before_need) ++unpaired_early_diff_ready;
+        round_open = false;
+        // With a round id, the NeedBuckets that trails this diff is dropped
+        // as stale; only an id-less session needs the count.
+        if (arrived_before_need && m.round == 0) ++unpaired_early_diff_ready;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff applied, entering live at seq={}", seq);
 
         return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
@@ -6386,9 +6466,11 @@ struct Replica::Impl {
                 return handle_hello_from_master(m);
             }
             else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
+                if (stale(m.round)) return ignore_stale("NeedBuckets");
                 return handle_need_buckets(m);
             }
             else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
+                if (stale(m.round)) return ignore_stale("DiffReady");
                 return handle_diff_ready(m);
             }
             else if constexpr (std::is_same_v<T, ChangesetMsg>) {
@@ -6405,6 +6487,7 @@ struct Replica::Impl {
                 return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
             }
             else if constexpr (std::is_same_v<T, ErrorMsg>) {
+                if (stale(m.round)) return ignore_stale("Error");
                 if (m.code == ErrorCode::SchemaMismatch) {
                     bool resolved = false;
                     if (config.on_schema_mismatch) {
@@ -6763,6 +6846,9 @@ void Replica::reset() {
     // Drop deferred messages — reconnect/diff will resync truth.
     impl_->prediction_queue.clear();
     impl_->unpaired_early_diff_ready = 0;
+    // Answers to the round the old link was running are now stale.
+    impl_->round = 0;
+    impl_->round_open = false;
     impl_->state = State::Init;
     impl_->seq = detail::read_seq(impl_->db, impl_->config.seq_key);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->seq);

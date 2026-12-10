@@ -588,6 +588,14 @@ inline constexpr bool protocol_supported(std::uint32_t v) {
 
 // ── Message types ───────────────────────────────────────────────────
 
+/// Identifies one diff round. The replica picks it when it sends
+/// BucketHashesMsg and the master echoes it in every answer, so a master
+/// can serve several replicas' rounds at once and a replica can drop an
+/// answer to a round it has since abandoned. 0 means "no round id": what a
+/// protocol-7 peer sends, and what every message in a protocol-7 session
+/// carries. The id is on the wire only when non-zero.
+using RoundId = std::uint64_t;
+
 /// Sent by both sides during handshake to exchange schema state.
 struct HelloMsg {
     std::uint32_t protocol_version;  ///< Version the sender offers (replica) or accepts (master).
@@ -615,6 +623,7 @@ struct ErrorMsg {
     std::string   detail;                      ///< Human-readable description.
     SchemaVersion remote_schema_version;       ///< Remote fingerprint (SchemaMismatch only; empty otherwise).
     std::string   remote_schema_sql;           ///< Remote CREATE TABLE SQL (SchemaMismatch only).
+    RoundId       round = 0;                   ///< Diff round this error answers (0 = none).
 
     ErrorMsg() = default;
     ErrorMsg(ErrorCode c, std::string d,
@@ -641,6 +650,7 @@ struct BucketHashesMsg {
     Seq                last_seq = -1;           ///< Sender's last applied seq (-1 = unknown).
     std::uint32_t      protocol_version = 0;    ///< Sender's protocol version (0 = legacy).
     SchemaVersion      schema_version;          ///< Sender's schema fingerprint (empty = legacy).
+    RoundId            round = 0;               ///< This round's id (protocol 9; 0 otherwise).
 };
 
 /// One bucket range the master needs row-level detail for.
@@ -654,6 +664,7 @@ struct NeedBucketRange {
 /// Lists the buckets that differ and need row-level detail.
 struct NeedBucketsMsg {
     std::vector<NeedBucketRange> ranges;
+    RoundId                      round = 0;  ///< Echo of BucketHashesMsg::round.
 };
 
 /// A contiguous run of rowids with their hashes.
@@ -674,6 +685,7 @@ struct RowHashesEntry {
 /// Sent by replica with per-row hashes for requested buckets.
 struct RowHashesMsg {
     std::vector<RowHashesEntry> entries;
+    RoundId                     round = 0;  ///< The round these hashes belong to.
 };
 
 /// Per-table list of rowids to delete.
@@ -694,6 +706,7 @@ struct DiffReadyMsg {
     /// another round, which finds what is still missing. Only sent in a
     /// session at protocol version 9 or later.
     bool                       partial = false;
+    RoundId                    round = 0;   ///< Echo of BucketHashesMsg::round.
 };
 
 using Message = std::variant<

@@ -11,6 +11,9 @@ using namespace sqlpipe;
 TEST_CASE("wire corpus matches shipped C++ encoder") {
     Changeset large(256);
     for (size_t i = 0; i < large.size(); ++i) large[i] = i % 7;
+    constexpr RoundId kRound = 0x1122334455667788ULL;
+    ErrorMsg round_error{ErrorCode::InvalidState, "round"};
+    round_error.round = kRound;
     std::vector<Message> cases{
         HelloMsg{kProtocolVersion, {1, 3}, {"a", "z"}, -1},
         ChangesetMsg{7, {1, 2, 255}},
@@ -21,13 +24,20 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         NeedBucketsMsg{{{"t", -2, 1023}}},
         RowHashesMsg{{{"t", -2, 1023, {{-2, 2, {0xaa, 0xffffffffffffffffULL}}}}}},
         DiffReadyMsg{99, large, {{"t", {-2, 4}}}},
-        DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, true}
+        DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, true},
+        // Protocol 9: the same messages carrying a round id.
+        BucketHashesMsg{{{"t", -2, 1023, 0xabcdef0123456789ULL, 100}}, 42, kProtocolVersion, {1, 3}, kRound},
+        NeedBucketsMsg{{{"t", -2, 1023}}, kRound},
+        RowHashesMsg{{{"t", -2, 1023, {{-2, 2, {0xaa, 0xffffffffffffffffULL}}}}}, kRound},
+        DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, false, kRound},
+        DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, true, kRound},
+        round_error
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 2);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 8);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);

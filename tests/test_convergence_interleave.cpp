@@ -236,14 +236,10 @@ struct World {
 
     void flush() { enqueue_flush(master.flush()); }
 
-    // One Master runs one diff round at a time, and a round's messages
-    // carry no round id, so a replica starts one only when no replica is
-    // in the middle of one.
+    // Rounds carry ids, so replicas start them whenever they like: while
+    // another replica is mid-round, and while their own earlier round is
+    // still in flight (T50, T51).
     void converge(int i) {
-        for (int j = 0; j < kReplicas; ++j) {
-            auto state = replica[j]->state();
-            if (state == Replica::State::DiffBuckets || state == Replica::State::DiffRows) return;
-        }
         for (const auto& om : replica[i]->converge()) {
             queue.push_back(Packet{true, i, om.msg});
         }
