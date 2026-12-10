@@ -232,6 +232,17 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Table filtering**: `nullopt` = all, empty set = none.
 - **Row / bucket hashing**: 64-bit FNV-1a; buckets default 1024 rowids;
   bucket hash = XOR of `fnv1a(rowid || row_hash)`.
+- **Rows outside change capture.** A master's sequence says what a
+  replica holds only if every row change became a changeset. Two things
+  break that: a commit that was never flushed before the process stopped
+  (🎯T53), and a commit by another connection (🎯T116), which `flush()`
+  notices by `PRAGMA data_version`. `Master::Impl::untrusted_through` is
+  the sequence at or below which a replica is made to diff instead of
+  being answered from its sequence or the queue (`trusted` in
+  machines/master.yaml). On a foreign commit the master also sends
+  `ErrorMsg{ResyncNeeded}` after its changesets, and a replica that is
+  Live or in a round starts a round. It is not a failure, to a Peer either.
+  `MasterConfig::resync_on_foreign_commit = false` turns the detection off.
 - **Incremental bucket hashes** (`detail::BucketCache`): a Master and a
   Replica each keep the bucket hashes of the last round and a second
   session that records the rows written since; the next round rehashes
@@ -330,6 +341,7 @@ Add new tests to the file matching the component:
 - `test_postgres_sync.cpp` — live Postgres engine replication and prediction
 - `test_peer_handshake_writes.cpp` — queued writes during peer handshake
 - `test_chunked_diff.cpp` — partial diffs over several rounds, interruption, protocol 7/9 negotiation
+- `test_foreign_writes.cpp` — commits by another connection, the resync notice, a row never flushed before a restart
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)

@@ -2224,6 +2224,7 @@ struct MasterInput {
     std::uint32_t version{};  ///< protocol version the message offers (0 = a sender that predates the field)
     bool version_supported{};  ///< this build speaks that version
     Seq last_seq{};  ///< sequence the replica reports
+    bool trusted{};  ///< The replica's sequence was given out after the last moment this master's rows may have changed without a changeset: since it started (rows committed and never flushed, T53) and since another connection last committed (T116). Only then does the sequence say what rows the replica holds.
     RoundId round{};  ///< round id the message carries
     bool ranges_match{};  ///< a RowHashes covers exactly the ranges this round asked for
 };
@@ -2307,14 +2308,14 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
                 }
                 break;
             case MasterCheckSchemaOutcome::match:
-                if ((msg.last_seq > 0) && (msg.last_seq == fx.master_seq())) {
+                if ((msg.trusted && (msg.last_seq > 0)) && (msg.last_seq == fx.master_seq())) {
                     step.transition = MasterTransition::hello;
                     step.cmds.push_back({MasterCmdKind::send_hello_synced});
                     step.log_level = LogLevel::Info;
                     step.log = "hello ok, seq match, skipping diff sync";
                     return step;
                 }
-                if ((msg.last_seq > 0) && fx.replayable()) {
+                if ((msg.trusted && (msg.last_seq > 0)) && fx.replayable()) {
                     step.transition = MasterTransition::hello;
                     step.cmds.push_back({MasterCmdKind::send_hello_replay});
                     step.log_level = LogLevel::Info;
@@ -2356,7 +2357,7 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
                 }
                 break;
             case MasterCheckSchemaOutcome::match:
-                if (((msg.last_seq > 0) && (msg.last_seq < fx.master_seq())) && fx.replayable()) {
+                if (((msg.trusted && (msg.last_seq > 0)) && (msg.last_seq < fx.master_seq())) && fx.replayable()) {
                     step.transition = MasterTransition::buckets;
                     step.next = S::Idle;
                     step.cmds.push_back({MasterCmdKind::send_replay});
@@ -3017,6 +3018,8 @@ enum class ReplicaTransition : std::uint8_t {
     held_apply,
     held_later,
     error_stale,
+    error_resync,
+    error_resync_not_syncing,
     error_schema_changed,
     error_schema_mismatch,
     error_version_refused_hello,
@@ -3056,6 +3059,8 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::held_apply: return "held_apply";
     case ReplicaTransition::held_later: return "held_later";
     case ReplicaTransition::error_stale: return "error_stale";
+    case ReplicaTransition::error_resync: return "error_resync";
+    case ReplicaTransition::error_resync_not_syncing: return "error_resync_not_syncing";
     case ReplicaTransition::error_schema_changed: return "error_schema_changed";
     case ReplicaTransition::error_schema_mismatch: return "error_schema_mismatch";
     case ReplicaTransition::error_version_refused_hello: return "error_version_refused_hello";
@@ -3111,6 +3116,7 @@ struct ReplicaInput {
     bool ranges_empty{};  ///< NeedBuckets asks for no ranges
     bool tables_known{};  ///< every table a NeedBuckets names is tracked
     bool schema_mismatch{};  ///< ErrorMsg code is SchemaMismatch
+    bool resync_needed{};  ///< ErrorMsg code is ResyncNeeded
     bool version_refusal{};  ///< ErrorMsg is a master refusing the offered protocol version
 };
 
@@ -3473,6 +3479,22 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.log = "ignoring Error from an earlier diff round";
             return step;
         }
+        if ((state == S::DiffBuckets || state == S::DiffRows || state == S::Live) && msg.resync_needed) {
+            step.transition = ReplicaTransition::error_resync;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "the master reports rows changed outside its change capture; converging";
+            return step;
+        }
+        if (msg.resync_needed) {
+            step.transition = ReplicaTransition::error_resync_not_syncing;
+            step.log_level = LogLevel::Debug;
+            step.log = "ignoring a resync notice while not syncing";
+            return step;
+        }
         if ((state == S::Live) && msg.schema_mismatch) {
             switch (fx.resolve_schema()) {
             case ReplicaResolveSchemaOutcome::resolved:
@@ -3587,6 +3609,14 @@ struct Master::Impl {
     Seq                      seq = 0;
     SchemaVersion            cached_sv;  // empty until first computed
     detail::BucketCache      bucket_cache;
+    /// PRAGMA data_version when last looked at: it moves when another
+    /// connection commits.
+    std::int64_t             seen_data_version = 0;
+    /// A replica at or below this sequence is not trusted on it: this
+    /// master's rows may have changed since without a changeset, by a
+    /// commit that was never flushed before a restart (T53) or one made by
+    /// another connection (T116). Such a replica diffs.
+    Seq                      untrusted_through = 0;
 
     // Changeset queue for replay on reconnect.
     struct QueuedChangeset {
@@ -3688,8 +3718,22 @@ struct Master::Impl {
         recreate_session();
     }
 
+    std::int64_t data_version() {
+        auto stmt = detail::prepare(db, "PRAGMA data_version");
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        return sqlite3_column_int64(stmt.get(), 0);
+    }
+
     std::vector<OutMessage> emit_pending() {
         bucket_cache.trim();
+        bool foreign_commit = false;
+        if (config.resync_on_foreign_commit) {
+            auto now = data_version();
+            foreign_commit = now != seen_data_version;
+            seen_data_version = now;
+        }
         auto sv = detail::compute_schema_fingerprint(db, filter());
         const bool schema_changed = sv != cached_sv;
         if (schema_changed) note_schema();
@@ -3713,6 +3757,21 @@ struct Master::Impl {
             out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
         }
         withheld.clear();
+        if (foreign_commit) {
+            // No changeset carries those rows. Replicas at this sequence or
+            // below must diff when they next connect, and the live ones are
+            // told now. After the changesets, so a replica starts its round
+            // from this sequence. A protocol-7 replica would stop on the
+            // unknown code, so it is not sent once one has been seen.
+            untrusted_through = seq;
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "another connection committed; asking replicas to converge");
+            if (!served_base_version) {
+                out.push_back(tagged(Message{ErrorMsg{
+                    ErrorCode::ResyncNeeded,
+                    "rows changed outside change capture", {}, {}}}));
+            }
+        }
         return out;
     }
 
@@ -3739,6 +3798,8 @@ struct Master::Impl {
         cached_sv = detail::compute_schema_fingerprint(db, filter());
         scan_tables();
         recreate_session();
+        seen_data_version = data_version();
+        untrusted_through = seq;
 
         if (config.on_flush) {
             sqlite3_commit_hook(db, &Impl::commit_hook_cb, this);
@@ -4204,11 +4265,13 @@ struct Master::Impl {
                 in.version = m.protocol_version;
                 in.version_supported = protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
+                in.trusted = m.last_seq > untrusted_through;
                 return E::recv_hello;
             } else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
                 in.version = m.protocol_version;
                 in.version_supported = protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
+                in.trusted = m.last_seq > untrusted_through;
                 in.round = m.round;
                 return E::recv_bucket_hashes;
             } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
@@ -8523,6 +8586,7 @@ struct Replica::Impl {
             } else if constexpr (std::is_same_v<T, ErrorMsg>) {
                 in.round = m.round;
                 in.schema_mismatch = m.code == ErrorCode::SchemaMismatch;
+                in.resync_needed = m.code == ErrorCode::ResyncNeeded;
                 // A master that predates this build's version refuses the
                 // offer by name (T115).
                 in.version_refusal = m.code == ErrorCode::ProtocolError &&
@@ -9303,6 +9367,12 @@ struct Peer::Impl {
             return diff_sent;
         }
 
+        /// A resync notice is a request to converge, not a failure.
+        static bool reports_failure(const Message& m) {
+            auto* e = std::get_if<ErrorMsg>(&m);
+            return e && e->code != ErrorCode::ResyncNeeded;
+        }
+
         /// An ErrorMsg in either direction, or our Replica in Error, is
         /// the Peer's failure.
         bool failed(bool inbound_error) const {
@@ -9311,7 +9381,7 @@ struct Peer::Impl {
                 return true;
             }
             for (const auto& sent : out.messages) {
-                if (std::holds_alternative<ErrorMsg>(sent.msg.payload)) return true;
+                if (reports_failure(sent.msg.payload)) return true;
             }
             return false;
         }
@@ -9354,7 +9424,7 @@ struct Peer::Impl {
             using O = machine::PeerForwardToMasterOutcome;
             try {
                 bool diff_sent = to_master(msg->payload);
-                if (failed(std::holds_alternative<ErrorMsg>(msg->payload))) {
+                if (failed(reports_failure(msg->payload))) {
                     return O::failed;
                 }
                 return diff_sent ? O::diff_sent : O::ok;
@@ -9381,7 +9451,7 @@ struct Peer::Impl {
                 }
                 out.changes = std::move(hr.changes);
                 out.subscriptions = std::move(hr.subscriptions);
-                if (failed(std::holds_alternative<ErrorMsg>(msg->payload))) {
+                if (failed(reports_failure(msg->payload))) {
                     return O::failed;
                 }
                 return self.replica->state() == Replica::State::Live ? O::live

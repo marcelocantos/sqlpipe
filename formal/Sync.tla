@@ -28,8 +28,9 @@
               one. Reordering is free.
 
  Not modelled: the hello handshake (converge() is the documented path),
- protocol 7, schema mismatch, reset(), failed effects, AckMsg, and the
- Postgres engine.
+ protocol 7, schema mismatch, reset(), failed effects, AckMsg, the
+ Postgres engine, a master restart, and a commit by another connection
+ (every sequence is `trusted`, and no ResyncNeeded is sent).
  *****************************************************************************)
 
 EXTENDS ReplicaMachine, MasterMachine, FiniteSets, TLC
@@ -177,7 +178,8 @@ MasterBuckets(m, rest) ==
         need == (m.rows \ m_rows) \cup (m_rows \ m.rows)
         qlo == Max(1, m_seq - QueueLen + 1)
         input == [MasterNoInput EXCEPT !.version = 9, !.version_supported = TRUE,
-                                       !.last_seq = m.seq, !.round = id]
+                                       !.last_seq = m.seq, !.round = id,
+                                       !.trusted = TRUE]
         fx == [check_schema |-> "match",
                compare_buckets |-> IF need = {} THEN "all_match" ELSE "differ",
                build_bounded_diff |-> "complete", build_whole_diff |-> "complete",

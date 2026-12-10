@@ -19,6 +19,7 @@ const (
 	ErrPostgres         ErrorCode = 7
 	ErrUnsupportedTable ErrorCode = 8
 	ErrQueryFailed      ErrorCode = 9
+	ErrResyncNeeded     ErrorCode = 10
 )
 
 // Error is the error type returned by sqlpipe operations.

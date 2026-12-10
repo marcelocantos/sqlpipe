@@ -13,7 +13,7 @@ ReplicaInitialVars == [seq |-> 0, round |-> 0, round_open |-> FALSE, wire_versio
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
-ReplicaNoInput == [version |-> 0, last_seq |-> 0, seq |-> 0, round |-> 0, partial |-> FALSE, ranges_empty |-> FALSE, tables_known |-> FALSE, schema_mismatch |-> FALSE, version_refusal |-> FALSE]
+ReplicaNoInput == [version |-> 0, last_seq |-> 0, seq |-> 0, round |-> 0, partial |-> FALSE, ranges_empty |-> FALSE, tables_known |-> FALSE, schema_mismatch |-> FALSE, resync_needed |-> FALSE, version_refusal |-> FALSE]
 
 ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
@@ -131,6 +131,12 @@ ReplicaStep(state, v, event, msg, fx) ==
     [] event = "recv_error" ->
         IF (((msg.round /= 0) /\ ((msg.round /= v.round) \/ ~(v.round_open)))) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_stale", ran |-> <<>>]
+        ELSE
+        IF state \in {"DiffBuckets", "DiffRows", "Live"} /\ msg.resync_needed THEN
+          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "error_resync", ran |-> <<>>]
+        ELSE
+        IF msg.resync_needed THEN
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_resync_not_syncing", ran |-> <<>>]
         ELSE
         IF state \in {"Live"} /\ msg.schema_mismatch THEN
           (CASE fx.resolve_schema = "resolved" ->

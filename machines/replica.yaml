@@ -85,6 +85,7 @@ input:
   ranges_empty: {type: bool, desc: 'NeedBuckets asks for no ranges'}
   tables_known: {type: bool, desc: 'every table a NeedBuckets names is tracked'}
   schema_mismatch: {type: bool, desc: 'ErrorMsg code is SchemaMismatch'}
+  resync_needed: {type: bool, desc: 'ErrorMsg code is ResyncNeeded'}
   version_refusal: {type: bool, desc: 'ErrorMsg is a master refusing the offered protocol version'}
 
 operators:
@@ -424,6 +425,31 @@ transitions:
     guard: stale()
     to: same
     log: {level: Info, text: ignoring Error from an earlier diff round}
+
+  - name: error_resync
+    on: recv_error
+    from: [DiffBuckets, DiffRows, Live]
+    guard: msg.resync_needed
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [send_bucket_hashes]
+    log: {level: Info, text: 'the master reports rows changed outside its change capture; converging'}
+    desc: >-
+      Not a failure. Another connection committed to the master's database,
+      which no changeset carries, so only a diff brings those rows over. A
+      round already under way is started again: the master may have compared
+      buckets before the commit, and then the rows are in no range it asked
+      for.
+
+  - name: error_resync_not_syncing
+    on: recv_error
+    from: '*'
+    guard: msg.resync_needed
+    to: same
+    log: {level: Debug, text: ignoring a resync notice while not syncing}
+    desc: >-
+      Before a handshake finishes the master refuses to trust this
+      replica's sequence anyway, and a replica in Error stays there.
 
   - name: error_schema_changed
     on: recv_error

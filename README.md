@@ -694,6 +694,7 @@ try {
 | `InvalidState` | Operation not valid in current state | Bug in calling code |
 | `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false |
 | `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or its PK is not a single `INTEGER PRIMARY KEY` rowid alias | Use a rowid table with a single `INTEGER PRIMARY KEY` |
+| `ResyncNeeded` | Not a failure. The master's rows changed outside its change capture (another connection committed) | None: the replica converges by itself. Forward its messages as usual |
 | `QueryFailed` | Subscription SQL failed to prepare or evaluate. Not a wire `ErrorMsg` | Fix the SQL or the rows and notify again. An empty notify is not this error |
 
 ## Schema migration

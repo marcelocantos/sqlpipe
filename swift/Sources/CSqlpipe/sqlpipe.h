@@ -646,6 +646,9 @@ enum class ErrorCode : int {
     QueryFailed,        ///< Subscription SQL failed to prepare or evaluate.
                         ///< Local only: not a wire ErrorMsg. Distinct from a
                         ///< healthy notify that returns no rows.
+    ResyncNeeded,       ///< Not a failure: the master's rows changed outside
+                        ///< its change capture (another connection
+                        ///< committed). A replica answers by converging.
 };
 
 /// Exception thrown by sqlpipe operations.
@@ -923,6 +926,16 @@ struct MasterConfig {
     /// another connection commits, the schema changes, or the round runs
     /// inside an open transaction. false reads every row every round.
     bool incremental_hashes = true;
+
+    /// Notice commits made by other connections to this database. Change
+    /// capture sees only this connection, so such rows reach replicas only
+    /// through a diff. When flush() finds that another connection has
+    /// committed, it sends ErrorMsg{ResyncNeeded} after its changesets and
+    /// a live replica converges; a replica that reconnects later is made
+    /// to diff rather than trusted on its sequence. Any foreign commit
+    /// counts, including one to a table that is not replicated. false
+    /// leaves such rows to the application's own converge() calls.
+    bool resync_on_foreign_commit = true;
 
     /// Diff sync progress callback. nullptr = no reporting.
     ProgressCallback on_progress = nullptr;

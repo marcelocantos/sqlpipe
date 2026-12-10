@@ -13,7 +13,7 @@ MasterInitialVars == [version |-> 7]
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
-MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, round |-> 0, ranges_match |-> FALSE]
+MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, trusted |-> FALSE, round |-> 0, ranges_match |-> FALSE]
 
 MasterEvents == {"recv_hello", "recv_bucket_hashes", "recv_row_hashes", "recv_ack", "recv_error", "recv_other", "evict"}
 
@@ -34,10 +34,10 @@ MasterStep(state, v, event, msg, fx) ==
         (CASE fx.check_schema = "mismatch" ->
                  [next |-> state, vars |-> v, cmds |-> <<"reply_schema_mismatch">>, transition |-> "hello", ran |-> <<"check_schema">>]
             [] fx.check_schema = "match" ->
-                 IF ((msg.last_seq > 0) /\ (msg.last_seq = fx.master_seq)) THEN
+                 IF ((msg.trusted /\ (msg.last_seq > 0)) /\ (msg.last_seq = fx.master_seq)) THEN
                    [next |-> state, vars |-> v, cmds |-> <<"send_hello_synced">>, transition |-> "hello", ran |-> <<"check_schema">>]
                  ELSE
-                 IF ((msg.last_seq > 0) /\ fx.replayable) THEN
+                 IF ((msg.trusted /\ (msg.last_seq > 0)) /\ fx.replayable) THEN
                    [next |-> state, vars |-> v, cmds |-> <<"send_hello_replay">>, transition |-> "hello", ran |-> <<"check_schema">>]
                  ELSE
                  [next |-> state, vars |-> v, cmds |-> <<"send_hello_unknown">>, transition |-> "hello", ran |-> <<"check_schema">>])
@@ -51,7 +51,7 @@ MasterStep(state, v, event, msg, fx) ==
         (CASE fx.check_schema = "mismatch" ->
                  [next |-> "Idle", vars |-> v, cmds |-> <<"reply_schema_mismatch">>, transition |-> "buckets", ran |-> <<"check_schema">>]
             [] fx.check_schema = "match" ->
-                 IF (((msg.last_seq > 0) /\ (msg.last_seq < fx.master_seq)) /\ fx.replayable) THEN
+                 IF (((msg.trusted /\ (msg.last_seq > 0)) /\ (msg.last_seq < fx.master_seq)) /\ fx.replayable) THEN
                    [next |-> "Idle", vars |-> v, cmds |-> <<"send_replay">>, transition |-> "buckets", ran |-> <<"check_schema">>]
                  ELSE
                  (CASE fx.compare_buckets = "all_match" ->

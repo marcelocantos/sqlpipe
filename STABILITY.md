@@ -82,7 +82,7 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 | `Delivery` | `Reliable=0, BestEffort=1` | **Fluid** (introduced v0.15.0, removed v0.17.0, reinstated v0.24.0) |
 | `ConflictAction` | `Omit, Replace, Abort` | **Stable** |
 | `ConflictType` | `Data, NotFound, Conflict, Constraint, ForeignKey` | **Stable** |
-| `ErrorCode` | `Ok=0, SqliteError, ProtocolError, SchemaMismatch, InvalidState, OwnershipRejected, WithoutRowidTable, PostgresError, UnsupportedTable, QueryFailed` | **Stable** (`QueryFailed` is local; it is not a wire `ErrorMsg`) |
+| `ErrorCode` | `Ok=0, SqliteError, ProtocolError, SchemaMismatch, InvalidState, OwnershipRejected, WithoutRowidTable, PostgresError, UnsupportedTable, QueryFailed, ResyncNeeded` | **Stable** (`QueryFailed` is local; it is not a wire `ErrorMsg`. `ResyncNeeded` is new and is a request to converge, not a failure) |
 | `DiffPhase` | `ComputingBuckets, ComparingBuckets, ComputingRowHashes, BuildingPatchset, ApplyingPatchset` | **Stable** |
 | `LogLevel` | `Debug=0, Info, Warn, Error` | **Stable** |
 | `MessageTag` | `Hello=0x01, Changeset=0x03, Ack=0x08, Error=0x09, BucketHashes=0x0A, NeedBuckets=0x0B, RowHashes=0x0C, DiffReady=0x0D` | **Stable** |
@@ -128,7 +128,7 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 
 | Struct | Fields | Stability |
 |---|---|---|
-| `MasterConfig` | `table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
+| `MasterConfig` | `table_filter, seq_key, bucket_size, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
 | `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_progress, on_schema_mismatch, on_log` | **Stable** (owned_tables accepts glob patterns since v0.18.0) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |

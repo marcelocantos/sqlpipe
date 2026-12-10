@@ -561,13 +561,14 @@ TEST_CASE("diff sync: fast reconnect when seq matches (no diff messages)") {
     for (auto& m : msgs) replica.handle_message(m.msg);
     CHECK(replica.current_seq() == 1);
 
-    // Simulate reconnect with no changes — seqs match.
-    Master master2(master_db.db);
+    // The replica reconnects to the same master with no changes: the
+    // sequences match. (A master that has restarted cannot vouch for its
+    // sequence and makes the replica diff: tests/test_foreign_writes.cpp.)
     Replica replica2(replica_db.db);
 
     // Track what messages are exchanged.
     auto hello = replica2.hello();
-    auto resp = master2.handle_message(hello.msg);
+    auto resp = master.handle_message(hello.msg);
 
     // Master should respond with a single HelloMsg (fast path).
     REQUIRE(resp.size() == 1);

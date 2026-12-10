@@ -31,6 +31,14 @@ input:
   version: {type: u32, desc: 'protocol version the message offers (0 = a sender that predates the field)'}
   version_supported: {type: bool, desc: 'this build speaks that version'}
   last_seq: {type: seq, desc: 'sequence the replica reports'}
+  trusted:
+    type: bool
+    desc: >-
+      The replica's sequence was given out after the last moment this
+      master's rows may have changed without a changeset: since it started
+      (rows committed and never flushed, T53) and since another connection
+      last committed (T116). Only then does the sequence say what rows the
+      replica holds.
   round: {type: round, desc: 'round id the message carries'}
   ranges_match: {type: bool, desc: 'a RowHashes covers exactly the ranges this round asked for'}
 
@@ -102,11 +110,11 @@ transitions:
     outcomes:
       mismatch: {to: same, emits: [reply_schema_mismatch]}
       match:
-        - guard: 'msg.last_seq > 0 && msg.last_seq == master_seq()'
+        - guard: 'msg.trusted && msg.last_seq > 0 && msg.last_seq == master_seq()'
           to: same
           emits: [send_hello_synced]
           log: {level: Info, text: 'hello ok, seq match, skipping diff sync'}
-        - guard: 'msg.last_seq > 0 && replayable()'
+        - guard: 'msg.trusted && msg.last_seq > 0 && replayable()'
           to: same
           emits: [send_hello_replay]
           log: {level: Info, text: 'hello ok, replaying queued changesets'}
@@ -146,7 +154,7 @@ transitions:
     outcomes:
       mismatch: {to: Idle, emits: [reply_schema_mismatch]}
       match:
-        - guard: 'msg.last_seq > 0 && msg.last_seq < master_seq() && replayable()'
+        - guard: 'msg.trusted && msg.last_seq > 0 && msg.last_seq < master_seq() && replayable()'
           to: Idle
           emits: [send_replay]
           log: {level: Info, text: 'converge: replaying queued changesets'}
