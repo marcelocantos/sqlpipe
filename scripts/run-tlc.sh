@@ -110,6 +110,17 @@ if [[ $# -gt 0 ]]; then
     exit 0
 fi
 
+# The Peer machine is generated like the others but is not part of the
+# Sync model; check that its step operator is at least well-formed TLA+.
+parse_log="$work/PeerMachine.parse.log"
+if ! java -cp "$jar" tla2sany.SANY "$formal/PeerMachine.tla" >"$parse_log" 2>&1 ||
+    grep -qE "^\*\*\* Errors|Parse Error|Fatal errors" "$parse_log"; then
+    cat "$parse_log" >&2
+    echo "error: formal/PeerMachine.tla does not parse" >&2
+    exit 1
+fi
+echo "tlc: PeerMachine parses"
+
 check_passes SyncSafety
 check_passes SyncRounds
 check_passes SyncFanout

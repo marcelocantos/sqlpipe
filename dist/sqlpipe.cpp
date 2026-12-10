@@ -2178,6 +2178,462 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
     return step;
 }
 
+// Peer session machine. Generated from machines/peer.yaml.
+
+enum class PeerEvent : std::uint8_t {
+    call_start,  ///< Peer::start()
+    call_flush,  ///< Peer::flush()
+    call_reset,  ///< Peer::reset()
+    recv_as_replica,  ///< a message the other side sent in its Replica role (for our Master)
+    recv_as_master,  ///< a message the other side sent in its Master role (for our Replica)
+};
+
+/// Which transition a step took. `none` means the event had no
+/// transition and was dropped.
+enum class PeerTransition : std::uint8_t {
+    none,
+    start_again,
+    start_on_server,
+    start,
+    flush,
+    flush_not_ready,
+    reset,
+    negotiate,
+    for_master_without_roles,
+    for_master,
+    for_replica_without_roles,
+    hello_for_replica,
+    for_replica,
+};
+
+inline const char* transition_name(PeerTransition t) {
+    switch (t) {
+    case PeerTransition::none: return "none";
+    case PeerTransition::start_again: return "start_again";
+    case PeerTransition::start_on_server: return "start_on_server";
+    case PeerTransition::start: return "start";
+    case PeerTransition::flush: return "flush";
+    case PeerTransition::flush_not_ready: return "flush_not_ready";
+    case PeerTransition::reset: return "reset";
+    case PeerTransition::negotiate: return "negotiate";
+    case PeerTransition::for_master_without_roles: return "for_master_without_roles";
+    case PeerTransition::for_master: return "for_master";
+    case PeerTransition::for_replica_without_roles: return "for_replica_without_roles";
+    case PeerTransition::hello_for_replica: return "hello_for_replica";
+    case PeerTransition::for_replica: return "for_replica";
+    }
+    return "?";
+}
+
+/// The Peer machine's variables.
+struct PeerVars {
+    /// The inner Master and Replica exist (ownership is settled).
+    bool has_roles = false;
+    /// Our Master has sent its handshake diff, so the remote replica is, or
+    /// is about to be, live.
+    bool master_done = false;
+    /// Our Replica has reached Live.
+    bool replica_done = false;
+};
+
+/// Facts about an event that the Peer machine's guards read.
+struct PeerInput {
+    bool is_hello{};  ///< the message is a HelloMsg
+    bool is_server{};  ///< PeerConfig::role is Server
+};
+
+/// Resolve PeerConfig::owned_tables against the tracked tables; the other
+/// side gets the rest. none: the patterns matched no table.
+enum class PeerChooseOwnershipOutcome : std::uint8_t { ok, none };
+
+/// Decide on the ownership the other side asks for. no_tables: its hello
+/// claims none. outside_filter: it claims a table outside table_filter.
+/// rejected: approve_ownership said no.
+enum class PeerNegotiateOutcome : std::uint8_t { accepted, no_tables, outside_filter, rejected };
+
+/// Create the inner sessions for the accepted ownership, forward the hello
+/// to our Master, and add our Replica's own hello. not_opened: an inner
+/// session could not be created (an unsupported table, say), and neither
+/// exists. The rest as for forward_to_master.
+enum class PeerOpenAndForwardHelloOutcome : std::uint8_t { ok, diff_sent, failed, threw, threw_fatal, not_opened };
+
+/// Give the message to our Master and collect its answers. diff_sent: it
+/// answered with a DiffReady, so its side of the handshake is done. failed:
+/// the message was an ErrorMsg, an answer was an ErrorMsg, or our Replica
+/// is in Error. threw: an inner session threw and our Replica is not in
+/// Error. threw_fatal: it threw and our Replica is.
+enum class PeerForwardToMasterOutcome : std::uint8_t { ok, diff_sent, failed, threw, threw_fatal };
+
+/// Give the message to our Replica and collect its answers. live: our
+/// Replica is Live afterwards. The rest as for forward_to_master.
+enum class PeerForwardToReplicaOutcome : std::uint8_t { ok, live, failed, threw, threw_fatal };
+
+enum class PeerCmdKind : std::uint8_t {
+    create_roles,  ///< create the inner Master and Replica for the chosen ownership
+    destroy_roles,  ///< destroy the inner Master and Replica
+    send_own_hello,  ///< send our Replica's HelloMsg, naming the tables we own
+    send_forwarded,  ///< send the answers the forward collected
+    flush_master,  ///< send what our Master's flush() produces
+    reply_error_as_master,  ///< send ErrorMsg in the Master role
+    reply_error_as_replica,  ///< send ErrorMsg in the Replica role
+    reply_outside_filter,  ///< send OwnershipRejected naming the table outside table_filter
+    raise,  ///< throw to the caller
+    rethrow,  ///< rethrow what the inner session threw
+};
+
+/// A command the executor must carry out after a step.
+struct PeerCmd {
+    PeerCmdKind kind;
+    ErrorCode code{};
+    const char* text{};
+};
+
+/// The result of one step: where the machine goes and what the executor
+/// must do. Nothing is committed until the executor has run `cmds`.
+struct PeerStep {
+    Peer::State next{};
+    PeerVars vars;
+    PeerTransition transition = PeerTransition::none;
+    std::vector<PeerCmd> cmds;
+    LogLevel log_level = LogLevel::Debug;
+    const char* log = nullptr;
+};
+
+/// One step of the Peer machine. `fx` supplies the effects and externs the
+/// definition names; everything else is decided here.
+template <class Fx>
+PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
+                   const PeerInput& msg, Fx& fx) {
+    using S = Peer::State;
+    PeerStep step;
+    step.next = state;
+    step.vars = v;
+    (void)msg; (void)fx;
+    switch (event) {
+    case PeerEvent::call_start:
+        if (state == S::Negotiating || state == S::Diffing || state == S::Live || state == S::Error) {
+            step.transition = PeerTransition::start_again;
+            step.cmds.push_back({PeerCmdKind::raise, ErrorCode::InvalidState, "start() already called"});
+            return step;
+        }
+        if ((state == S::Init) && msg.is_server) {
+            step.transition = PeerTransition::start_on_server;
+            step.cmds.push_back({PeerCmdKind::raise, ErrorCode::InvalidState, "server peer must not call start()"});
+            return step;
+        }
+        if (state == S::Init) {
+            switch (fx.choose_ownership()) {
+            case PeerChooseOwnershipOutcome::ok:
+                {
+                    step.transition = PeerTransition::start;
+                    step.next = S::Negotiating;
+                    step.vars.has_roles = true;
+                    step.cmds.push_back({PeerCmdKind::create_roles});
+                    step.cmds.push_back({PeerCmdKind::send_own_hello});
+                    return step;
+                }
+                break;
+            case PeerChooseOwnershipOutcome::none:
+                {
+                    step.transition = PeerTransition::start;
+                    step.next = S::Negotiating;
+                    step.cmds.push_back({PeerCmdKind::raise, ErrorCode::InvalidState, "owned_tables patterns matched no tables"});
+                    return step;
+                }
+                break;
+            }
+        }
+        break;
+    case PeerEvent::call_flush:
+        if ((state == S::Diffing || state == S::Live) && (v.has_roles && v.master_done)) {
+            step.transition = PeerTransition::flush;
+            step.cmds.push_back({PeerCmdKind::flush_master});
+            return step;
+        }
+        {
+            step.transition = PeerTransition::flush_not_ready;
+            return step;
+        }
+        break;
+    case PeerEvent::call_reset:
+        {
+            step.transition = PeerTransition::reset;
+            step.next = S::Init;
+            step.vars.has_roles = false;
+            step.vars.master_done = false;
+            step.vars.replica_done = false;
+            step.cmds.push_back({PeerCmdKind::destroy_roles});
+            return step;
+        }
+        break;
+    case PeerEvent::recv_as_replica:
+        if ((msg.is_hello && ((state == S::Init) || ((state == S::Negotiating) && !(v.has_roles))))) {
+            switch (fx.negotiate()) {
+            case PeerNegotiateOutcome::no_tables:
+                {
+                    step.transition = PeerTransition::negotiate;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::reply_error_as_master, ErrorCode::ProtocolError, "peer hello must include owned_tables"});
+                    return step;
+                }
+                break;
+            case PeerNegotiateOutcome::outside_filter:
+                {
+                    step.transition = PeerTransition::negotiate;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::reply_outside_filter});
+                    return step;
+                }
+                break;
+            case PeerNegotiateOutcome::rejected:
+                {
+                    step.transition = PeerTransition::negotiate;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::reply_error_as_master, ErrorCode::OwnershipRejected, "ownership request rejected"});
+                    return step;
+                }
+                break;
+            case PeerNegotiateOutcome::accepted:
+                {
+                    switch (fx.open_and_forward_hello()) {
+                    case PeerOpenAndForwardHelloOutcome::ok:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Diffing;
+                            step.vars.has_roles = true;
+                            step.cmds.push_back({PeerCmdKind::send_forwarded});
+                            return step;
+                        }
+                        break;
+                    case PeerOpenAndForwardHelloOutcome::diff_sent:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Diffing;
+                            step.vars.has_roles = true;
+                            step.vars.master_done = true;
+                            step.cmds.push_back({PeerCmdKind::send_forwarded});
+                            return step;
+                        }
+                        break;
+                    case PeerOpenAndForwardHelloOutcome::failed:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Error;
+                            step.vars.has_roles = true;
+                            step.cmds.push_back({PeerCmdKind::send_forwarded});
+                            return step;
+                        }
+                        break;
+                    case PeerOpenAndForwardHelloOutcome::threw:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Diffing;
+                            step.vars.has_roles = true;
+                            step.cmds.push_back({PeerCmdKind::rethrow});
+                            return step;
+                        }
+                        break;
+                    case PeerOpenAndForwardHelloOutcome::threw_fatal:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Error;
+                            step.vars.has_roles = true;
+                            step.cmds.push_back({PeerCmdKind::rethrow});
+                            return step;
+                        }
+                        break;
+                    case PeerOpenAndForwardHelloOutcome::not_opened:
+                        {
+                            step.transition = PeerTransition::negotiate;
+                            step.next = S::Diffing;
+                            step.cmds.push_back({PeerCmdKind::rethrow});
+                            return step;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (!(v.has_roles)) {
+            step.transition = PeerTransition::for_master_without_roles;
+            step.cmds.push_back({PeerCmdKind::reply_error_as_master, ErrorCode::InvalidState, "master not initialized"});
+            return step;
+        }
+        {
+            switch (fx.forward_to_master()) {
+            case PeerForwardToMasterOutcome::ok:
+                if (((state != S::Error) && v.master_done) && v.replica_done) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::Live;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                {
+                    step.transition = PeerTransition::for_master;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToMasterOutcome::diff_sent:
+                if ((state != S::Error) && v.replica_done) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::Live;
+                    step.vars.master_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                {
+                    step.transition = PeerTransition::for_master;
+                    step.vars.master_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToMasterOutcome::failed:
+                {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToMasterOutcome::threw:
+                {
+                    step.transition = PeerTransition::for_master;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case PeerForwardToMasterOutcome::threw_fatal:
+                {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        break;
+    case PeerEvent::recv_as_master:
+        if (!(v.has_roles)) {
+            step.transition = PeerTransition::for_replica_without_roles;
+            step.cmds.push_back({PeerCmdKind::reply_error_as_replica, ErrorCode::InvalidState, "replica not initialized"});
+            return step;
+        }
+        if ((state == S::Negotiating) && msg.is_hello) {
+            switch (fx.forward_to_replica()) {
+            case PeerForwardToReplicaOutcome::ok:
+                {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Diffing;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::live:
+                if (v.master_done) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Live;
+                    step.vars.replica_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Diffing;
+                    step.vars.replica_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::failed:
+                {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::threw:
+                {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Diffing;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::threw_fatal:
+                {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        {
+            switch (fx.forward_to_replica()) {
+            case PeerForwardToReplicaOutcome::ok:
+                if (((state != S::Error) && v.master_done) && v.replica_done) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::Live;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                {
+                    step.transition = PeerTransition::for_replica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::live:
+                if ((state != S::Error) && v.master_done) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::Live;
+                    step.vars.replica_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                {
+                    step.transition = PeerTransition::for_replica;
+                    step.vars.replica_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::failed:
+                {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::threw:
+                {
+                    step.transition = PeerTransition::for_replica;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case PeerForwardToReplicaOutcome::threw_fatal:
+                {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::Error;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        break;
+    }
+    return step;
+}
+
 // Replica session machine. Generated from machines/replica.yaml.
 
 enum class ReplicaEvent : std::uint8_t {
@@ -7922,16 +8378,19 @@ struct Peer::Impl {
 #endif
 #endif
     PeerConfig  config;
-    Peer::State state = Peer::State::Init;
+
+    // Every decision about the Peer's own state is made by
+    // machine::peer_step, generated from machines/peer.yaml. The code here
+    // performs the effects it names (Fx) and carries out its commands
+    // (dispatch). The inner Master and Replica are machines of their own.
+    Peer::State       state = Peer::State::Init;
+    machine::PeerVars vars;
 
     std::set<std::string> my_tables;
     std::set<std::string> their_tables;
 
     std::unique_ptr<Master>  master;
     std::unique_ptr<Replica> replica;
-
-    bool master_handshake_done = false;
-    bool replica_handshake_done = false;
 
     bool is_server() const {
         return config.role == PeerRole::Server;
@@ -8007,16 +8466,6 @@ struct Peer::Impl {
         replica = std::make_unique<Replica>(db, rc);
     }
 
-    void check_live() {
-        if (state == Peer::State::Error) return;
-        if (master_handshake_done && replica_handshake_done) {
-            state = Peer::State::Live;
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "peer is live: owning {} tables, replicating {} tables",
-                        my_tables.size(), their_tables.size());
-        }
-    }
-
     std::set<std::string> complement_tables(
             const std::set<std::string>& subset) {
         std::vector<std::string> all;
@@ -8042,169 +8491,231 @@ struct Peer::Impl {
         return result;
     }
 
-    PeerHandleResult handle_as_replica(const PeerMessage& msg) {
-        PeerHandleResult result;
+    /// What the machine asks of the inner sessions and the application.
+    struct Fx {
+        Impl&              self;
+        const PeerMessage* msg;
 
-        // First AsReplica HelloMsg triggers ownership negotiation.
-        if (auto* hello = std::get_if<HelloMsg>(&msg.payload)) {
-            if (state == Peer::State::Init ||
-                (state == Peer::State::Negotiating && !master)) {
-                // Ownership negotiation.
-                if (hello->owned_tables.empty()) {
-                    state = Peer::State::Error;
-                    result.messages.push_back(tagged(PeerMessage{
-                        SenderRole::AsMaster,
-                        ErrorMsg{ErrorCode::ProtocolError,
-                                 "peer hello must include owned_tables"}}));
-                    return result;
-                }
+        PeerHandleResult   out;            ///< What the forward collected.
+        std::string        outside_table;  ///< The table outside table_filter.
+        std::exception_ptr error;
 
-                // Reject if client claims tables outside our table_filter.
-                if (config.table_filter) {
-                    for (const auto& t : hello->owned_tables) {
-                        if (config.table_filter->find(t) ==
-                                config.table_filter->end()) {
-                            state = Peer::State::Error;
-                            result.messages.push_back(tagged(PeerMessage{
-                                SenderRole::AsMaster,
-                                ErrorMsg{ErrorCode::OwnershipRejected,
-                                    "table '" + t +
-                                    "' is not in table_filter"}}));
-                            return result;
-                        }
+        machine::PeerChooseOwnershipOutcome choose_ownership() {
+            self.my_tables = self.resolve_owned_patterns();
+            if (self.my_tables.empty()) {
+                return machine::PeerChooseOwnershipOutcome::none;
+            }
+            self.their_tables = self.complement_tables(self.my_tables);
+            return machine::PeerChooseOwnershipOutcome::ok;
+        }
+
+        machine::PeerNegotiateOutcome negotiate() {
+            using O = machine::PeerNegotiateOutcome;
+            const auto& hello = std::get<HelloMsg>(msg->payload);
+            if (hello.owned_tables.empty()) return O::no_tables;
+            // The other side may not claim a table outside our table_filter.
+            if (self.config.table_filter) {
+                for (const auto& t : hello.owned_tables) {
+                    if (!self.config.table_filter->contains(t)) {
+                        outside_table = t;
+                        return O::outside_filter;
                     }
                 }
+            }
+            if (self.config.approve_ownership &&
+                !self.config.approve_ownership(hello.owned_tables)) {
+                return O::rejected;
+            }
+            // Theirs is what they claimed; ours is the rest.
+            self.their_tables = hello.owned_tables;
+            self.my_tables = self.complement_tables(self.their_tables);
+            return O::accepted;
+        }
 
-                if (config.approve_ownership) {
-                    if (!config.approve_ownership(hello->owned_tables)) {
-                        state = Peer::State::Error;
-                        result.messages.push_back(tagged(PeerMessage{
-                            SenderRole::AsMaster,
-                            ErrorMsg{ErrorCode::OwnershipRejected,
-                                     "ownership request rejected"}}));
-                        return result;
-                    }
-                }
+        /// Our Master's answers, in the Master role. True if one is a
+        /// DiffReady: its side of the handshake is done.
+        bool to_master(const Message& m) {
+            bool diff_sent = false;
+            for (auto& om : self.master->handle_message(m)) {
+                if (std::holds_alternative<DiffReadyMsg>(om.msg)) diff_sent = true;
+                out.messages.push_back(PeerOutMessage{
+                    PeerMessage{SenderRole::AsMaster, std::move(om.msg)},
+                    om.delivery});
+            }
+            return diff_sent;
+        }
 
-                // Accept: their tables = what they claimed, ours = complement.
-                their_tables = hello->owned_tables;
-                my_tables = complement_tables(their_tables);
-                state = Peer::State::Diffing;
+        /// An ErrorMsg in either direction, or our Replica in Error, is
+        /// the Peer's failure.
+        bool failed(bool inbound_error) const {
+            if (inbound_error) return true;
+            if (self.replica && self.replica->state() == Replica::State::Error) {
+                return true;
+            }
+            for (const auto& sent : out.messages) {
+                if (std::holds_alternative<ErrorMsg>(sent.msg.payload)) return true;
+            }
+            return false;
+        }
 
-                create_master();
-                create_replica();
+        bool replica_in_error() const {
+            return self.replica && self.replica->state() == Replica::State::Error;
+        }
 
-                // Patch hello's schema_version to match our Master's so
-                // the Master doesn't trigger a spurious schema mismatch.
-                HelloMsg patched = *hello;
-                patched.schema_version = master->schema_version();
+        machine::PeerOpenAndForwardHelloOutcome open_and_forward_hello() {
+            using O = machine::PeerOpenAndForwardHelloOutcome;
+            try {
+                self.create_master();
+                self.create_replica();
+            } catch (...) {
+                self.master.reset();
+                self.replica.reset();
+                error = std::current_exception();
+                return O::not_opened;
+            }
+            try {
+                // The hello's fingerprint is of the other side's tables.
+                // Give our Master its own, so it does not report a
+                // mismatch; the bucket hashes still carry the real one.
+                HelloMsg patched = std::get<HelloMsg>(msg->payload);
+                patched.schema_version = self.master->schema_version();
                 patched.owned_tables = {};
                 patched.last_seq = -1;  // Peer directions use different seq keys
+                bool diff_sent = to_master(patched);
+                // Also start our Replica's hello, to sync their tables.
+                self.append_own_hello(out.messages);
+                if (failed(false)) return O::failed;
+                return diff_sent ? O::diff_sent : O::ok;
+            } catch (...) {
+                error = std::current_exception();
+                return replica_in_error() ? O::threw_fatal : O::threw;
+            }
+        }
 
-                auto master_resp = master->handle_message(patched);
-                for (auto& om : master_resp) {
-                    if (std::holds_alternative<DiffReadyMsg>(om.msg)) {
-                        master_handshake_done = true;
-                    }
-                    result.messages.push_back(PeerOutMessage{
+        machine::PeerForwardToMasterOutcome forward_to_master() {
+            using O = machine::PeerForwardToMasterOutcome;
+            try {
+                bool diff_sent = to_master(msg->payload);
+                if (failed(std::holds_alternative<ErrorMsg>(msg->payload))) {
+                    return O::failed;
+                }
+                return diff_sent ? O::diff_sent : O::ok;
+            } catch (...) {
+                error = std::current_exception();
+                return replica_in_error() ? O::threw_fatal : O::threw;
+            }
+        }
+
+        machine::PeerForwardToReplicaOutcome forward_to_replica() {
+            using O = machine::PeerForwardToReplicaOutcome;
+            try {
+                Message forwarded = msg->payload;
+                if (auto* hello = std::get_if<HelloMsg>(&forwarded)) {
+                    hello->schema_version = self.replica->schema_version();
+                    hello->owned_tables = {};
+                    hello->last_seq = -1;  // Peer directions use different seq keys
+                }
+                auto hr = self.replica->handle_message(forwarded);
+                for (auto& om : hr.messages) {
+                    out.messages.push_back(PeerOutMessage{
+                        PeerMessage{SenderRole::AsReplica, std::move(om.msg)},
+                        om.delivery});
+                }
+                out.changes = std::move(hr.changes);
+                out.subscriptions = std::move(hr.subscriptions);
+                if (failed(std::holds_alternative<ErrorMsg>(msg->payload))) {
+                    return O::failed;
+                }
+                return self.replica->state() == Replica::State::Live ? O::live
+                                                                     : O::ok;
+            } catch (...) {
+                error = std::current_exception();
+                return replica_in_error() ? O::threw_fatal : O::threw;
+            }
+        }
+    };
+
+    /// Our Replica's hello, in the Replica role, naming the tables we own.
+    void append_own_hello(std::vector<PeerOutMessage>& out) {
+        auto hello = replica->hello();
+        auto& h = std::get<HelloMsg>(hello.msg);
+        h.owned_tables = my_tables;
+        h.last_seq = -1;  // Peer directions use different seq keys
+        out.push_back(PeerOutMessage{
+            PeerMessage{SenderRole::AsReplica, std::move(hello.msg)},
+            hello.delivery});
+    }
+
+    /// Step the machine on one event and carry out what it decides. The
+    /// new state is committed after the commands have run.
+    PeerHandleResult dispatch(machine::PeerEvent event, const PeerMessage* msg) {
+        using K = machine::PeerCmdKind;
+        machine::PeerInput in;
+        in.is_server = is_server();
+        in.is_hello = msg && std::holds_alternative<HelloMsg>(msg->payload);
+        Fx fx{*this, msg, {}, {}, {}};
+        auto step = machine::peer_step(state, vars, event, in, fx);
+
+        PeerHandleResult out;
+        std::exception_ptr raise;
+        for (const auto& cmd : step.cmds) {
+            switch (cmd.kind) {
+            case K::create_roles:
+                create_master();
+                create_replica();
+                break;
+            case K::destroy_roles:
+                master.reset();
+                replica.reset();
+                break;
+            case K::send_own_hello:
+                append_own_hello(out.messages);
+                break;
+            case K::send_forwarded:
+                out = std::move(fx.out);
+                break;
+            case K::flush_master:
+                for (auto& om : master->flush()) {
+                    out.messages.push_back(PeerOutMessage{
                         PeerMessage{SenderRole::AsMaster, std::move(om.msg)},
                         om.delivery});
                 }
-
-                // Also initiate our Replica's hello (to sync their tables).
-                auto our_hello = replica->hello();
-                auto& h = std::get<HelloMsg>(our_hello.msg);
-                h.owned_tables = my_tables;
-                h.last_seq = -1;  // Peer directions use different seq keys
-                result.messages.push_back(PeerOutMessage{
-                    PeerMessage{SenderRole::AsReplica, std::move(our_hello.msg)},
-                    our_hello.delivery});
-
-                note_forwarded_error(result, false);
-                return result;
+                break;
+            case K::reply_error_as_master:
+                out.messages.push_back(tagged(PeerMessage{
+                    SenderRole::AsMaster, ErrorMsg{cmd.code, cmd.text}}));
+                break;
+            case K::reply_error_as_replica:
+                out.messages.push_back(tagged(PeerMessage{
+                    SenderRole::AsReplica, ErrorMsg{cmd.code, cmd.text}}));
+                break;
+            case K::reply_outside_filter:
+                out.messages.push_back(tagged(PeerMessage{
+                    SenderRole::AsMaster,
+                    ErrorMsg{ErrorCode::OwnershipRejected,
+                             "table '" + fx.outside_table +
+                             "' is not in table_filter"}}));
+                break;
+            case K::raise:
+                raise = std::make_exception_ptr(Error(cmd.code, cmd.text));
+                break;
+            case K::rethrow:
+                raise = fx.error;
+                break;
             }
         }
 
-        // Subsequent AsReplica messages → forward to Master.
-        if (!master) {
-            result.messages.push_back(tagged(PeerMessage{
-                SenderRole::AsMaster,
-                ErrorMsg{ErrorCode::InvalidState,
-                         "master not initialized"}}));
-            return result;
+        const bool went_live = state != Peer::State::Live &&
+                               step.next == Peer::State::Live;
+        state = step.next;
+        vars = step.vars;
+        if (went_live) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "peer is live: owning {} tables, replicating {} tables",
+                        my_tables.size(), their_tables.size());
         }
-
-        auto master_resp = master->handle_message(msg.payload);
-        for (auto& om : master_resp) {
-            if (std::holds_alternative<DiffReadyMsg>(om.msg)) {
-                master_handshake_done = true;
-            }
-            result.messages.push_back(PeerOutMessage{
-                PeerMessage{SenderRole::AsMaster, std::move(om.msg)},
-                om.delivery});
-        }
-
-        note_forwarded_error(result, std::holds_alternative<ErrorMsg>(msg.payload));
-        return result;
-    }
-
-    PeerHandleResult handle_as_master(const PeerMessage& msg) {
-        PeerHandleResult result;
-
-        if (!replica) {
-            result.messages.push_back(tagged(PeerMessage{
-                SenderRole::AsReplica,
-                ErrorMsg{ErrorCode::InvalidState,
-                         "replica not initialized"}}));
-            return result;
-        }
-
-        // If this is a HelloMsg, patch schema_version and transition state.
-        Message forwarded = msg.payload;
-        if (auto* hello = std::get_if<HelloMsg>(&forwarded)) {
-            if (state == Peer::State::Negotiating) {
-                state = Peer::State::Diffing;
-            }
-            hello->schema_version = replica->schema_version();
-            hello->owned_tables = {};
-            hello->last_seq = -1;  // Peer directions use different seq keys
-        }
-
-        auto hr = replica->handle_message(forwarded);
-
-        for (auto& om : hr.messages) {
-            result.messages.push_back(PeerOutMessage{
-                PeerMessage{SenderRole::AsReplica, std::move(om.msg)},
-                om.delivery});
-        }
-        result.changes = std::move(hr.changes);
-        result.subscriptions = std::move(hr.subscriptions);
-
-        // Check if replica just went live.
-        if (replica->state() == Replica::State::Live) {
-            replica_handshake_done = true;
-        }
-        note_forwarded_error(result, std::holds_alternative<ErrorMsg>(msg.payload));
-
-        return result;
-    }
-
-    // An ErrorMsg, or an inner replica that has entered Error, is the
-    // peer's failure. check_live must not promote over it. The hello
-    // fingerprint rewrite stays: bucket hashes still carry the real one.
-    void note_forwarded_error(PeerHandleResult& result, bool inbound_error) {
-        bool failed = inbound_error ||
-            (replica && replica->state() == Replica::State::Error);
-        if (!failed) {
-            for (const auto& sent : result.messages) {
-                if (std::holds_alternative<ErrorMsg>(sent.msg.payload)) {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if (failed) state = Peer::State::Error;
-        else check_live();
+        if (raise) std::rethrow_exception(raise);
+        return out;
     }
 };
 
@@ -8241,69 +8752,18 @@ Peer::Peer(Peer&&) noexcept = default;
 Peer& Peer::operator=(Peer&&) noexcept = default;
 
 std::vector<PeerOutMessage> Peer::start() {
-    if (impl_->state != State::Init) {
-        throw Error(ErrorCode::InvalidState, "start() already called");
-    }
-    if (impl_->is_server()) {
-        throw Error(ErrorCode::InvalidState,
-                    "server peer must not call start()");
-    }
-
-    impl_->state = State::Negotiating;
-    impl_->my_tables = impl_->resolve_owned_patterns();
-    if (impl_->my_tables.empty()) {
-        throw Error(ErrorCode::InvalidState,
-            "owned_tables patterns matched no tables");
-    }
-    impl_->their_tables = impl_->complement_tables(impl_->my_tables);
-
-    impl_->create_master();
-    impl_->create_replica();
-
-    auto hello_out = impl_->replica->hello();
-    auto& h = std::get<HelloMsg>(hello_out.msg);
-    h.owned_tables = impl_->my_tables;
-    h.last_seq = -1;  // Peer directions use different seq keys
-
-    return {PeerOutMessage{
-        PeerMessage{SenderRole::AsReplica, std::move(hello_out.msg)},
-        hello_out.delivery}};
+    return impl_->dispatch(machine::PeerEvent::call_start, nullptr).messages;
 }
 
 std::vector<PeerOutMessage> Peer::flush() {
-    if (!impl_->master) return {};
-    if (impl_->state != State::Live && impl_->state != State::Diffing) return {};
-    // Until our Master has sent its handshake diff, the remote replica is
-    // not live and would reject a changeset. The session keeps the writes;
-    // the diff carries them and the session restarts there.
-    if (!impl_->master_handshake_done) return {};
-
-    auto msgs = impl_->master->flush();
-    std::vector<PeerOutMessage> result;
-    result.reserve(msgs.size());
-    for (auto& om : msgs) {
-        result.push_back(PeerOutMessage{
-            PeerMessage{SenderRole::AsMaster, std::move(om.msg)},
-            om.delivery});
-    }
-    return result;
+    return impl_->dispatch(machine::PeerEvent::call_flush, nullptr).messages;
 }
 
 PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
-    try {
-        if (msg.sender_role == SenderRole::AsReplica) {
-            return impl_->handle_as_replica(msg);
-        } else {
-            return impl_->handle_as_master(msg);
-        }
-    } catch (...) {
-        // Apply failures throw before note_forwarded_error can observe the
-        // inner replica. A recoverable sequence gap leaves it Live.
-        if (impl_->replica && impl_->replica->state() == Replica::State::Error) {
-            impl_->state = State::Error;
-        }
-        throw;
-    }
+    return impl_->dispatch(msg.sender_role == SenderRole::AsReplica
+                               ? machine::PeerEvent::recv_as_replica
+                               : machine::PeerEvent::recv_as_master,
+                           &msg);
 }
 
 SubscriptionId Peer::subscribe(const std::string& sql) {
@@ -8323,11 +8783,7 @@ void Peer::unsubscribe(SubscriptionId id) {
 }
 
 void Peer::reset() {
-    impl_->state = State::Init;
-    impl_->master.reset();
-    impl_->replica.reset();
-    impl_->master_handshake_done = false;
-    impl_->replica_handshake_done = false;
+    impl_->dispatch(machine::PeerEvent::call_reset, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
 }
 

@@ -1,0 +1,279 @@
+# Copyright 2026 The sqlpipe Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Peer session machine. This file is the source: see replica.yaml for
+# how the definition is read and what is generated from it.
+#
+# A Peer is a Master for the tables it owns and a Replica for the tables
+# the other side owns, behind one symmetric API. This machine covers what
+# is the Peer's own: who owns what, when the two inner sessions exist, and
+# when the pair counts as Live. Each inner session is its own machine
+# (master.yaml, replica.yaml); the Peer forwards messages to them through
+# effects and reads only how the forward ended.
+
+name: Peer
+state_type: 'Peer::State'
+states: [Init, Negotiating, Diffing, Live, Error]
+initial: Init
+
+vars:
+  has_roles:
+    type: bool
+    initial: 'false'
+    desc: The inner Master and Replica exist (ownership is settled).
+  master_done:
+    type: bool
+    initial: 'false'
+    desc: >-
+      Our Master has sent its handshake diff, so the remote replica is, or
+      is about to be, live.
+  replica_done:
+    type: bool
+    initial: 'false'
+    desc: Our Replica has reached Live.
+
+input:
+  is_hello: {type: bool, desc: the message is a HelloMsg}
+  is_server: {type: bool, desc: 'PeerConfig::role is Server'}
+
+operators:
+  negotiating:
+    expr: 'msg.is_hello && (state == Init || (state == Negotiating && !has_roles))'
+    desc: >-
+      The first hello from the other side's replica settles ownership: on a
+      server that has not started, or on one whose earlier attempt failed
+      before the inner sessions were made.
+
+effects:
+  choose_ownership:
+    outcomes: [ok, none]
+    desc: >-
+      Resolve PeerConfig::owned_tables against the tracked tables; the
+      other side gets the rest. none: the patterns matched no table.
+  negotiate:
+    outcomes: [accepted, no_tables, outside_filter, rejected]
+    desc: >-
+      Decide on the ownership the other side asks for. no_tables: its hello
+      claims none. outside_filter: it claims a table outside table_filter.
+      rejected: approve_ownership said no.
+  open_and_forward_hello:
+    outcomes: [ok, diff_sent, failed, threw, threw_fatal, not_opened]
+    desc: >-
+      Create the inner sessions for the accepted ownership, forward the
+      hello to our Master, and add our Replica's own hello. not_opened: an
+      inner session could not be created (an unsupported table, say), and
+      neither exists. The rest as for forward_to_master.
+  forward_to_master:
+    outcomes: [ok, diff_sent, failed, threw, threw_fatal]
+    desc: >-
+      Give the message to our Master and collect its answers. diff_sent: it
+      answered with a DiffReady, so its side of the handshake is done.
+      failed: the message was an ErrorMsg, an answer was an ErrorMsg, or
+      our Replica is in Error. threw: an inner session threw and our
+      Replica is not in Error. threw_fatal: it threw and our Replica is.
+  forward_to_replica:
+    outcomes: [ok, live, failed, threw, threw_fatal]
+    desc: >-
+      Give the message to our Replica and collect its answers. live: our
+      Replica is Live afterwards. The rest as for forward_to_master.
+
+commands:
+  create_roles: {desc: create the inner Master and Replica for the chosen ownership}
+  destroy_roles: {desc: destroy the inner Master and Replica}
+  send_own_hello: {desc: 'send our Replica''s HelloMsg, naming the tables we own'}
+  send_forwarded: {desc: send the answers the forward collected}
+  flush_master: {desc: 'send what our Master''s flush() produces'}
+  reply_error_as_master: {args: [code, text], desc: 'send ErrorMsg in the Master role'}
+  reply_error_as_replica: {args: [code, text], desc: 'send ErrorMsg in the Replica role'}
+  reply_outside_filter: {desc: 'send OwnershipRejected naming the table outside table_filter'}
+  raise: {args: [code, text], desc: throw to the caller}
+  rethrow: {desc: rethrow what the inner session threw}
+
+events:
+  call_start: {desc: 'Peer::start()'}
+  call_flush: {desc: 'Peer::flush()'}
+  call_reset: {desc: 'Peer::reset()'}
+  recv_as_replica: {desc: a message the other side sent in its Replica role (for our Master)}
+  recv_as_master: {desc: a message the other side sent in its Master role (for our Replica)}
+
+transitions:
+  # ── start() ─────────────────────────────────────────────────────────
+  - name: start_again
+    on: call_start
+    from: [Negotiating, Diffing, Live, Error]
+    to: same
+    emits: [{raise: {code: InvalidState, text: 'start() already called'}}]
+
+  - name: start_on_server
+    on: call_start
+    from: [Init]
+    guard: msg.is_server
+    to: same
+    emits: [{raise: {code: InvalidState, text: server peer must not call start()}}]
+
+  - name: start
+    on: call_start
+    from: [Init]
+    effect: choose_ownership
+    outcomes:
+      ok:
+        to: Negotiating
+        updates: {has_roles: 'true'}
+        emits: [create_roles, send_own_hello]
+      none:
+        to: Negotiating
+        emits: [{raise: {code: InvalidState, text: owned_tables patterns matched no tables}}]
+
+  # ── flush() ─────────────────────────────────────────────────────────
+  - name: flush
+    on: call_flush
+    from: [Diffing, Live]
+    guard: 'has_roles && master_done'
+    to: same
+    emits: [flush_master]
+
+  - name: flush_not_ready
+    on: call_flush
+    from: '*'
+    to: same
+    desc: >-
+      Until our Master has sent its handshake diff, the remote replica is
+      not live. The capture session keeps the writes; the diff carries
+      them.
+
+  # ── reset() ─────────────────────────────────────────────────────────
+  - name: reset
+    on: call_reset
+    from: '*'
+    to: Init
+    updates: {has_roles: 'false', master_done: 'false', replica_done: 'false'}
+    emits: [destroy_roles]
+
+  # ── From the other side's Replica, for our Master ───────────────────
+  - name: negotiate
+    on: recv_as_replica
+    from: '*'
+    guard: negotiating()
+    effect: negotiate
+    outcomes:
+      no_tables:
+        to: Error
+        emits: [{reply_error_as_master: {code: ProtocolError, text: peer hello must include owned_tables}}]
+      outside_filter:
+        to: Error
+        emits: [reply_outside_filter]
+      rejected:
+        to: Error
+        emits: [{reply_error_as_master: {code: OwnershipRejected, text: ownership request rejected}}]
+      accepted:
+        effect: open_and_forward_hello
+        outcomes:
+          ok:
+            to: Diffing
+            updates: {has_roles: 'true'}
+            emits: [send_forwarded]
+          diff_sent:
+            to: Diffing
+            updates: {has_roles: 'true', master_done: 'true'}
+            emits: [send_forwarded]
+          failed:
+            to: Error
+            updates: {has_roles: 'true'}
+            emits: [send_forwarded]
+          threw:
+            to: Diffing
+            updates: {has_roles: 'true'}
+            emits: [rethrow]
+          threw_fatal:
+            to: Error
+            updates: {has_roles: 'true'}
+            emits: [rethrow]
+          not_opened:
+            to: Diffing
+            emits: [rethrow]
+
+  - name: for_master_without_roles
+    on: recv_as_replica
+    from: '*'
+    guard: '!has_roles'
+    to: same
+    emits: [{reply_error_as_master: {code: InvalidState, text: master not initialized}}]
+
+  - name: for_master
+    on: recv_as_replica
+    from: '*'
+    effect: forward_to_master
+    outcomes:
+      ok:
+        - guard: 'state != Error && master_done && replica_done'
+          to: Live
+          emits: [send_forwarded]
+        - to: same
+          emits: [send_forwarded]
+      diff_sent:
+        - guard: 'state != Error && replica_done'
+          to: Live
+          updates: {master_done: 'true'}
+          emits: [send_forwarded]
+        - to: same
+          updates: {master_done: 'true'}
+          emits: [send_forwarded]
+      failed:
+        to: Error
+        emits: [send_forwarded]
+      threw: {to: same, emits: [rethrow]}
+      threw_fatal: {to: Error, emits: [rethrow]}
+    desc: >-
+      An ErrorMsg, or an inner Replica in Error, is the Peer's failure, and
+      nothing promotes a failed Peer to Live.
+
+  # ── From the other side's Master, for our Replica ───────────────────
+  - name: for_replica_without_roles
+    on: recv_as_master
+    from: '*'
+    guard: '!has_roles'
+    to: same
+    emits: [{reply_error_as_replica: {code: InvalidState, text: replica not initialized}}]
+
+  - name: hello_for_replica
+    on: recv_as_master
+    from: [Negotiating]
+    guard: msg.is_hello
+    effect: forward_to_replica
+    outcomes:
+      ok: {to: Diffing, emits: [send_forwarded]}
+      live:
+        - guard: master_done
+          to: Live
+          updates: {replica_done: 'true'}
+          emits: [send_forwarded]
+        - to: Diffing
+          updates: {replica_done: 'true'}
+          emits: [send_forwarded]
+      failed: {to: Error, emits: [send_forwarded]}
+      threw: {to: Diffing, emits: [rethrow]}
+      threw_fatal: {to: Error, emits: [rethrow]}
+    desc: The other side's answer to our hello means ownership is agreed.
+
+  - name: for_replica
+    on: recv_as_master
+    from: '*'
+    effect: forward_to_replica
+    outcomes:
+      ok:
+        - guard: 'state != Error && master_done && replica_done'
+          to: Live
+          emits: [send_forwarded]
+        - to: same
+          emits: [send_forwarded]
+      live:
+        - guard: 'state != Error && master_done'
+          to: Live
+          updates: {replica_done: 'true'}
+          emits: [send_forwarded]
+        - to: same
+          updates: {replica_done: 'true'}
+          emits: [send_forwarded]
+      failed: {to: Error, emits: [send_forwarded]}
+      threw: {to: same, emits: [rethrow]}
+      threw_fatal: {to: Error, emits: [rethrow]}

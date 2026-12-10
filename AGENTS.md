@@ -167,9 +167,12 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
-- Generated so far: Replica and Master (one Master instance per diff
-  round, keyed by round id). Peer's ownership handshake and the Postgres
-  engine's sessions are still hand-written (🎯T123).
+- Generated: Replica, Master (one instance per diff round, keyed by
+  round id) and Peer (ownership, and when the pair counts as Live; it
+  forwards to the two inner machines through effects). The Postgres
+  engine's sessions in `dist/sqlpipe_pg.cpp` are still hand-written.
+  `formal/Sync.tla` models Replica and Master; `PeerMachine.tla` is
+  generated and syntax-checked but not model-checked.
 - A branch below an effect outcome may name another effect, so one
   transition can chain decisions (schema check, then bucket comparison).
   Each list of branches ends with one that has no guard, and machgen
