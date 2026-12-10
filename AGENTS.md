@@ -132,6 +132,31 @@ ordered reliable channels and in-process tests.
    keeps its sequence, and starts another round. Each round is stateless
    on the master, so an interrupted run resumes from whatever landed.
 
+### Session state machines
+
+The session logic is not hand-written. Each session machine is defined
+once in `machines/<name>.yaml` (states, events, guards, variable updates,
+effects with outcomes, emitted commands), and `tools/machgen` generates
+from it the C++ step function in `dist/sqlpipe.cpp` (between the
+`GENERATED SESSION MACHINES` markers) and the TLA+ model in `formal/`.
+The method is pigeon's (`docs/formal-state-machines.md` there).
+
+- **To change what a session does in some state, edit the YAML and run
+  `cd tools/machgen && GOWORK=off go run . --root ../..`.** Never edit
+  the generated section, and never add a session decision to the
+  executor. The gate fails when the generated code is stale.
+- The machine is pure: `(state, vars, event, msg) -> (state', vars',
+  commands)`. It never touches the database. A transition that depends
+  on a database operation names an `effect`; the executor runs it and
+  its outcome picks the branch.
+- The executor (`Replica::Impl::classify`, `Fx`, `dispatch`) supplies
+  the facts guards read, performs effects, and carries out commands. The
+  new state is committed after the commands run.
+- Guards and updates are written once in a small expression form that
+  the generator prints as both C++ and TLA+.
+- Generated so far: Replica. Master, Peer and the Postgres engine's
+  sessions are still hand-written (🎯T123).
+
 ### Key internals
 
 - **Schema fingerprinting** (`compute_schema_fingerprint`): sqlift
@@ -219,6 +244,8 @@ web/                           Wasm/TS (reduced surface)
   sqlpipe_wapi.cpp             Emscripten shim
   sqldeep_wapi.cpp             sqldeep transpiler shim
   src/                         TypeScript wrapper
+machines/                      Session machine definitions (the source)
+tools/machgen/                 Generator: machines/*.yaml -> C++ and TLA+
 formal/Convergence.tla         Abstract convergence model (manual)
 cvfile                         Build system
 ```

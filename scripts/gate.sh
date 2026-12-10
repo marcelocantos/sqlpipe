@@ -19,6 +19,9 @@ fi
 
 python3 scripts/check-docs.py
 
+echo "→ session machines generated from machines/*.yaml"
+(cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)
+
 echo "→ generated wrapper lockstep"
 python3 scripts/sync-wrappers.py --check
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"

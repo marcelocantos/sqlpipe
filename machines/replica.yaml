@@ -1,0 +1,412 @@
+# Copyright 2026 The sqlpipe Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Replica session machine. This file is the source: the C++ dispatch in
+# dist/sqlpipe.cpp and the TLA+ model in formal/ are generated from it by
+# tools/machgen. Do not write a session transition by hand anywhere else.
+#
+# The machine is a pure function
+#   (state, vars, event, msg) -> (state', vars', commands)
+# It never touches the database. Where a transition depends on the outcome
+# of a database operation it names an `effect`, which the executor runs and
+# whose outcome picks the branch. `emits` lists the commands the executor
+# must then carry out, in order. An event with no matching transition is
+# logged and dropped.
+#
+# For each event, transitions are tried top to bottom and the first whose
+# `from` and `guard` hold is taken.
+#
+# Expressions (guards, updates) use one small form that the generator turns
+# into both C++ and TLA+:
+#   names of vars, `state`, state names, constants, `msg.<field>`,
+#   integers, true/false, == != < <= > >= && || ! + - ?: and parentheses,
+#   and calls op() of an operator or extern declared below.
+
+name: Replica
+state_type: 'Replica::State'
+states: [Init, Handshake, DiffBuckets, DiffRows, Live, Error]
+initial: Init
+
+constants:
+  current_version: {cpp: kProtocolVersion, tla: '9', desc: newest protocol version}
+  base_version: {cpp: kBaseProtocolVersion, tla: '7', desc: oldest protocol version still spoken}
+
+vars:
+  seq:
+    type: seq
+    initial: '0'
+    desc: Last master sequence applied. Mirrors the value stored in the database.
+  round:
+    type: round
+    initial: '0'
+    desc: >-
+      Id of the diff round in progress, or of the last one. 0 before the
+      first round, after reset(), and in a protocol-7 session.
+  round_open:
+    type: bool
+    initial: 'false'
+    desc: >-
+      False once the round's complete diff has been applied. A duplicate of
+      that round's NeedBuckets arriving afterwards must not send the replica
+      back to hash rows for a round the master has closed.
+  wire_version:
+    type: u32
+    initial: current_version
+    desc: >-
+      Protocol version this replica is offering. Starts at
+      ReplicaConfig::protocol_version and drops to base_version when a
+      master refuses it.
+  unpaired:
+    type: int
+    initial: '0'
+    desc: >-
+      Complete diffs applied before their paired empty NeedBuckets arrived,
+      in a session without round ids. Each such NeedBuckets is ignored so
+      the replica stays Live. With round ids the trailing NeedBuckets is
+      dropped as stale instead.
+
+# Facts about the event that guards may read. The executor fills in the
+# fields the event defines; the rest keep their zero value.
+input:
+  version: {type: u32, desc: 'HelloMsg::protocol_version'}
+  last_seq: {type: seq, desc: 'HelloMsg::last_seq'}
+  seq: {type: seq, desc: 'sequence carried by a DiffReady or Changeset'}
+  round: {type: round, desc: 'round id carried by NeedBuckets, DiffReady or Error'}
+  partial: {type: bool, desc: 'DiffReadyMsg::partial'}
+  ranges_empty: {type: bool, desc: 'NeedBuckets asks for no ranges'}
+  tables_known: {type: bool, desc: 'every table a NeedBuckets names is tracked'}
+  schema_mismatch: {type: bool, desc: 'ErrorMsg code is SchemaMismatch'}
+  version_refusal: {type: bool, desc: 'ErrorMsg is a master refusing the offered protocol version'}
+
+operators:
+  stale:
+    expr: 'msg.round != 0 && (msg.round != round || !round_open)'
+    desc: >-
+      The message answers a round this replica has moved on from or already
+      finished. An answer with no id comes from a protocol-7 master and is
+      taken as current.
+  begin_round:
+    expr: 'wire_version >= current_version ? fresh_round() : 0'
+    desc: A new id for every round, never 0. Protocol 7 has no round ids.
+
+# Values only the executor can supply.
+externs:
+  fresh_round: {type: round, desc: a round id this replica has not used before}
+  stored_seq: {type: seq, desc: the sequence stored in the database}
+
+# Database operations whose outcome picks the branch.
+effects:
+  apply_diff:
+    outcomes: [ok, refused, failed]
+    desc: >-
+      Apply a complete diff and store its sequence, in one transaction.
+      refused: it names a table this replica does not take from the sender;
+      nothing changed. failed: the apply itself failed and was rolled back.
+  apply_partial_diff:
+    outcomes: [ok, refused, failed]
+    desc: Apply part of a diff. The stored sequence does not move.
+  apply_changeset:
+    outcomes: [ok, refused, failed]
+    desc: Apply a live changeset and store its sequence, in one transaction.
+  resolve_schema:
+    outcomes: [resolved, unresolved]
+    desc: >-
+      Ask the application, or adopt the master's schema, after a
+      SchemaMismatch.
+
+commands:
+  send_hello: {desc: send HelloMsg at wire_version}
+  send_bucket_hashes: {desc: hash every bucket and send BucketHashesMsg for the current round}
+  send_row_hashes: {desc: send RowHashesMsg for the ranges NeedBuckets asked for}
+  send_ack_seq: {desc: 'send AckMsg{seq}'}
+  send_ack_msg: {desc: 'send AckMsg{msg.seq}'}
+  note_remote_seq: {desc: record the sequence the master reported}
+  reply_error: {args: [code, text], desc: send ErrorMsg to the master}
+  reply_stale_diff: {desc: 'send ErrorMsg: the DiffReady sequence is below this replica''s'}
+  raise_seq_gap: {desc: 'throw ProtocolError: a changeset arrived out of sequence'}
+  rethrow: {desc: rethrow the error the effect reported}
+
+events:
+  call_hello: {desc: 'Replica::hello()'}
+  call_converge: {desc: 'Replica::converge()'}
+  call_reset: {desc: 'Replica::reset()'}
+  recv_hello: {desc: HelloMsg from the master}
+  recv_need_buckets: {desc: NeedBucketsMsg}
+  recv_diff_ready: {desc: DiffReadyMsg}
+  recv_changeset: {desc: ChangesetMsg}
+  recv_error: {desc: ErrorMsg}
+  recv_other: {desc: a message a master never sends}
+
+transitions:
+  # ── API calls ───────────────────────────────────────────────────────
+  - name: hello_called
+    on: call_hello
+    from: '*'
+    to: Handshake
+    emits: [send_hello]
+
+  - name: converge_called
+    on: call_converge
+    from: '*'
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [send_bucket_hashes]
+    desc: converge() starts a round from any state, Live included.
+
+  - name: reset_called
+    on: call_reset
+    from: '*'
+    to: Init
+    updates: {unpaired: '0', round: '0', round_open: 'false', seq: stored_seq()}
+    desc: Answers to the round the old link was running are now stale.
+
+  # ── HelloMsg ────────────────────────────────────────────────────────
+  - name: hello_wrong_version
+    on: recv_hello
+    from: [Handshake]
+    guard: 'msg.version != wire_version'
+    to: Error
+    emits: [{reply_error: {code: ProtocolError, text: unsupported protocol version}}]
+    desc: The master answers at the version this replica offered.
+
+  - name: hello_fast_reconnect
+    on: recv_hello
+    from: [Handshake]
+    guard: 'msg.last_seq > 0 && msg.last_seq == seq'
+    to: Live
+    emits: [note_remote_seq, send_ack_seq]
+    log: {level: Info, text: 'fast reconnect: seq match, skipping diff sync'}
+
+  - name: hello_begin_round
+    on: recv_hello
+    from: [Handshake]
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [note_remote_seq, send_bucket_hashes]
+
+  - name: hello_unexpected
+    on: recv_hello
+    from: '*'
+    to: Error
+    emits: [{reply_error: {code: InvalidState, text: received HelloMsg in unexpected state}}]
+
+  # ── NeedBucketsMsg ──────────────────────────────────────────────────
+  - name: need_stale
+    on: recv_need_buckets
+    from: '*'
+    guard: stale()
+    to: same
+    log: {level: Info, text: ignoring NeedBuckets from an earlier diff round}
+
+  - name: need_already_satisfied
+    on: recv_need_buckets
+    from: '*'
+    guard: 'msg.ranges_empty && (unpaired > 0 || state == Live)'
+    to: same
+    updates: {unpaired: 'unpaired > 0 ? unpaired - 1 : 0'}
+    log: {level: Info, text: ignoring NeedBuckets already satisfied by DiffReady}
+    desc: >-
+      An empty NeedBuckets while Live has no round left to open: it is the
+      partner of a DiffReady that already arrived, or a duplicate. Stepping
+      to DiffRows would reject every later changeset.
+
+  - name: need_unexpected
+    on: recv_need_buckets
+    from: [Init, Handshake, DiffRows, Error]
+    to: Error
+    emits: [{reply_error: {code: InvalidState, text: received NeedBucketsMsg in unexpected state}}]
+
+  - name: need_untracked_table
+    on: recv_need_buckets
+    from: [DiffBuckets, Live]
+    guard: '!msg.tables_known'
+    to: same
+    emits: [{reply_error: {code: ProtocolError, text: row hash names an untracked table}}]
+
+  - name: need_all_match
+    on: recv_need_buckets
+    from: [DiffBuckets, Live]
+    guard: msg.ranges_empty
+    to: DiffRows
+    log: {level: Info, text: 'all buckets match, waiting for DiffReady'}
+
+  - name: need_rows
+    on: recv_need_buckets
+    from: [DiffBuckets, Live]
+    to: DiffRows
+    emits: [send_row_hashes]
+    desc: Accepted in DiffBuckets (a round in progress) and Live (re-convergence).
+
+  # ── DiffReadyMsg ────────────────────────────────────────────────────
+  - name: diff_stale
+    on: recv_diff_ready
+    from: '*'
+    guard: stale()
+    to: same
+    log: {level: Info, text: ignoring DiffReady from an earlier diff round}
+
+  - name: diff_below_seq_in_round
+    on: recv_diff_ready
+    from: [DiffBuckets, DiffRows]
+    guard: 'msg.seq < seq'
+    to: Error
+    emits: [reply_stale_diff]
+    desc: >-
+      Never apply an older history. An active round must fail visibly
+      rather than wait forever for an answer the master has already sent.
+
+  - name: diff_below_seq
+    on: recv_diff_ready
+    from: '*'
+    guard: 'msg.seq < seq'
+    to: same
+    updates: {unpaired: 'state == Live ? unpaired + 1 : unpaired'}
+    log: {level: Info, text: ignoring stale DiffReady}
+    desc: >-
+      A duplicate of a round that already applied arrives while Live, and
+      its empty NeedBuckets follows. Counting the refusal keeps that
+      NeedBuckets from entering DiffRows.
+
+  - name: diff_partial_out_of_round
+    on: recv_diff_ready
+    from: '*'
+    guard: 'msg.partial && state != DiffRows'
+    to: same
+    log: {level: Info, text: ignoring partial diff outside a row-hash round}
+    desc: >-
+      A partial diff answers this round's row hashes and nothing else.
+      Applying one from a finished round could put older rows over newer.
+
+  - name: diff_unexpected
+    on: recv_diff_ready
+    from: [Init, Handshake, Error]
+    to: Error
+    emits: [{reply_error: {code: InvalidState, text: received DiffReadyMsg in unexpected state}}]
+
+  - name: diff_partial
+    on: recv_diff_ready
+    from: [DiffRows]
+    guard: msg.partial
+    effect: apply_partial_diff
+    outcomes:
+      ok:
+        to: DiffBuckets
+        updates: {round: begin_round(), round_open: 'true'}
+        emits: [send_bucket_hashes]
+        log: {level: Info, text: 'partial diff applied, starting next round'}
+      refused: {to: same, emits: [rethrow]}
+      failed: {to: Error, emits: [rethrow]}
+    desc: >-
+      The rows are committed; the sequence is not adopted, so a replica
+      interrupted here is simply behind and the next round continues from
+      what it holds.
+
+  - name: diff_complete
+    on: recv_diff_ready
+    from: [DiffRows, DiffBuckets, Live]
+    effect: apply_diff
+    outcomes:
+      ok:
+        to: Live
+        updates:
+          seq: msg.seq
+          round_open: 'false'
+          unpaired: 'state != DiffRows && msg.round == 0 ? unpaired + 1 : unpaired'
+        emits: [send_ack_msg]
+        log: {level: Info, text: 'diff applied, entering live'}
+      refused: {to: same, emits: [rethrow]}
+      failed: {to: Error, emits: [rethrow]}
+    desc: >-
+      DiffRows means this round's NeedBuckets was already consumed. From
+      DiffBuckets or Live the diff arrived first; without a round id the
+      NeedBuckets that trails it is counted so it can be ignored.
+
+  # ── ChangesetMsg ────────────────────────────────────────────────────
+  - name: changeset_duplicate
+    on: recv_changeset
+    from: [Live]
+    guard: 'msg.seq <= seq'
+    to: same
+    emits: [send_ack_msg]
+    desc: Already applied, including a duplicate delivery of this sequence.
+
+  - name: changeset_gap
+    on: recv_changeset
+    from: [Live]
+    guard: 'msg.seq != seq + 1'
+    to: same
+    emits: [raise_seq_gap]
+    desc: >-
+      A gap is a transport problem and leaves the state alone so the
+      missing changeset can still be applied.
+
+  - name: changeset_apply
+    on: recv_changeset
+    from: [Live]
+    effect: apply_changeset
+    outcomes:
+      ok: {to: same, updates: {seq: msg.seq}, emits: [send_ack_msg]}
+      refused: {to: same, emits: [rethrow]}
+      failed: {to: Error, emits: [rethrow]}
+
+  - name: changeset_early
+    on: recv_changeset
+    from: '*'
+    to: same
+    emits: [{reply_error: {code: InvalidState, text: received ChangesetMsg in unexpected state}}]
+    desc: >-
+      A changeset that arrives during converge is early, not fatal:
+      latching Error here would make the in-flight DiffReady refuse.
+
+  # ── ErrorMsg ────────────────────────────────────────────────────────
+  - name: error_stale
+    on: recv_error
+    from: '*'
+    guard: stale()
+    to: same
+    log: {level: Info, text: ignoring Error from an earlier diff round}
+
+  - name: error_schema_mismatch
+    on: recv_error
+    from: '*'
+    guard: msg.schema_mismatch
+    effect: resolve_schema
+    outcomes:
+      resolved:
+        to: Init
+        updates: {seq: stored_seq()}
+        log: {level: Info, text: 'schema mismatch resolved, resetting to Init'}
+      unresolved:
+        to: Error
+        log: {level: Error, text: received error from master}
+
+  - name: error_version_refused_hello
+    on: recv_error
+    from: [Handshake]
+    guard: 'msg.version_refusal && wire_version != base_version'
+    to: Handshake
+    updates: {wire_version: base_version}
+    emits: [send_hello]
+    log: {level: Info, text: master refused the offered protocol version; offering the base version}
+
+  - name: error_version_refused_round
+    on: recv_error
+    from: [DiffBuckets]
+    guard: 'msg.version_refusal && wire_version != base_version'
+    to: DiffBuckets
+    updates: {wire_version: base_version, round: '0', round_open: 'true'}
+    emits: [send_bucket_hashes]
+    log: {level: Info, text: master refused the offered protocol version; offering the base version}
+
+  - name: error_fatal
+    on: recv_error
+    from: '*'
+    to: Error
+    log: {level: Error, text: received error from master}
+
+  # ── Anything else ───────────────────────────────────────────────────
+  - name: unexpected_message
+    on: recv_other
+    from: '*'
+    to: same
+    emits: [{reply_error: {code: InvalidState, text: unexpected message type from master}}]

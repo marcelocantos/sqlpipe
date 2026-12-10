@@ -1818,6 +1818,474 @@ void require_tables(const Changeset& data,
 
 } // namespace sqlpipe::detail
 
+// ── GENERATED SESSION MACHINES: begin (tools/machgen from machines/*.yaml; do not edit) ──
+
+namespace sqlpipe::machine {
+
+// Replica session machine. Generated from machines/replica.yaml.
+
+enum class ReplicaEvent : std::uint8_t {
+    call_hello,  ///< Replica::hello()
+    call_converge,  ///< Replica::converge()
+    call_reset,  ///< Replica::reset()
+    recv_hello,  ///< HelloMsg from the master
+    recv_need_buckets,  ///< NeedBucketsMsg
+    recv_diff_ready,  ///< DiffReadyMsg
+    recv_changeset,  ///< ChangesetMsg
+    recv_error,  ///< ErrorMsg
+    recv_other,  ///< a message a master never sends
+};
+
+/// Which transition a step took. `none` means the event had no
+/// transition and was dropped.
+enum class ReplicaTransition : std::uint8_t {
+    none,
+    hello_called,
+    converge_called,
+    reset_called,
+    hello_wrong_version,
+    hello_fast_reconnect,
+    hello_begin_round,
+    hello_unexpected,
+    need_stale,
+    need_already_satisfied,
+    need_unexpected,
+    need_untracked_table,
+    need_all_match,
+    need_rows,
+    diff_stale,
+    diff_below_seq_in_round,
+    diff_below_seq,
+    diff_partial_out_of_round,
+    diff_unexpected,
+    diff_partial,
+    diff_complete,
+    changeset_duplicate,
+    changeset_gap,
+    changeset_apply,
+    changeset_early,
+    error_stale,
+    error_schema_mismatch,
+    error_version_refused_hello,
+    error_version_refused_round,
+    error_fatal,
+    unexpected_message,
+};
+
+inline const char* transition_name(ReplicaTransition t) {
+    switch (t) {
+    case ReplicaTransition::none: return "none";
+    case ReplicaTransition::hello_called: return "hello_called";
+    case ReplicaTransition::converge_called: return "converge_called";
+    case ReplicaTransition::reset_called: return "reset_called";
+    case ReplicaTransition::hello_wrong_version: return "hello_wrong_version";
+    case ReplicaTransition::hello_fast_reconnect: return "hello_fast_reconnect";
+    case ReplicaTransition::hello_begin_round: return "hello_begin_round";
+    case ReplicaTransition::hello_unexpected: return "hello_unexpected";
+    case ReplicaTransition::need_stale: return "need_stale";
+    case ReplicaTransition::need_already_satisfied: return "need_already_satisfied";
+    case ReplicaTransition::need_unexpected: return "need_unexpected";
+    case ReplicaTransition::need_untracked_table: return "need_untracked_table";
+    case ReplicaTransition::need_all_match: return "need_all_match";
+    case ReplicaTransition::need_rows: return "need_rows";
+    case ReplicaTransition::diff_stale: return "diff_stale";
+    case ReplicaTransition::diff_below_seq_in_round: return "diff_below_seq_in_round";
+    case ReplicaTransition::diff_below_seq: return "diff_below_seq";
+    case ReplicaTransition::diff_partial_out_of_round: return "diff_partial_out_of_round";
+    case ReplicaTransition::diff_unexpected: return "diff_unexpected";
+    case ReplicaTransition::diff_partial: return "diff_partial";
+    case ReplicaTransition::diff_complete: return "diff_complete";
+    case ReplicaTransition::changeset_duplicate: return "changeset_duplicate";
+    case ReplicaTransition::changeset_gap: return "changeset_gap";
+    case ReplicaTransition::changeset_apply: return "changeset_apply";
+    case ReplicaTransition::changeset_early: return "changeset_early";
+    case ReplicaTransition::error_stale: return "error_stale";
+    case ReplicaTransition::error_schema_mismatch: return "error_schema_mismatch";
+    case ReplicaTransition::error_version_refused_hello: return "error_version_refused_hello";
+    case ReplicaTransition::error_version_refused_round: return "error_version_refused_round";
+    case ReplicaTransition::error_fatal: return "error_fatal";
+    case ReplicaTransition::unexpected_message: return "unexpected_message";
+    }
+    return "?";
+}
+
+/// The Replica machine's variables.
+struct ReplicaVars {
+    /// Last master sequence applied. Mirrors the value stored in the
+    /// database.
+    Seq seq = 0;
+    /// Id of the diff round in progress, or of the last one. 0 before the
+    /// first round, after reset(), and in a protocol-7 session.
+    RoundId round = 0;
+    /// False once the round's complete diff has been applied. A duplicate
+    /// of that round's NeedBuckets arriving afterwards must not send the
+    /// replica back to hash rows for a round the master has closed.
+    bool round_open = false;
+    /// Protocol version this replica is offering. Starts at
+    /// ReplicaConfig::protocol_version and drops to base_version when a
+    /// master refuses it.
+    std::uint32_t wire_version = kProtocolVersion;
+    /// Complete diffs applied before their paired empty NeedBuckets
+    /// arrived, in a session without round ids. Each such NeedBuckets is
+    /// ignored so the replica stays Live. With round ids the trailing
+    /// NeedBuckets is dropped as stale instead.
+    int unpaired = 0;
+};
+
+/// Facts about an event that the Replica machine's guards read.
+struct ReplicaInput {
+    std::uint32_t version{};  ///< HelloMsg::protocol_version
+    Seq last_seq{};  ///< HelloMsg::last_seq
+    Seq seq{};  ///< sequence carried by a DiffReady or Changeset
+    RoundId round{};  ///< round id carried by NeedBuckets, DiffReady or Error
+    bool partial{};  ///< DiffReadyMsg::partial
+    bool ranges_empty{};  ///< NeedBuckets asks for no ranges
+    bool tables_known{};  ///< every table a NeedBuckets names is tracked
+    bool schema_mismatch{};  ///< ErrorMsg code is SchemaMismatch
+    bool version_refusal{};  ///< ErrorMsg is a master refusing the offered protocol version
+};
+
+/// Apply a complete diff and store its sequence, in one transaction.
+/// refused: it names a table this replica does not take from the sender;
+/// nothing changed. failed: the apply itself failed and was rolled back.
+enum class ReplicaApplyDiffOutcome : std::uint8_t { ok, refused, failed };
+
+/// Apply part of a diff. The stored sequence does not move.
+enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, failed };
+
+/// Apply a live changeset and store its sequence, in one transaction.
+enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
+
+/// Ask the application, or adopt the master's schema, after a
+/// SchemaMismatch.
+enum class ReplicaResolveSchemaOutcome : std::uint8_t { resolved, unresolved };
+
+enum class ReplicaCmdKind : std::uint8_t {
+    send_hello,  ///< send HelloMsg at wire_version
+    send_bucket_hashes,  ///< hash every bucket and send BucketHashesMsg for the current round
+    send_row_hashes,  ///< send RowHashesMsg for the ranges NeedBuckets asked for
+    send_ack_seq,  ///< send AckMsg{seq}
+    send_ack_msg,  ///< send AckMsg{msg.seq}
+    note_remote_seq,  ///< record the sequence the master reported
+    reply_error,  ///< send ErrorMsg to the master
+    reply_stale_diff,  ///< send ErrorMsg: the DiffReady sequence is below this replica's
+    raise_seq_gap,  ///< throw ProtocolError: a changeset arrived out of sequence
+    rethrow,  ///< rethrow the error the effect reported
+};
+
+/// A command the executor must carry out after a step.
+struct ReplicaCmd {
+    ReplicaCmdKind kind;
+    ErrorCode code{};
+    const char* text{};
+};
+
+/// The result of one step: where the machine goes and what the executor
+/// must do. Nothing is committed until the executor has run `cmds`.
+struct ReplicaStep {
+    Replica::State next{};
+    ReplicaVars vars;
+    ReplicaTransition transition = ReplicaTransition::none;
+    std::vector<ReplicaCmd> cmds;
+    LogLevel log_level = LogLevel::Debug;
+    const char* log = nullptr;
+};
+
+/// One step of the Replica machine. `fx` supplies the effects and externs the
+/// definition names; everything else is decided here.
+template <class Fx>
+ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEvent event,
+                         const ReplicaInput& msg, Fx& fx) {
+    using S = Replica::State;
+    ReplicaStep step;
+    step.next = state;
+    step.vars = v;
+    (void)msg; (void)fx;
+    switch (event) {
+    case ReplicaEvent::call_hello:
+        {
+            step.transition = ReplicaTransition::hello_called;
+            step.next = S::Handshake;
+            step.cmds.push_back({ReplicaCmdKind::send_hello});
+            return step;
+        }
+        break;
+    case ReplicaEvent::call_converge:
+        {
+            step.transition = ReplicaTransition::converge_called;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            return step;
+        }
+        break;
+    case ReplicaEvent::call_reset:
+        {
+            step.transition = ReplicaTransition::reset_called;
+            step.next = S::Init;
+            step.vars.unpaired = 0;
+            step.vars.round = 0;
+            step.vars.round_open = false;
+            step.vars.seq = fx.stored_seq();
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_hello:
+        if ((state == S::Handshake) && (msg.version != v.wire_version)) {
+            step.transition = ReplicaTransition::hello_wrong_version;
+            step.next = S::Error;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::ProtocolError, "unsupported protocol version"});
+            return step;
+        }
+        if ((state == S::Handshake) && ((msg.last_seq > 0) && (msg.last_seq == v.seq))) {
+            step.transition = ReplicaTransition::hello_fast_reconnect;
+            step.next = S::Live;
+            step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
+            step.cmds.push_back({ReplicaCmdKind::send_ack_seq});
+            step.log_level = LogLevel::Info;
+            step.log = "fast reconnect: seq match, skipping diff sync";
+            return step;
+        }
+        if (state == S::Handshake) {
+            step.transition = ReplicaTransition::hello_begin_round;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            return step;
+        }
+        {
+            step.transition = ReplicaTransition::hello_unexpected;
+            step.next = S::Error;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "received HelloMsg in unexpected state"});
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_need_buckets:
+        if (((msg.round != 0) && ((msg.round != v.round) || !(v.round_open)))) {
+            step.transition = ReplicaTransition::need_stale;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring NeedBuckets from an earlier diff round";
+            return step;
+        }
+        if (msg.ranges_empty && ((v.unpaired > 0) || (state == S::Live))) {
+            step.transition = ReplicaTransition::need_already_satisfied;
+            step.vars.unpaired = ((v.unpaired > 0) ? (v.unpaired - 1) : 0);
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring NeedBuckets already satisfied by DiffReady";
+            return step;
+        }
+        if (state == S::Init || state == S::Handshake || state == S::DiffRows || state == S::Error) {
+            step.transition = ReplicaTransition::need_unexpected;
+            step.next = S::Error;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "received NeedBucketsMsg in unexpected state"});
+            return step;
+        }
+        if ((state == S::DiffBuckets || state == S::Live) && !(msg.tables_known)) {
+            step.transition = ReplicaTransition::need_untracked_table;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::ProtocolError, "row hash names an untracked table"});
+            return step;
+        }
+        if ((state == S::DiffBuckets || state == S::Live) && msg.ranges_empty) {
+            step.transition = ReplicaTransition::need_all_match;
+            step.next = S::DiffRows;
+            step.log_level = LogLevel::Info;
+            step.log = "all buckets match, waiting for DiffReady";
+            return step;
+        }
+        if (state == S::DiffBuckets || state == S::Live) {
+            step.transition = ReplicaTransition::need_rows;
+            step.next = S::DiffRows;
+            step.cmds.push_back({ReplicaCmdKind::send_row_hashes});
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_diff_ready:
+        if (((msg.round != 0) && ((msg.round != v.round) || !(v.round_open)))) {
+            step.transition = ReplicaTransition::diff_stale;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring DiffReady from an earlier diff round";
+            return step;
+        }
+        if ((state == S::DiffBuckets || state == S::DiffRows) && (msg.seq < v.seq)) {
+            step.transition = ReplicaTransition::diff_below_seq_in_round;
+            step.next = S::Error;
+            step.cmds.push_back({ReplicaCmdKind::reply_stale_diff});
+            return step;
+        }
+        if (msg.seq < v.seq) {
+            step.transition = ReplicaTransition::diff_below_seq;
+            step.vars.unpaired = ((state == S::Live) ? (v.unpaired + 1) : v.unpaired);
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring stale DiffReady";
+            return step;
+        }
+        if (msg.partial && (state != S::DiffRows)) {
+            step.transition = ReplicaTransition::diff_partial_out_of_round;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring partial diff outside a row-hash round";
+            return step;
+        }
+        if (state == S::Init || state == S::Handshake || state == S::Error) {
+            step.transition = ReplicaTransition::diff_unexpected;
+            step.next = S::Error;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "received DiffReadyMsg in unexpected state"});
+            return step;
+        }
+        if ((state == S::DiffRows) && msg.partial) {
+            switch (fx.apply_partial_diff()) {
+            case ReplicaApplyPartialDiffOutcome::ok:
+                step.transition = ReplicaTransition::diff_partial;
+                step.next = S::DiffBuckets;
+                step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                step.vars.round_open = true;
+                step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                step.log_level = LogLevel::Info;
+                step.log = "partial diff applied, starting next round";
+                return step;
+            case ReplicaApplyPartialDiffOutcome::refused:
+                step.transition = ReplicaTransition::diff_partial;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            case ReplicaApplyPartialDiffOutcome::failed:
+                step.transition = ReplicaTransition::diff_partial;
+                step.next = S::Error;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            }
+            break;
+        }
+        if (state == S::DiffRows || state == S::DiffBuckets || state == S::Live) {
+            switch (fx.apply_diff()) {
+            case ReplicaApplyDiffOutcome::ok:
+                step.transition = ReplicaTransition::diff_complete;
+                step.next = S::Live;
+                step.vars.seq = msg.seq;
+                step.vars.round_open = false;
+                step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
+                step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                step.log_level = LogLevel::Info;
+                step.log = "diff applied, entering live";
+                return step;
+            case ReplicaApplyDiffOutcome::refused:
+                step.transition = ReplicaTransition::diff_complete;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            case ReplicaApplyDiffOutcome::failed:
+                step.transition = ReplicaTransition::diff_complete;
+                step.next = S::Error;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            }
+            break;
+        }
+        break;
+    case ReplicaEvent::recv_changeset:
+        if ((state == S::Live) && (msg.seq <= v.seq)) {
+            step.transition = ReplicaTransition::changeset_duplicate;
+            step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+            return step;
+        }
+        if ((state == S::Live) && (msg.seq != (v.seq + 1))) {
+            step.transition = ReplicaTransition::changeset_gap;
+            step.cmds.push_back({ReplicaCmdKind::raise_seq_gap});
+            return step;
+        }
+        if (state == S::Live) {
+            switch (fx.apply_changeset()) {
+            case ReplicaApplyChangesetOutcome::ok:
+                step.transition = ReplicaTransition::changeset_apply;
+                step.vars.seq = msg.seq;
+                step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                return step;
+            case ReplicaApplyChangesetOutcome::refused:
+                step.transition = ReplicaTransition::changeset_apply;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            case ReplicaApplyChangesetOutcome::failed:
+                step.transition = ReplicaTransition::changeset_apply;
+                step.next = S::Error;
+                step.cmds.push_back({ReplicaCmdKind::rethrow});
+                return step;
+            }
+            break;
+        }
+        {
+            step.transition = ReplicaTransition::changeset_early;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "received ChangesetMsg in unexpected state"});
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_error:
+        if (((msg.round != 0) && ((msg.round != v.round) || !(v.round_open)))) {
+            step.transition = ReplicaTransition::error_stale;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring Error from an earlier diff round";
+            return step;
+        }
+        if (msg.schema_mismatch) {
+            switch (fx.resolve_schema()) {
+            case ReplicaResolveSchemaOutcome::resolved:
+                step.transition = ReplicaTransition::error_schema_mismatch;
+                step.next = S::Init;
+                step.vars.seq = fx.stored_seq();
+                step.log_level = LogLevel::Info;
+                step.log = "schema mismatch resolved, resetting to Init";
+                return step;
+            case ReplicaResolveSchemaOutcome::unresolved:
+                step.transition = ReplicaTransition::error_schema_mismatch;
+                step.next = S::Error;
+                step.log_level = LogLevel::Error;
+                step.log = "received error from master";
+                return step;
+            }
+            break;
+        }
+        if ((state == S::Handshake) && (msg.version_refusal && (v.wire_version != kBaseProtocolVersion))) {
+            step.transition = ReplicaTransition::error_version_refused_hello;
+            step.next = S::Handshake;
+            step.vars.wire_version = kBaseProtocolVersion;
+            step.cmds.push_back({ReplicaCmdKind::send_hello});
+            step.log_level = LogLevel::Info;
+            step.log = "master refused the offered protocol version; offering the base version";
+            return step;
+        }
+        if ((state == S::DiffBuckets) && (msg.version_refusal && (v.wire_version != kBaseProtocolVersion))) {
+            step.transition = ReplicaTransition::error_version_refused_round;
+            step.next = S::DiffBuckets;
+            step.vars.wire_version = kBaseProtocolVersion;
+            step.vars.round = 0;
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "master refused the offered protocol version; offering the base version";
+            return step;
+        }
+        {
+            step.transition = ReplicaTransition::error_fatal;
+            step.next = S::Error;
+            step.log_level = LogLevel::Error;
+            step.log = "received error from master";
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_other:
+        {
+            step.transition = ReplicaTransition::unexpected_message;
+            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "unexpected message type from master"});
+            return step;
+        }
+        break;
+    }
+    return step;
+}
+
+} // namespace sqlpipe::machine
+
+// ── GENERATED SESSION MACHINES: end ──
+
 // ── master.cpp ──────────────────────────────────────────────────
 namespace sqlpipe {
 
@@ -5892,13 +6360,6 @@ struct Replica::Impl {
 #endif
 #endif
     ReplicaConfig  config;
-    Seq            seq = 0;
-    Replica::State state = Replica::State::Init;
-    // DiffReady messages applied before their paired empty NeedBuckets
-    // arrived. Best-effort NeedBuckets can be delivered after the reliable
-    // DiffReady; each such empty NeedBuckets is ignored so the replica
-    // stays Live and keeps applying changesets.
-    int unpaired_early_diff_ready = 0;
     QueryWatch     watch;
     /// Remote sequence last supplied by the master. Empty until known.
     std::optional<Seq> observed_remote_seq;
@@ -5910,29 +6371,21 @@ struct Replica::Impl {
     /// config.queue_while_predicting is set.
     std::vector<Message> prediction_queue;
 
-    /// Protocol version this replica is offering. Starts at
-    /// config.protocol_version and drops to kBaseProtocolVersion when a
-    /// master refuses it.
-    std::uint32_t wire_version = kProtocolVersion;
-    /// Id of the diff round in progress, or of the last one. 0 before the
-    /// first round, after reset(), and in a protocol-7 session.
-    RoundId round = 0;
+    // ── Session ─────────────────────────────────────────────────────
+    // Every session decision is made by machine::replica_step, which is
+    // generated from machines/replica.yaml. The code here supplies the
+    // facts that function reads (classify), performs the database effects
+    // it names (Fx), and carries out the commands it emits (dispatch). It
+    // decides nothing: to change what the replica does in some state, edit
+    // the definition and regenerate.
+    Replica::State        state = Replica::State::Init;
+    machine::ReplicaVars  vars;
     /// Round ids count up from a random start, so two replicas of one
     /// master do not pick the same id.
     RoundId next_round = std::random_device{}() |
                          (static_cast<RoundId>(std::random_device{}()) << 32);
-
-    /// False once the round's complete diff has been applied. A duplicate
-    /// of that round's NeedBuckets arriving afterwards must not send the
-    /// replica back to hash rows for a round the master has closed.
-    bool round_open = false;
-
-    /// True for an answer to a round this replica has moved on from or
-    /// already finished. An answer with no id comes from a protocol-7
-    /// master and is taken as current, as it always was.
-    bool stale(RoundId answered) const {
-        return answered != 0 && (answered != round || !round_open);
-    }
+    /// The transition the last dispatch took, for tests and tracing.
+    machine::ReplicaTransition last_transition = machine::ReplicaTransition::none;
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
         : db(db_), config(std::move(cfg)), watch(db_) {
@@ -5941,7 +6394,7 @@ struct Replica::Impl {
                         "unsupported ReplicaConfig::protocol_version: " +
                         std::to_string(config.protocol_version));
         }
-        wire_version = config.protocol_version;
+        vars.wire_version = config.protocol_version;
     }
 #ifndef EMSCRIPTEN
 #ifdef SQLPIPE_HAVE_POSTGRES
@@ -5964,80 +6417,34 @@ struct Replica::Impl {
         }
     }
 
-    /// Start a diff round: hash every bucket and wait for NeedBuckets.
-    OutMessage begin_round() {
-        report(DiffPhase::ComputingBuckets, {}, 0, 0);
-        auto buckets = detail::compute_all_buckets(
-            db, filter(), config.bucket_size);
-        report(DiffPhase::ComputingBuckets, {},
-               static_cast<std::int64_t>(buckets.size()),
-               static_cast<std::int64_t>(buckets.size()));
-        auto sv = detail::compute_schema_fingerprint(db, filter());
-        state = Replica::State::DiffBuckets;
-        // A new id for every round, never 0. Protocol 7 has no round ids.
-        round = 0;
-        round_open = true;
-        if (wire_version >= kProtocolVersion) {
-            if (++next_round == 0) ++next_round;
-            round = next_round;
-        }
-        SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                    "sending {} bucket hashes (seq={})", buckets.size(), seq);
-        return tagged(Message{BucketHashesMsg{
-            std::move(buckets), seq, wire_version, sv, round}});
-    }
-
-    OutMessage hello_msg() {
-        state = Replica::State::Handshake;
-        return tagged(Message{HelloMsg{wire_version,
-            detail::compute_schema_fingerprint(db, filter()), {}, seq}});
-    }
-
     void init() {
         detail::ensure_meta_table(db);
-        seq = detail::read_seq(db, config.seq_key);
+        vars.seq = detail::read_seq(db, config.seq_key);
         // Validate tracked tables up front so an unsupported table (WITHOUT
         // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
         // handle safely) is rejected at construction rather than mid-handshake
         // (F1).
         detail::get_tracked_tables(db, filter(),
             config.on_log ? &config.on_log : nullptr);
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", seq);
+        SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
 
-    std::vector<ChangeEvent> apply_changeset(const Changeset& data, Seq new_seq) {
-        // Already applied, including a duplicate delivery of this sequence.
-        // A gap still refuses the changeset; a resend does not.
-        if (new_seq <= seq) return {};
-        if (new_seq != seq + 1) {
-            throw Error(ErrorCode::ProtocolError,
-                        "changeset seq gap: expected " +
-                        std::to_string(seq + 1) + ", got " +
-                        std::to_string(new_seq));
-        }
-        // The sender may only change tables this replica takes from it. The
-        // check runs before the latch: a refused changeset changes nothing
-        // and leaves the replica Live (T106).
-        {
-            auto tracked = detail::get_tracked_tables(db, filter());
-            detail::require_tables(
-                data, std::set<std::string>(tracked.begin(), tracked.end()),
-                "changeset");
-        }
-        // A seq gap is a transport problem and leaves the state alone so the
-        // missing changeset can still be applied. A failure of this apply
-        // cannot: the caller may catch it and otherwise read the replica as Live.
-        struct LatchError {
-            Replica::State* state;
-            bool failed = true;
-            ~LatchError() { if (failed) *state = Replica::State::Error; }
-        } latch{&state};
-        // One transaction for the rows and the sequence. A failure rolls
-        // both back so a partial apply is not committed and the persisted
-        // sequence does not move past unapplied data.
+    std::set<std::string> tracked_set() {
+        auto tracked = detail::get_tracked_tables(db, filter());
+        return {tracked.begin(), tracked.end()};
+    }
+
+    // ── Effects: the database operations the machine names ──────────
+
+    /// Rows and sequence of one live changeset, in one transaction. The
+    /// caller has checked the sequence and the tables.
+    std::vector<ChangeEvent> apply_changeset_rows(const Changeset& data, Seq new_seq) {
         // The suppressor outlives the transaction guard so a rollback cannot
         // run the same user triggers the apply just skipped.
         detail::IgnoreTriggerWrites ignore_triggers(db);
+        // One transaction for the rows and the sequence. A failure rolls
+        // both back so a partial apply is not committed and the persisted
+        // sequence does not move past unapplied data.
         detail::exec(db, "BEGIN");
         bool committed = false;
         struct TxGuard {
@@ -6101,200 +6508,29 @@ struct Replica::Impl {
         detail::write_seq(db, new_seq, config.seq_key);
         detail::exec(db, "COMMIT");
         committed = true;
-        seq = new_seq;
         observed_remote_seq = new_seq;
-        latch.failed = false;
         return events;
     }
 
-    HandleResult handle_hello_from_master(const HelloMsg& m) {
-        if (state != Replica::State::Handshake) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "received HelloMsg in unexpected state"}})}, {}, {}};
+    /// Names in a diff are data. A delete or patchset that names a table
+    /// this replica does not take from the sender, or that closes the
+    /// quotes around an identifier, must not run.
+    void check_diff_tables(const DiffReadyMsg& m) {
+        auto known = tracked_set();
+        for (const auto& td : m.deletes) {
+            if (!known.contains(td.table)) {
+                throw Error(ErrorCode::ProtocolError,
+                            "diff delete names an untracked table");
+            }
         }
-        // The master answers at the version this replica offered.
-        if (m.protocol_version != wire_version) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                "unsupported protocol version"}})}, {}, {}};
-        }
-
-        // -1 means the master did not report a sequence (unknown).
-        if (m.last_seq >= 0) observed_remote_seq = m.last_seq;
-
-        // Fast reconnect: master confirmed seq match — skip to Live.
-        if (m.last_seq > 0 && m.last_seq == seq) {
-            state = Replica::State::Live;
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "fast reconnect: seq match ({}), skipping diff sync", seq);
-            return {{tagged(Message{AckMsg{seq}})}, {}, {}};
-        }
-
-        return {{begin_round()}, {}, {}};
+        detail::require_tables(m.patchset, known, "diff patchset");
     }
 
-    /// An answer to a round this replica abandoned (it converged again, or
-    /// was reset) changes nothing: not the rows, not the state (T51).
-    HandleResult ignore_stale(const char* what) {
-        SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                    "ignoring {} from an earlier diff round", what);
-        return {};
-    }
-
-    HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
-        // An empty NeedBuckets while Live has no round left to open.
-        // converge() enters DiffBuckets before its own NeedBuckets is
-        // sent, so this is either the partner of a DiffReady that already
-        // arrived, or a duplicate of a NeedBuckets that round already
-        // consumed. Stepping to DiffRows rejects every later changeset,
-        // and a replica stuck there blocks the next converge(). A new
-        // round's empty NeedBuckets still arrives in DiffBuckets, where
-        // the counter drops one that belonged to a DiffReady applied
-        // before its NeedBuckets.
-        if (m.ranges.empty() &&
-            (unpaired_early_diff_ready > 0 || state == Replica::State::Live)) {
-            if (unpaired_early_diff_ready > 0) --unpaired_early_diff_ready;
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "ignoring NeedBuckets already satisfied by DiffReady");
-            return {};
-        }
-
-        // Accept in DiffBuckets (normal handshake) or Live (re-convergence).
-        if (state != Replica::State::DiffBuckets &&
-            state != Replica::State::Live) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "received NeedBucketsMsg in unexpected state"}})}, {}, {}};
-        }
-
-        auto tracked = detail::get_tracked_tables(db, filter());
-        std::set<std::string> known(tracked.begin(), tracked.end());
-        for (const auto& range : m.ranges) {
-            if (!known.contains(range.table)) {
-                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                    "row hash names an untracked table"}})}, {}, {}};
-            }
-        }
-
-        state = Replica::State::DiffRows;
-
-        if (m.ranges.empty()) {
-            // All buckets match; waiting for DiffReadyMsg.
-            SQLPIPE_LOG(config.on_log, LogLevel::Info, "all buckets match, waiting for DiffReady");
-            return {};
-        }
-
-        // Compute row hashes for requested ranges.
-        RowHashesMsg rh;
-        rh.round = round;
-        std::int64_t ranges_done = 0;
-        auto ranges_total = static_cast<std::int64_t>(m.ranges.size());
-        for (const auto& range : m.ranges) {
-            report(DiffPhase::ComputingRowHashes, range.table,
-                   ranges_done, ranges_total);
-            auto rows = detail::compute_row_hashes(
-                db, range.table, range.lo, range.hi);
-
-            RowHashesEntry entry;
-            entry.table = range.table;
-            entry.lo = range.lo;
-            entry.hi = range.hi;
-
-            // Run-length encode: group contiguous rowids.
-            if (!rows.empty()) {
-                RowHashRun current_run;
-                current_run.start_rowid = rows[0].rowid;
-                current_run.count = 1;
-                current_run.hashes.push_back(rows[0].hash);
-
-                for (std::size_t i = 1; i < rows.size(); ++i) {
-                    if (rows[i].rowid ==
-                        current_run.start_rowid + current_run.count) {
-                        // Contiguous.
-                        current_run.count++;
-                        current_run.hashes.push_back(rows[i].hash);
-                    } else {
-                        // Gap — start a new run.
-                        entry.runs.push_back(std::move(current_run));
-                        current_run = RowHashRun{};
-                        current_run.start_rowid = rows[i].rowid;
-                        current_run.count = 1;
-                        current_run.hashes.push_back(rows[i].hash);
-                    }
-                }
-                entry.runs.push_back(std::move(current_run));
-            }
-
-            rh.entries.push_back(std::move(entry));
-            ++ranges_done;
-        }
-
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "sending row hashes for {} ranges", m.ranges.size());
-        return {{tagged(Message{std::move(rh)})}, {}, {}};
-    }
-
-    HandleResult handle_diff_ready(const DiffReadyMsg& m) {
-        // Never apply an older history. A Live replica can ignore a late
-        // reply, but an active round must fail visibly rather than wait
-        // forever for a response the master has already sent.
-        if (m.seq < seq) {
-            if (state == Replica::State::DiffBuckets ||
-                state == Replica::State::DiffRows) {
-                state = Replica::State::Error;
-                auto detail = "DiffReady sequence " + std::to_string(m.seq) +
-                    " is below replica sequence " + std::to_string(seq) +
-                    "; master history may have been restored or replaced";
-                SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
-                return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
-                    std::move(detail)}})}, {}, {}};
-            }
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "ignoring stale DiffReady seq={} current={}", m.seq, seq);
-            // A duplicate of a round that already applied arrives while
-            // Live, and its empty NeedBuckets follows. Counting the
-            // refusal keeps that NeedBuckets from entering DiffRows to
-            // wait for a DiffReady that was refused.
-            if (state == Replica::State::Live) ++unpaired_early_diff_ready;
-            return {};
-        }
-
-        // A partial diff answers this round's row hashes and nothing else.
-        // One that arrives in any other state belongs to a round that is
-        // over; applying it could put older rows over newer ones.
-        if (m.partial && state != Replica::State::DiffRows) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "ignoring partial diff outside a row-hash round");
-            return {};
-        }
-
-        // Accept in DiffRows, DiffBuckets (normal handshake), or Live (re-convergence).
-        // DiffRows means the NeedBuckets for this round was already consumed.
-        const bool arrived_before_need =
-            state == Replica::State::DiffBuckets ||
-            state == Replica::State::Live;
-        if (state != Replica::State::DiffRows &&
-            state != Replica::State::DiffBuckets &&
-            state != Replica::State::Live) {
-            state = Replica::State::Error;
-            return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                "received DiffReadyMsg in unexpected state"}})}, {}, {}};
-        }
-
-        // Names in a delete are data. One that is not a tracked table, or
-        // that closes the quotes around an identifier, must not run.
-        {
-            auto tracked = detail::get_tracked_tables(db, filter());
-            std::set<std::string> known(tracked.begin(), tracked.end());
-            for (const auto& td : m.deletes) {
-                if (!known.contains(td.table)) {
-                    throw Error(ErrorCode::ProtocolError,
-                                "diff delete names an untracked table");
-                }
-            }
-            detail::require_tables(m.patchset, known, "diff patchset");
-        }
-
+    /// The patchset and deletes of a diff, in one transaction. A complete
+    /// diff also stores its sequence and must leave foreign keys valid; a
+    /// partial one does neither, since the rows it refers to may arrive in
+    /// a later round and the last round checks them all.
+    std::vector<ChangeEvent> apply_diff_rows(const DiffReadyMsg& m) {
         std::vector<ChangeEvent> events;
 
         // Save and disable foreign keys.
@@ -6310,13 +6546,6 @@ struct Replica::Impl {
         // exception never leaves the caller's connection with an open
         // transaction and FK enforcement disabled (F7).
         // User triggers must not run for the patchset or the rowid deletes.
-        // The name check above stays outside this latch: a hostile delete
-        // name is refused before the transaction and the replica stays Live.
-        struct LatchError {
-            Replica::State* state;
-            bool failed = true;
-            ~LatchError() { if (failed) *state = Replica::State::Error; }
-        } latch{&state};
         bool committed = false;
         struct TxGuard {
             sqlite3* db;
@@ -6413,126 +6642,292 @@ struct Replica::Impl {
             }
         }
 
-        if (m.partial) {
-            // The rows are committed; the sequence is not adopted, so a
-            // replica interrupted here is simply behind and the next
-            // converge() continues from what it holds (T107).
-            detail::exec(db, "COMMIT");
-            committed = true;
-            if (fk_was_on) {
-                detail::exec(db, "PRAGMA foreign_keys = ON");
-            }
-            latch.failed = false;
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "partial diff applied, starting next round");
-            return {{begin_round()}, std::move(events), {}};
+        if (!m.partial) {
+            // The sequence moves in the same transaction as the patch.
+            detail::write_seq(db, m.seq, config.seq_key);
         }
-
-        // Update seq inside the same transaction as the patch. The
-        // in-memory sequence moves only after COMMIT.
-        detail::write_seq(db, m.seq, config.seq_key);
-
         detail::exec(db, "COMMIT");
         committed = true;
-        seq = m.seq;
-        observed_remote_seq = m.seq;
-
         if (fk_was_on) {
             detail::exec(db, "PRAGMA foreign_keys = ON");
         }
-
-        latch.failed = false;
-        state = Replica::State::Live;
-        round_open = false;
-        // With a round id, the NeedBuckets that trails this diff is dropped
-        // as stale; only an id-less session needs the count.
-        if (arrived_before_need && m.round == 0) ++unpaired_early_diff_ready;
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff applied, entering live at seq={}", seq);
-
-        return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
+        if (!m.partial) observed_remote_seq = m.seq;
+        return events;
     }
 
-    // One phase visit for both Replica::handle_message and
-    // Replica::handle_messages. When changeset_for_notify is set and this
-    // message is a live ChangesetMsg, it receives that blob so the
-    // single-message path can pass it to QueryWatch::notify. The batch
-    // path leaves it null and notifies by affected table only.
-    HandleResult visit_master_message(const Message& msg,
-                                      const Changeset** changeset_for_notify = nullptr) {
-        return std::visit([&](const auto& m) -> HandleResult {
-            using T = std::decay_t<decltype(m)>;
+    /// What the machine asks of the database and the application while it
+    /// decides a step. Each effect reports its outcome; an error it met is
+    /// kept for the `rethrow` command.
+    struct Fx {
+        Impl&                    self;
+        const Message*           msg;
+        std::vector<ChangeEvent> events;
+        std::exception_ptr       error;
 
+        RoundId fresh_round() {
+            if (++self.next_round == 0) ++self.next_round;
+            return self.next_round;
+        }
+
+        Seq stored_seq() {
+            return detail::read_seq(self.db, self.config.seq_key);
+        }
+
+        // The check runs first and changes nothing, so a refused message
+        // leaves the replica where it was; a failure after it has rolled
+        // back and stops the replica.
+        template <class Outcome, class Check, class Apply>
+        Outcome guarded(Check check, Apply apply) {
+            try {
+                check();
+            } catch (...) {
+                error = std::current_exception();
+                return Outcome::refused;
+            }
+            try {
+                events = apply();
+            } catch (...) {
+                error = std::current_exception();
+                return Outcome::failed;
+            }
+            return Outcome::ok;
+        }
+
+        machine::ReplicaApplyDiffOutcome apply_diff() {
+            const auto& m = std::get<DiffReadyMsg>(*msg);
+            self.report(DiffPhase::ApplyingPatchset, {},
+                        0, static_cast<std::int64_t>(m.deletes.size()) + 1);
+            return guarded<machine::ReplicaApplyDiffOutcome>(
+                [&] { self.check_diff_tables(m); },
+                [&] { return self.apply_diff_rows(m); });
+        }
+
+        machine::ReplicaApplyPartialDiffOutcome apply_partial_diff() {
+            const auto& m = std::get<DiffReadyMsg>(*msg);
+            return guarded<machine::ReplicaApplyPartialDiffOutcome>(
+                [&] { self.check_diff_tables(m); },
+                [&] { return self.apply_diff_rows(m); });
+        }
+
+        machine::ReplicaApplyChangesetOutcome apply_changeset() {
+            const auto& m = std::get<ChangesetMsg>(*msg);
+            return guarded<machine::ReplicaApplyChangesetOutcome>(
+                [&] { detail::require_tables(m.data, self.tracked_set(), "changeset"); },
+                [&] { return self.apply_changeset_rows(m.data, m.seq); });
+        }
+
+        machine::ReplicaResolveSchemaOutcome resolve_schema() {
+            const auto& m = std::get<ErrorMsg>(*msg);
+            bool resolved = false;
+            if (self.config.on_schema_mismatch) {
+                auto my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
+                resolved = self.config.on_schema_mismatch(
+                    m.remote_schema_version, my_sv, m.remote_schema_sql);
+            } else if (!m.remote_schema_sql.empty()) {
+                resolved = detail::auto_migrate_schema(
+                    self.db, m.remote_schema_sql, self.config.on_log);
+            }
+            return resolved ? machine::ReplicaResolveSchemaOutcome::resolved
+                            : machine::ReplicaResolveSchemaOutcome::unresolved;
+        }
+    };
+
+    // ── Commands: what the machine tells the executor to do ─────────
+
+    OutMessage bucket_hashes_msg(const machine::ReplicaVars& v) {
+        report(DiffPhase::ComputingBuckets, {}, 0, 0);
+        auto buckets = detail::compute_all_buckets(
+            db, filter(), config.bucket_size);
+        report(DiffPhase::ComputingBuckets, {},
+               static_cast<std::int64_t>(buckets.size()),
+               static_cast<std::int64_t>(buckets.size()));
+        auto sv = detail::compute_schema_fingerprint(db, filter());
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "sending {} bucket hashes (seq={})", buckets.size(), v.seq);
+        return tagged(Message{BucketHashesMsg{
+            std::move(buckets), v.seq, v.wire_version, sv, v.round}});
+    }
+
+    OutMessage row_hashes_msg(const NeedBucketsMsg& m, RoundId round) {
+        RowHashesMsg rh;
+        rh.round = round;
+        std::int64_t ranges_done = 0;
+        auto ranges_total = static_cast<std::int64_t>(m.ranges.size());
+        for (const auto& range : m.ranges) {
+            report(DiffPhase::ComputingRowHashes, range.table,
+                   ranges_done, ranges_total);
+            auto rows = detail::compute_row_hashes(
+                db, range.table, range.lo, range.hi);
+
+            RowHashesEntry entry;
+            entry.table = range.table;
+            entry.lo = range.lo;
+            entry.hi = range.hi;
+
+            // Run-length encode: group contiguous rowids.
+            if (!rows.empty()) {
+                RowHashRun current_run;
+                current_run.start_rowid = rows[0].rowid;
+                current_run.count = 1;
+                current_run.hashes.push_back(rows[0].hash);
+
+                for (std::size_t i = 1; i < rows.size(); ++i) {
+                    if (rows[i].rowid ==
+                        current_run.start_rowid + current_run.count) {
+                        // Contiguous.
+                        current_run.count++;
+                        current_run.hashes.push_back(rows[i].hash);
+                    } else {
+                        // Gap — start a new run.
+                        entry.runs.push_back(std::move(current_run));
+                        current_run = RowHashRun{};
+                        current_run.start_rowid = rows[i].rowid;
+                        current_run.count = 1;
+                        current_run.hashes.push_back(rows[i].hash);
+                    }
+                }
+                entry.runs.push_back(std::move(current_run));
+            }
+
+            rh.entries.push_back(std::move(entry));
+            ++ranges_done;
+        }
+
+        SQLPIPE_LOG(config.on_log, LogLevel::Info, "sending row hashes for {} ranges", m.ranges.size());
+        return tagged(Message{std::move(rh)});
+    }
+
+    /// The event a message is, and the facts about it the guards read.
+    std::pair<machine::ReplicaEvent, machine::ReplicaInput>
+    classify(const Message& msg) {
+        using E = machine::ReplicaEvent;
+        machine::ReplicaInput in;
+        E event = std::visit([&](const auto& m) -> E {
+            using T = std::decay_t<decltype(m)>;
             if constexpr (std::is_same_v<T, HelloMsg>) {
-                return handle_hello_from_master(m);
-            }
-            else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
-                if (stale(m.round)) return ignore_stale("NeedBuckets");
-                return handle_need_buckets(m);
-            }
-            else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
-                if (stale(m.round)) return ignore_stale("DiffReady");
-                return handle_diff_ready(m);
-            }
-            else if constexpr (std::is_same_v<T, ChangesetMsg>) {
-                // Leave the state alone. A changeset that arrives during
-                // converge is early, not fatal: latching Error here makes the
-                // in-flight DiffReady refuse, and the replica stays wedged.
-                if (state != Replica::State::Live) {
-                    return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                        "received ChangesetMsg in unexpected state"}})}, {}, {}};
-                }
-                if (changeset_for_notify) *changeset_for_notify = &m.data;
-                auto events = apply_changeset(m.data, m.seq);
-                SQLPIPE_LOG(config.on_log, LogLevel::Debug, "applied changeset seq={}", m.seq);
-                return {{tagged(Message{AckMsg{m.seq}})}, std::move(events), {}};
-            }
-            else if constexpr (std::is_same_v<T, ErrorMsg>) {
-                if (stale(m.round)) return ignore_stale("Error");
-                if (m.code == ErrorCode::SchemaMismatch) {
-                    bool resolved = false;
-                    if (config.on_schema_mismatch) {
-                        auto my_sv = detail::compute_schema_fingerprint(db, filter());
-                        resolved = config.on_schema_mismatch(
-                            m.remote_schema_version, my_sv,
-                            m.remote_schema_sql);
-                    } else if (!m.remote_schema_sql.empty()) {
-                        resolved = detail::auto_migrate_schema(
-                            db, m.remote_schema_sql, config.on_log);
-                    }
-                    if (resolved) {
-                        SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                                    "schema mismatch resolved, "
-                                    "resetting to Init");
-                        state = Replica::State::Init;
-                        seq = detail::read_seq(db, config.seq_key);
-                        return {};
+                in.version = m.protocol_version;
+                in.last_seq = m.last_seq;
+                return E::recv_hello;
+            } else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
+                in.round = m.round;
+                in.ranges_empty = m.ranges.empty();
+                in.tables_known = true;
+                if (!m.ranges.empty()) {
+                    auto known = tracked_set();
+                    for (const auto& range : m.ranges) {
+                        if (!known.contains(range.table)) in.tables_known = false;
                     }
                 }
+                return E::recv_need_buckets;
+            } else if constexpr (std::is_same_v<T, DiffReadyMsg>) {
+                in.round = m.round;
+                in.seq = m.seq;
+                in.partial = m.partial;
+                return E::recv_diff_ready;
+            } else if constexpr (std::is_same_v<T, ChangesetMsg>) {
+                in.seq = m.seq;
+                return E::recv_changeset;
+            } else if constexpr (std::is_same_v<T, ErrorMsg>) {
+                in.round = m.round;
+                in.schema_mismatch = m.code == ErrorCode::SchemaMismatch;
                 // A master that predates this build's version refuses the
-                // offer by name. Offer the base version and ask again (T115).
-                if (m.code == ErrorCode::ProtocolError &&
-                    wire_version != kBaseProtocolVersion &&
-                    m.detail.starts_with("unsupported protocol version") &&
-                    (state == Replica::State::Handshake ||
-                     state == Replica::State::DiffBuckets)) {
-                    SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                                "master refused protocol {}; offering {}",
-                                wire_version, kBaseProtocolVersion);
-                    wire_version = kBaseProtocolVersion;
-                    if (state == Replica::State::Handshake) {
-                        return {{hello_msg()}, {}, {}};
-                    }
-                    return {{begin_round()}, {}, {}};
-                }
-                state = Replica::State::Error;
-                SQLPIPE_LOG(config.on_log, LogLevel::Error, "received error from master: {}", m.detail);
-                return {};
-            }
-            else {
-                return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
-                    "unexpected message type from master"}})}, {}, {}};
+                // offer by name (T115).
+                in.version_refusal = m.code == ErrorCode::ProtocolError &&
+                    m.detail.starts_with("unsupported protocol version");
+                return E::recv_error;
+            } else {
+                return E::recv_other;
             }
         }, msg);
+        return {event, in};
+    }
+
+    /// Step the machine on one event and carry out what it decides. The new
+    /// state is committed only after the commands have run, so a command
+    /// that throws (a hash query failing, say) leaves the session where it
+    /// was.
+    HandleResult dispatch(machine::ReplicaEvent event,
+                          const machine::ReplicaInput& in,
+                          const Message* msg) {
+        using K = machine::ReplicaCmdKind;
+        Fx fx{*this, msg, {}, {}};
+        auto step = machine::replica_step(state, vars, event, in, fx);
+
+        HandleResult out;
+        out.changes = std::move(fx.events);
+        std::exception_ptr raise;
+        for (const auto& cmd : step.cmds) {
+            switch (cmd.kind) {
+            case K::send_hello:
+                out.messages.push_back(tagged(Message{HelloMsg{
+                    step.vars.wire_version,
+                    detail::compute_schema_fingerprint(db, filter()), {},
+                    step.vars.seq}}));
+                break;
+            case K::send_bucket_hashes:
+                out.messages.push_back(bucket_hashes_msg(step.vars));
+                break;
+            case K::send_row_hashes:
+                out.messages.push_back(row_hashes_msg(
+                    std::get<NeedBucketsMsg>(*msg), step.vars.round));
+                break;
+            case K::send_ack_seq:
+                out.messages.push_back(tagged(Message{AckMsg{step.vars.seq}}));
+                break;
+            case K::send_ack_msg:
+                out.messages.push_back(tagged(Message{AckMsg{in.seq}}));
+                break;
+            case K::note_remote_seq:
+                // -1 means the master did not report a sequence (unknown).
+                if (in.last_seq >= 0) observed_remote_seq = in.last_seq;
+                break;
+            case K::reply_error:
+                out.messages.push_back(tagged(Message{ErrorMsg{cmd.code, cmd.text}}));
+                break;
+            case K::reply_stale_diff: {
+                auto detail = "DiffReady sequence " + std::to_string(in.seq) +
+                    " is below replica sequence " + std::to_string(vars.seq) +
+                    "; master history may have been restored or replaced";
+                SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
+                out.messages.push_back(tagged(Message{ErrorMsg{
+                    ErrorCode::ProtocolError, std::move(detail)}}));
+                break;
+            }
+            case K::raise_seq_gap:
+                raise = std::make_exception_ptr(Error(ErrorCode::ProtocolError,
+                    "changeset seq gap: expected " +
+                    std::to_string(vars.seq + 1) + ", got " +
+                    std::to_string(in.seq)));
+                break;
+            case K::rethrow:
+                raise = fx.error;
+                break;
+            }
+        }
+
+        state = step.next;
+        vars = step.vars;
+        last_transition = step.transition;
+        if (step.log) {
+            SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, vars.seq);
+        }
+        if (raise) std::rethrow_exception(raise);
+        return out;
+    }
+
+    /// One message from the master. When changeset_for_notify is set and
+    /// the message is a live changeset that was applied, it receives that
+    /// blob so the single-message path can pass it to QueryWatch::notify.
+    /// The batch path leaves it null and notifies by affected table only.
+    HandleResult visit_master_message(const Message& msg,
+                                      const Changeset** changeset_for_notify = nullptr) {
+        auto [event, in] = classify(msg);
+        auto result = dispatch(event, in, &msg);
+        if (changeset_for_notify &&
+            last_transition == machine::ReplicaTransition::changeset_apply) {
+            *changeset_for_notify = &std::get<ChangesetMsg>(msg).data;
+        }
+        return result;
     }
 };
 
@@ -6566,7 +6961,8 @@ OutMessage Replica::hello() const {
     if (impl_->pg) return impl_->pg->hello();
 #endif
 #endif
-    return impl_->hello_msg();
+    return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
+        .messages.front();
 }
 
 std::vector<OutMessage> Replica::converge() {
@@ -6577,7 +6973,8 @@ std::vector<OutMessage> Replica::converge() {
 #endif
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
-    return {impl_->begin_round()};
+    return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
+        .messages;
 }
 
 HandleResult Replica::handle_message(const Message& msg) {
@@ -6595,7 +6992,7 @@ HandleResult Replica::handle_message(const Message& msg) {
         }
         auto result = impl_->pg->handle_message(msg);
         impl_->state = impl_->pg->state;
-        impl_->seq = impl_->pg->seq;
+        impl_->vars.seq = impl_->pg->seq;
         if (impl_->state == State::Live && !impl_->watch.empty() &&
             !result.changes.empty()) {
             std::set<std::string> affected;
@@ -6832,7 +7229,7 @@ void Replica::reset() {
         impl_->prediction_queue.clear();
         impl_->pg->reset();
         impl_->state = impl_->pg->state;
-        impl_->seq = impl_->pg->seq;
+        impl_->vars.seq = impl_->pg->seq;
         return;
     }
 #endif
@@ -6845,13 +7242,8 @@ void Replica::reset() {
     }
     // Drop deferred messages — reconnect/diff will resync truth.
     impl_->prediction_queue.clear();
-    impl_->unpaired_early_diff_ready = 0;
-    // Answers to the round the old link was running are now stale.
-    impl_->round = 0;
-    impl_->round_open = false;
-    impl_->state = State::Init;
-    impl_->seq = detail::read_seq(impl_->db, impl_->config.seq_key);
-    SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->seq);
+    impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
+    SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->vars.seq);
 }
 
 Seq Replica::current_seq() const {
@@ -6860,7 +7252,7 @@ Seq Replica::current_seq() const {
     if (impl_->pg) return impl_->pg->seq;
 #endif
 #endif
-    return impl_->seq;
+    return impl_->vars.seq;
 }
 
 std::optional<Seq> Replica::observed_remote_seq() const {

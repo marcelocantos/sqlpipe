@@ -1,0 +1,329 @@
+// Copyright 2026 The sqlpipe Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+// cppScope prints expressions for the generated step function, where the
+// machine's variables are fields of `v`, the event's facts are fields of
+// `msg`, and externs are members of `fx`.
+type cppScope struct {
+	m *Machine
+}
+
+func (s cppScope) Name(ident string) (string, error) {
+	switch {
+	case ident == "state":
+		return "state", nil
+	case s.m.Vars.Has(ident):
+		return "v." + ident, nil
+	case s.m.hasState(ident):
+		return "S::" + ident, nil
+	case s.m.Constants.Has(ident):
+		return s.m.Constants.Values[ident].Cpp, nil
+	}
+	return "", fmt.Errorf("unknown name %q", ident)
+}
+
+func (s cppScope) Call(ident string) (string, error) {
+	if op, ok := s.m.Operators.Values[ident]; ok {
+		e, err := parseExpr(op.Expr)
+		if err != nil {
+			return "", err
+		}
+		text, err := printExpr(e, s)
+		if err != nil {
+			return "", fmt.Errorf("operator %s: %w", ident, err)
+		}
+		return "(" + text + ")", nil
+	}
+	if s.m.Externs.Has(ident) {
+		return "fx." + ident + "()", nil
+	}
+	return "", fmt.Errorf("unknown operator or extern %q", ident)
+}
+
+func (s cppScope) Msg(field string) (string, error) {
+	if !s.m.Input.Has(field) {
+		return "", fmt.Errorf("unknown input field msg.%s", field)
+	}
+	return "msg." + field, nil
+}
+
+func (cppScope) Not(x string) string           { return "!(" + x + ")" }
+func (cppScope) Binary(op, l, r string) string { return "(" + l + " " + op + " " + r + ")" }
+func (cppScope) Ternary(c, t, e string) string { return "(" + c + " ? " + t + " : " + e + ")" }
+func (cppScope) Bool(v bool) string            { return fmt.Sprint(v) }
+
+func (s cppScope) print(src string) (string, error) {
+	e, err := parseExpr(src)
+	if err != nil {
+		return "", err
+	}
+	return printExpr(e, s)
+}
+
+// stripOuterParens removes one pair of parentheses that encloses the whole
+// expression, so `if ((a == b))` does not draw a compiler warning.
+func stripOuterParens(s string) string {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return s
+	}
+	depth := 0
+	for i, c := range s {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return s
+			}
+		}
+	}
+	return s[1 : len(s)-1]
+}
+
+func camel(snake string) string {
+	var b strings.Builder
+	for _, part := range strings.Split(snake, "_") {
+		if part == "" {
+			continue
+		}
+		b.WriteString(strings.ToUpper(part[:1]) + part[1:])
+	}
+	return b.String()
+}
+
+func comment(b *strings.Builder, indent, text string) {
+	if text == "" {
+		return
+	}
+	const width = 76
+	line := indent + "///"
+	for _, word := range strings.Fields(text) {
+		if len(line)+1+len(word) > width && line != indent+"///" {
+			b.WriteString(line + "\n")
+			line = indent + "///"
+		}
+		line += " " + word
+	}
+	b.WriteString(line + "\n")
+}
+
+// Command arguments are few and fixed in meaning, so their C++ types are
+// named here rather than in every definition file.
+var cmdArgTypes = map[string]string{
+	"code": "ErrorCode",
+	"text": "const char*",
+}
+
+func cmdArgValue(arg, value string) string {
+	if arg == "code" {
+		return "ErrorCode::" + value
+	}
+	return fmt.Sprintf("%q", value)
+}
+
+// emitCpp writes one machine: its enums, variable and input structs, and
+// the step function.
+func emitCpp(m *Machine) (string, error) {
+	var b strings.Builder
+	scope := cppScope{m}
+	n := m.Name
+	lower := strings.ToLower(n)
+
+	fmt.Fprintf(&b, "// %s session machine. Generated from machines/%s.yaml.\n\n", n, lower)
+
+	fmt.Fprintf(&b, "enum class %sEvent : std::uint8_t {\n", n)
+	for _, e := range m.Events.Keys {
+		fmt.Fprintf(&b, "    %s,  ///< %s\n", e, m.Events.Values[e].Desc)
+	}
+	b.WriteString("};\n\n")
+
+	fmt.Fprintf(&b, "/// Which transition a step took. `none` means the event had no\n"+
+		"/// transition and was dropped.\n")
+	fmt.Fprintf(&b, "enum class %sTransition : std::uint8_t {\n    none,\n", n)
+	for _, t := range m.Transitions {
+		fmt.Fprintf(&b, "    %s,\n", t.Name)
+	}
+	b.WriteString("};\n\n")
+	fmt.Fprintf(&b, "inline const char* transition_name(%sTransition t) {\n    switch (t) {\n", n)
+	fmt.Fprintf(&b, "    case %sTransition::none: return \"none\";\n", n)
+	for _, t := range m.Transitions {
+		fmt.Fprintf(&b, "    case %sTransition::%s: return %q;\n", n, t.Name, t.Name)
+	}
+	b.WriteString("    }\n    return \"?\";\n}\n\n")
+
+	fmt.Fprintf(&b, "/// The %s machine's variables.\n", n)
+	fmt.Fprintf(&b, "struct %sVars {\n", n)
+	for _, name := range m.Vars.Keys {
+		v := m.Vars.Values[name]
+		init, err := cppScope{m}.print(v.Initial)
+		if err != nil {
+			return "", fmt.Errorf("var %s initial: %w", name, err)
+		}
+		comment(&b, "    ", v.Desc)
+		fmt.Fprintf(&b, "    %s %s = %s;\n", varTypes[v.Type], name, init)
+	}
+	b.WriteString("};\n\n")
+
+	fmt.Fprintf(&b, "/// Facts about an event that the %s machine's guards read.\n", n)
+	fmt.Fprintf(&b, "struct %sInput {\n", n)
+	for _, name := range m.Input.Keys {
+		f := m.Input.Values[name]
+		fmt.Fprintf(&b, "    %s %s{};  ///< %s\n", varTypes[f.Type], name, f.Desc)
+	}
+	b.WriteString("};\n\n")
+
+	for _, name := range m.Effects.Keys {
+		e := m.Effects.Values[name]
+		comment(&b, "", e.Desc)
+		fmt.Fprintf(&b, "enum class %s%sOutcome : std::uint8_t { %s };\n\n",
+			n, camel(name), strings.Join(e.Outcomes, ", "))
+	}
+
+	fmt.Fprintf(&b, "enum class %sCmdKind : std::uint8_t {\n", n)
+	for _, name := range m.Commands.Keys {
+		fmt.Fprintf(&b, "    %s,  ///< %s\n", name, m.Commands.Values[name].Desc)
+	}
+	b.WriteString("};\n\n")
+
+	var argNames []string
+	seenArg := map[string]bool{}
+	for _, name := range m.Commands.Keys {
+		for _, a := range m.Commands.Values[name].Args {
+			if _, ok := cmdArgTypes[a]; !ok {
+				return "", fmt.Errorf("command %s: argument %q has no C++ type in machgen", name, a)
+			}
+			if !seenArg[a] {
+				seenArg[a] = true
+				argNames = append(argNames, a)
+			}
+		}
+	}
+	fmt.Fprintf(&b, "/// A command the executor must carry out after a step.\n")
+	fmt.Fprintf(&b, "struct %sCmd {\n    %sCmdKind kind;\n", n, n)
+	for _, a := range argNames {
+		fmt.Fprintf(&b, "    %s %s{};\n", cmdArgTypes[a], a)
+	}
+	b.WriteString("};\n\n")
+
+	fmt.Fprintf(&b, "/// The result of one step: where the machine goes and what the executor\n"+
+		"/// must do. Nothing is committed until the executor has run `cmds`.\n")
+	fmt.Fprintf(&b, "struct %sStep {\n", n)
+	fmt.Fprintf(&b, "    %s next{};\n    %sVars vars;\n", m.StateType, n)
+	fmt.Fprintf(&b, "    %sTransition transition = %sTransition::none;\n", n, n)
+	fmt.Fprintf(&b, "    std::vector<%sCmd> cmds;\n", n)
+	b.WriteString("    LogLevel log_level = LogLevel::Debug;\n    const char* log = nullptr;\n};\n\n")
+
+	fmt.Fprintf(&b, "/// One step of the %s machine. `fx` supplies the effects and externs the\n"+
+		"/// definition names; everything else is decided here.\n", n)
+	b.WriteString("template <class Fx>\n")
+	fmt.Fprintf(&b, "%sStep %s_step(%s state, const %sVars& v, %sEvent event,\n", n, lower, m.StateType, n, n)
+	fmt.Fprintf(&b, "%sconst %sInput& msg, Fx& fx) {\n", strings.Repeat(" ", len(n)+len(lower)+11), n)
+	fmt.Fprintf(&b, "    using S = %s;\n", m.StateType)
+	fmt.Fprintf(&b, "    %sStep step;\n    step.next = state;\n    step.vars = v;\n", n)
+	b.WriteString("    (void)msg; (void)fx;\n")
+	b.WriteString("    switch (event) {\n")
+
+	branch := func(t Transition, br Branch, indent string) error {
+		fmt.Fprintf(&b, "%sstep.transition = %sTransition::%s;\n", indent, n, t.Name)
+		if br.To != "same" {
+			fmt.Fprintf(&b, "%sstep.next = S::%s;\n", indent, br.To)
+		}
+		// Every right-hand side reads the variables as they were before
+		// the step (`v`), so the order of updates does not matter.
+		for _, name := range br.Updates.Keys {
+			text, err := scope.print(br.Updates.Values[name])
+			if err != nil {
+				return fmt.Errorf("transition %s update %s: %w", t.Name, name, err)
+			}
+			fmt.Fprintf(&b, "%sstep.vars.%s = %s;\n", indent, name, text)
+		}
+		for _, e := range br.Emits {
+			fmt.Fprintf(&b, "%sstep.cmds.push_back({%sCmdKind::%s", indent, n, e.Command)
+			// Arguments in struct order; unset ones stay value-initialised.
+			last := -1
+			for i, a := range argNames {
+				if _, ok := e.Args[a]; ok {
+					last = i
+				}
+			}
+			for i := 0; i <= last; i++ {
+				if value, ok := e.Args[argNames[i]]; ok {
+					fmt.Fprintf(&b, ", %s", cmdArgValue(argNames[i], value))
+				} else {
+					b.WriteString(", {}")
+				}
+			}
+			b.WriteString("});\n")
+		}
+		if br.Log != nil {
+			fmt.Fprintf(&b, "%sstep.log_level = LogLevel::%s;\n", indent, br.Log.Level)
+			fmt.Fprintf(&b, "%sstep.log = %q;\n", indent, br.Log.Text)
+		}
+		fmt.Fprintf(&b, "%sreturn step;\n", indent)
+		return nil
+	}
+
+	for _, event := range m.Events.Keys {
+		fmt.Fprintf(&b, "    case %sEvent::%s:\n", n, event)
+		for _, t := range m.Transitions {
+			if t.On != event {
+				continue
+			}
+			var conds []string
+			if !t.From.Any {
+				var states []string
+				for _, s := range t.From.States {
+					states = append(states, "state == S::"+s)
+				}
+				conds = append(conds, "("+strings.Join(states, " || ")+")")
+			}
+			if t.Guard != "" {
+				text, err := scope.print(t.Guard)
+				if err != nil {
+					return "", fmt.Errorf("transition %s guard: %w", t.Name, err)
+				}
+				conds = append(conds, text)
+			}
+			indent := "        "
+			if len(conds) > 0 {
+				cond := strings.Join(conds, " && ")
+				if len(conds) == 1 {
+					cond = stripOuterParens(cond)
+				}
+				fmt.Fprintf(&b, "        if (%s) {\n", cond)
+				indent = "            "
+			} else {
+				b.WriteString("        {\n")
+				indent = "            "
+			}
+			if t.Effect == "" {
+				if err := branch(t, t.Branch, indent); err != nil {
+					return "", err
+				}
+			} else {
+				outcome := n + camel(t.Effect) + "Outcome"
+				fmt.Fprintf(&b, "%sswitch (fx.%s()) {\n", indent, t.Effect)
+				for _, br := range t.Branches() {
+					fmt.Fprintf(&b, "%scase %s::%s:\n", indent, outcome, br.Outcome)
+					if err := branch(t, br.Branch, indent+"    "); err != nil {
+						return "", err
+					}
+				}
+				fmt.Fprintf(&b, "%s}\n", indent)
+				fmt.Fprintf(&b, "%sbreak;\n", indent)
+			}
+			b.WriteString("        }\n")
+		}
+		b.WriteString("        break;\n")
+	}
+	b.WriteString("    }\n    return step;\n}\n")
+	return b.String(), nil
+}
