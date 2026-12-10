@@ -1001,6 +1001,17 @@ struct PgReplicaState {
             std::move(buckets), seq, kPostgresProtocolVersion, fingerprint()}})};
     }
 
+    // The sender may only change tables this replica takes from it (T106).
+    void require_tables(const std::vector<PgOp>& ops, const char* what) const {
+        for (const auto& op : ops) {
+            if (!find_table(tables, op.table)) {
+                throw Error(ErrorCode::ProtocolError,
+                            std::string(what) + " names a table this side "
+                            "does not replicate from the sender: " + op.table);
+            }
+        }
+    }
+
     std::vector<ChangeEvent> apply_ops(const std::vector<PgOp>& ops, Seq new_seq,
                                        bool check_seq) {
         if (check_seq && new_seq != seq + 1) {
@@ -1009,6 +1020,7 @@ struct PgReplicaState {
                         std::to_string(seq + 1) + ", got " +
                         std::to_string(new_seq));
         }
+        require_tables(ops, "changeset");
         pg_exec(pg, "BEGIN");
         try {
             pg_exec(pg, "SET LOCAL session_replication_role = replica");
@@ -1126,11 +1138,12 @@ struct PgReplicaState {
                             "diff delete names an untracked table");
             }
         }
+        auto ops = decode_pg_ops(m.patchset);
+        require_tables(ops, "diff patchset");
         pg_exec(pg, "BEGIN");
         try {
             pg_exec(pg, "SET CONSTRAINTS ALL DEFERRED");
             pg_exec(pg, "SET LOCAL session_replication_role = replica");
-            auto ops = decode_pg_ops(m.patchset);
             for (const auto& op : ops)
                 apply_pg_op(pg, op, config, tables);
             for (const auto& td : m.deletes) {

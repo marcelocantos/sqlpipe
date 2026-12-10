@@ -772,3 +772,71 @@ TEST_CASE("review: peer reflects a thrown inner replica failure") {
     CHECK_THROWS_AS(server.handle_message(msgs.front().msg), Error);
     CHECK(server.state() == Peer::State::Error);
 }
+
+TEST_CASE("peer: a changeset or diff on a table the sender does not own is refused") {
+    // 🎯T106: ownership was negotiated but not enforced on apply, so a client
+    // could rewrite server-owned rows by sending a changeset that named them.
+    DB client_db, server_db, forger_db;
+    const char* schema =
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE t2 (id INTEGER PRIMARY KEY, val TEXT)";
+    for (auto* d : {&client_db, &server_db, &forger_db}) d->exec(schema);
+    server_db.exec("INSERT INTO t2 VALUES (1, 'server truth')");
+    forger_db.exec("INSERT INTO t2 VALUES (1, 'server truth')");
+
+    PeerConfig client_cfg;
+    client_cfg.owned_tables = {"t1"};
+    Peer client(client_db.db, client_cfg);
+    PeerConfig server_cfg;
+    server_cfg.role = PeerRole::Server;
+    Peer server(server_db.db, server_cfg);
+    exchange(client, server, client.start());
+    REQUIRE(server.state() == Peer::State::Live);
+
+    // A master over every table produces what a hostile client would send.
+    Master forger(forger_db.db);
+    forger_db.exec("UPDATE t2 SET val = 'pwned' WHERE id = 1;"
+                   "INSERT INTO t2 VALUES (2, 'forged')");
+    auto forged = forger.flush();
+    REQUIRE(forged.size() == 1);
+    auto& changeset = std::get<ChangesetMsg>(forged[0].msg);
+
+    auto refused = [&](Message msg) {
+        try {
+            auto res = server.handle_message(
+                PeerMessage{SenderRole::AsMaster, std::move(msg)});
+            for (const auto& m : res.messages) {
+                if (auto* e = std::get_if<ErrorMsg>(&m.msg.payload))
+                    return e->code == ErrorCode::ProtocolError;
+            }
+            return false;
+        } catch (const Error& e) {
+            return e.code() == ErrorCode::ProtocolError;
+        }
+    };
+
+    SUBCASE("live changeset") {
+        CHECK(refused(changeset));
+    }
+    SUBCASE("diff patchset") {
+        DiffReadyMsg diff;
+        diff.seq = changeset.seq;
+        diff.patchset = changeset.data;
+        CHECK(refused(std::move(diff)));
+    }
+    SUBCASE("diff delete") {
+        DiffReadyMsg diff;
+        diff.seq = changeset.seq;
+        diff.deletes.push_back({"t2", {1}});
+        CHECK(refused(std::move(diff)));
+    }
+
+    CHECK(server_db.count("t2") == 1);
+    CHECK(server_db.query_val("SELECT val FROM t2 WHERE id=1") == "server truth");
+    CHECK(server.state() == Peer::State::Live);
+
+    // The link still works for what the client does own.
+    client_db.exec("INSERT INTO t1 VALUES (1, 'mine')");
+    deliver(client.flush(), server);
+    CHECK(server_db.query_val("SELECT val FROM t1 WHERE id=1") == "mine");
+}

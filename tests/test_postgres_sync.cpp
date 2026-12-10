@@ -10,6 +10,7 @@
 #include <sqlpipe.h>
 
 #include <cstdlib>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -595,6 +596,53 @@ TEST_CASE("postgres: signed bucket limits retain mathematical ranges") {
         CHECK(replica.state() == Replica::State::Live);
         CHECK(target.scalar("SELECT v FROM t") == "master");
     }
+}
+
+TEST_CASE("postgres: a changeset on a table outside the replica's set is refused (T106)") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    const char* secret = "CREATE TABLE secret(id BIGINT PRIMARY KEY, v TEXT)";
+    for (auto* d : {&master_db, &replica_db}) {
+        d->exec(kItems);
+        d->exec(secret);
+    }
+    replica_db.exec("INSERT INTO secret VALUES (1, 'kept')");
+
+    // What a hostile sender would produce: a changeset over every table.
+    Changeset forged;
+    {
+        Master forger(master_db.conn);
+        forger.exec("INSERT INTO secret VALUES (1, 'pwned')");
+        auto out = forger.flush();
+        REQUIRE(out.size() == 1);
+        forged = std::get<ChangesetMsg>(out[0].msg).data;
+    }
+    // Leave the master as the replica has it: no row, no capture trigger.
+    master_db.exec("DELETE FROM secret");
+    master_db.exec("DROP TRIGGER IF EXISTS sqlpipe_outbox_secret ON secret");
+
+    MasterConfig mc;
+    ReplicaConfig rc;
+    mc.table_filter = rc.table_filter = std::set<std::string>{"items"};
+    Master master(master_db.conn, mc);
+    Replica replica(replica_db.conn, rc);
+    sync_handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    auto seq = replica.current_seq();
+
+    CHECK_THROWS_AS(
+        replica.handle_message(Message{ChangesetMsg{seq + 1, forged}}), Error);
+    DiffReadyMsg diff;
+    diff.seq = seq + 1;
+    diff.patchset = forged;
+    CHECK_THROWS_AS(replica.handle_message(Message{diff}), Error);
+
+    CHECK(replica_db.scalar("SELECT v FROM secret WHERE id = 1") == "kept");
+    CHECK(replica.current_seq() == seq);
 }
 
 #endif

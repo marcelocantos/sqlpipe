@@ -231,6 +231,13 @@ OpType sqlite_op_to_optype(int sqlite_op);
 /// Collect all row-level changes from a changeset into a vector.
 std::vector<ChangeEvent> collect_events(const Changeset& data);
 
+/// Throw ProtocolError if a changeset or patchset names a table outside
+/// `allowed`. A sender may only change the tables this side replicates
+/// from it; sqlite3changeset_apply itself applies to any table it finds.
+void require_tables(const Changeset& data,
+                    const std::set<std::string>& allowed,
+                    const char* what);
+
 /// Build a ChangeEvent from a changeset iterator at its current position.
 ChangeEvent extract_event(sqlite3_changeset_iter* iter);
 
@@ -1750,6 +1757,36 @@ std::vector<ChangeEvent> collect_events(const Changeset& data) {
 
     sqlite3changeset_finalize(iter);
     return events;
+}
+
+void require_tables(const Changeset& data,
+                    const std::set<std::string>& allowed,
+                    const char* what) {
+    if (data.empty()) return;
+    sqlite3_changeset_iter* iter = nullptr;
+    int rc = sqlite3changeset_start(
+        &iter,
+        static_cast<int>(data.size()),
+        const_cast<void*>(static_cast<const void*>(data.data())));
+    if (rc != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
+    }
+    std::optional<std::string> refused;
+    const char* last = nullptr;  // rows of one table are contiguous
+    while (!refused && sqlite3changeset_next(iter) == SQLITE_ROW) {
+        const char* table = nullptr;
+        int ncol = 0, op = 0, indirect = 0;
+        sqlite3changeset_op(iter, &table, &ncol, &op, &indirect);
+        if (table == last) continue;
+        last = table;
+        if (!table || !allowed.contains(table)) refused = table ? table : "";
+    }
+    sqlite3changeset_finalize(iter);
+    if (refused) {
+        throw Error(ErrorCode::ProtocolError,
+                    std::string(what) + " names a table this side does not "
+                    "replicate from the sender: " + *refused);
+    }
 }
 
 } // namespace sqlpipe::detail
@@ -5802,6 +5839,15 @@ struct Replica::Impl {
                         std::to_string(seq + 1) + ", got " +
                         std::to_string(new_seq));
         }
+        // The sender may only change tables this replica takes from it. The
+        // check runs before the latch: a refused changeset changes nothing
+        // and leaves the replica Live (T106).
+        {
+            auto tracked = detail::get_tracked_tables(db, filter());
+            detail::require_tables(
+                data, std::set<std::string>(tracked.begin(), tracked.end()),
+                "changeset");
+        }
         // A seq gap is a transport problem and leaves the state alone so the
         // missing changeset can still be applied. A failure of this apply
         // cannot: the caller may catch it and otherwise read the replica as Live.
@@ -6062,6 +6108,7 @@ struct Replica::Impl {
                                 "diff delete names an untracked table");
                 }
             }
+            detail::require_tables(m.patchset, known, "diff patchset");
         }
 
         std::vector<ChangeEvent> events;
