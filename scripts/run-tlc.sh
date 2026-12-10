@@ -2,8 +2,9 @@
 # Copyright 2026 The sqlpipe Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Model-check the session machines (formal/Sync.tla over the generated
-# ReplicaMachine.tla and MasterMachine.tla). Each configuration must pass,
+# Model-check the session machines: formal/Sync.tla over the generated
+# ReplicaMachine.tla and MasterMachine.tla, and formal/Peer.tla over the
+# generated PeerMachine.tla. Each configuration must pass,
 # and a copy of the model with one seeded fault must violate a named
 # invariant: a run that cannot go red proves nothing. The mutants are made
 # from the current generated specs on every run, so they cannot drift.
@@ -44,14 +45,23 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# tlc DIR CONFIG LOG: check DIR/Sync.tla under DIR/CONFIG.cfg. TLC's exit
-# status is not the result (it is non-zero for a violation and for a crash
-# alike), so the callers read the log.
+# The model a configuration belongs to: Peer.cfg checks Peer.tla, and every
+# other one checks Sync.tla.
+model_of() {
+    case "$1" in
+        Peer*) echo Peer ;;
+        *) echo Sync ;;
+    esac
+}
+
+# tlc DIR CONFIG LOG: check the configuration's model in DIR under
+# DIR/CONFIG.cfg. TLC's exit status is not the result (it is non-zero for a
+# violation and for a crash alike), so the callers read the log.
 tlc() {
     local dir="$1" config="$2" log="$3"
     if ! java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers auto \
         -metadir "$work/states.$config.$$.$RANDOM" \
-        -config "$dir/$config.cfg" "$dir/Sync.tla" >"$log" 2>&1; then
+        -config "$dir/$config.cfg" "$dir/$(model_of "$config").tla" >"$log" 2>&1; then
         echo "TLC exited non-zero" >>"$log"
     fi
 }
@@ -77,7 +87,7 @@ check_mutant() {
     local dir="$work/$name" log="$work/$name.log"
     mkdir -p "$dir"
     cp "$formal"/Sync.tla "$formal"/ReplicaMachine.tla "$formal"/MasterMachine.tla \
-        "$formal/$config.cfg" "$dir/"
+        "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal/$config.cfg" "$dir/"
     while [[ $# -ge 3 ]]; do
         local module="$1" from="$2" to="$3"
         shift 3
@@ -110,21 +120,27 @@ if [[ $# -gt 0 ]]; then
     exit 0
 fi
 
-# The Peer machine is generated like the others but is not part of the
-# Sync model; check that its step operator is at least well-formed TLA+.
-parse_log="$work/PeerMachine.parse.log"
-if ! java -cp "$jar" tla2sany.SANY "$formal/PeerMachine.tla" >"$parse_log" 2>&1 ||
-    grep -qE "^\*\*\* Errors|Parse Error|Fatal errors" "$parse_log"; then
-    cat "$parse_log" >&2
-    echo "error: formal/PeerMachine.tla does not parse" >&2
-    exit 1
-fi
-echo "tlc: PeerMachine parses"
+# The Peer machine against an environment that picks every event and
+# every effect outcome (formal/Peer.tla).
+check_passes Peer
+
+# A Peer that goes Live on its Replica's word alone, before its Master has
+# sent its handshake diff.
+check_mutant peer-live-without-master Peer \
+    "Error: Invariant LiveNeedsBoth is violated." \
+    PeerMachine 'IF v.master_done THEN' 'IF TRUE THEN'
+
+# A Peer that an ordinary message takes from Error back to Live.
+check_mutant peer-error-promoted Peer \
+    "Error: Invariant FailedStaysFailed is violated." \
+    PeerMachine 'IF (((state /= "Error") /\ v.master_done) /\ v.replica_done) THEN' \
+                'IF (v.master_done /\ v.replica_done) THEN'
 
 check_passes SyncSafety
 check_passes SyncRounds
 check_passes SyncFanout
 check_passes SyncLive
+check_passes SyncLive2
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
 
@@ -150,4 +166,11 @@ check_mutant early-changeset-dropped SyncLive \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 4 configurations passed; 3 mutants failed as they must"
+# The same fault with two replicas, where one replica's finished round is
+# what puts the changeset on the wire for the other.
+check_mutant early-changeset-dropped-two-replicas SyncLive2 \
+    "Error: Temporal properties were violated." \
+    ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
+                   'cmds |-> <<>>, transition |-> "changeset_early"'
+
+echo "tlc: 6 configurations passed; 6 mutants failed as they must"

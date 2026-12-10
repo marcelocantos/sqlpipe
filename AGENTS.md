@@ -185,7 +185,7 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   holds exactly the master's rows as of the sequence it claims) with one
   and with two replicas, and `EventuallyConverged` (under fair delivery
   and a bounded number of drops and duplicates, every replica ends in
-  sync), and pairs them with mutants that must fail. When you change
+  sync), also with one and with two replicas, and pairs them with mutants that must fail. When you change
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
@@ -203,8 +203,12 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   resolution, and diffs sent whole. `tests/test_session_ratchet.cpp`
   holds a Postgres replica to the SQLite cell for the same state and
   event.
-  `formal/Sync.tla` models Replica and Master; `PeerMachine.tla` is
-  generated and syntax-checked but not model-checked.
+  `formal/Sync.tla` models Replica and Master together. `formal/Peer.tla`
+  checks the Peer machine alone, against an environment that picks every
+  event and every effect outcome: it is Live only when both inner
+  sessions have reported their handshake done since they were created,
+  and after a failure it stays in Error until `reset()`. That model does
+  not contain the inner sessions or a second Peer.
 - A branch below an effect outcome may name another effect, so one
   transition can chain decisions (schema check, then bucket comparison).
   Each list of branches ends with one that has no guard, and machgen
@@ -356,8 +360,9 @@ web/                           Wasm/TS (reduced surface)
 machines/                      Session machine definitions (the source)
 tools/machgen/                 Generator: machines/*.yaml -> C++ and TLA+
 formal/Sync.tla                Model: master, replicas, lossy network (hand-written)
+formal/Peer.tla                Model: the Peer machine against any environment (hand-written)
 formal/*Machine.tla            Generated step operators (from machines/*.yaml)
-formal/Sync*.cfg               TLC configurations run by scripts/run-tlc.sh
+formal/*.cfg                   TLC configurations run by scripts/run-tlc.sh
 formal/Convergence.tla         Older abstract convergence model (manual)
 cvfile                         Build system
 ```
