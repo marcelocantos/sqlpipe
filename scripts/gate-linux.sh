@@ -18,18 +18,32 @@ PLATFORM="${GATE_LINUX_PLATFORM:-linux/arm64}"
 IMAGE="${GATE_LINUX_IMAGE:-ubuntu:24.04}"
 CV_REPO="marcelocantos/cv"
 
-if command -v gh >/dev/null 2>&1; then
-    CV_VERSION=$(gh release view --repo "$CV_REPO" --json tagName -q .tagName)
-else
+if ! command -v gh >/dev/null 2>&1; then
     echo "gate-linux: gh is required to fetch a cv release" >&2
     exit 1
 fi
-CV_VER=${CV_VERSION#v}
 case "$PLATFORM" in
     linux/arm64) CV_ARCH=linux-arm64 ;;
     linux/amd64) CV_ARCH=linux-amd64 ;;
     *) echo "gate-linux: unsupported PLATFORM=$PLATFORM" >&2; exit 1 ;;
 esac
+
+# The newest cv release that has a binary for this platform. A release is
+# tagged before its binaries are uploaded, so the latest tag alone can
+# name a download that is not there yet.
+CV_VERSION=""
+for tag in $(gh release list --repo "$CV_REPO" --limit 10 --json tagName -q '.[].tagName'); do
+    if gh release view "$tag" --repo "$CV_REPO" --json assets -q '.assets[].name' |
+        grep -qx "cv-${tag#v}-${CV_ARCH}.tar.gz"; then
+        CV_VERSION="$tag"
+        break
+    fi
+done
+if [ -z "$CV_VERSION" ]; then
+    echo "gate-linux: no recent cv release has a ${CV_ARCH} binary" >&2
+    exit 1
+fi
+CV_VER=${CV_VERSION#v}
 
 echo "→ Linux $PLATFORM ($IMAGE, cv $CV_VERSION)"
 docker run --rm --platform "$PLATFORM" \
