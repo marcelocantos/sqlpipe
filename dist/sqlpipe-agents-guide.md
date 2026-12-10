@@ -333,6 +333,9 @@ All `Database` methods auto-transpile sqldeep syntax — do not call
 Key features:
 - `SELECT {id, name}` → `SELECT json_object('id', id, 'name', name)`
 - Works in `exec()`, `query()`, `subscribe()`
+- `parent->child` and `child<-parent` joins follow the schema's declared
+  `REFERENCES` clauses, whatever the columns are called. Where no key is
+  declared, the convention applies: `child.<parent>_id = parent.<parent>_id`.
 - Direct access: `sqldeep_transpile(sql, &err_msg, &err_line, &err_col)`
 
 ### sqlift (bundled schema migration)

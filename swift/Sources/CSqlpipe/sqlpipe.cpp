@@ -6773,16 +6773,130 @@ struct Database::Impl {
         }
     }
 
+    /// One foreign key, as sqldeep wants it: which columns of `from` refer
+    /// to which columns of `to`.
+    struct JoinKey {
+        std::string from, to;
+        std::vector<std::pair<std::string, std::string>> columns;
+    };
+    /// The join keys sqldeep resolves `->` and `<-` with, and the schema
+    /// version they were read at.
+    std::vector<JoinKey> join_keys;
+    int join_keys_version = -1;
+
+    /// Read the join keys from the schema (T122). A declared FOREIGN KEY
+    /// says how two tables join, whatever its columns are called. Where
+    /// none is declared, sqldeep's naming convention still applies: a child
+    /// column `<parent>_id` joins the parent's column of the same name.
+    /// Where several are declared between the same two tables and one of
+    /// them is that convention, it is the one used, as it was before
+    /// declared keys were read at all.
+    void load_join_keys() {
+        int version = 0;
+        {
+            auto stmt = detail::prepare(db, "PRAGMA schema_version");
+            if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                version = sqlite3_column_int(stmt.get(), 0);
+            }
+        }
+        if (version == join_keys_version) return;
+
+        std::map<std::string, std::set<std::string>> columns;  // table -> columns
+        {
+            auto tables = detail::prepare(db,
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%'");
+            while (sqlite3_step(tables.get()) == SQLITE_ROW) {
+                std::string table = reinterpret_cast<const char*>(
+                    sqlite3_column_text(tables.get(), 0));
+                auto info = detail::prepare(db,
+                    ("PRAGMA table_info(" + detail::quote_ident(table) + ")").c_str());
+                auto& cols = columns[table];
+                while (sqlite3_step(info.get()) == SQLITE_ROW) {
+                    cols.insert(reinterpret_cast<const char*>(
+                        sqlite3_column_text(info.get(), 1)));
+                }
+            }
+        }
+
+        // Declared keys, grouped by (child, parent).
+        std::map<std::pair<std::string, std::string>, std::vector<JoinKey>> declared;
+        for (const auto& [table, cols] : columns) {
+            auto fks = detail::prepare(db,
+                ("PRAGMA foreign_key_list(" + detail::quote_ident(table) + ")").c_str());
+            std::map<int, JoinKey> by_id;
+            while (sqlite3_step(fks.get()) == SQLITE_ROW) {
+                auto text = [&](int col) {
+                    auto* t = sqlite3_column_text(fks.get(), col);
+                    return std::string(t ? reinterpret_cast<const char*>(t) : "");
+                };
+                auto& key = by_id[sqlite3_column_int(fks.get(), 0)];
+                key.from = table;
+                key.to = text(2);
+                // An FK that names no parent column refers to its primary
+                // key; SQLite reports the column as NULL. sqldeep needs a
+                // name, so such a key is left to the convention.
+                key.columns.emplace_back(text(3), text(4));
+            }
+            for (auto& [id, key] : by_id) {
+                bool named = true;
+                for (const auto& [from_col, to_col] : key.columns) {
+                    if (to_col.empty()) named = false;
+                }
+                if (named) declared[{key.from, key.to}].push_back(std::move(key));
+            }
+        }
+
+        std::vector<JoinKey> keys;
+        for (const auto& [child, child_cols] : columns) {
+            for (const auto& [parent, parent_cols] : columns) {
+                const std::string conventional = parent + "_id";
+                const bool convention_applies =
+                    child_cols.contains(conventional) &&
+                    parent_cols.contains(conventional);
+                const JoinKey by_convention{
+                    child, parent, {{conventional, conventional}}};
+                auto it = declared.find({child, parent});
+                if (it == declared.end()) {
+                    if (convention_applies) keys.push_back(by_convention);
+                    continue;
+                }
+                if (it->second.size() > 1 && convention_applies) {
+                    keys.push_back(by_convention);
+                    continue;
+                }
+                for (const auto& key : it->second) keys.push_back(key);
+            }
+        }
+        join_keys = std::move(keys);
+        join_keys_version = version;
+    }
+
     /// Transpile SQL through sqldeep. Returns the input unchanged if it
     /// contains no sqldeep syntax (sqldeep returns NULL on plain SQL).
-    static std::string transpile(const std::string& sql,
-                                Engine engine = Engine::Sqlite) {
+    std::string transpile(const std::string& sql) {
         char* err_msg = nullptr;
         int err_line = 0, err_col = 0;
-        auto backend = engine == Engine::Postgres ? SQLDEEP_POSTGRES
-                                                  : SQLDEEP_SQLITE;
-        char* result = sqldeep_transpile_backend(sql.c_str(), backend,
-                                         &err_msg, &err_line, &err_col);
+        char* result = nullptr;
+        if (engine == Engine::Postgres) {
+            // No schema introspection on this engine: naming convention only.
+            result = sqldeep_transpile_backend(sql.c_str(), SQLDEEP_POSTGRES,
+                                               &err_msg, &err_line, &err_col);
+        } else {
+            load_join_keys();
+            std::vector<std::vector<sqldeep_column_pair>> pairs(join_keys.size());
+            std::vector<sqldeep_foreign_key> fks(join_keys.size());
+            for (std::size_t i = 0; i < join_keys.size(); ++i) {
+                for (const auto& [from_col, to_col] : join_keys[i].columns) {
+                    pairs[i].push_back({from_col.c_str(), to_col.c_str()});
+                }
+                fks[i] = {join_keys[i].from.c_str(), join_keys[i].to.c_str(),
+                          pairs[i].data(), static_cast<int>(pairs[i].size())};
+            }
+            result = sqldeep_transpile_fk_backend(
+                sql.c_str(), SQLDEEP_SQLITE, fks.data(),
+                static_cast<int>(fks.size()), &err_msg, &err_line, &err_col);
+        }
         if (result) {
             std::string out(result);
             sqldeep_free(result);
@@ -7110,7 +7224,7 @@ Database::Database(Database&&) noexcept = default;
 Database& Database::operator=(Database&&) noexcept = default;
 
 void Database::exec(const std::string& sql) {
-    auto tsql = Impl::transpile(sql, impl_->engine);
+    auto tsql = impl_->transpile(sql);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->engine == Engine::Postgres) {
@@ -7162,7 +7276,7 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
         throw Error(ErrorCode::InvalidState,
                     "bound parameters are not supported on the Postgres engine");
     }
-    auto tsql = Impl::transpile(sql, impl_->engine);
+    auto tsql = impl_->transpile(sql);
     impl_->dirty_tables.clear();
     auto stmt = detail::prepare_single(impl_->db, tsql);
     detail::bind_values(impl_->db, stmt.get(), params);
@@ -7184,14 +7298,14 @@ QueryResult Database::query(const std::string& sql,
         throw Error(ErrorCode::InvalidState,
                     "bound parameters are not supported on the Postgres engine");
     }
-    return sqlpipe::query(impl_->db, Impl::transpile(sql), params);
+    return sqlpipe::query(impl_->db, impl_->transpile(sql), params);
 }
 
 QueryResult Database::query(const std::string& sql) const {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->engine == Engine::Postgres) {
-        auto tsql = Impl::transpile(sql, Engine::Postgres);
+        auto tsql = impl_->transpile(sql);
         PGresult* r = PQexec(impl_->pg, tsql.c_str());
         if (PQresultStatus(r) != PGRES_TUPLES_OK) {
             std::string msg = PQresultErrorMessage(r);
@@ -7220,7 +7334,7 @@ QueryResult Database::query(const std::string& sql) const {
     }
 #endif
 #endif
-    return sqlpipe::query(impl_->db, Impl::transpile(sql));
+    return sqlpipe::query(impl_->db, impl_->transpile(sql));
 }
 
 Subscription Database::subscribe(const std::string& sql,
@@ -7231,7 +7345,7 @@ Subscription Database::subscribe(const std::string& sql,
 Subscription Database::subscribe(const std::string& sql,
                                   std::vector<Value> params,
                                   SubscriptionCallback cb) {
-    auto tsql = Impl::transpile(sql, impl_->engine);
+    auto tsql = impl_->transpile(sql);
     auto id = impl_->watch.subscribe(tsql, std::move(params));
     impl_->callbacks[id] = std::move(cb);
 

@@ -638,3 +638,43 @@ TEST_CASE("database: a peer made by the Database fires its subscriptions") {
     pump(client.flush());
     CHECK(counts.back() == 1);
 }
+
+TEST_CASE("database: sqldeep joins follow declared foreign keys") {
+    // 🎯T122: a declared key says how two tables join, whatever its columns
+    // are called. Without it, sqldeep assumes customer.customer_id =
+    // orders.customer_id, and neither table has such a column.
+    Database db(":memory:",
+        "CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT);"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER,"
+        "                     buyer INTEGER REFERENCES customer(id));");
+    db.exec("INSERT INTO customer VALUES (1, 'ada'), (2, 'bob');"
+            "INSERT INTO orders VALUES (10, 5, 1), (11, 7, 1), (12, 9, 2)");
+
+    auto r = db.query(
+        "SELECT { name, orders: SELECT { total } FROM customer->orders ORDER BY total } "
+        "FROM customer ORDER BY name");
+    REQUIRE(r.rows.size() == 2);
+    auto text = [](const Value& v) { return value_to_string(v); };
+    CHECK(text(r.rows[0][0]) == R"({"name":"ada","orders":[{"total":5},{"total":7}]})");
+    CHECK(text(r.rows[1][0]) == R"({"name":"bob","orders":[{"total":9}]})");
+
+    // The naming convention still joins tables with no declared key.
+    db.exec("CREATE TABLE team (team_id INTEGER PRIMARY KEY, label TEXT);"
+            "CREATE TABLE member (member_id INTEGER PRIMARY KEY, team_id INTEGER, who TEXT);"
+            "INSERT INTO team VALUES (1, 'core');"
+            "INSERT INTO member VALUES (1, 1, 'cy'), (2, 1, 'di')");
+    r = db.query(
+        "SELECT { label, members: SELECT { who } FROM team->member ORDER BY who } FROM team");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(text(r.rows[0][0]) == R"({"label":"core","members":[{"who":"cy"},{"who":"di"}]})");
+
+    // A key added by a later schema change is picked up.
+    db.exec("CREATE TABLE note (id INTEGER PRIMARY KEY, body TEXT,"
+            "                   about INTEGER REFERENCES customer(id));"
+            "INSERT INTO note VALUES (1, 'vip', 1)");
+    r = db.query(
+        "SELECT { name, notes: SELECT { body } FROM customer->note } "
+        "FROM customer WHERE id = 1");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(text(r.rows[0][0]) == R"({"name":"ada","notes":[{"body":"vip"}]})");
+}
