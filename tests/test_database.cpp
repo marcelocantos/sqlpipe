@@ -363,3 +363,132 @@ TEST_CASE("database: sqldeep XML literals") {
     REQUIRE(r3.rows.size() == 1);
     CHECK(value_to_string(r3.rows[0][0]).find("&lt;b&gt;") != std::string::npos);
 }
+
+TEST_CASE("database: exec runs every statement") {
+    // 🎯T108: statements after the first semicolon were dropped silently.
+    Database db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    db.exec("INSERT INTO t VALUES (1, 'a'); INSERT INTO t VALUES (2, 'b');\n"
+            "-- trailing comment\n");
+    auto r = db.query("SELECT count(*) FROM t");
+    CHECK(std::get<int64_t>(r.rows[0][0]) == 2);
+
+    // A failing later statement reports; earlier ones stay applied.
+    CHECK_THROWS_AS(
+        db.exec("INSERT INTO t VALUES (3, 'c'); INSERT INTO nope VALUES (1)"),
+        Error);
+    r = db.query("SELECT count(*) FROM t");
+    CHECK(std::get<int64_t>(r.rows[0][0]) == 3);
+}
+
+TEST_CASE("database: reopen with indexes, views, triggers and untracked tables") {
+    // 🎯T105: the current side of the migration diff was tables only, so a
+    // second open tried to create every index, view and trigger again.
+    const char* path = "test_reopen_objects.db";
+    std::remove(path);
+    const char* ddl =
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT, n INTEGER);"
+        "CREATE TABLE log (msg TEXT);"                       // no primary key
+        "CREATE TABLE pair (a INTEGER, b INTEGER, PRIMARY KEY (a, b));"
+        "CREATE INDEX ix_u_email ON u(email);"
+        "CREATE VIEW v_u AS SELECT id, email FROM u;"
+        "CREATE TRIGGER tr_u AFTER INSERT ON u BEGIN "
+        "  INSERT INTO log VALUES ('ins'); END;";
+    {
+        Database first(path, ddl);
+        first.exec("INSERT INTO u VALUES (1, 'a@b', 1)");
+    }
+    for (int i = 0; i < 2; ++i) {
+        Database again(path, ddl);
+        auto r = again.query("SELECT count(*) FROM v_u");
+        CHECK(std::get<int64_t>(r.rows[0][0]) == 1);
+        auto objs = again.query(
+            "SELECT count(*) FROM sqlite_master WHERE name IN "
+            "('ix_u_email','v_u','tr_u','log','pair','_sqlpipe_meta')");
+        CHECK(std::get<int64_t>(objs.rows[0][0]) == 6);
+    }
+    std::remove(path);
+}
+
+TEST_CASE("database: dropping an index from the DDL drops it; a table still needs consent") {
+    const char* path = "test_drop_derived.db";
+    std::remove(path);
+    { Database db(path, "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT);"
+                        "CREATE TABLE gone (id INTEGER PRIMARY KEY);"
+                        "CREATE INDEX ix ON u(e);"); }
+    { Database db(path, "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT);"
+                        "CREATE TABLE gone (id INTEGER PRIMARY KEY);");
+      auto r = db.query("SELECT count(*) FROM sqlite_master WHERE name='ix'");
+      CHECK(std::get<int64_t>(r.rows[0][0]) == 0); }
+    CHECK_THROWS_AS(
+        Database(path, "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT);"), Error);
+    std::remove(path);
+}
+
+TEST_CASE("database: adding UNIQUE or a column CHECK is not silently skipped") {
+    // 🎯T109: the open used to succeed with the table unchanged.
+    const char* path = "test_unique_check.db";
+    std::remove(path);
+    const char* v1 = "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT, n INTEGER)";
+    { Database db(path, v1); db.exec("INSERT INTO u VALUES (1, 'a', 1)"); }
+    for (const char* v2 : {
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT UNIQUE, n INTEGER)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT, n INTEGER CHECK (n > 0))"}) {
+        CAPTURE(v2);
+        // Success would depend on the rows already there, so it is refused.
+        CHECK_THROWS_WITH_AS(Database(path, v2),
+                             doctest::Contains("BREAKING_CHANGE_ERROR"), Error);
+        // The refusal changed nothing: the old schema still opens.
+        Database db(path, v1);
+        auto r = db.query("SELECT e FROM u WHERE id = 1");
+        CHECK(std::get<std::string>(r.rows[0][0]) == "a");
+    }
+    // Dropping a constraint is allowed and takes effect.
+    std::remove(path);
+    { Database db(path,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT UNIQUE, n INTEGER)");
+      db.exec("INSERT INTO u VALUES (1, 'a', 1)"); }
+    { Database db(path, v1);
+      db.exec("INSERT INTO u VALUES (2, 'a', 1)");  // duplicate now accepted
+    }
+    std::remove(path);
+}
+
+TEST_CASE("database: rebuilding a table under an unchanged view") {
+    // 🎯T109: the rebuild's rename failed with "error in view va".
+    const char* path = "test_rebuild_view.db";
+    std::remove(path);
+    const char* view = "CREATE VIEW va AS SELECT id, v FROM a;";
+    { Database db(path, std::string("CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER);") + view);
+      db.exec("INSERT INTO a VALUES (1, 7)"); }
+    Database db(path, std::string("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT);") + view);
+    auto r = db.query("SELECT typeof(v) FROM va");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(std::get<std::string>(r.rows[0][0]) == "text");
+    std::remove(path);
+}
+
+TEST_CASE("database: a migration that fails partway changes nothing") {
+    // 🎯T109: a failed apply left a half-migrated file that every later open
+    // refused with DRIFT_ERROR.
+    const char* path = "test_failed_migration.db";
+    std::remove(path);
+    const char* v1 =
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT);"
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT) STRICT;";
+    { Database db(path, v1); db.exec("INSERT INTO b VALUES (1, 'not a number')"); }
+    // a gains a column (applies first), then b's rebuild fails on the copy.
+    CHECK_THROWS_WITH_AS(
+        Database(path,
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT, y TEXT);"
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER) STRICT;"),
+        doctest::Contains("APPLY_ERROR"), Error);
+    { Database db(path, v1);  // unchanged schema still opens
+      auto r = db.query("SELECT count(*) FROM pragma_table_info('a')");
+      CHECK(std::get<int64_t>(r.rows[0][0]) == 2); }
+    Database db(path,       // and a migration that can work, works
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT, y TEXT);"
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT) STRICT;");
+    auto r = db.query("SELECT count(*) FROM pragma_table_info('a')");
+    CHECK(std::get<int64_t>(r.rows[0][0]) == 3);
+    std::remove(path);
+}

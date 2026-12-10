@@ -63,9 +63,13 @@ enum sqlift_error_type {
 // instances.
 #define SQLIFT_ALLOW_DATA_DEPENDENT (1u << 3)
 
+// Allow removing an index, view or trigger entirely. They hold no rows, so
+// this is narrower than SQLIFT_ALLOW_DESTRUCTIVE, which also permits it.
+#define SQLIFT_ALLOW_DROP_DERIVED (1u << 4)
+
 // Themed combinations.
 #define SQLIFT_ALLOW_NONE        0u
-#define SQLIFT_ALLOW_ALL         (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT)
+#define SQLIFT_ALLOW_ALL         (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT | SQLIFT_ALLOW_DROP_DERIVED)
 
 // Options controlling sqlift_apply policy. All fields default to 0 (deny).
 // Zero-init with `(sqlift_apply_options){0}` (C99) or `{}` (C++) for the
@@ -150,6 +154,13 @@ char* sqlift_detect_redundant_indexes(const char* schema_json,
 // Returns the hex hash string (caller frees with sqlift_free).
 char* sqlift_schema_hash(const char* schema_json,
                          int* err_type, char** err_msg);
+
+// The hash as sqlift computed it before v0.19: no version prefix, and blind
+// to UNIQUE constraints, column-level CHECKs and index column lists. For
+// consumers that exchanged or persisted those hashes (sqlpipe's wire schema
+// fingerprint). New code should use sqlift_schema_hash.
+char* sqlift_schema_hash_v1(const char* schema_json,
+                            int* err_type, char** err_msg);
 
 // Execute a query that returns a single int64 value.
 // Returns 0 on success, non-zero on error.

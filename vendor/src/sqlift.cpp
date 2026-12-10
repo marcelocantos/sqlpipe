@@ -131,6 +131,8 @@ struct Column {
 struct CheckConstraint {
     std::string name;
     std::string expression;
+    // Column the CHECK is attached to; empty for a table-level constraint.
+    std::string column;
     bool operator==(const CheckConstraint&) const = default;
 };
 
@@ -154,6 +156,9 @@ struct Table {
     std::vector<Column> columns;
     std::vector<ForeignKey> foreign_keys;
     std::vector<CheckConstraint> check_constraints;
+    // UNIQUE constraints declared in the table body (column or table level),
+    // each a column list, sorted. Explicit CREATE UNIQUE INDEX is an Index.
+    std::vector<std::vector<std::string>> unique_constraints;
     std::string pk_constraint_name;
     bool without_rowid = false;
     bool strict = false;
@@ -163,6 +168,7 @@ struct Table {
         return name == o.name && columns == o.columns &&
                foreign_keys == o.foreign_keys &&
                check_constraints == o.check_constraints &&
+               unique_constraints == o.unique_constraints &&
                without_rowid == o.without_rowid &&
                strict == o.strict;
     }
@@ -174,12 +180,18 @@ struct Index {
     std::vector<std::string> columns;
     bool unique = false;
     std::string where_clause;
+    // The indexed column list as written, token-normalised: carries
+    // expressions, COLLATE and ASC/DESC, which `columns` does not. Empty
+    // when the producer did not record it (Postgres, older JSON).
+    std::string definition;
     std::string raw_sql;
 
     bool operator==(const Index& o) const {
         return name == o.name && table_name == o.table_name &&
                columns == o.columns && unique == o.unique &&
-               where_clause == o.where_clause;
+               where_clause == o.where_clause &&
+               (definition.empty() || o.definition.empty() ||
+                definition == o.definition);
     }
 };
 
@@ -225,7 +237,9 @@ struct Schema {
 
     bool operator==(const Schema&) const = default;
 
-    std::string hash() const;
+    // model_v1: the hash as computed before UNIQUE constraints, column-level
+    // CHECKs and index definitions were modelled, with no version prefix.
+    std::string hash(bool model_v1 = false) const;
 };
 
 // --- parse.h ---
@@ -316,6 +330,7 @@ struct ApplyOptions {
     bool allow_rebuild = false;
     bool allow_loosen = false;
     bool allow_data_dependent = false;
+    bool allow_drop_derived = false;
 };
 
 void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts = {});
@@ -554,7 +569,17 @@ std::string sha256(const std::string& input) {
 
 
 
-std::string Schema::hash() const {
+// Stored hashes carry the version of the schema model they were computed
+// over. A stored value without this prefix predates UNIQUE and column-CHECK
+// modelling; it cannot be compared, so apply skips the drift check once and
+// records a current hash.
+const std::string kHashPrefix = "v2:";
+
+bool is_current_hash(const std::string& stored) {
+    return stored.compare(0, kHashPrefix.size(), kHashPrefix) == 0;
+}
+
+std::string Schema::hash(bool model_v1) const {
     std::ostringstream oss;
     if (dialect == "postgres")
         oss << "DIALECT postgres\n";
@@ -587,9 +612,17 @@ std::string Schema::hash() const {
                 << " DELETE=" << fk.on_delete << '\n';
         }
         for (const auto& chk : table.check_constraints) {
+            if (model_v1 && !chk.column.empty()) continue;
             oss << "  CHECK";
             if (!chk.name.empty()) oss << " NAME=" << chk.name;
+            if (!chk.column.empty()) oss << " COL=" << chk.column;
             oss << " EXPR=" << chk.expression << '\n';
+        }
+        for (const auto& uq : table.unique_constraints) {
+            if (model_v1) break;
+            oss << "  UNIQUE";
+            for (const auto& c : uq) oss << ' ' << c;
+            oss << '\n';
         }
         oss << "  ROWID=" << (table.without_rowid ? "no" : "yes") << '\n';
         if (table.strict)
@@ -601,6 +634,8 @@ std::string Schema::hash() const {
         oss << (idx.unique ? " UNIQUE" : "");
         for (const auto& c : idx.columns) oss << ' ' << c;
         if (!idx.where_clause.empty()) oss << " WHERE " << idx.where_clause;
+        if (!model_v1 && !idx.definition.empty())
+            oss << " DEF " << idx.definition;
         oss << '\n';
     }
 
@@ -618,7 +653,7 @@ std::string Schema::hash() const {
                 << '(' << vt.args << ")\n";
     }
 
-    return sha256(oss.str());
+    return model_v1 ? sha256(oss.str()) : kHashPrefix + sha256(oss.str());
 }
 
 
@@ -679,9 +714,106 @@ std::string strip_quotes(const std::string& s) {
     return s;
 }
 
-// Parse the body of a CREATE TABLE statement to extract CHECK constraints
-// and GENERATED ALWAYS AS expressions.
-// Returns a pair: (check_constraints, column_name -> generated_expr map).
+// A lexical token of SQL text. Whitespace and comments produce no token.
+struct Token {
+    enum Kind { Word, Quoted, String, Other } kind;
+    size_t begin;      // offset of the first byte
+    size_t end;        // offset past the last byte
+    std::string text;  // Word: upper-cased. Quoted: the name, unquoted. Else raw.
+
+    bool is(const char* word) const { return kind == Word && text == word; }
+    bool punct(char c) const {
+        return kind == Other && text.size() == 1 && text[0] == c;
+    }
+};
+
+std::vector<Token> tokenize(const std::string& sql) {
+    std::vector<Token> out;
+    const size_t n = sql.size();
+    auto word_char = [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
+    };
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = static_cast<unsigned char>(sql[i]);
+        if (std::isspace(c)) { ++i; continue; }
+        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+            auto e = sql.find("*/", i + 2);
+            i = e == std::string::npos ? n : e + 2;
+            continue;
+        }
+        const size_t b = i;
+        if (c == '\'' || c == '"' || c == '`') {
+            std::string name;
+            ++i;
+            while (i < n) {
+                if (sql[i] == static_cast<char>(c)) {
+                    if (i + 1 < n && sql[i + 1] == static_cast<char>(c)) {
+                        name += static_cast<char>(c);
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                name += sql[i++];
+            }
+            if (c == '\'')
+                out.push_back({Token::String, b, i, sql.substr(b, i - b)});
+            else
+                out.push_back({Token::Quoted, b, i, std::move(name)});
+            continue;
+        }
+        if (c == '[') {
+            auto e = sql.find(']', i);
+            if (e == std::string::npos) e = n - 1;
+            out.push_back({Token::Quoted, b, e + 1, sql.substr(b + 1, e - b - 1)});
+            i = e + 1;
+            continue;
+        }
+        if (word_char(c)) {
+            while (i < n && word_char(static_cast<unsigned char>(sql[i]))) ++i;
+            out.push_back({Token::Word, b, i, to_upper(sql.substr(b, i - b))});
+            continue;
+        }
+        ++i;
+        out.push_back({Token::Other, b, i, std::string(1, static_cast<char>(c))});
+    }
+    return out;
+}
+
+constexpr size_t kNoToken = std::string::npos;
+
+// Index of the ')' matching the '(' at `open`, or kNoToken.
+size_t matching_paren(const std::vector<Token>& toks, size_t open) {
+    if (open >= toks.size() || !toks[open].punct('(')) return kNoToken;
+    int depth = 0;
+    for (size_t i = open; i < toks.size(); ++i) {
+        if (toks[i].punct('(')) ++depth;
+        else if (toks[i].punct(')') && --depth == 0) return i;
+    }
+    return kNoToken;
+}
+
+// The identifier a token names, in its original case.
+std::string name_of(const std::string& sql, const Token& t) {
+    return t.kind == Token::Word ? sql.substr(t.begin, t.end - t.begin) : t.text;
+}
+
+// Source text between the '(' at `open` and its match, trimmed.
+std::string paren_text(const std::string& sql, const std::vector<Token>& toks,
+                       size_t open) {
+    size_t close = matching_paren(toks, open);
+    if (close == kNoToken) return {};
+    return trim(sql.substr(toks[open].end, toks[close].begin - toks[open].end));
+}
+
+// What the CREATE TABLE text says that the PRAGMAs do not report: CHECK
+// constraints, GENERATED ALWAYS AS expressions and constraint names.
 struct ParsedTableBody {
     std::vector<CheckConstraint> checks;
     std::map<std::string, std::string> generated_exprs;
@@ -691,186 +823,76 @@ struct ParsedTableBody {
 
 ParsedTableBody parse_create_table_body(const std::string& raw_sql) {
     ParsedTableBody result;
+    auto toks = tokenize(raw_sql);
 
-    // Find the outer '(' of CREATE TABLE ... (...)
-    int depth = 0;
-    size_t body_start = std::string::npos;
-    size_t body_end = std::string::npos;
-    for (size_t i = 0; i < raw_sql.size(); ++i) {
-        if (raw_sql[i] == '\'') {
-            ++i; // skip opening quote
-            while (i < raw_sql.size()) {
-                if (raw_sql[i] == '\'' && i + 1 < raw_sql.size() && raw_sql[i + 1] == '\'')
-                    i += 2; // skip escaped quote
-                else if (raw_sql[i] == '\'')
-                    break;
-                else
-                    ++i;
+    size_t open = 0;
+    while (open < toks.size() && !toks[open].punct('(')) ++open;
+    size_t close = matching_paren(toks, open);
+    if (close == kNoToken) return result;
+
+    // Each definition is the token range [a, b) between top-level commas.
+    for (size_t a = open + 1; a < close;) {
+        size_t b = a;
+        for (int depth = 0; b < close; ++b) {
+            if (toks[b].punct('(')) ++depth;
+            else if (toks[b].punct(')')) --depth;
+            else if (toks[b].punct(',') && depth == 0) break;
+        }
+        size_t i = a;
+        std::string constraint_name;
+        if (i + 1 < b && toks[i].is("CONSTRAINT")) {
+            constraint_name = name_of(raw_sql, toks[i + 1]);
+            i += 2;
+        }
+        const size_t next = b + 1;
+        if (i >= b) { a = next; continue; }
+
+        if (toks[i].is("CHECK")) {
+            result.checks.push_back(
+                {constraint_name, paren_text(raw_sql, toks, i + 1), {}});
+        } else if (toks[i].is("PRIMARY")) {
+            if (!constraint_name.empty())
+                result.pk_constraint_name = constraint_name;
+        } else if (toks[i].is("FOREIGN")) {
+            size_t lp = i;
+            while (lp < b && !toks[lp].punct('(')) ++lp;
+            size_t rp = matching_paren(toks, lp);
+            if (!constraint_name.empty() && rp != kNoToken) {
+                std::string key;
+                for (size_t k = lp + 1; k < rp; ++k) {
+                    if (toks[k].punct(',')) continue;
+                    if (!key.empty()) key += ',';
+                    key += name_of(raw_sql, toks[k]);
+                }
+                result.fk_constraint_names[key] = constraint_name;
             }
-            continue; // i now points at closing quote; loop ++i advances past it
-        } else if (raw_sql[i] == '(') {
-            if (depth == 0) body_start = i + 1;
-            ++depth;
-        } else if (raw_sql[i] == ')') {
-            --depth;
-            if (depth == 0) {
-                body_end = i;
-                break;
+        } else if (toks[i].is("UNIQUE")) {
+            // Reported by PRAGMA index_list.
+        } else {
+            // Column definition: name, then type and column constraints.
+            std::string column = name_of(raw_sql, toks[a]);
+            for (size_t j = a + 1; j < b; ++j) {
+                if (toks[j].punct('(')) {
+                    size_t rp = matching_paren(toks, j);
+                    if (rp == kNoToken || rp >= b) break;
+                    j = rp;
+                } else if (toks[j].is("CHECK") && j + 1 < b &&
+                           toks[j + 1].punct('(')) {
+                    std::string name;
+                    if (j >= a + 3 && toks[j - 2].is("CONSTRAINT"))
+                        name = name_of(raw_sql, toks[j - 1]);
+                    result.checks.push_back(
+                        {name, paren_text(raw_sql, toks, j + 1), column});
+                } else if (toks[j].is("GENERATED") && j + 3 < b &&
+                           toks[j + 1].is("ALWAYS") && toks[j + 2].is("AS") &&
+                           toks[j + 3].punct('(')) {
+                    result.generated_exprs[column] =
+                        paren_text(raw_sql, toks, j + 3);
+                }
             }
         }
+        a = next;
     }
-    if (body_start == std::string::npos || body_end == std::string::npos)
-        return result;
-
-    // Split inner content by ',' at depth 0
-    std::vector<std::string> defs;
-    depth = 0;
-    size_t seg_start = body_start;
-    for (size_t i = body_start; i < body_end; ++i) {
-        if (raw_sql[i] == '\'') {
-            ++i; // skip opening quote
-            while (i < body_end) {
-                if (raw_sql[i] == '\'' && i + 1 < body_end && raw_sql[i + 1] == '\'')
-                    i += 2; // skip escaped quote
-                else if (raw_sql[i] == '\'')
-                    break;
-                else
-                    ++i;
-            }
-            continue; // i now points at closing quote; loop ++i advances past it
-        } else if (raw_sql[i] == '(') ++depth;
-        else if (raw_sql[i] == ')') --depth;
-        else if (raw_sql[i] == ',' && depth == 0) {
-            defs.push_back(trim(raw_sql.substr(seg_start, i - seg_start)));
-            seg_start = i + 1;
-        }
-    }
-    defs.push_back(trim(raw_sql.substr(seg_start, body_end - seg_start)));
-
-    for (const auto& def : defs) {
-        std::string upper_def = to_upper(def);
-
-        // Check for table-level CHECK constraint
-        // Could be: CHECK(...) or CONSTRAINT name CHECK(...)
-        bool is_check = false;
-        CheckConstraint chk;
-
-        if (starts_with(upper_def, "CHECK")) {
-            is_check = true;
-            // Extract expression from CHECK(...)
-            auto paren = def.find('(');
-            if (paren != std::string::npos) {
-                // Find matching close paren
-                int d = 0;
-                size_t expr_end = std::string::npos;
-                for (size_t i = paren; i < def.size(); ++i) {
-                    if (def[i] == '(') ++d;
-                    else if (def[i] == ')') {
-                        --d;
-                        if (d == 0) { expr_end = i; break; }
-                    }
-                }
-                if (expr_end != std::string::npos)
-                    chk.expression = trim(def.substr(paren + 1, expr_end - paren - 1));
-            }
-        } else if (starts_with(upper_def, "CONSTRAINT")) {
-            // CONSTRAINT name CHECK/PRIMARY KEY/FOREIGN KEY(...)
-            auto check_pos = upper_def.find("CHECK");
-            if (check_pos != std::string::npos) {
-                is_check = true;
-                // Extract constraint name: between CONSTRAINT and CHECK
-                chk.name = strip_quotes(trim(def.substr(10, check_pos - 10)));
-                // Extract expression
-                auto paren = def.find('(', check_pos);
-                if (paren != std::string::npos) {
-                    int d = 0;
-                    size_t expr_end = std::string::npos;
-                    for (size_t i = paren; i < def.size(); ++i) {
-                        if (def[i] == '(') ++d;
-                        else if (def[i] == ')') {
-                            --d;
-                            if (d == 0) { expr_end = i; break; }
-                        }
-                    }
-                    if (expr_end != std::string::npos)
-                        chk.expression = trim(def.substr(paren + 1, expr_end - paren - 1));
-                }
-            } else {
-                auto pk_pos = upper_def.find("PRIMARY KEY");
-                auto fk_pos = upper_def.find("FOREIGN KEY");
-                if (pk_pos != std::string::npos) {
-                    result.pk_constraint_name =
-                        strip_quotes(trim(def.substr(10, pk_pos - 10)));
-                } else if (fk_pos != std::string::npos) {
-                    std::string name_part =
-                        strip_quotes(trim(def.substr(10, fk_pos - 10)));
-                    // Extract from_columns from FOREIGN KEY(col1, col2)
-                    auto paren = def.find('(', fk_pos);
-                    if (paren != std::string::npos) {
-                        int d = 0;
-                        size_t cols_end = std::string::npos;
-                        for (size_t i = paren; i < def.size(); ++i) {
-                            if (def[i] == '(') ++d;
-                            else if (def[i] == ')') {
-                                --d;
-                                if (d == 0) { cols_end = i; break; }
-                            }
-                        }
-                        if (cols_end != std::string::npos) {
-                            std::string cols_str = def.substr(paren + 1, cols_end - paren - 1);
-                            std::string key;
-                            std::istringstream css(cols_str);
-                            std::string col;
-                            bool first = true;
-                            while (std::getline(css, col, ',')) {
-                                if (!first) key += ',';
-                                key += strip_quotes(trim(col));
-                                first = false;
-                            }
-                            result.fk_constraint_names[key] = name_part;
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-
-        if (is_check) {
-            result.checks.push_back(std::move(chk));
-            continue;
-        }
-
-        // Check for column-level GENERATED ALWAYS AS (expr)
-        auto gen_pos = upper_def.find("GENERATED ALWAYS AS");
-        if (gen_pos != std::string::npos) {
-            // Extract column name (first token of the definition)
-            auto first_space = def.find_first_of(" \t");
-            std::string col_name;
-            if (first_space != std::string::npos)
-                col_name = def.substr(0, first_space);
-            else
-                col_name = def;
-            col_name = strip_quotes(col_name);
-
-            // Find the expression in parens after GENERATED ALWAYS AS
-            auto paren = def.find('(', gen_pos);
-            if (paren != std::string::npos) {
-                int d = 0;
-                size_t expr_end = std::string::npos;
-                for (size_t i = paren; i < def.size(); ++i) {
-                    if (def[i] == '(') ++d;
-                    else if (def[i] == ')') {
-                        --d;
-                        if (d == 0) { expr_end = i; break; }
-                    }
-                }
-                if (expr_end != std::string::npos)
-                    result.generated_exprs[col_name] =
-                        trim(def.substr(paren + 1, expr_end - paren - 1));
-            }
-        }
-    }
-
     return result;
 }
 
@@ -964,30 +986,16 @@ const std::map<std::string, std::vector<std::string>>& shadow_suffixes() {
 std::pair<bool, bool> parse_table_options(const std::string& raw_sql) {
     bool without_rowid = false;
     bool strict = false;
-
-    // Find the last ')' at depth 0
-    int depth = 0;
-    size_t close_paren = std::string::npos;
-    for (size_t i = 0; i < raw_sql.size(); ++i) {
-        if (raw_sql[i] == '(') ++depth;
-        else if (raw_sql[i] == ')') {
-            --depth;
-            if (depth == 0) { close_paren = i; break; }
-        }
+    auto toks = tokenize(raw_sql);
+    size_t open = 0;
+    while (open < toks.size() && !toks[open].punct('(')) ++open;
+    size_t close = matching_paren(toks, open);
+    if (close == kNoToken) return {without_rowid, strict};
+    for (size_t i = close + 1; i < toks.size(); ++i) {
+        if (toks[i].is("STRICT")) strict = true;
+        else if (toks[i].is("WITHOUT") && i + 1 < toks.size() &&
+                 toks[i + 1].is("ROWID")) without_rowid = true;
     }
-    if (close_paren == std::string::npos || close_paren + 1 >= raw_sql.size())
-        return {without_rowid, strict};
-
-    std::string tail = raw_sql.substr(close_paren + 1);
-    // Split by comma
-    std::istringstream iss(tail);
-    std::string token;
-    while (std::getline(iss, token, ',')) {
-        std::string t = to_upper(trim(token));
-        if (t == "WITHOUT ROWID") without_rowid = true;
-        else if (t == "STRICT") strict = true;
-    }
-
     return {without_rowid, strict};
 }
 
@@ -1100,6 +1108,27 @@ Schema extract(sqlite3* db) {
                     col.generated_expr = it->second;
             }
 
+            // UNIQUE constraints from the table body (origin 'u'). SQLite
+            // implements them as sqlite_autoindex_* indexes, skipped below.
+            {
+                std::vector<std::string> auto_indexes;
+                Statement il_stmt(db,
+                    "PRAGMA index_list(" + quote_id(row.name) + ")");
+                while (il_stmt.step()) {
+                    if (il_stmt.column_text(3) == "u")
+                        auto_indexes.push_back(il_stmt.column_text(1));
+                }
+                for (const auto& index_name : auto_indexes) {
+                    std::vector<std::string> cols;
+                    Statement info(db,
+                        "PRAGMA index_info(" + quote_id(index_name) + ")");
+                    while (info.step()) cols.push_back(info.column_text(2));
+                    table.unique_constraints.push_back(std::move(cols));
+                }
+                std::sort(table.unique_constraints.begin(),
+                          table.unique_constraints.end());
+            }
+
             // Foreign keys via PRAGMA foreign_key_list
             Statement fk_stmt(db,
                 "PRAGMA foreign_key_list(" + quote_id(row.name) + ")");
@@ -1171,42 +1200,27 @@ Schema extract(sqlite3* db) {
                 idx.columns.push_back(std::move(col_name));
             }
 
-            // Partial index WHERE clause: extract from raw SQL.
-            // Uses rfind to find the last WHERE, then checks it's at
-            // top-level (not inside parentheses or string literals).
-            auto upper_sql = to_upper(row.sql);
-            auto where_pos = upper_sql.rfind("WHERE");
-            if (where_pos != std::string::npos) {
-                int paren_depth = 0;
-                bool in_string = false;
-                char string_char = 0;
-                for (size_t i = 0; i < where_pos; ++i) {
-                    char c = row.sql[i];
-                    if (in_string) {
-                        if (c == string_char) {
-                            if (i + 1 < where_pos && row.sql[i + 1] == string_char)
-                                ++i; // escaped quote
-                            else
-                                in_string = false;
-                        }
-                    } else {
-                        if (c == '\'' || c == '"') {
-                            in_string = true;
-                            string_char = c;
-                        } else if (c == '(') {
-                            ++paren_depth;
-                        } else if (c == ')') {
-                            --paren_depth;
+            // Column list and partial-index WHERE clause, from the tokens of
+            // CREATE INDEX name ON table (<definition>) [WHERE <clause>].
+            {
+                auto toks = tokenize(row.sql);
+                size_t on = 0;
+                while (on < toks.size() && !toks[on].is("ON")) ++on;
+                size_t lp = on;
+                while (lp < toks.size() && !toks[lp].punct('(')) ++lp;
+                size_t rp = matching_paren(toks, lp);
+                if (rp != kNoToken) {
+                    for (size_t k = lp + 1; k < rp; ++k) {
+                        if (!idx.definition.empty()) idx.definition += ' ';
+                        idx.definition += toks[k].kind == Token::Quoted
+                            ? quote_id(toks[k].text) : toks[k].text;
+                    }
+                    for (size_t k = rp + 1; k < toks.size(); ++k) {
+                        if (toks[k].is("WHERE")) {
+                            idx.where_clause = trim(row.sql.substr(toks[k].end));
+                            break;
                         }
                     }
-                }
-                if (paren_depth == 0) {
-                    idx.where_clause = row.sql.substr(where_pos + 6);
-                    // Trim leading/trailing whitespace
-                    auto start = idx.where_clause.find_first_not_of(" \t\n\r");
-                    auto end = idx.where_clause.find_last_not_of(" \t\n\r");
-                    if (start != std::string::npos)
-                        idx.where_clause = idx.where_clause.substr(start, end - start + 1);
                 }
             }
 
@@ -1274,18 +1288,11 @@ std::set<std::string> extract_sql_references(
     const std::set<std::string>& known_names)
 {
     std::set<std::string> refs;
-    std::string word;
-    for (size_t i = 0; i <= sql.size(); ++i) {
-        char c = (i < sql.size()) ? sql[i] : '\0';
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_') {
-            word += c;
-        } else {
-            if (!word.empty()) {
-                if (word != own_name && known_names.count(word))
-                    refs.insert(word);
-                word.clear();
-            }
-        }
+    for (const auto& tok : tokenize(sql)) {
+        if (tok.kind != Token::Word && tok.kind != Token::Quoted) continue;
+        std::string word = name_of(sql, tok);
+        if (word != own_name && known_names.count(word))
+            refs.insert(std::move(word));
     }
     return refs;
 }
@@ -1359,6 +1366,8 @@ bool is_append_only(const Table& current, const Table& desired) {
     if (current.foreign_keys != desired.foreign_keys) return false;
     // CHECK constraints must be unchanged
     if (current.check_constraints != desired.check_constraints) return false;
+    // UNIQUE constraints must be unchanged
+    if (current.unique_constraints != desired.unique_constraints) return false;
     // WITHOUT ROWID must be unchanged
     if (current.without_rowid != desired.without_rowid) return false;
     // STRICT must be unchanged
@@ -1760,6 +1769,8 @@ std::string describe_table_changes(const Table& current, const Table& desired) {
         oss << " foreign keys changed;";
     if (current.check_constraints != desired.check_constraints)
         oss << " CHECK constraints changed;";
+    if (current.unique_constraints != desired.unique_constraints)
+        oss << " UNIQUE constraints changed;";
     if (current.without_rowid != desired.without_rowid)
         oss << " WITHOUT ROWID changed;";
     if (current.strict != desired.strict)
@@ -1801,6 +1812,12 @@ bool rebuild_is_pure_loosening(const Table& current, const Table& desired) {
             if (cur_chk == chk) { found = true; break; }
         }
         if (!found) return false;
+    }
+    // UNIQUE constraints may be removed, never added.
+    for (const auto& uq : desired.unique_constraints) {
+        if (std::find(current.unique_constraints.begin(),
+                      current.unique_constraints.end(), uq) ==
+            current.unique_constraints.end()) return false;
     }
     // Table-level options must be unchanged.
     if (current.without_rowid != desired.without_rowid) return false;
@@ -1849,6 +1866,66 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
     for (const auto& [n, _] : desired.tables) known_names.insert(n);
     for (const auto& [n, _] : desired.views) known_names.insert(n);
 
+    // Tables that need SQLite's 12-step rebuild.
+    std::set<std::string> tables_to_rebuild;
+    for (const auto& [name, table] : desired.tables) {
+        auto it = current.tables.find(name);
+        if (it != current.tables.end() && !(it->second == table)) {
+            if (!is_pg && !is_append_only(it->second, table)) {
+                tables_to_rebuild.insert(name);
+            }
+        }
+    }
+
+    // A rebuild drops the old table and renames the new one into place.
+    // SQLite refuses the rename while any view or trigger refers to a table
+    // that does not exist, so unchanged views and triggers that reach a
+    // rebuilt table (directly or through another view) are dropped before
+    // the rebuild and created again after it.
+    std::set<std::string> recreate_views;     // unchanged, dropped and recreated
+    std::set<std::string> recreate_triggers;  // unchanged, must be created again
+    std::set<std::string> redrop_triggers;    // of those, the ones to drop explicitly
+    if (!tables_to_rebuild.empty()) {
+        std::set<std::string> gone = tables_to_rebuild;
+        for (const auto& [name, view] : current.views) {
+            auto it = desired.views.find(name);
+            if (it == desired.views.end() || it->second.sql != view.sql)
+                gone.insert(name);
+        }
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& [name, view] : current.views) {
+                if (gone.count(name)) continue;
+                auto refs = extract_sql_references(view.sql, name, known_names);
+                bool hit = std::any_of(refs.begin(), refs.end(),
+                    [&](const std::string& r) { return gone.count(r) != 0; });
+                if (hit) {
+                    gone.insert(name);
+                    recreate_views.insert(name);
+                    grew = true;
+                }
+            }
+        }
+        for (const auto& [name, trig] : current.triggers) {
+            auto it = desired.triggers.find(name);
+            if (it == desired.triggers.end() || it->second.sql != trig.sql)
+                continue;  // removed or changed: handled below
+            if (tables_to_rebuild.count(trig.table_name))
+                continue;  // dropped with its table, recreated by the rebuild
+            if (gone.count(trig.table_name)) {
+                recreate_triggers.insert(name);  // dropped with its view
+                continue;
+            }
+            auto refs = extract_sql_references(trig.sql, name, known_names);
+            bool hit = std::any_of(refs.begin(), refs.end(),
+                [&](const std::string& r) { return gone.count(r) != 0; });
+            if (hit) {
+                recreate_triggers.insert(name);
+                redrop_triggers.insert(name);
+            }
+        }
+    }
+
     // --- Phase 1: Drop triggers that are removed or changed ---
     // Collect triggers to drop, then sort by reverse dependency order
     {
@@ -1859,6 +1936,9 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.triggers.end() || it->second.sql != trig.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.triggers.end());
+            } else if (redrop_triggers.count(name)) {
+                to_drop.push_back(name);
+                drop_destructive[name] = false;
             }
         }
         // Build dependency graph for triggers being dropped
@@ -1899,6 +1979,9 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.views.end() || it->second.sql != view.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.views.end());
+            } else if (recreate_views.count(name)) {
+                to_drop.push_back(name);
+                drop_destructive[name] = false;
             }
         }
         std::map<std::string, std::set<std::string>> deps;
@@ -1920,18 +2003,6 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
 
     // --- Phase 3: Drop indexes that are removed or changed ---
     // Also drop indexes on tables that will be rebuilt (they get recreated in the rebuild).
-    std::set<std::string> tables_to_rebuild;
-
-    // Pre-scan to find which tables need rebuilding
-    for (const auto& [name, table] : desired.tables) {
-        auto it = current.tables.find(name);
-        if (it != current.tables.end() && !(it->second == table)) {
-            if (!is_pg && !is_append_only(it->second, table)) {
-                tables_to_rebuild.insert(name);
-            }
-        }
-    }
-
     for (const auto& [name, idx] : current.indexes) {
         auto it = desired.indexes.find(name);
         bool needs_drop = false;
@@ -2033,6 +2104,16 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                     (chk.name.empty() ? "" : " '" + chk.name + "'") +
                     " (" + chk.expression + ")");
             }
+        }
+
+        // (c2) New UNIQUE constraint on existing table.
+        for (const auto& uq : desired_table.unique_constraints) {
+            if (std::find(current_table.unique_constraints.begin(),
+                          current_table.unique_constraints.end(), uq) !=
+                current_table.unique_constraints.end()) continue;
+            std::string cols;
+            for (const auto& c : uq) cols += (cols.empty() ? "" : ", ") + c;
+            violations.push_back("adds UNIQUE constraint (" + cols + ")");
         }
 
         // (d) New NOT NULL column without DEFAULT.
@@ -2178,7 +2259,8 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         std::vector<std::string> to_create;
         for (const auto& [name, view] : desired.views) {
             auto it = current.views.find(name);
-            if (it == current.views.end() || it->second.sql != view.sql) {
+            if (it == current.views.end() || it->second.sql != view.sql ||
+                recreate_views.count(name)) {
                 to_create.push_back(name);
             }
         }
@@ -2210,7 +2292,10 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         std::vector<std::string> to_create;
         for (const auto& [name, trig] : desired.triggers) {
             auto it = current.triggers.find(name);
-            if (it == current.triggers.end() || it->second.sql != trig.sql) {
+            // A trigger on a rebuilt table is created by the rebuild itself.
+            if (tables_to_rebuild.count(trig.table_name)) continue;
+            if (it == current.triggers.end() || it->second.sql != trig.sql ||
+                recreate_triggers.count(name)) {
                 to_create.push_back(name);
             }
         }
@@ -2472,7 +2557,13 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
                 ". Set SQLIFT_ALLOW_DATA_DEPENDENT in opts.allow to proceed "
                 "(success depends on existing data).");
         }
-        if (op.destructive && !opts.allow_destructive) {
+        // Indexes, views and triggers hold no rows; removing one entirely is
+        // also permitted by the narrower allow_drop_derived.
+        bool derived_drop = op.type == OpType::DropIndex ||
+                            op.type == OpType::DropView ||
+                            op.type == OpType::DropTrigger;
+        if (op.destructive && !opts.allow_destructive &&
+            !(derived_drop && opts.allow_drop_derived)) {
             throw DestructiveError(
                 "Migration plan contains destructive operation on '" +
                 op.object_name + "': " + op.description +
@@ -2480,10 +2571,11 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         }
     }
 
-    // Check for drift
+    // Check for drift. A stored hash from an older schema model cannot be
+    // compared; it is replaced below.
     Schema current = extract(db);
     std::string stored_hash = load_schema_hash(db);
-    if (!stored_hash.empty()) {
+    if (!stored_hash.empty() && is_current_hash(stored_hash)) {
         std::string actual_hash = current.hash();
         if (stored_hash != actual_hash) {
             throw DriftError(
@@ -2493,21 +2585,36 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         }
     }
 
-    // Save current FK enforcement state so we can restore it on failure.
+    // The whole plan runs in one savepoint, so a failure leaves the schema
+    // and the stored hash exactly as they were. PRAGMA foreign_keys is a
+    // no-op inside a transaction, so enforcement is switched off before the
+    // savepoint opens and restored after it closes; the per-rebuild pragmas
+    // in the plan are skipped. When the caller already holds a transaction
+    // the switch cannot take effect and rebuilds run under the caller's
+    // setting.
+    const char* kFkOff = "PRAGMA foreign_keys=OFF";
+    const char* kFkOn = "PRAGMA foreign_keys=ON";
     bool fk_was_on = false;
     {
         Statement fk_query(db, "PRAGMA foreign_keys");
         fk_was_on = fk_query.step() && fk_query.column_int(0) != 0;
     }
+    auto run = [&](const char* sql) { Statement st(db, sql); st.step(); };
+    if (fk_was_on && plan.has_rebuild_operations()) run(kFkOff);
+    auto restore_fk = [&] {
+        try { run(fk_was_on ? kFkOn : kFkOff); } catch (...) {}
+    };
 
+    run("SAVEPOINT sqlift_apply");
     try {
         for (const auto& op : plan.operations()) {
             for (const auto& sql : op.sql) {
+                if (sql == kFkOff || sql == kFkOn) continue;
                 try {
                     // PRAGMA foreign_key_check returns rows if there are violations.
-                    // We need to handle this specially. The prefix match is safe
-                    // because this SQL is generated by rebuild_table_sql() — plans
-                    // from from_json() are trusted input (same as schema DDL).
+                    // The prefix match is safe because this SQL is generated by
+                    // rebuild_table_sql() — plans from from_json() are trusted
+                    // input (same as schema DDL).
                     if (sql.find("PRAGMA foreign_key_check") == 0) {
                         Statement stmt(db, sql);
                         if (stmt.step()) {
@@ -2536,27 +2643,18 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
                 }
             }
         }
+        Schema after = extract(db);
+        store_schema_hash(db, after.hash());
+        run("RELEASE SAVEPOINT sqlift_apply");
     } catch (...) {
-        // Roll back any open savepoint from a failed rebuild, then restore FK state.
-        // PRAGMA foreign_keys cannot be changed inside an open transaction/savepoint.
         try {
-            Statement rb(db, "ROLLBACK TO SAVEPOINT sqlift_rebuild");
-            rb.step();
-            Statement rel(db, "RELEASE SAVEPOINT sqlift_rebuild");
-            rel.step();
+            run("ROLLBACK TO SAVEPOINT sqlift_apply");
+            run("RELEASE SAVEPOINT sqlift_apply");
         } catch (...) {}
-        // Restore FK enforcement to its state before apply() was called.
-        try {
-            Statement restore(db, fk_was_on ? "PRAGMA foreign_keys=ON"
-                                            : "PRAGMA foreign_keys=OFF");
-            restore.step();
-        } catch (...) {}
+        restore_fk();
         throw;
     }
-
-    // Update stored hash
-    Schema after = extract(db);
-    store_schema_hash(db, after.hash());
+    restore_fk();
 }
 
 int64_t migration_version(sqlite3* db) {
@@ -2851,8 +2949,11 @@ std::string schema_to_json(const Schema& schema) {
             nlohmann::json jchk;
             jchk["name"] = chk.name;
             jchk["expression"] = chk.expression;
+            if (!chk.column.empty()) jchk["column"] = chk.column;
             jchks.push_back(std::move(jchk));
         }
+        if (!table.unique_constraints.empty())
+            jtbl["unique_constraints"] = table.unique_constraints;
 
         jtbl["pk_constraint_name"] = table.pk_constraint_name;
         jtbl["without_rowid"] = table.without_rowid;
@@ -2872,6 +2973,7 @@ std::string schema_to_json(const Schema& schema) {
         jidx["columns"] = idx.columns;
         jidx["unique"] = idx.unique;
         jidx["where_clause"] = idx.where_clause;
+        if (!idx.definition.empty()) jidx["definition"] = idx.definition;
         jidx["raw_sql"] = idx.raw_sql;
         ji[name] = std::move(jidx);
     }
@@ -2969,9 +3071,12 @@ Schema schema_from_json(const std::string& json_str) {
                     CheckConstraint chk;
                     chk.name = jchk.value("name", "");
                     chk.expression = jchk.value("expression", "");
+                    chk.column = jchk.value("column", "");
                     table.check_constraints.push_back(std::move(chk));
                 }
             }
+            table.unique_constraints = jtbl.value(
+                "unique_constraints", std::vector<std::vector<std::string>>{});
 
             table.pk_constraint_name = jtbl.value("pk_constraint_name", "");
             table.without_rowid = jtbl.value("without_rowid", false);
@@ -2991,6 +3096,7 @@ Schema schema_from_json(const std::string& json_str) {
             idx.columns = jidx.value("columns", std::vector<std::string>{});
             idx.unique = jidx.value("unique", false);
             idx.where_clause = jidx.value("where_clause", "");
+            idx.definition = jidx.value("definition", "");
             idx.raw_sql = jidx.value("raw_sql", "");
             schema.indexes[name] = std::move(idx);
         }
@@ -3342,7 +3448,11 @@ void apply_exec(const sqlift_exec& ex, const MigrationPlan& plan,
                 ". Set SQLIFT_ALLOW_DATA_DEPENDENT in opts.allow to proceed "
                 "(success depends on existing data).");
         }
-        if (op.destructive && !opts.allow_destructive) {
+        bool derived_drop = op.type == OpType::DropIndex ||
+                            op.type == OpType::DropView ||
+                            op.type == OpType::DropTrigger;
+        if (op.destructive && !opts.allow_destructive &&
+            !(derived_drop && opts.allow_drop_derived)) {
             throw DestructiveError(
                 "Migration plan contains destructive operation on '" +
                 op.object_name + "': " + op.description +
@@ -3365,7 +3475,7 @@ void apply_exec(const sqlift_exec& ex, const MigrationPlan& plan,
     } catch (...) {
         stored_hash.clear();
     }
-    if (!stored_hash.empty()) {
+    if (!stored_hash.empty() && is_current_hash(stored_hash)) {
         std::string actual = current.hash();
         if (stored_hash != actual) {
             throw DriftError(
@@ -3656,6 +3766,7 @@ int sqlift_apply(sqlift_db* db, const char* plan_json,
         opts.allow_rebuild = (c_opts.allow & SQLIFT_ALLOW_REBUILD) != 0;
         opts.allow_loosen = (c_opts.allow & SQLIFT_ALLOW_LOOSEN) != 0;
         opts.allow_data_dependent = (c_opts.allow & SQLIFT_ALLOW_DATA_DEPENDENT) != 0;
+        opts.allow_drop_derived = (c_opts.allow & SQLIFT_ALLOW_DROP_DERIVED) != 0;
         if (db->engine == SQLIFT_ENGINE_SQLITE)
             sqlift::apply(db->sqlite_handle(), plan, opts);
         else
@@ -3698,6 +3809,18 @@ char* sqlift_schema_hash(const char* schema_json,
     try {
         auto schema = sqlift::schema_from_json(schema_json);
         return dup_str(schema.hash());
+    } catch (const std::exception& e) {
+        set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    }
+}
+
+char* sqlift_schema_hash_v1(const char* schema_json,
+                            int* err_type, char** err_msg) {
+    clear_error(err_type, err_msg);
+    try {
+        auto schema = sqlift::schema_from_json(schema_json);
+        return dup_str(schema.hash(/*model_v1=*/true));
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;

@@ -108,8 +108,9 @@ enum sqlift_error_type {
 #define SQLIFT_ALLOW_DESTRUCTIVE (1u << 1)
 #define SQLIFT_ALLOW_LOOSEN      (1u << 2)
 #define SQLIFT_ALLOW_DATA_DEPENDENT (1u << 3)
+#define SQLIFT_ALLOW_DROP_DERIVED (1u << 4)
 #define SQLIFT_ALLOW_NONE        0u
-#define SQLIFT_ALLOW_ALL            (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT)
+#define SQLIFT_ALLOW_ALL            (SQLIFT_ALLOW_REBUILD | SQLIFT_ALLOW_DESTRUCTIVE | SQLIFT_ALLOW_LOOSEN | SQLIFT_ALLOW_DATA_DEPENDENT | SQLIFT_ALLOW_DROP_DERIVED)
 
 typedef struct sqlift_apply_options {
     // Bitmask of SQLIFT_ALLOW_* flags. 0 = deny everything (strictest).
@@ -152,6 +153,8 @@ char* sqlift_detect_redundant_indexes(const char* schema_json,
                                       int* err_type, char** err_msg);
 char* sqlift_schema_hash(const char* schema_json,
                          int* err_type, char** err_msg);
+char* sqlift_schema_hash_v1(const char* schema_json,
+                            int* err_type, char** err_msg);
 int sqlift_db_query_int64(sqlift_db* db, const char* sql,
                           int64_t* result, char** err_msg);
 char* sqlift_db_query_text(sqlift_db* db, const char* sql, char** err_msg);
