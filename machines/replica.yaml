@@ -142,6 +142,10 @@ commands:
   note_remote_seq: {desc: record the sequence the master reported}
   reply_error: {args: [code, text], desc: send ErrorMsg to the master}
   reply_stale_diff: {desc: 'send ErrorMsg: the DiffReady sequence is below this replica''s'}
+  hold_changeset: {desc: 'keep the changeset until the replica is Live (bounded; the newest is dropped when full)'}
+  release_held: {desc: 'step each held changeset, in sequence order, as recv_held'}
+  forget_held: {desc: 'drop the held changeset this step was about'}
+  drop_held: {desc: drop every held changeset}
   raise_seq_gap: {desc: 'throw ProtocolError: a changeset arrived out of sequence'}
   rethrow: {desc: rethrow the error the effect reported}
 
@@ -153,6 +157,7 @@ events:
   recv_need_buckets: {desc: NeedBucketsMsg}
   recv_diff_ready: {desc: DiffReadyMsg}
   recv_changeset: {desc: ChangesetMsg}
+  recv_held: {desc: 'a changeset that arrived early and was held, now released'}
   recv_error: {desc: ErrorMsg}
   recv_other: {desc: a message a master never sends}
 
@@ -177,6 +182,7 @@ transitions:
     from: '*'
     to: Init
     updates: {unpaired: '0', round: '0', round_open: 'false', seq: stored_seq()}
+    emits: [drop_held]
     desc: Answers to the round the old link was running are now stale.
 
   # ── HelloMsg ────────────────────────────────────────────────────────
@@ -193,7 +199,7 @@ transitions:
     from: [Handshake]
     guard: 'msg.last_seq > 0 && msg.last_seq == seq'
     to: Live
-    emits: [note_remote_seq, send_ack_seq]
+    emits: [note_remote_seq, send_ack_seq, release_held]
     log: {level: Info, text: 'fast reconnect: seq match, skipping diff sync'}
 
   - name: hello_begin_round
@@ -332,7 +338,7 @@ transitions:
           round_open: 'false'
           dirty: 'false'
           unpaired: 'state != DiffRows && msg.round == 0 ? unpaired + 1 : unpaired'
-        emits: [send_ack_msg]
+        emits: [send_ack_msg, release_held]
         log: {level: Info, text: 'diff applied, entering live'}
       refused: {to: same, emits: [rethrow]}
       failed: {to: Error, emits: [rethrow]}
@@ -365,7 +371,7 @@ transitions:
     from: [Live]
     effect: apply_changeset
     outcomes:
-      ok: {to: same, updates: {seq: msg.seq}, emits: [send_ack_msg]}
+      ok: {to: same, updates: {seq: msg.seq}, emits: [send_ack_msg, release_held]}
       refused: {to: same, emits: [rethrow]}
       failed: {to: Error, emits: [rethrow]}
 
@@ -373,10 +379,41 @@ transitions:
     on: recv_changeset
     from: '*'
     to: same
-    emits: [{reply_error: {code: InvalidState, text: received ChangesetMsg in unexpected state}}]
+    emits: [hold_changeset]
+    log: {level: Debug, text: holding a changeset that arrived before the replica is Live}
     desc: >-
-      A changeset that arrives during converge is early, not fatal:
-      latching Error here would make the in-flight DiffReady refuse.
+      A changeset can overtake the DiffReady that makes the replica Live:
+      the master's replay answer sends both, and a transport that does not
+      order them may deliver the changeset first. Refusing it loses it, and
+      under a transport that keeps reordering the replica never catches up
+      (found by TLC, formal/Sync.tla). It is held and applied once Live.
+
+  # ── A held changeset, released on entering Live ─────────────────────
+  - name: held_stale
+    on: recv_held
+    from: [Live]
+    guard: 'msg.seq <= seq'
+    to: same
+    emits: [forget_held]
+    desc: The diff that made the replica Live already covers it.
+
+  - name: held_apply
+    on: recv_held
+    from: [Live]
+    guard: 'msg.seq == seq + 1'
+    effect: apply_changeset
+    outcomes:
+      ok: {to: same, updates: {seq: msg.seq}, emits: [send_ack_msg, forget_held]}
+      refused: {to: same, emits: [forget_held, rethrow]}
+      failed: {to: Error, emits: [forget_held, rethrow]}
+
+  - name: held_later
+    on: recv_held
+    from: '*'
+    to: same
+    desc: >-
+      Not Live any more, or a later sequence with a gap before it: it stays
+      held. If the gap is real, the next live changeset reports it.
 
   # ── ErrorMsg ────────────────────────────────────────────────────────
   - name: error_stale

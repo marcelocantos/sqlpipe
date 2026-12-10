@@ -404,18 +404,23 @@ const Cell kReplicaCells[] = {
     {"Live/DiffReady/batch", St::Live, Event::FreshDiff, true, St::Live, kNone, kNone, true},
     {"Error/DiffReady/batch", St::Error, Event::FreshDiff, true, St::Error, Ec::InvalidState, kNone, false},
 
-    {"Init/Changeset/single", St::Init, Event::Changeset, false, St::Init, Ec::InvalidState, kNone, false},
-    {"Handshake/Changeset/single", St::Handshake, Event::Changeset, false, St::Handshake, Ec::InvalidState, kNone, false},
-    {"DiffBuckets/Changeset/single", St::DiffBuckets, Event::Changeset, false, St::DiffBuckets, Ec::InvalidState, kNone, false},
-    {"DiffRows/Changeset/single", St::DiffRows, Event::Changeset, false, St::DiffRows, Ec::InvalidState, kNone, false},
+    // A changeset outside Live is held until the replica is Live, with no
+    // reply (machines/replica.yaml, changeset_early). It used to be refused
+    // with InvalidState, which lost it; TLC showed a replica that never
+    // caught up when its transport kept delivering the replayed changeset
+    // ahead of the DiffReady.
+    {"Init/Changeset/single", St::Init, Event::Changeset, false, St::Init, kNone, kNone, false},
+    {"Handshake/Changeset/single", St::Handshake, Event::Changeset, false, St::Handshake, kNone, kNone, false},
+    {"DiffBuckets/Changeset/single", St::DiffBuckets, Event::Changeset, false, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/Changeset/single", St::DiffRows, Event::Changeset, false, St::DiffRows, kNone, kNone, false},
     {"Live/Changeset/single", St::Live, Event::Changeset, false, St::Live, kNone, kNone, true},
-    {"Error/Changeset/single", St::Error, Event::Changeset, false, St::Error, Ec::InvalidState, kNone, false},
-    {"Init/Changeset/batch", St::Init, Event::Changeset, true, St::Init, Ec::InvalidState, kNone, false},
-    {"Handshake/Changeset/batch", St::Handshake, Event::Changeset, true, St::Handshake, Ec::InvalidState, kNone, false},
-    {"DiffBuckets/Changeset/batch", St::DiffBuckets, Event::Changeset, true, St::DiffBuckets, Ec::InvalidState, kNone, false},
-    {"DiffRows/Changeset/batch", St::DiffRows, Event::Changeset, true, St::DiffRows, Ec::InvalidState, kNone, false},
+    {"Error/Changeset/single", St::Error, Event::Changeset, false, St::Error, kNone, kNone, false},
+    {"Init/Changeset/batch", St::Init, Event::Changeset, true, St::Init, kNone, kNone, false},
+    {"Handshake/Changeset/batch", St::Handshake, Event::Changeset, true, St::Handshake, kNone, kNone, false},
+    {"DiffBuckets/Changeset/batch", St::DiffBuckets, Event::Changeset, true, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/Changeset/batch", St::DiffRows, Event::Changeset, true, St::DiffRows, kNone, kNone, false},
     {"Live/Changeset/batch", St::Live, Event::Changeset, true, St::Live, kNone, kNone, true},
-    {"Error/Changeset/batch", St::Error, Event::Changeset, true, St::Error, Ec::InvalidState, kNone, false},
+    {"Error/Changeset/batch", St::Error, Event::Changeset, true, St::Error, kNone, kNone, false},
 
     {"Init/schema-mismatch-resolves/single", St::Init, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"Handshake/schema-mismatch-resolves/single", St::Handshake, Event::SchemaResolve, false, St::Init, kNone, kNone, false},

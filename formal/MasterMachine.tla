@@ -15,7 +15,7 @@ MasterInitialVars == [version |-> 7]
 \* event defines with EXCEPT.
 MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, round |-> 0, ranges_match |-> FALSE]
 
-MasterEvents == {"recv_hello", "recv_bucket_hashes", "recv_row_hashes", "recv_ack", "recv_other", "evict"}
+MasterEvents == {"recv_hello", "recv_bucket_hashes", "recv_row_hashes", "recv_ack", "recv_error", "recv_other", "evict"}
 
 MasterCheckSchemaOutcomes == {"match", "mismatch"}
 MasterCompareBucketsOutcomes == {"all_match", "differ"}
@@ -89,6 +89,8 @@ MasterStep(state, v, event, msg, fx) ==
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
     [] event = "recv_ack" ->
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "ack", ran |-> <<>>]
+    [] event = "recv_error" ->
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_report", ran |-> <<>>]
     [] event = "recv_other" ->
         [next |-> state, vars |-> v, cmds |-> <<"reply_error">>, transition |-> "unexpected_message", ran |-> <<>>]
     [] event = "evict" ->

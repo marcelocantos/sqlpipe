@@ -67,12 +67,12 @@ check_passes() {
     echo "tlc: $config passed ($(grep -E 'distinct states found' "$log" | tail -1 | sed 's/^[^,]*, //;s/ found.*//'))"
 }
 
-# check_mutant NAME CONFIG INVARIANT MODULE FROM TO [MODULE FROM TO ...]:
+# check_mutant NAME CONFIG VERDICT MODULE FROM TO [MODULE FROM TO ...]:
 # copy the model, rewrite each line of MODULE.tla that contains the fixed
-# string FROM so that it contains TO, and require TLC to report INVARIANT
-# violated under CONFIG.
+# string FROM so that it contains TO, and require TLC's log under CONFIG to
+# contain VERDICT (the line that names what was violated).
 check_mutant() {
-    local name="$1" config="$2" invariant="$3"
+    local name="$1" config="$2" verdict="$3"
     shift 3
     local dir="$work/$name" log="$work/$name.log"
     mkdir -p "$dir"
@@ -97,12 +97,12 @@ check_mutant() {
         mv "$dir/$module.tla.new" "$dir/$module.tla"
     done
     tlc "$dir" "$config" "$log"
-    if ! grep -qF "Error: Invariant $invariant is violated." "$log"; then
+    if ! grep -qF -- "$verdict" "$log"; then
         cat "$log" >&2
-        echo "error: mutant $name did not violate $invariant: the run cannot go red" >&2
+        echo "error: mutant $name did not produce \"$verdict\": the run cannot go red" >&2
         exit 1
     fi
-    echo "tlc: mutant $name violates $invariant, as it must"
+    echo "tlc: mutant $name fails as it must ($verdict)"
 }
 
 if [[ $# -gt 0 ]]; then
@@ -112,11 +112,15 @@ fi
 
 check_passes SyncSafety
 check_passes SyncRounds
+check_passes SyncFanout
+check_passes SyncLive
+
+live_broken="Error: Invariant LiveMatchesHistory is violated."
 
 # A master that restarts an open round on a duplicate BucketHashes and
 # reads a RowHashes against ranges it did not answer: the replica goes Live
 # holding a row the master deleted.
-check_mutant duplicate-restarts-round SyncSafety LiveMatchesHistory \
+check_mutant duplicate-restarts-round SyncSafety "$live_broken" \
     MasterMachine 'IF state \in {"AwaitingRowHashes"} /\ (msg.round /= 0) THEN' \
                   'IF FALSE THEN' \
     MasterMachine 'IF state \in {"AwaitingRowHashes"} /\ ~(msg.ranges_match) THEN' \
@@ -124,8 +128,15 @@ check_mutant duplicate-restarts-round SyncSafety LiveMatchesHistory \
 
 # A replica that still claims its sequence after a partial diff: the master
 # replays queued changesets onto rows that are already past them.
-check_mutant partial-keeps-sequence SyncRounds LiveMatchesHistory \
+check_mutant partial-keeps-sequence SyncRounds "$live_broken" \
     ReplicaMachine 'ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)' \
                    'ReplicaClaimedSeq(v) == v.seq'
 
-echo "tlc: 2 configurations passed; 2 mutants failed as they must"
+# A replica that drops a changeset arriving before it is Live: a transport
+# that keeps delivering the replayed changeset first keeps it behind.
+check_mutant early-changeset-dropped SyncLive \
+    "Error: Temporal properties were violated." \
+    ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
+                   'cmds |-> <<>>, transition |-> "changeset_early"'
+
+echo "tlc: 4 configurations passed; 3 mutants failed as they must"

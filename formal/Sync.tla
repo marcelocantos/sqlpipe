@@ -56,11 +56,12 @@ VARIABLES
     r_state, r_vars,   \* per replica: the Replica machine's state and vars
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
+    r_held,        \* per replica: changesets held until it is Live
     net,           \* messages in flight
     dups, losses   \* what the adversary has spent
 
 vars == <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds, m_writes,
-          r_state, r_vars, r_rows, r_used, net, dups, losses>>
+          r_state, r_vars, r_rows, r_used, r_held, net, dups, losses>>
 
 MasterId == "master"
 
@@ -136,6 +137,7 @@ Init ==
     /\ r_vars = [r \in Replicas |-> ReplicaInitialVars]
     /\ r_rows \in [Replicas -> IF StartEmpty THEN {{}} ELSE SUBSET Rows]
     /\ r_used = [r \in Replicas |-> 0]
+    /\ r_held = [r \in Replicas |-> {}]
     /\ net = {}
     /\ dups = 0
     /\ losses = 0
@@ -150,7 +152,7 @@ Write(x) ==
     /\ m_rows' = IF x \in m_rows THEN m_rows \ {x} ELSE m_rows \cup {x}
     /\ m_session' = m_session \cup {x}
     /\ UNCHANGED <<m_seq, m_hist, m_withheld, m_rounds,
-                   r_state, r_vars, r_rows, r_used, net, dups, losses>>
+                   r_state, r_vars, r_rows, r_used, r_held, net, dups, losses>>
 
 \* flush(): close the session and broadcast every changeset not yet sent.
 Flush ==
@@ -162,7 +164,8 @@ Flush ==
     /\ m_withheld' = {}
     /\ net' = net \cup {ChangesetMsg(r, s, HistAfterClose) :
                            r \in Replicas, s \in WithheldAfterClose}
-    /\ UNCHANGED <<m_rows, m_writes, r_state, r_vars, r_rows, r_used, dups, losses>>
+    /\ UNCHANGED <<m_rows, m_writes, r_state, r_vars, r_rows, r_used, r_held,
+                   dups, losses>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -240,13 +243,13 @@ MasterRows(m, rest) ==
                    THEN {ErrorToReplica(m.from, id)} ELSE {})
         /\ UNCHANGED <<m_rows, m_writes>>
 
-\* Anything else a replica sends: here, an ErrorMsg.
+\* A replica's ErrorMsg: a report that it refused something.
 MasterOther(m, rest) ==
     LET rd == IdleRound
         fx == [check_schema |-> "match", compare_buckets |-> "differ",
                build_bounded_diff |-> "complete", build_whole_diff |-> "complete",
                master_seq |-> m_seq, replayable |-> FALSE, chunking |-> TRUE]
-        step == MasterStep(rd.state, rd.vars, "recv_other", MasterNoInput, fx)
+        step == MasterStep(rd.state, rd.vars, "recv_error", MasterNoInput, fx)
     IN
     /\ net' = rest \cup (IF Has(step.cmds, "reply_error")
                          THEN {ErrorToReplica(m.from, 0)} ELSE {})
@@ -257,7 +260,7 @@ MasterRecv(m, rest) ==
     /\ CASE m.type = "BucketHashes" -> MasterBuckets(m, rest)
          [] m.type = "RowHashes" -> MasterRows(m, rest)
          [] OTHER -> MasterOther(m, rest)
-    /\ UNCHANGED <<r_state, r_vars, r_rows, r_used>>
+    /\ UNCHANGED <<r_state, r_vars, r_rows, r_used, r_held>>
 
 ----
 \* A replica receives a message, or its application calls converge().
@@ -275,29 +278,57 @@ ReplicaInput(m) ==
       [] m.type = "DiffReady" ->
            [ReplicaNoInput EXCEPT !.round = m.round, !.seq = m.seq,
                                   !.partial = m.partial]
-      [] m.type = "Changeset" -> [ReplicaNoInput EXCEPT !.seq = m.seq]
+      [] m.type \in {"Changeset", "Held"} -> [ReplicaNoInput EXCEPT !.seq = m.seq]
       [] m.type = "Error" -> [ReplicaNoInput EXCEPT !.round = m.round]
 
 ReplicaEvent(m) ==
     CASE m.type = "NeedBuckets" -> "recv_need_buckets"
       [] m.type = "DiffReady" -> "recv_diff_ready"
       [] m.type = "Changeset" -> "recv_changeset"
+      [] m.type = "Held" -> "recv_held"
       [] m.type = "Error" -> "recv_error"
 
-\* Carry out a step for replica r. `applied` is the row change of the
-\* message, taken only if an apply effect ran.
+\* release_held: the executor steps each held changeset, lowest sequence
+\* first, in the same call. The machine says which are stale, which apply
+\* and which stay held; the first that stays ends the pass, since every
+\* later one would stay too.
+RECURSIVE Released(_, _, _, _, _)
+Released(r, st, v, rows, held) ==
+    IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
+    ELSE
+      LET h == CHOOSE x \in held : \A y \in held : x.seq <= y.seq
+          step == ReplicaStep(st, v, "recv_held", ReplicaInput(h), ReplicaFx(r))
+          applies == \E i \in DOMAIN step.ran : step.ran[i] = "apply_changeset"
+      IN IF ~Has(step.cmds, "forget_held")
+         THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
+         ELSE Released(r, step.next, step.vars,
+                       IF applies THEN (rows \cup h.adds) \ h.dels ELSE rows,
+                       held \ {h})
+
+\* Carry out a step for replica r. The message's row change is taken only
+\* if an apply effect ran.
 ReplicaCommit(r, step, m, rest) ==
     LET applies == \E i \in DOMAIN step.ran :
                        step.ran[i] \in {"apply_diff", "apply_partial_diff",
                                         "apply_changeset"}
-        rows == IF applies THEN (r_rows[r] \cup m.adds) \ m.dels ELSE r_rows[r]
+        rows0 == IF applies THEN (r_rows[r] \cup m.adds) \ m.dels ELSE r_rows[r]
+        held0 == IF Has(step.cmds, "hold_changeset")
+                 THEN r_held[r] \cup {[m EXCEPT !.type = "Held"]}
+                 ELSE IF Has(step.cmds, "drop_held") THEN {}
+                 ELSE r_held[r]
+        after == IF Has(step.cmds, "release_held")
+                 THEN Released(r, step.next, step.vars, rows0, held0)
+                 ELSE [state |-> step.next, vars |-> step.vars,
+                       rows |-> rows0, held |-> held0]
+        rows == after.rows
         starts == Has(step.cmds, "send_bucket_hashes")
     IN
     /\ starts => r_used[r] < MaxRounds
-    /\ r_state' = [r_state EXCEPT ![r] = step.next]
-    /\ r_vars' = [r_vars EXCEPT ![r] = step.vars]
+    /\ r_state' = [r_state EXCEPT ![r] = after.state]
+    /\ r_vars' = [r_vars EXCEPT ![r] = after.vars]
     /\ r_rows' = [r_rows EXCEPT ![r] = rows]
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
+    /\ r_held' = [r_held EXCEPT ![r] = after.held]
     /\ net' = rest
          \cup (IF starts
                THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars), rows)}
@@ -354,7 +385,7 @@ Lose(m) ==
     /\ losses' = losses + 1
     /\ net' = net \ {m}
     /\ UNCHANGED <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds,
-                   m_writes, r_state, r_vars, r_rows, r_used, dups>>
+                   m_writes, r_state, r_vars, r_rows, r_used, r_held, dups>>
 
 Next ==
     \/ \E x \in Rows : Write(x)

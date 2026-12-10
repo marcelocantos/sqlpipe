@@ -1831,6 +1831,7 @@ enum class MasterEvent : std::uint8_t {
     recv_bucket_hashes,  ///< BucketHashesMsg
     recv_row_hashes,  ///< RowHashesMsg
     recv_ack,  ///< AckMsg
+    recv_error,  ///< ErrorMsg: a replica reporting that it refused something
     recv_other,  ///< a message a replica never sends
     evict,  ///< the master holds too many open rounds and drops the oldest
 };
@@ -1850,6 +1851,7 @@ enum class MasterTransition : std::uint8_t {
     rows_bounded,
     rows_whole,
     ack,
+    error_report,
     unexpected_message,
     evicted,
 };
@@ -1868,6 +1870,7 @@ inline const char* transition_name(MasterTransition t) {
     case MasterTransition::rows_bounded: return "rows_bounded";
     case MasterTransition::rows_whole: return "rows_whole";
     case MasterTransition::ack: return "ack";
+    case MasterTransition::error_report: return "error_report";
     case MasterTransition::unexpected_message: return "unexpected_message";
     case MasterTransition::evicted: return "evicted";
     }
@@ -2149,6 +2152,14 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
             return step;
         }
         break;
+    case MasterEvent::recv_error:
+        {
+            step.transition = MasterTransition::error_report;
+            step.log_level = LogLevel::Warn;
+            step.log = "replica reported an error";
+            return step;
+        }
+        break;
     case MasterEvent::recv_other:
         {
             step.transition = MasterTransition::unexpected_message;
@@ -2177,6 +2188,7 @@ enum class ReplicaEvent : std::uint8_t {
     recv_need_buckets,  ///< NeedBucketsMsg
     recv_diff_ready,  ///< DiffReadyMsg
     recv_changeset,  ///< ChangesetMsg
+    recv_held,  ///< a changeset that arrived early and was held, now released
     recv_error,  ///< ErrorMsg
     recv_other,  ///< a message a master never sends
 };
@@ -2209,6 +2221,9 @@ enum class ReplicaTransition : std::uint8_t {
     changeset_gap,
     changeset_apply,
     changeset_early,
+    held_stale,
+    held_apply,
+    held_later,
     error_stale,
     error_schema_mismatch,
     error_version_refused_hello,
@@ -2244,6 +2259,9 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::changeset_gap: return "changeset_gap";
     case ReplicaTransition::changeset_apply: return "changeset_apply";
     case ReplicaTransition::changeset_early: return "changeset_early";
+    case ReplicaTransition::held_stale: return "held_stale";
+    case ReplicaTransition::held_apply: return "held_apply";
+    case ReplicaTransition::held_later: return "held_later";
     case ReplicaTransition::error_stale: return "error_stale";
     case ReplicaTransition::error_schema_mismatch: return "error_schema_mismatch";
     case ReplicaTransition::error_version_refused_hello: return "error_version_refused_hello";
@@ -2326,6 +2344,10 @@ enum class ReplicaCmdKind : std::uint8_t {
     note_remote_seq,  ///< record the sequence the master reported
     reply_error,  ///< send ErrorMsg to the master
     reply_stale_diff,  ///< send ErrorMsg: the DiffReady sequence is below this replica's
+    hold_changeset,  ///< keep the changeset until the replica is Live (bounded; the newest is dropped when full)
+    release_held,  ///< step each held changeset, in sequence order, as recv_held
+    forget_held,  ///< drop the held changeset this step was about
+    drop_held,  ///< drop every held changeset
     raise_seq_gap,  ///< throw ProtocolError: a changeset arrived out of sequence
     rethrow,  ///< rethrow the error the effect reported
 };
@@ -2385,6 +2407,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.vars.round = 0;
             step.vars.round_open = false;
             step.vars.seq = fx.stored_seq();
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             return step;
         }
         break;
@@ -2400,6 +2423,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::Live;
             step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
             step.cmds.push_back({ReplicaCmdKind::send_ack_seq});
+            step.cmds.push_back({ReplicaCmdKind::release_held});
             step.log_level = LogLevel::Info;
             step.log = "fast reconnect: seq match, skipping diff sync";
             return step;
@@ -2534,6 +2558,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.vars.dirty = false;
                     step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
                     step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                    step.cmds.push_back({ReplicaCmdKind::release_held});
                     step.log_level = LogLevel::Info;
                     step.log = "diff applied, entering live";
                     return step;
@@ -2575,6 +2600,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.transition = ReplicaTransition::changeset_apply;
                     step.vars.seq = msg.seq;
                     step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                    step.cmds.push_back({ReplicaCmdKind::release_held});
                     return step;
                 }
                 break;
@@ -2597,7 +2623,50 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         }
         {
             step.transition = ReplicaTransition::changeset_early;
-            step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::InvalidState, "received ChangesetMsg in unexpected state"});
+            step.cmds.push_back({ReplicaCmdKind::hold_changeset});
+            step.log_level = LogLevel::Debug;
+            step.log = "holding a changeset that arrived before the replica is Live";
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_held:
+        if ((state == S::Live) && (msg.seq <= v.seq)) {
+            step.transition = ReplicaTransition::held_stale;
+            step.cmds.push_back({ReplicaCmdKind::forget_held});
+            return step;
+        }
+        if ((state == S::Live) && (msg.seq == (v.seq + 1))) {
+            switch (fx.apply_changeset()) {
+            case ReplicaApplyChangesetOutcome::ok:
+                {
+                    step.transition = ReplicaTransition::held_apply;
+                    step.vars.seq = msg.seq;
+                    step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
+                    step.cmds.push_back({ReplicaCmdKind::forget_held});
+                    return step;
+                }
+                break;
+            case ReplicaApplyChangesetOutcome::refused:
+                {
+                    step.transition = ReplicaTransition::held_apply;
+                    step.cmds.push_back({ReplicaCmdKind::forget_held});
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case ReplicaApplyChangesetOutcome::failed:
+                {
+                    step.transition = ReplicaTransition::held_apply;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::forget_held});
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            }
+        }
+        {
+            step.transition = ReplicaTransition::held_later;
             return step;
         }
         break;
@@ -3321,6 +3390,8 @@ struct Master::Impl {
                 return E::recv_row_hashes;
             } else if constexpr (std::is_same_v<T, AckMsg>) {
                 return E::recv_ack;
+            } else if constexpr (std::is_same_v<T, ErrorMsg>) {
+                return E::recv_error;
             } else {
                 return E::recv_other;
             }
@@ -6812,6 +6883,12 @@ struct Replica::Impl {
                          (static_cast<RoundId>(std::random_device{}()) << 32);
     /// The transition the last dispatch took, for tests and tracing.
     machine::ReplicaTransition last_transition = machine::ReplicaTransition::none;
+    /// Changesets that arrived before the replica was Live, by sequence.
+    std::map<Seq, Changeset> held;
+    /// A master far ahead of a replica that never goes Live must not grow
+    /// this without limit; past it, new arrivals are dropped and the gap
+    /// they leave is found by the next changeset or converge.
+    static constexpr std::size_t kMaxHeldChangesets = 64;
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
         : db(db_), config(std::move(cfg)), watch(db_) {
@@ -7283,6 +7360,7 @@ struct Replica::Impl {
         HandleResult out;
         out.changes = std::move(fx.events);
         std::exception_ptr raise;
+        bool release = false;
         for (const auto& cmd : step.cmds) {
             switch (cmd.kind) {
             case K::send_hello:
@@ -7320,6 +7398,22 @@ struct Replica::Impl {
                     ErrorCode::ProtocolError, std::move(detail)}}));
                 break;
             }
+            case K::hold_changeset: {
+                const auto& m = std::get<ChangesetMsg>(*msg);
+                if (held.size() < kMaxHeldChangesets || held.contains(m.seq)) {
+                    held[m.seq] = m.data;
+                }
+                break;
+            }
+            case K::release_held:
+                release = true;
+                break;
+            case K::forget_held:
+                held.erase(in.seq);
+                break;
+            case K::drop_held:
+                held.clear();
+                break;
             case K::raise_seq_gap:
                 raise = std::make_exception_ptr(Error(ErrorCode::ProtocolError,
                     "changeset seq gap: expected " +
@@ -7339,6 +7433,25 @@ struct Replica::Impl {
             SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, vars.seq);
         }
         if (raise) std::rethrow_exception(raise);
+
+        if (release) {
+            // In sequence order, so each one that applies makes the next
+            // one current. The machine says which apply and which stay.
+            std::vector<Seq> seqs;
+            for (const auto& [seq, data] : held) seqs.push_back(seq);
+            for (Seq seq : seqs) {
+                auto it = held.find(seq);
+                if (it == held.end()) continue;
+                const Message released{ChangesetMsg{seq, it->second}};
+                machine::ReplicaInput held_in;
+                held_in.seq = seq;
+                auto more = dispatch(machine::ReplicaEvent::recv_held, held_in, &released);
+                out.messages.insert(out.messages.end(),
+                                    more.messages.begin(), more.messages.end());
+                out.changes.insert(out.changes.end(),
+                                   more.changes.begin(), more.changes.end());
+            }
+        }
         return out;
     }
 

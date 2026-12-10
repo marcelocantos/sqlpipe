@@ -81,6 +81,7 @@ events:
   recv_bucket_hashes: {desc: BucketHashesMsg}
   recv_row_hashes: {desc: RowHashesMsg}
   recv_ack: {desc: AckMsg}
+  recv_error: {desc: 'ErrorMsg: a replica reporting that it refused something'}
   recv_other: {desc: a message a replica never sends}
   evict: {desc: 'the master holds too many open rounds and drops the oldest'}
 
@@ -236,6 +237,16 @@ transitions:
     from: '*'
     to: same
     log: {level: Debug, text: replica acked}
+
+  - name: error_report
+    on: recv_error
+    from: '*'
+    to: same
+    log: {level: Warn, text: replica reported an error}
+    desc: >-
+      A report, not a request. Answering it with an error made the replica,
+      which treats an error from its master as fatal, stop over its own
+      report (found by TLC, formal/Sync.tla).
 
   - name: unexpected_message
     on: recv_other

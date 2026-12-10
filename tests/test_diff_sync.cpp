@@ -1238,8 +1238,9 @@ TEST_CASE("sqlite peer rejects postgres protocol v8 Hello (T34)") {
 }
 
 // A live changeset that arrives while converge is still exchanging bucket
-// hashes must not stick the replica in Error. The diff finishes, the row
-// lands, and redelivering the changeset afterwards is a no-op.
+// hashes must not stick the replica in Error, and is not refused: it is
+// held, with no reply, until the replica is Live. The diff finishes, the
+// row lands, and redelivering the changeset afterwards is a no-op.
 TEST_CASE("changeset during converge does not latch Error") {
     DB master_db;
     master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
@@ -1257,13 +1258,8 @@ TEST_CASE("changeset during converge does not latch Error") {
     REQUIRE(replica.state() == Replica::State::DiffBuckets);
     auto early = replica.handle_message(live[0].msg);
     CHECK(replica.state() == Replica::State::DiffBuckets);
-    bool invalid = false;
-    for (const auto& om : early.messages) {
-        if (auto* err = std::get_if<ErrorMsg>(&om.msg)) {
-            invalid = err->code == ErrorCode::InvalidState;
-        }
-    }
-    CHECK(invalid);
+    CHECK(early.messages.empty());
+    CHECK(early.changes.empty());
 
     auto resp = master.handle_message(probe[0].msg);
     for (const auto& om : resp) {
@@ -1287,14 +1283,54 @@ TEST_CASE("changeset during converge does not latch Error") {
     Message one = live[0].msg;
     auto batched = batch.handle_messages(std::span<const Message>(&one, 1));
     CHECK(batch.state() == Replica::State::DiffBuckets);
-    bool batch_invalid = false;
-    for (const auto& om : batched.messages) {
-        if (auto* err = std::get_if<ErrorMsg>(&om.msg)) {
-            batch_invalid = err->code == ErrorCode::InvalidState;
-        }
-    }
-    CHECK(batch_invalid);
+    CHECK(batched.messages.empty());
     (void)again;
+}
+
+TEST_CASE("a changeset that overtakes its DiffReady is applied once Live") {
+    // Found by TLC (formal/Sync.tla). The master's replay answer is an
+    // empty diff at the replica's sequence followed by the queued
+    // changesets. On a transport that does not order them, a changeset can
+    // arrive first. It used to be refused and lost, so the replica went
+    // Live one changeset behind, and its report of the refusal drew an
+    // error from the master that stopped it.
+    DB master_db, replica_db;
+    for (auto* db : {&master_db, &replica_db}) {
+        db->exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    }
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    master_db.exec("INSERT INTO t1 VALUES (1, 'one')");
+    handshake(master, replica);
+    REQUIRE(replica.current_seq() == 1);
+
+    // Two more changesets land in the master's queue while the link is down.
+    master_db.exec("INSERT INTO t1 VALUES (2, 'two')");
+    for (const auto& out : master.flush()) (void)out;
+    master_db.exec("INSERT INTO t1 VALUES (3, 'three')");
+    for (const auto& out : master.flush()) (void)out;
+
+    auto answer = master.handle_message(replica.converge().front().msg);
+    // Empty NeedBuckets, empty DiffReady at sequence 1, changesets 2 and 3.
+    REQUIRE(answer.size() == 4);
+    REQUIRE(std::holds_alternative<DiffReadyMsg>(answer[1].msg));
+
+    // Delivered last to first.
+    std::vector<OutMessage> replies;
+    for (auto it = answer.rbegin(); it != answer.rend(); ++it) {
+        auto hr = replica.handle_message(it->msg);
+        replies.insert(replies.end(), hr.messages.begin(), hr.messages.end());
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(replica_db.count("t1") == 3);
+    for (const auto& reply : replies) {
+        CHECK_FALSE(std::holds_alternative<ErrorMsg>(reply.msg));
+    }
+
+    // A replica's error report is logged by the master, not answered.
+    CHECK(master.handle_message(
+        Message{ErrorMsg{ErrorCode::InvalidState, "a report"}}).empty());
 }
 
 

@@ -17,7 +17,7 @@ ReplicaNoInput == [version |-> 0, last_seq |-> 0, seq |-> 0, round |-> 0, partia
 
 ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
-ReplicaEvents == {"call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_error", "recv_other"}
+ReplicaEvents == {"call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
 
 ReplicaApplyDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "failed"}
@@ -34,13 +34,13 @@ ReplicaStep(state, v, event, msg, fx) ==
     [] event = "call_converge" ->
         [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "converge_called", ran |-> <<>>]
     [] event = "call_reset" ->
-        [next |-> "Init", vars |-> [v EXCEPT !.unpaired = 0, !.round = 0, !.round_open = FALSE, !.seq = fx.stored_seq], cmds |-> <<>>, transition |-> "reset_called", ran |-> <<>>]
+        [next |-> "Init", vars |-> [v EXCEPT !.unpaired = 0, !.round = 0, !.round_open = FALSE, !.seq = fx.stored_seq], cmds |-> <<"drop_held">>, transition |-> "reset_called", ran |-> <<>>]
     [] event = "recv_hello" ->
         IF state \in {"Handshake"} /\ (msg.version /= v.wire_version) THEN
           [next |-> "Error", vars |-> v, cmds |-> <<"reply_error">>, transition |-> "hello_wrong_version", ran |-> <<>>]
         ELSE
         IF state \in {"Handshake"} /\ ((msg.last_seq > 0) /\ (msg.last_seq = v.seq)) THEN
-          [next |-> "Live", vars |-> v, cmds |-> <<"note_remote_seq", "send_ack_seq">>, transition |-> "hello_fast_reconnect", ran |-> <<>>]
+          [next |-> "Live", vars |-> v, cmds |-> <<"note_remote_seq", "send_ack_seq", "release_held">>, transition |-> "hello_fast_reconnect", ran |-> <<>>]
         ELSE
         IF state \in {"Handshake"} THEN
           [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"note_remote_seq", "send_bucket_hashes">>, transition |-> "hello_begin_round", ran |-> <<>>]
@@ -92,7 +92,7 @@ ReplicaStep(state, v, event, msg, fx) ==
         ELSE
         IF state \in {"DiffRows", "DiffBuckets", "Live"} THEN
           (CASE fx.apply_diff = "ok" ->
-                 [next |-> "Live", vars |-> [v EXCEPT !.seq = msg.seq, !.round_open = FALSE, !.dirty = FALSE, !.unpaired = (IF ((state /= "DiffRows") /\ (msg.round = 0)) THEN (v.unpaired + 1) ELSE v.unpaired)], cmds |-> <<"send_ack_msg">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
+                 [next |-> "Live", vars |-> [v EXCEPT !.seq = msg.seq, !.round_open = FALSE, !.dirty = FALSE, !.unpaired = (IF ((state /= "DiffRows") /\ (msg.round = 0)) THEN (v.unpaired + 1) ELSE v.unpaired)], cmds |-> <<"send_ack_msg", "release_held">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
             [] fx.apply_diff = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
             [] fx.apply_diff = "failed" ->
@@ -108,13 +108,26 @@ ReplicaStep(state, v, event, msg, fx) ==
         ELSE
         IF state \in {"Live"} THEN
           (CASE fx.apply_changeset = "ok" ->
-                 [next |-> state, vars |-> [v EXCEPT !.seq = msg.seq], cmds |-> <<"send_ack_msg">>, transition |-> "changeset_apply", ran |-> <<"apply_changeset">>]
+                 [next |-> state, vars |-> [v EXCEPT !.seq = msg.seq], cmds |-> <<"send_ack_msg", "release_held">>, transition |-> "changeset_apply", ran |-> <<"apply_changeset">>]
             [] fx.apply_changeset = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "changeset_apply", ran |-> <<"apply_changeset">>]
             [] fx.apply_changeset = "failed" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "changeset_apply", ran |-> <<"apply_changeset">>])
         ELSE
-        [next |-> state, vars |-> v, cmds |-> <<"reply_error">>, transition |-> "changeset_early", ran |-> <<>>]
+        [next |-> state, vars |-> v, cmds |-> <<"hold_changeset">>, transition |-> "changeset_early", ran |-> <<>>]
+    [] event = "recv_held" ->
+        IF state \in {"Live"} /\ (msg.seq <= v.seq) THEN
+          [next |-> state, vars |-> v, cmds |-> <<"forget_held">>, transition |-> "held_stale", ran |-> <<>>]
+        ELSE
+        IF state \in {"Live"} /\ (msg.seq = (v.seq + 1)) THEN
+          (CASE fx.apply_changeset = "ok" ->
+                 [next |-> state, vars |-> [v EXCEPT !.seq = msg.seq], cmds |-> <<"send_ack_msg", "forget_held">>, transition |-> "held_apply", ran |-> <<"apply_changeset">>]
+            [] fx.apply_changeset = "refused" ->
+                 [next |-> state, vars |-> v, cmds |-> <<"forget_held", "rethrow">>, transition |-> "held_apply", ran |-> <<"apply_changeset">>]
+            [] fx.apply_changeset = "failed" ->
+                 [next |-> "Error", vars |-> v, cmds |-> <<"forget_held", "rethrow">>, transition |-> "held_apply", ran |-> <<"apply_changeset">>])
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "held_later", ran |-> <<>>]
     [] event = "recv_error" ->
         IF (((msg.round /= 0) /\ ((msg.round /= v.round) \/ ~(v.round_open)))) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_stale", ran |-> <<>>]

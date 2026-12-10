@@ -160,8 +160,10 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   executor: it wraps the generated `ReplicaStep`/`MasterStep` operators
   with a network that loses, duplicates and reorders, and tables as row
   sets. `scripts/run-tlc.sh` checks `LiveMatchesHistory` (a Live replica
-  holds exactly the master's rows as of the sequence it claims) and pairs
-  each configuration with a mutant that must violate it. When you change
+  holds exactly the master's rows as of the sequence it claims) with one
+  and with two replicas, and `EventuallyConverged` (under fair delivery
+  and a bounded number of drops and duplicates, every replica ends in
+  sync), and pairs them with mutants that must fail. When you change
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
@@ -187,6 +189,15 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   offers 7 by itself. Version 9 adds partial diffs. Anything a 7 peer
   cannot read must be gated on the session's version (`round_version` on
   the master, `wire_version` on the replica).
+- **Early changesets are held.** A changeset that reaches a replica
+  before it is Live is kept (up to 64) and applied, in sequence order,
+  when it becomes Live. The master's replay answer sends an empty diff
+  followed by queued changesets, and a transport may deliver them out of
+  order. A replica does not report it, and a master only logs an
+  `ErrorMsg` from a replica.
+- **Claimed sequence.** After a partial diff a replica's rows have moved
+  without its sequence, so its Hello and BucketHashes report -1 until a
+  complete diff lands (`dirty` in machines/replica.yaml).
 - **Round ids** (protocol 9): the replica stamps each diff round with a
   `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
   `DiffReady` and round errors, and keeps per-round state (`Master::Impl::
