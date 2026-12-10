@@ -136,7 +136,8 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 
 | Name | Value | Stability |
 |---|---|---|
-| `kProtocolVersion` | `7` | **Stable** (increments with breaking wire changes; 6→7 in v0.26.0 for the widened schema fingerprint) |
+| `kProtocolVersion` | `9` | **Stable** (newest version offered; 9 adds `DiffReadyMsg::partial`) |
+| `kBaseProtocolVersion` | `7` | **Stable** (oldest version still served; `protocol_supported(v)` names the set) |
 | `kDefaultBucketSize` | `1024` | **Stable** |
 | `kMaxMessageSize` | `64 * 1024 * 1024` (64 MB) | **Stable** |
 | `kMaxArrayCount` | `10'000'000` (10 M) | **Stable** |

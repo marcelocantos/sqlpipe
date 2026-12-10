@@ -20,13 +20,14 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         BucketHashesMsg{{{"t", -2, 1023, 0xabcdef0123456789ULL, 100}}, 42, kProtocolVersion, {1, 3}},
         NeedBucketsMsg{{{"t", -2, 1023}}},
         RowHashesMsg{{{"t", -2, 1023, {{-2, 2, {0xaa, 0xffffffffffffffffULL}}}}}},
-        DiffReadyMsg{99, large, {{"t", {-2, 4}}}}
+        DiffReadyMsg{99, large, {{"t", {-2, 4}}}},
+        DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, true}
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 1);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 2);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);
@@ -60,4 +61,53 @@ TEST_CASE("FFI corpus matches shared HandleResult encoder") {
     REQUIRE(input.good());
     nlohmann::json expected; input >> expected;
     CHECK(nlohmann::json(bytes) == expected);
+}
+
+// 🎯T115: bytes recorded from a protocol-7 build. This build must read them,
+// write them back unchanged, and answer a version-7 offer at version 7.
+TEST_CASE("a protocol-7 peer is still served") {
+    std::ifstream input("go/sqlpipe/testdata/wire-v7.json");
+    REQUIRE(input.good());
+    nlohmann::json recorded;
+    input >> recorded;
+    std::vector<Message> messages;
+    for (const auto& hex : recorded) {
+        std::vector<std::uint8_t> bytes;
+        const auto text = hex.get<std::string>();
+        for (size_t i = 0; i + 1 < text.size(); i += 2)
+            bytes.push_back(static_cast<std::uint8_t>(
+                std::stoi(text.substr(i, 2), nullptr, 16)));
+        messages.push_back(deserialize(bytes));
+        CHECK(serialize(messages.back()) == bytes);
+    }
+    const auto& hello = std::get<HelloMsg>(messages.at(0));
+    REQUIRE(hello.protocol_version == 7);
+
+    sqlite3* db = nullptr;
+    sqlite3_open(":memory:", &db);
+    sqlite3_exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                 nullptr, nullptr, nullptr);
+    {
+        Master master(db);
+        // The recorded hello carries a made-up fingerprint; send ours so the
+        // reply is the hello itself.
+        auto reply = master.handle_message(
+            Message{HelloMsg{7, master.schema_version(), {}, -1}});
+        REQUIRE(reply.size() == 1);
+        CHECK(std::get<HelloMsg>(reply[0].msg).protocol_version == 7);
+
+        // A version this build never spoke is named in the refusal.
+        auto refused = master.handle_message(
+            Message{HelloMsg{6, master.schema_version(), {}, -1}});
+        REQUIRE(refused.size() == 1);
+        const auto& err = std::get<ErrorMsg>(refused[0].msg);
+        CHECK(err.code == ErrorCode::ProtocolError);
+        CHECK(err.detail == "unsupported protocol version: 6 "
+                            "(this side speaks 7 and 9)");
+        // 8 is the Postgres engine's protocol, not a SQLite version.
+        refused = master.handle_message(
+            Message{HelloMsg{8, master.schema_version(), {}, -1}});
+        CHECK(std::holds_alternative<ErrorMsg>(refused.at(0).msg));
+    }
+    sqlite3_close(db);
 }

@@ -127,14 +127,25 @@ ordered reliable channels and in-process tests.
 1. **Live streaming** — `flush()` after each write txn → `ChangesetMsg`.
 2. **Diff / converge** — bucketed row hashes, then `DiffReadyMsg`
    (INSERT patchset + per-table delete rowids). `converge()` needs no
-   prior `HelloMsg`.
+   prior `HelloMsg`. A difference above `MasterConfig::diff_chunk_bytes`
+   (16 MiB) comes as `DiffReadyMsg{partial}`: the replica commits it,
+   keeps its sequence, and starts another round. Each round is stateless
+   on the master, so an interrupted run resumes from whatever landed.
 
 ### Key internals
 
 - **Schema fingerprinting** (`compute_schema_fingerprint`): sqlift
   structural schema, full SHA-256 as `SchemaVersion` =
   `[algorithm-id byte][32-byte digest]` (opaque; not a 32-bit fold —
-  that fold was removed in v0.26.0). Protocol version 7.
+  that fold was removed in v0.26.0). The fingerprint is sqlift's v1 hash
+  (`sqlift_schema_hash_v1`): it must stay what protocol-7 peers compute, so
+  it is blind to UNIQUE constraints and column-level CHECKs.
+- **Protocol versions**: SQLite engine speaks 9 (`kProtocolVersion`) and
+  still serves 7 (`kBaseProtocolVersion`); 8 is the Postgres engine. A
+  session runs at the version the replica offers; a replica refused at 9
+  offers 7 by itself. Version 9 adds partial diffs. Anything a 7 peer
+  cannot read must be gated on the session's version (`round_version` on
+  the master, `wire_version` on the replica).
 - **Session extension**: `sqlite3session_*` / `sqlite3changeset_apply`.
 - **Pimpl**: `Master`, `Replica`, `Peer`, `Relay`, `Database`,
   `QueryWatch` hide `Impl`. The public header is **not**
@@ -228,6 +239,7 @@ Add new tests to the file matching the component:
 - `test_wire_corpus.cpp` — native wire/FFI corpus ratchets shared with Go/TS
 - `test_postgres_sync.cpp` — live Postgres engine replication and prediction
 - `test_peer_handshake_writes.cpp` — queued writes during peer handshake
+- `test_chunked_diff.cpp` — partial diffs over several rounds, interruption, protocol 7/9 negotiation
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated

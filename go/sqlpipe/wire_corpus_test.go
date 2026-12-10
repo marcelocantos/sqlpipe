@@ -23,7 +23,8 @@ func TestWireCorpus(t *testing.T) {
 		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}},
 		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}},
 		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}},
-		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}},
+		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {

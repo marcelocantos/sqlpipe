@@ -540,6 +540,9 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                     put_i64(buf, rid);
                 }
             }
+            // Present only when set, so a complete diff is byte-identical
+            // to its protocol-7 encoding.
+            if (m.partial) put_u8(buf, 1);
         }
     }, msg);
 
@@ -695,6 +698,13 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 for (std::uint32_t j = 0; j < rid_count; ++j) {
                     m.deletes[i].rowids[j] = r.read_i64();
                 }
+            }
+            if (!r.at_end()) {
+                if (r.read_u8() != 1) {
+                    throw Error(ErrorCode::ProtocolError,
+                                "DiffReady partial flag must be 1 when present");
+                }
+                m.partial = true;
             }
             return m;
         }
@@ -1850,6 +1860,8 @@ struct Master::Impl {
         Live,
     };
     HSState hs_state = HSState::Idle;
+    /// Protocol version of the round in progress, as offered by its replica.
+    std::uint32_t round_version = kBaseProtocolVersion;
 
     // Stored between rounds: the ranges we asked for row hashes.
     std::vector<NeedBucketRange> pending_ranges;
@@ -2020,11 +2032,15 @@ struct Master::Impl {
     }
 
     std::vector<OutMessage> handle_hello(const HelloMsg& hello) {
-        if (hello.protocol_version != kProtocolVersion) {
+        // The session runs at the version the replica offers (T115).
+        if (!protocol_supported(hello.protocol_version)) {
             return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
                 "unsupported protocol version: " +
-                std::to_string(hello.protocol_version)}})};
+                std::to_string(hello.protocol_version) + " (this side speaks " +
+                std::to_string(kBaseProtocolVersion) + " and " +
+                std::to_string(kProtocolVersion) + ")"}})};
         }
+        round_version = hello.protocol_version;
 
         auto my_sv = detail::compute_schema_fingerprint(db, filter());
 
@@ -2057,7 +2073,7 @@ struct Master::Impl {
             hs_state = HSState::Live;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "hello ok, seq match ({}), skipping diff sync", seq);
-            return {tagged(Message{HelloMsg{kProtocolVersion, my_sv, {}, seq}})};
+            return {tagged(Message{HelloMsg{round_version, my_sv, {}, seq}})};
         }
 
         // Queue replay: if replica's seq is behind but still within our
@@ -2070,7 +2086,7 @@ struct Master::Impl {
             // Find the first changeset after the replica's seq.
             std::vector<OutMessage> result;
             result.push_back(tagged(Message{
-                HelloMsg{kProtocolVersion, my_sv, {}, hello.last_seq}}));
+                HelloMsg{round_version, my_sv, {}, hello.last_seq}}));
             std::size_t replayed = 0;
             for (const auto& qc : changeset_queue) {
                 if (qc.seq > hello.last_seq) {
@@ -2090,7 +2106,7 @@ struct Master::Impl {
 
         hs_state = HSState::WaitBucketHashes;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "hello ok, waiting for bucket hashes");
-        return {tagged(Message{HelloMsg{kProtocolVersion, my_sv, {}, -1}})};
+        return {tagged(Message{HelloMsg{round_version, my_sv, {}, -1}})};
     }
 
     std::vector<OutMessage> handle_bucket_hashes(const BucketHashesMsg& msg) {
@@ -2105,11 +2121,16 @@ struct Master::Impl {
 
         // Protocol version check (if provided).
         if (msg.protocol_version != 0 &&
-            msg.protocol_version != kProtocolVersion) {
+            !protocol_supported(msg.protocol_version)) {
             return {tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
                 "unsupported protocol version: " +
-                std::to_string(msg.protocol_version)}})};
+                std::to_string(msg.protocol_version) + " (this side speaks " +
+                std::to_string(kBaseProtocolVersion) + " and " +
+                std::to_string(kProtocolVersion) + ")"}})};
         }
+        // 0 is a sender that predates the field.
+        round_version = msg.protocol_version != 0 ? msg.protocol_version
+                                                  : kBaseProtocolVersion;
 
         // Schema check (if provided).
         if (!msg.schema_version.empty()) {
@@ -2381,23 +2402,15 @@ struct Master::Impl {
             ++tables_done;
         }
 
-        // A single-replica master restarts its session here, at the instant
-        // the diff is built, so a later flush sends only what is written
-        // after it. Every row the session recorded goes in this diff as it
-        // now stands. The bucket comparison ran a round trip ago; a row
-        // written since then in a bucket that matched is not in the ranges
-        // above, and without this it would be in neither the diff nor any
-        // later changeset.
-        //
-        // A fan-out master does the same with the rows, and closes the
-        // session as the next changeset instead of discarding it: the
-        // replicas already live still need those rows, and this diff is
-        // sent at that changeset's sequence, so this replica skips it.
+        // Rows the session recorded since it last restarted go in this diff
+        // as they now stand. The bucket comparison ran a round trip ago; a
+        // row written since then in a bucket that matched is not in the
+        // ranges above, and without this it would be in neither the diff
+        // nor any later changeset.
         auto touched = session_rowids();
         for (auto& [table, rowids] : closed_during_diff) {
             touched[table].insert(rowids.begin(), rowids.end());
         }
-        closed_during_diff.clear();
         for (const auto& [table, rowids] : touched) {
             // A table dropped since those writes has nothing to send.
             if (!known.contains(table)) continue;
@@ -2409,32 +2422,93 @@ struct Master::Impl {
                 }
             }
         }
-        if (config.exclusive_replica) recreate_session();
-        else stash_session();
+
+        // Build the patchset in batches and stop at the byte budget, so a
+        // large difference never becomes one message or one allocation
+        // (T107). What does not fit is left for the replica's next round,
+        // which finds it by hash. Only a version-9 replica understands a
+        // partial diff; an older one gets everything in one message.
+        const bool bounded = round_version >= kProtocolVersion &&
+                             config.diff_chunk_bytes > 0;
+        const std::size_t budget = bounded
+            ? config.diff_chunk_bytes
+            : std::numeric_limits<std::size_t>::max();
+        constexpr std::size_t kFirstBatchRows = 16;
+        constexpr std::size_t kMaxBatchRows = 4096;
+        constexpr std::size_t kRowidBytes = sizeof(std::int64_t);
+        std::size_t used = 0;
+        std::size_t rows_built = 0;
+        bool partial = false;
 
         std::vector<Changeset> patchsets;
-        std::vector<TableDeletes> deletes;
         for (const auto& [table, rowids] : table_upserts) {
             if (rowids.empty()) continue;
-            std::vector<std::int64_t> upsert_rowids(rowids.begin(), rowids.end());
+            std::vector<std::int64_t> all(rowids.begin(), rowids.end());
             report(DiffPhase::BuildingPatchset, table,
-                   static_cast<std::int64_t>(upsert_rowids.size()), 0);
-            auto ps = detail::build_insert_patchset(db, table, upsert_rowids);
-            if (!ps.empty()) {
-                patchsets.push_back(std::move(ps));
+                   static_cast<std::int64_t>(all.size()), 0);
+            for (std::size_t i = 0; i < all.size();) {
+                if (used >= budget) { partial = true; break; }
+                // Size the next batch from the average row so far, so one
+                // batch does not overshoot the budget by much.
+                std::size_t batch = kFirstBatchRows;
+                if (rows_built > 0) {
+                    std::size_t avg = std::max<std::size_t>(used / rows_built, 1);
+                    batch = std::clamp<std::size_t>(
+                        (budget - used) / avg, 1, kMaxBatchRows);
+                }
+                if (!bounded) batch = all.size();
+                std::size_t n = std::min(batch, all.size() - i);
+                auto ps = detail::build_insert_patchset(
+                    db, table,
+                    std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
+                used += ps.size();
+                rows_built += n;
+                if (!ps.empty()) patchsets.push_back(std::move(ps));
+                i += n;
             }
+            if (partial) break;
         }
+        std::vector<TableDeletes> deletes;
         for (const auto& [table, rowids] : table_deletes) {
             if (rowids.empty()) continue;
-            deletes.push_back(TableDeletes{
-                table, std::vector<std::int64_t>(rowids.begin(), rowids.end())});
+            if (used >= budget) { partial = true; break; }
+            std::size_t room = std::max<std::size_t>((budget - used) / kRowidBytes, 1);
+            std::vector<std::int64_t> ids(rowids.begin(), rowids.end());
+            if (ids.size() > room) {
+                ids.resize(room);
+                partial = true;
+            }
+            used += ids.size() * kRowidBytes;
+            deletes.push_back(TableDeletes{table, std::move(ids)});
         }
 
         // Combine all per-table patchsets.
         Changeset combined = detail::combine_patchsets(patchsets);
+        pending_ranges.clear();
+
+        if (partial) {
+            // The round is not finished: the session keeps recording, and
+            // the next BucketHashes from this replica starts a fresh round.
+            hs_state = HSState::WaitBucketHashes;
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "partial diff sent ({} bytes), awaiting next round", used);
+            return {tagged(Message{DiffReadyMsg{
+                seq, std::move(combined), std::move(deletes), true}})};
+        }
+
+        // The diff is complete. A single-replica master restarts its session
+        // here, at the instant the diff is built, so a later flush sends only
+        // what is written after it.
+        //
+        // A fan-out master closes the session as the next changeset instead
+        // of discarding it: the replicas already live still need those rows,
+        // and this diff is sent at that changeset's sequence, so this
+        // replica skips it.
+        closed_during_diff.clear();
+        if (config.exclusive_replica) recreate_session();
+        else stash_session();
 
         hs_state = HSState::Live;
-        pending_ranges.clear();
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "diff computed, entering live at seq={}", seq);
 
         return {tagged(Message{DiffReadyMsg{seq, std::move(combined), std::move(deletes)}})};
@@ -5794,8 +5868,20 @@ struct Replica::Impl {
     /// config.queue_while_predicting is set.
     std::vector<Message> prediction_queue;
 
+    /// Protocol version this replica is offering. Starts at
+    /// config.protocol_version and drops to kBaseProtocolVersion when a
+    /// master refuses it.
+    std::uint32_t wire_version = kProtocolVersion;
+
     Impl(sqlite3* db_, ReplicaConfig cfg)
-        : db(db_), config(std::move(cfg)), watch(db_) {}
+        : db(db_), config(std::move(cfg)), watch(db_) {
+        if (!protocol_supported(config.protocol_version)) {
+            throw Error(ErrorCode::ProtocolError,
+                        "unsupported ReplicaConfig::protocol_version: " +
+                        std::to_string(config.protocol_version));
+        }
+        wire_version = config.protocol_version;
+    }
 #ifndef EMSCRIPTEN
 #ifdef SQLPIPE_HAVE_POSTGRES
     Impl(PGconn* conn, ReplicaConfig cfg)
@@ -5815,6 +5901,28 @@ struct Replica::Impl {
         if (config.on_progress) {
             config.on_progress(DiffProgress{phase, table, done, total});
         }
+    }
+
+    /// Start a diff round: hash every bucket and wait for NeedBuckets.
+    OutMessage begin_round() {
+        report(DiffPhase::ComputingBuckets, {}, 0, 0);
+        auto buckets = detail::compute_all_buckets(
+            db, filter(), config.bucket_size);
+        report(DiffPhase::ComputingBuckets, {},
+               static_cast<std::int64_t>(buckets.size()),
+               static_cast<std::int64_t>(buckets.size()));
+        auto sv = detail::compute_schema_fingerprint(db, filter());
+        state = Replica::State::DiffBuckets;
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "sending {} bucket hashes (seq={})", buckets.size(), seq);
+        return tagged(Message{BucketHashesMsg{
+            std::move(buckets), seq, wire_version, sv}});
+    }
+
+    OutMessage hello_msg() {
+        state = Replica::State::Handshake;
+        return tagged(Message{HelloMsg{wire_version,
+            detail::compute_schema_fingerprint(db, filter()), {}, seq}});
     }
 
     void init() {
@@ -5937,7 +6045,8 @@ struct Replica::Impl {
             return {{tagged(Message{ErrorMsg{ErrorCode::InvalidState,
                 "received HelloMsg in unexpected state"}})}, {}, {}};
         }
-        if (m.protocol_version != kProtocolVersion) {
+        // The master answers at the version this replica offered.
+        if (m.protocol_version != wire_version) {
             state = Replica::State::Error;
             return {{tagged(Message{ErrorMsg{ErrorCode::ProtocolError,
                 "unsupported protocol version"}})}, {}, {}};
@@ -5954,18 +6063,7 @@ struct Replica::Impl {
             return {{tagged(Message{AckMsg{seq}})}, {}, {}};
         }
 
-        // Compute bucket hashes and send to master.
-        report(DiffPhase::ComputingBuckets, {}, 0, 0);
-        auto buckets = detail::compute_all_buckets(
-            db, filter(), config.bucket_size);
-        report(DiffPhase::ComputingBuckets, {},
-               static_cast<std::int64_t>(buckets.size()),
-               static_cast<std::int64_t>(buckets.size()));
-        state = Replica::State::DiffBuckets;
-        SQLPIPE_LOG(config.on_log, LogLevel::Info, "sending {} bucket hashes (seq={})", buckets.size(), seq);
-        return {{tagged(Message{BucketHashesMsg{
-            std::move(buckets), seq, kProtocolVersion,
-            detail::compute_schema_fingerprint(db, filter())}})}, {}, {}};
+        return {{begin_round()}, {}, {}};
     }
 
     HandleResult handle_need_buckets(const NeedBucketsMsg& m) {
@@ -6081,6 +6179,15 @@ struct Replica::Impl {
             // refusal keeps that NeedBuckets from entering DiffRows to
             // wait for a DiffReady that was refused.
             if (state == Replica::State::Live) ++unpaired_early_diff_ready;
+            return {};
+        }
+
+        // A partial diff answers this round's row hashes and nothing else.
+        // One that arrives in any other state belongs to a round that is
+        // over; applying it could put older rows over newer ones.
+        if (m.partial && state != Replica::State::DiffRows) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "ignoring partial diff outside a row-hash round");
             return {};
         }
 
@@ -6216,7 +6323,9 @@ struct Replica::Impl {
 
         // Upserts and deletes may temporarily break references. Check the
         // final state before committing while FK actions are still disabled.
-        if (fk_was_on) {
+        // A partial diff is not a final state: the rows it refers to may
+        // arrive in a later round, and the last round checks them all.
+        if (fk_was_on && !m.partial) {
             auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
             int rc = sqlite3_step(check.get());
             if (rc == SQLITE_ROW) {
@@ -6225,6 +6334,21 @@ struct Replica::Impl {
             if (rc != SQLITE_DONE) {
                 throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
             }
+        }
+
+        if (m.partial) {
+            // The rows are committed; the sequence is not adopted, so a
+            // replica interrupted here is simply behind and the next
+            // converge() continues from what it holds (T107).
+            detail::exec(db, "COMMIT");
+            committed = true;
+            if (fk_was_on) {
+                detail::exec(db, "PRAGMA foreign_keys = ON");
+            }
+            latch.failed = false;
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "partial diff applied, starting next round");
+            return {{begin_round()}, std::move(events), {}};
         }
 
         // Update seq inside the same transaction as the patch. The
@@ -6301,6 +6425,22 @@ struct Replica::Impl {
                         return {};
                     }
                 }
+                // A master that predates this build's version refuses the
+                // offer by name. Offer the base version and ask again (T115).
+                if (m.code == ErrorCode::ProtocolError &&
+                    wire_version != kBaseProtocolVersion &&
+                    m.detail.starts_with("unsupported protocol version") &&
+                    (state == Replica::State::Handshake ||
+                     state == Replica::State::DiffBuckets)) {
+                    SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                                "master refused protocol {}; offering {}",
+                                wire_version, kBaseProtocolVersion);
+                    wire_version = kBaseProtocolVersion;
+                    if (state == Replica::State::Handshake) {
+                        return {{hello_msg()}, {}, {}};
+                    }
+                    return {{begin_round()}, {}, {}};
+                }
                 state = Replica::State::Error;
                 SQLPIPE_LOG(config.on_log, LogLevel::Error, "received error from master: {}", m.detail);
                 return {};
@@ -6343,12 +6483,7 @@ OutMessage Replica::hello() const {
     if (impl_->pg) return impl_->pg->hello();
 #endif
 #endif
-    impl_->state = State::Handshake;
-    const auto* f = impl_->config.table_filter
-        ? &*impl_->config.table_filter : nullptr;
-    return tagged(Message{HelloMsg{kProtocolVersion,
-                    detail::compute_schema_fingerprint(impl_->db, f), {},
-                    impl_->seq}});
+    return impl_->hello_msg();
 }
 
 std::vector<OutMessage> Replica::converge() {
@@ -6359,24 +6494,7 @@ std::vector<OutMessage> Replica::converge() {
 #endif
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
-    const auto* f = impl_->config.table_filter
-        ? &*impl_->config.table_filter : nullptr;
-
-    impl_->report(DiffPhase::ComputingBuckets, {}, 0, 0);
-    auto buckets = detail::compute_all_buckets(
-        impl_->db, f, impl_->config.bucket_size);
-    impl_->report(DiffPhase::ComputingBuckets, {},
-               static_cast<std::int64_t>(buckets.size()),
-               static_cast<std::int64_t>(buckets.size()));
-
-    auto sv = detail::compute_schema_fingerprint(impl_->db, f);
-
-    impl_->state = State::DiffBuckets;
-    SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info,
-                "converge: sending {} bucket hashes (seq={})",
-                buckets.size(), impl_->seq);
-    return {tagged(Message{BucketHashesMsg{
-        std::move(buckets), impl_->seq, kProtocolVersion, sv}})};
+    return {impl_->begin_round()};
 }
 
 HandleResult Replica::handle_message(const Message& msg) {

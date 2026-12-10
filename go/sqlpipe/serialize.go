@@ -95,6 +95,10 @@ func Serialize(msg Message) []byte {
 				buf = putI64(buf, rid)
 			}
 		}
+		// Present only when set, so a complete diff keeps its protocol-7 bytes.
+		if m.Partial {
+			buf = append(buf, 1)
+		}
 	}
 
 	// Patch the length prefix: total = tag + payload (excludes the 4 prefix bytes).

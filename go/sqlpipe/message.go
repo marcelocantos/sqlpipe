@@ -123,6 +123,10 @@ type DiffReadyMsg struct {
 	Seq      Seq
 	Patchset Changeset
 	Deletes  []TableDeletes
+	// Partial is true when the message carries part of a difference too
+	// large for one message. The replica applies it and starts another
+	// round. Sent only in a session at protocol version 9 or later.
+	Partial bool
 }
 
 func (DiffReadyMsg) messageTag() MessageTag { return TagDiffReady }
@@ -163,25 +167,25 @@ type PeerHandleResult struct {
 
 // MasterConfig configures a Master.
 type MasterConfig struct {
-	TableFilter        *TableFilter            // nil = track all tables.
-	SeqKey             string                  // Meta-table key (default "seq").
-	BucketSize         int64                   // Rows per bucket (default 1024).
-	ChangesetQueueSize uint64                  // Max queued changesets (default 64). 0 = use default.
-	OnProgress         ProgressCallback        // nil = no reporting.
-	OnSchemaMismatch   SchemaMismatchCallback  // nil = default behaviour.
-	OnLog              LogCallback             // nil = discard log output.
-	OnFlush            FlushCallback           // nil = manual flush only.
+	TableFilter        *TableFilter           // nil = track all tables.
+	SeqKey             string                 // Meta-table key (default "seq").
+	BucketSize         int64                  // Rows per bucket (default 1024).
+	ChangesetQueueSize uint64                 // Max queued changesets (default 64). 0 = use default.
+	OnProgress         ProgressCallback       // nil = no reporting.
+	OnSchemaMismatch   SchemaMismatchCallback // nil = default behaviour.
+	OnLog              LogCallback            // nil = discard log output.
+	OnFlush            FlushCallback          // nil = manual flush only.
 }
 
 // ReplicaConfig configures a Replica.
 type ReplicaConfig struct {
-	OnConflict       ConflictCallback        // nil = ConflictAbort.
-	TableFilter      *TableFilter            // nil = all tables.
-	SeqKey           string                  // Meta-table key (default "seq").
-	BucketSize       int64                   // Rows per bucket (default 1024).
-	OnProgress       ProgressCallback        // nil = no reporting.
-	OnSchemaMismatch SchemaMismatchCallback  // nil = default behaviour.
-	OnLog            LogCallback             // nil = discard log output.
+	OnConflict       ConflictCallback       // nil = ConflictAbort.
+	TableFilter      *TableFilter           // nil = all tables.
+	SeqKey           string                 // Meta-table key (default "seq").
+	BucketSize       int64                  // Rows per bucket (default 1024).
+	OnProgress       ProgressCallback       // nil = no reporting.
+	OnSchemaMismatch SchemaMismatchCallback // nil = default behaviour.
+	OnLog            LogCallback            // nil = discard log output.
 	// QueueWhilePredicting holds inbound truth while a prediction is
 	// Drafting or Committed. Drain with EndPrediction (preferred).
 	// Default false: next HandleMessage auto-clears a committed prediction.
@@ -190,11 +194,11 @@ type ReplicaConfig struct {
 
 // PeerConfig configures a Peer.
 type PeerConfig struct {
-	OwnedTables      map[string]bool         // Tables this peer owns.
-	TableFilter      *TableFilter            // nil = all tables.
+	OwnedTables      map[string]bool          // Tables this peer owns.
+	TableFilter      *TableFilter             // nil = all tables.
 	ApproveOwnership ApproveOwnershipCallback // Non-nil = server side.
 	OnConflict       ConflictCallback
 	OnProgress       ProgressCallback
 	OnSchemaMismatch SchemaMismatchCallback
-	OnLog            LogCallback             // nil = discard log output.
+	OnLog            LogCallback // nil = discard log output.
 }

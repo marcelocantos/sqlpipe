@@ -466,5 +466,16 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 		}
 		deletes[i] = TableDeletes{Table: table, Rowids: rowids}
 	}
-	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes}, nil
+	partial := false
+	if !r.atEnd() {
+		flag, err := r.readU8()
+		if err != nil {
+			return DiffReadyMsg{}, err
+		}
+		if flag != 1 {
+			return DiffReadyMsg{}, errorf(ErrProtocol, "DiffReady partial flag must be 1 when present")
+		}
+		partial = true
+	}
+	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial}, nil
 }

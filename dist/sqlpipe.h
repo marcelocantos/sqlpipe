@@ -568,14 +568,29 @@ private:
 // ── protocol.h ──────────────────────────────────────────────────
 namespace sqlpipe {
 
-inline constexpr std::uint32_t kProtocolVersion         = 7;
+/// Newest protocol version this build speaks on the SQLite engine.
+/// Version 9 adds partial diffs (DiffReadyMsg::partial).
+inline constexpr std::uint32_t kProtocolVersion         = 9;
+/// Oldest SQLite-engine version this build still serves.
+inline constexpr std::uint32_t kBaseProtocolVersion     = 7;
 inline constexpr std::uint32_t kPostgresProtocolVersion = 8;
+
+/// Whether this build can run a SQLite-engine session at version `v`.
+/// The two endpoints run at the version the replica offers; a replica
+/// refused at kProtocolVersion offers kBaseProtocolVersion next. Version 8
+/// is the Postgres engine's and is never accepted here.
+/// Default MasterConfig::diff_chunk_bytes.
+inline constexpr std::size_t kDefaultDiffChunkBytes = 16u * 1024 * 1024;
+
+inline constexpr bool protocol_supported(std::uint32_t v) {
+    return v == kBaseProtocolVersion || v == kProtocolVersion;
+}
 
 // ── Message types ───────────────────────────────────────────────────
 
 /// Sent by both sides during handshake to exchange schema state.
 struct HelloMsg {
-    std::uint32_t protocol_version;  ///< Must match kProtocolVersion.
+    std::uint32_t protocol_version;  ///< Version the sender offers (replica) or accepts (master).
     SchemaVersion schema_version;    ///< Sender's schema fingerprint.
     std::set<std::string> owned_tables;  ///< Tables the sender wants to own (Peer mode).
     Seq last_seq = -1;  ///< Sender's current seq (-1 = not provided).
@@ -673,6 +688,12 @@ struct DiffReadyMsg {
     Seq                        seq;       ///< Master's current seq.
     Changeset                  patchset;  ///< INSERT records for insert+update.
     std::vector<TableDeletes>  deletes;   ///< Rowids to delete per table.
+    /// True when the difference was larger than the master's
+    /// MasterConfig::diff_chunk_bytes: this message carries part of it. The
+    /// replica applies it, does not adopt `seq` or go Live, and starts
+    /// another round, which finds what is still missing. Only sent in a
+    /// session at protocol version 9 or later.
+    bool                       partial = false;
 };
 
 using Message = std::variant<
@@ -768,6 +789,13 @@ struct MasterConfig {
 
     /// Rows per bucket for the diff protocol.
     std::int64_t bucket_size = kDefaultBucketSize;
+
+    /// Largest patchset, in uncompressed bytes, the master builds for one
+    /// diff round. A larger difference is sent over several rounds as
+    /// partial diffs, so no message approaches kMaxMessageSize and master
+    /// memory stays near this figure. 0 sends any difference in one message.
+    /// A single row larger than kMaxMessageSize cannot be sent at all.
+    std::size_t diff_chunk_bytes = kDefaultDiffChunkBytes;
 
     /// Diff sync progress callback. nullptr = no reporting.
     ProgressCallback on_progress = nullptr;
@@ -865,6 +893,11 @@ struct ReplicaConfig {
 
     /// Rows per bucket for the diff protocol.
     std::int64_t bucket_size = kDefaultBucketSize;
+
+    /// Protocol version to offer first. A master that refuses it is offered
+    /// kBaseProtocolVersion without the application doing anything. Set to
+    /// kBaseProtocolVersion to pin a deployment to the older protocol.
+    std::uint32_t protocol_version = kProtocolVersion;
 
     /// Diff sync progress callback. nullptr = no reporting.
     ProgressCallback on_progress = nullptr;

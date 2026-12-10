@@ -85,7 +85,7 @@ lost and recovered by the next convergence round.
 Place `dist/sqlpipe_pg.cpp` beside `dist/sqlpipe.cpp` (which includes it), define
 `SQLPIPE_HAVE_POSTGRES`, and provide libpq headers and linkage. Use
 `Database::postgres(conninfo)` or pass a borrowed `PGconn*` to `Master`,
-`Replica`, or `Peer`. Postgres uses protocol v8; SQLite retains v7.
+`Replica`, or `Peer`. Postgres uses protocol v8; SQLite speaks v9 and still serves v7 peers.
 SQLite-to-Postgres replication is not supported.
 
 The Go backend requires libpq discoverable through `pkg-config` and the

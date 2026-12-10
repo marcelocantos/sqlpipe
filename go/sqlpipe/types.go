@@ -62,11 +62,11 @@ const (
 type DiffPhase uint8
 
 const (
-	DiffComputingBuckets  DiffPhase = iota // Computing bucket hashes.
-	DiffComparingBuckets                   // Comparing bucket hashes (master).
-	DiffComputingRowHash                   // Computing per-row hashes.
-	DiffBuildingPatchset                   // Building INSERT patchset (master).
-	DiffApplyingPatchset                   // Applying patchset + deletes (replica).
+	DiffComputingBuckets DiffPhase = iota // Computing bucket hashes.
+	DiffComparingBuckets                  // Comparing bucket hashes (master).
+	DiffComputingRowHash                  // Computing per-row hashes.
+	DiffBuildingPatchset                  // Building INSERT patchset (master).
+	DiffApplyingPatchset                  // Applying patchset + deletes (replica).
 )
 
 // Delivery indicates the transport delivery mode for a message.
@@ -172,9 +172,13 @@ type FlushCallback func(messages []OutMessage)
 
 // Protocol constants.
 const (
-	ProtocolVersion         = 7
-	PostgresProtocolVersion = 8
-	DefaultBucketSize int64  = 1024
-	MaxMessageSize    uint32 = 64 * 1024 * 1024
-	MaxArrayCount     uint32 = 10_000_000
+	// ProtocolVersion is the newest version this build speaks on the SQLite
+	// engine. Version 9 adds partial diffs (DiffReadyMsg.Partial).
+	ProtocolVersion = 9
+	// BaseProtocolVersion is the oldest SQLite-engine version still served.
+	BaseProtocolVersion            = 7
+	PostgresProtocolVersion        = 8
+	DefaultBucketSize       int64  = 1024
+	MaxMessageSize          uint32 = 64 * 1024 * 1024
+	MaxArrayCount           uint32 = 10_000_000
 )

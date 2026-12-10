@@ -57,6 +57,22 @@ db.notify({"t"});      // specific tables only
 auto plan = Database::migration("", "CREATE TABLE t (id INTEGER PRIMARY KEY)");
 ```
 
+The schema DDL is declarative and covers tables, indexes, views and triggers.
+On open, `Database` migrates the file to match it:
+
+- Additive changes and table rebuilds are applied. An index, view or trigger
+  the DDL no longer names is dropped.
+- Dropping a table or a column throws (`DESTRUCTIVE_ERROR`). So does a change
+  whose success depends on the rows already there (`BREAKING_CHANGE_ERROR`):
+  adding `UNIQUE`, a `CHECK`, a foreign key, or `NOT NULL` to an existing
+  column.
+- A migration runs in one transaction. If it throws, the file is unchanged
+  and opens again with the previous DDL.
+
+`exec` runs every statement in its argument, in order, and stops at the
+first that fails; statements before it stay applied unless the caller
+wrapped them in a transaction.
+
 ### Master (sending side)
 
 ```cpp
@@ -140,7 +156,7 @@ query/data and notify again; an empty result vector means unchanged.
 
 Place `sqlpipe_pg.cpp` beside `sqlpipe.cpp` (which includes it), define `SQLPIPE_HAVE_POSTGRES`, and supply libpq headers
 and linkage. Use `Database::postgres(conninfo)` or the `PGconn*` overloads.
-Postgres protocol v8 cannot replicate with SQLite protocol v7. The Go
+Postgres protocol v8 cannot replicate with SQLite protocol v7 or v9. The Go
 constructors require the `postgres` build tag and libpq via `pkg-config`.
 This experimental surface has no Swift or Wasm wrapper. `Database::query`
 on Postgres runs sqldeep JSON objects, join paths, and `RECURSE`. XML,
@@ -322,6 +338,11 @@ auto resp = master.handle_message(buckets[0].msg);
 // Exchange .msg until replica.state() == Live:
 // replica → BucketHashesMsg → master → NeedBucketsMsg
 // replica → RowHashesMsg → master → DiffReadyMsg → replica → AckMsg
+// A difference above MasterConfig::diff_chunk_bytes (16 MiB) arrives as
+// DiffReadyMsg{partial}: the replica commits it and answers with a new
+// BucketHashesMsg instead of AckMsg. Keep exchanging; nothing else changes.
+// A link that drops mid-way leaves the replica behind, never Live: call
+// reset() and converge() again and it continues from the rows it holds.
 
 // Legacy ordered-channel handshake: replica.hello() then the same
 // exchange starting with HelloMsg. sync_handshake(master, replica)

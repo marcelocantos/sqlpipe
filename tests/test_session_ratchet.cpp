@@ -229,8 +229,10 @@ bool apply_fail_unreachable(Replica::State phase) {
 Message stimulus(Replica& replica, const Cell& cell) {
     switch (cell.ev) {
     case Event::HelloMsg:
-        // Literal 7 is today's kProtocolVersion. The boundary rows send 6 and 8.
-        return HelloMsg{7, {}, {}, -1};
+        // Literal 9 is today's kProtocolVersion: the master answers at the
+        // version the replica offered. The boundary rows send 8 and 10, and
+        // a replica pinned to 7 accepts 7.
+        return HelloMsg{9, {}, {}, -1};
     case Event::EmptyNeed:
         return NeedBucketsMsg{};
     case Event::NonEmptyNeed:
@@ -554,14 +556,14 @@ TEST_CASE("session ratchet: sqlite replica cells") {
 }
 
 TEST_CASE("session ratchet: sqlite replica boundaries") {
-    // kProtocolVersion is 7. One cell on the value, one on each side.
+    // kProtocolVersion is 9. One cell on the value, one on each side.
     {
         DB db;
         db.exec(kSchema);
         Replica replica(db.db);
         reach(replica, St::Handshake);
-        auto hr = replica.handle_message(Message{HelloMsg{6, {}, {}, -1}});
-        check_seen("Handshake/HelloMsg/version-6",
+        auto hr = replica.handle_message(Message{HelloMsg{10, {}, {}, -1}});
+        check_seen("Handshake/HelloMsg/version-10",
                    Seen{replica.state(), first_error(hr), std::nullopt, false},
                    St::Error, Ec::ProtocolError, kNone, false);
     }
@@ -575,6 +577,36 @@ TEST_CASE("session ratchet: sqlite replica boundaries") {
                    Seen{replica.state(), first_error(hr), std::nullopt, false},
                    St::Error, Ec::ProtocolError, kNone, false);
     }
+    // A master that answers 7 to an offer of 9 is refused; a replica pinned
+    // to 7 accepts it, and refuses 9.
+    {
+        DB db;
+        db.exec(kSchema);
+        Replica replica(db.db);
+        reach(replica, St::Handshake);
+        auto hr = replica.handle_message(Message{HelloMsg{7, {}, {}, -1}});
+        check_seen("Handshake/HelloMsg/version-7-to-offer-9",
+                   Seen{replica.state(), first_error(hr), std::nullopt, false},
+                   St::Error, Ec::ProtocolError, kNone, false);
+    }
+    for (std::uint32_t version : {7u, 9u}) {
+        DB db;
+        db.exec(kSchema);
+        ReplicaConfig cfg;
+        cfg.protocol_version = kBaseProtocolVersion;
+        Replica replica(db.db, cfg);
+        CHECK(std::get<HelloMsg>(replica.hello().msg).protocol_version == 7);
+        auto hr = replica.handle_message(Message{HelloMsg{version, {}, {}, -1}});
+        if (version == 7) {
+            check_seen("Handshake/HelloMsg/pinned-7-gets-7",
+                       Seen{replica.state(), first_error(hr), std::nullopt, false},
+                       St::DiffBuckets, kNone, kNone, false);
+        } else {
+            check_seen("Handshake/HelloMsg/pinned-7-gets-9",
+                       Seen{replica.state(), first_error(hr), std::nullopt, false},
+                       St::Error, Ec::ProtocolError, kNone, false);
+        }
+    }
     // Fast reconnect requires last_seq > 0. seq 0 with last_seq 0 stays off it.
     {
         DB db;
@@ -583,7 +615,7 @@ TEST_CASE("session ratchet: sqlite replica boundaries") {
         reach_at_seq(replica, St::Handshake, 0);
         REQUIRE(replica.current_seq() == 0);
         const Seq before = replica.current_seq();
-        auto hr = replica.handle_message(Message{HelloMsg{7, {}, {}, 0}});
+        auto hr = replica.handle_message(Message{HelloMsg{9, {}, {}, 0}});
         check_seen("Handshake/HelloMsg/last-seq-0-at-seq-0",
                    Seen{replica.state(), first_error(hr), std::nullopt,
                         replica.current_seq() != before},
@@ -597,7 +629,7 @@ TEST_CASE("session ratchet: sqlite replica boundaries") {
         REQUIRE(replica.current_seq() == 5);
         REQUIRE(replica.state() == St::Handshake);
         const Seq before = replica.current_seq();
-        auto hr = replica.handle_message(Message{HelloMsg{7, {}, {}, 0}});
+        auto hr = replica.handle_message(Message{HelloMsg{9, {}, {}, 0}});
         check_seen("Handshake/HelloMsg/last-seq-0-at-seq-5",
                    Seen{replica.state(), first_error(hr), std::nullopt,
                         replica.current_seq() != before},
@@ -609,7 +641,7 @@ TEST_CASE("session ratchet: sqlite replica boundaries") {
         Replica replica(db.db);
         reach_at_seq(replica, St::Handshake, 5);
         const Seq before = replica.current_seq();
-        auto hr = replica.handle_message(Message{HelloMsg{7, {}, {}, 5}});
+        auto hr = replica.handle_message(Message{HelloMsg{9, {}, {}, 5}});
         check_seen("Handshake/HelloMsg/last-seq-5-at-seq-5",
                    Seen{replica.state(), first_error(hr), std::nullopt,
                         replica.current_seq() != before},
