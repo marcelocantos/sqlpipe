@@ -497,24 +497,23 @@ static void check_after_lossy_run(World& world, std::uint32_t seed) {
 TEST_CASE("convergence: interleaved writes schema changes and lossy resync") {
     World world;
 
-    // Schema change between a committed row and flush. The row has to be in
-    // the changeset, on the replica, before any later resync can copy it
-    // out of the master's database.
+    // Schema change between a committed row and flush. The row was written
+    // under the old schema and must still be sent: the flush carries it in
+    // a changeset, behind the announcement of the schema change. A replica
+    // that adopts the change converges at once and holds the changeset
+    // until it is Live again, so the row is checked once that has settled.
     const int kept_id = world.insert_row();
     world.schema_change();
     auto schema_flush = world.master.flush();
     world.note_master();
-    CHECK_FALSE(schema_flush.empty());
-    bool schema_row_applied = !schema_flush.empty();
-    for (int i = 0; i < World::kReplicas && schema_row_applied; ++i) {
-        for (const auto& om : schema_flush) {
-            try {
-                world.replica[i]->handle_message(om.msg);
-                world.note_replica(i);
-            } catch (const std::exception&) {
-                schema_row_applied = false;
-            }
-        }
+    REQUIRE(schema_flush.size() >= 2);
+    CHECK(std::holds_alternative<ErrorMsg>(schema_flush.front().msg));
+    CHECK(std::holds_alternative<ChangesetMsg>(schema_flush.back().msg));
+    world.enqueue_flush(schema_flush);
+    CHECK(world.drain());
+    bool schema_row_applied = true;
+    for (int i = 0; i < World::kReplicas; ++i) {
+        CHECK(world.replica[i]->state() == Replica::State::Live);
         if (!world.has_row(i, kept_id)) schema_row_applied = false;
     }
     CHECK(schema_row_applied);

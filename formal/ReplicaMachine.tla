@@ -132,6 +132,12 @@ ReplicaStep(state, v, event, msg, fx) ==
         IF (((msg.round /= 0) /\ ((msg.round /= v.round) \/ ~(v.round_open)))) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_stale", ran |-> <<>>]
         ELSE
+        IF state \in {"Live"} /\ msg.schema_mismatch THEN
+          (CASE fx.resolve_schema = "resolved" ->
+                 [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "error_schema_changed", ran |-> <<"resolve_schema">>]
+            [] fx.resolve_schema = "unresolved" ->
+                 [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_schema_changed", ran |-> <<"resolve_schema">>])
+        ELSE
         IF msg.schema_mismatch THEN
           (CASE fx.resolve_schema = "resolved" ->
                  [next |-> "Init", vars |-> [v EXCEPT !.seq = fx.stored_seq], cmds |-> <<>>, transition |-> "error_schema_mismatch", ran |-> <<"resolve_schema">>]

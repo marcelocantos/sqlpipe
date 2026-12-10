@@ -422,17 +422,21 @@ const Cell kReplicaCells[] = {
     {"Live/Changeset/batch", St::Live, Event::Changeset, true, St::Live, kNone, kNone, true},
     {"Error/Changeset/batch", St::Error, Event::Changeset, true, St::Error, kNone, kNone, false},
 
+    // A SchemaMismatch that arrives while Live is the master announcing
+    // that its schema changed (machines/replica.yaml, error_schema_changed).
+    // A replica that resolves it starts a round at once, so the Live cells
+    // end in DiffBuckets; in every other state it still returns to Init.
     {"Init/schema-mismatch-resolves/single", St::Init, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"Handshake/schema-mismatch-resolves/single", St::Handshake, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"DiffBuckets/schema-mismatch-resolves/single", St::DiffBuckets, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"DiffRows/schema-mismatch-resolves/single", St::DiffRows, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
-    {"Live/schema-mismatch-resolves/single", St::Live, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
+    {"Live/schema-mismatch-resolves/single", St::Live, Event::SchemaResolve, false, St::DiffBuckets, kNone, kNone, false},
     {"Error/schema-mismatch-resolves/single", St::Error, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"Init/schema-mismatch-resolves/batch", St::Init, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
     {"Handshake/schema-mismatch-resolves/batch", St::Handshake, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
     {"DiffBuckets/schema-mismatch-resolves/batch", St::DiffBuckets, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
     {"DiffRows/schema-mismatch-resolves/batch", St::DiffRows, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
-    {"Live/schema-mismatch-resolves/batch", St::Live, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
+    {"Live/schema-mismatch-resolves/batch", St::Live, Event::SchemaResolve, true, St::DiffBuckets, kNone, kNone, false},
     {"Error/schema-mismatch-resolves/batch", St::Error, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
 
     {"Init/ErrorMsg/single", St::Init, Event::OtherError, false, St::Error, kNone, kNone, false},

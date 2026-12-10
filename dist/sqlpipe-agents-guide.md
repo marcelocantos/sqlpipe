@@ -475,7 +475,13 @@ schema owns it. Two ways to do otherwise:
   outside `table_filter` (in a `Peer`: the tables this side owns) are never
   touched.
 
-After a resolved mismatch the replica is in `Init`: call `converge()` again.
+After a mismatch resolved during a handshake or a round the replica is in
+`Init`: call `converge()` again.
+
+A master that changes its schema while replicas are Live tells them in its
+next `flush()`, before the changesets written under the new schema. An
+adopting replica migrates and converges by itself; just keep delivering
+messages both ways. A refusing one goes to `Error` with its data as it was.
 
 ## Gotchas
 

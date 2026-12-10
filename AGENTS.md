@@ -208,6 +208,12 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   Replica filters to the other side's tables, so adoption can never touch
   what this side owns. A protocol-9 master sends the fuller schema
   (`get_adoptable_schema_sql`); a protocol-7 one sends tables only.
+- **Live schema changes.** When a master's fingerprint changes, its
+  next flush puts a `SchemaMismatch` `ErrorMsg` (fingerprint plus full
+  schema) ahead of the changesets. To a Live replica that message is an
+  announcement, not an answer: under `Adopt` it migrates and starts a
+  round at once; under `Refuse` it goes to Error. It is not sent once a
+  protocol-7 replica has been seen. A Peer still treats it as a failure.
 - **Round ids** (protocol 9): the replica stamps each diff round with a
   `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
   `DiffReady` and round errors, and keeps per-round state (`Master::Impl::

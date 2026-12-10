@@ -425,6 +425,28 @@ transitions:
     to: same
     log: {level: Info, text: ignoring Error from an earlier diff round}
 
+  - name: error_schema_changed
+    on: recv_error
+    from: [Live]
+    guard: msg.schema_mismatch
+    effect: resolve_schema
+    outcomes:
+      resolved:
+        to: DiffBuckets
+        updates: {round: begin_round(), round_open: 'true'}
+        emits: [send_bucket_hashes]
+        log: {level: Info, text: 'the master changed its schema; adopted, converging'}
+      unresolved:
+        to: Error
+        log: {level: Error, text: the master changed its schema}
+    desc: >-
+      A SchemaMismatch that arrives while Live is not an answer to anything
+      this replica sent: the master is announcing that its schema changed,
+      ahead of the changesets written under the new one. A replica that
+      adopts it starts a round straight away, which also brings over
+      whatever the master wrote to a table before its change capture knew
+      of it. One that does not stops here, with its data as it was.
+
   - name: error_schema_mismatch
     on: recv_error
     from: '*'

@@ -2803,6 +2803,7 @@ enum class ReplicaTransition : std::uint8_t {
     held_apply,
     held_later,
     error_stale,
+    error_schema_changed,
     error_schema_mismatch,
     error_version_refused_hello,
     error_version_refused_round,
@@ -2841,6 +2842,7 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::held_apply: return "held_apply";
     case ReplicaTransition::held_later: return "held_later";
     case ReplicaTransition::error_stale: return "error_stale";
+    case ReplicaTransition::error_schema_changed: return "error_schema_changed";
     case ReplicaTransition::error_schema_mismatch: return "error_schema_mismatch";
     case ReplicaTransition::error_version_refused_hello: return "error_version_refused_hello";
     case ReplicaTransition::error_version_refused_round: return "error_version_refused_round";
@@ -3257,6 +3259,31 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.log = "ignoring Error from an earlier diff round";
             return step;
         }
+        if ((state == S::Live) && msg.schema_mismatch) {
+            switch (fx.resolve_schema()) {
+            case ReplicaResolveSchemaOutcome::resolved:
+                {
+                    step.transition = ReplicaTransition::error_schema_changed;
+                    step.next = S::DiffBuckets;
+                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round_open = true;
+                    step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                    step.log_level = LogLevel::Info;
+                    step.log = "the master changed its schema; adopted, converging";
+                    return step;
+                }
+                break;
+            case ReplicaResolveSchemaOutcome::unresolved:
+                {
+                    step.transition = ReplicaTransition::error_schema_changed;
+                    step.next = S::Error;
+                    step.log_level = LogLevel::Error;
+                    step.log = "the master changed its schema";
+                    return step;
+                }
+                break;
+            }
+        }
         if (msg.schema_mismatch) {
             switch (fx.resolve_schema()) {
             case ReplicaResolveSchemaOutcome::resolved:
@@ -3379,6 +3406,8 @@ struct Master::Impl {
     };
     std::map<RoundId, Round> rounds;
     std::uint64_t rounds_opened = 0;
+    /// A replica has offered the base protocol version to this master.
+    bool served_base_version = false;
     /// A replica that vanishes mid-round leaves its round behind. Past this
     /// many, the oldest is dropped; its replica simply converges again.
     static constexpr std::size_t kMaxOpenRounds = 64;
@@ -3446,10 +3475,22 @@ struct Master::Impl {
 
     std::vector<OutMessage> emit_pending() {
         auto sv = detail::compute_schema_fingerprint(db, filter());
-        if (sv != cached_sv) note_schema();
+        const bool schema_changed = sv != cached_sv;
+        if (schema_changed) note_schema();
         stash_session();
 
         std::vector<OutMessage> out;
+        // Tell live replicas before the changesets written under the new
+        // schema reach them (T121). A replica that adopts converges; one
+        // that does not stops. Without this a replica applies what still
+        // fits its old tables and silently skips the rest. A protocol-7
+        // replica would run its old adoption on this message, so it is
+        // sent only when no such replica has been seen.
+        if (schema_changed && !served_base_version) {
+            out.push_back(tagged(Message{ErrorMsg{
+                ErrorCode::SchemaMismatch, "master schema changed", cached_sv,
+                detail::get_adoptable_schema_sql(db, filter())}}));
+        }
         for (auto& w : withheld) {
             SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                         "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
@@ -4114,6 +4155,11 @@ struct Master::Impl {
 
     std::vector<OutMessage> handle(const Message& msg) {
         auto [event, in] = classify(msg);
+        if ((event == machine::MasterEvent::recv_hello ||
+             event == machine::MasterEvent::recv_bucket_hashes) &&
+            in.version < kProtocolVersion) {
+            served_base_version = true;
+        }
         // A replica that vanishes mid-round leaves its round behind. Before
         // another can open, the oldest is dropped.
         if (event == machine::MasterEvent::recv_bucket_hashes &&

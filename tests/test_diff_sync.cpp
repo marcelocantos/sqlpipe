@@ -1847,3 +1847,96 @@ TEST_CASE("schema adoption: indexes, triggers and views come with the tables") {
     // fire for replicated rows.
     CHECK(replica_db.count("log") == master_db.count("log"));
 }
+
+TEST_CASE("schema change while live: an adopting replica follows it") {
+    // 🎯T121. No converge() or hello() is called after the first sync: the
+    // master's flush announces the change and the replica does the rest.
+    auto pump = [](Master& master, Replica& replica, std::vector<OutMessage> to_replica) {
+        while (!to_replica.empty()) {
+            std::vector<OutMessage> to_master;
+            for (const auto& m : to_replica) {
+                auto hr = replica.handle_message(m.msg);
+                to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
+            }
+            to_replica.clear();
+            for (const auto& m : to_master) {
+                auto out = master.handle_message(m.msg);
+                to_replica.insert(to_replica.end(), out.begin(), out.end());
+            }
+        }
+    };
+    auto snapshot = [](DB& db, const char* table) {
+        return db.query_val((std::string(
+            "SELECT group_concat(quote(id) || ':' || quote(v), ',') FROM "
+            "(SELECT * FROM ") + table + " ORDER BY id)").c_str());
+    };
+
+    struct Change { const char* name; const char* ddl; const char* dml; const char* table; };
+    for (const Change& change : {
+            Change{"add column",
+                   "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'd'",
+                   "INSERT INTO t (id, v, extra) VALUES (2, 'two', 'x'); UPDATE t SET v = 'ONE' WHERE id = 1",
+                   "t"},
+            Change{"add table",
+                   "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT)",
+                   "INSERT INTO u VALUES (1, 'in the new table'); INSERT INTO t VALUES (2, 'two')",
+                   "u"},
+            Change{"rebuild",
+                   "CREATE TABLE t2 (id INTEGER PRIMARY KEY, v TEXT, n INTEGER NOT NULL DEFAULT 0);"
+                   "INSERT INTO t2 (id, v) SELECT id, v FROM t; DROP TABLE t; ALTER TABLE t2 RENAME TO t",
+                   "INSERT INTO t (id, v, n) VALUES (2, 'two', 5)",
+                   "t"}}) {
+        CAPTURE(change.name);
+        DB master_db, replica_db;
+        for (auto* db : {&master_db, &replica_db}) {
+            db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+        }
+        master_db.exec("INSERT INTO t VALUES (1, 'one')");
+        Master master(master_db.db);
+        ReplicaConfig follow;
+        follow.schema_policy = SchemaPolicy::Adopt;
+        Replica replica(replica_db.db, follow);
+        pump(master, replica, master.handle_message(replica.converge().front().msg));
+        REQUIRE(replica.state() == Replica::State::Live);
+
+        master_db.exec(change.ddl);
+        master_db.exec(change.dml);
+        pump(master, replica, master.flush());
+
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master.current_seq());
+        CHECK(snapshot(replica_db, "t") == snapshot(master_db, "t"));
+        CHECK(snapshot(replica_db, change.table) == snapshot(master_db, change.table));
+        CHECK(replica_db.query_val(
+                  (std::string("SELECT count(*) FROM pragma_table_info('") + change.table + "')").c_str()) ==
+              master_db.query_val(
+                  (std::string("SELECT count(*) FROM pragma_table_info('") + change.table + "')").c_str()));
+
+        // And it keeps following ordinary writes afterwards.
+        master_db.exec("INSERT INTO t (id, v) VALUES (99, 'later')");
+        pump(master, replica, master.flush());
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica_db.query_val("SELECT v FROM t WHERE id = 99") == "later");
+    }
+}
+
+TEST_CASE("schema change while live: the default stops, with the data as it was") {
+    DB master_db, replica_db;
+    for (auto* db : {&master_db, &replica_db}) {
+        db->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    }
+    master_db.exec("INSERT INTO t VALUES (1, 'one')");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    sync_handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    master_db.exec("ALTER TABLE t ADD COLUMN extra TEXT");
+    master_db.exec("INSERT INTO t VALUES (2, 'two', 'x')");
+    for (const auto& out : master.flush()) replica.handle_message(out.msg);
+
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(replica_db.query_val("SELECT count(*) FROM pragma_table_info('t')") == "2");
+    CHECK(replica_db.count("t") == 1);
+    CHECK(replica_db.query_val("SELECT v FROM t WHERE id = 1") == "one");
+}
