@@ -99,6 +99,8 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 | `QueryResult` | `id, columns, rows` | **Stable** |
 | `DiffProgress` | `phase, table, items_done, items_total` | **Stable** |
 | `HashStats` | `rows_hashed, full_scans` | **Fluid** (new) |
+| `Scope`, `TableScope`, `ScopeClause`, `ScopeTerm`, `ScopeFollow`, `ScopeOp` | Scoped replication (docs/scoped-replication.md) | **Fluid** (new) |
+| `MasterViewConfig` | `limit, fixed` | **Fluid** (new) |
 | `HandleResult` | `messages: vector<OutMessage>, changes, subscriptions` | **Fluid** (carried `vector<Message>` v0.17.0–v0.23.0) |
 | `PeerHandleResult` | `messages: vector<PeerOutMessage>, changes, subscriptions` | **Fluid** (carried `vector<PeerMessage>` v0.17.0–v0.23.0) |
 | `PeerMessage` | `sender_role, payload` | **Stable** |
@@ -110,18 +112,18 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `HelloMsg` | `protocol_version, schema_version, owned_tables, last_seq` | **Stable** |
-| `ChangesetMsg` | `seq, data` | **Stable** |
+| `ChangesetMsg` | `seq, data, scoped, deletes` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise) |
 | `AckMsg` | `seq` | **Stable** |
 | `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql` | **Stable** |
 | `BucketHashEntry` | `table, bucket_lo, bucket_hi, hash, row_count` | **Stable** |
-| `BucketHashesMsg` | `buckets, last_seq, protocol_version, schema_version` | **Stable** (last_seq/protocol_version/schema_version added v0.16.0) |
+| `BucketHashesMsg` | `buckets, last_seq, protocol_version, schema_version, round, scope` | **Stable** (last_seq/protocol_version/schema_version added v0.16.0; `round` and `scope` are protocol 9, absent from the wire when unset) |
 | `NeedBucketRange` | `table, lo, hi` | **Stable** |
 | `NeedBucketsMsg` | `ranges` | **Stable** |
 | `RowHashRun` | `start_rowid, count, hashes` | **Stable** |
 | `RowHashesEntry` | `table, lo, hi, runs` | **Stable** |
 | `RowHashesMsg` | `entries` | **Stable** |
 | `TableDeletes` | `table, rowids` | **Stable** |
-| `DiffReadyMsg` | `seq, patchset, deletes` | **Stable** |
+| `DiffReadyMsg` | `seq, patchset, deletes, partial, round, scoped` | **Stable** (`partial`, `round`, `scoped` are protocol 9, absent from the wire when unset) |
 | `Message` | `variant<HelloMsg, ChangesetMsg, AckMsg, ErrorMsg, BucketHashesMsg, NeedBucketsMsg, RowHashesMsg, DiffReadyMsg>` | **Stable** |
 
 ### Config structs
@@ -129,7 +131,7 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `MasterConfig` | `table_filter, seq_key, bucket_size, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
-| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
+| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_progress, on_schema_mismatch, on_log` | **Stable** (owned_tables accepts glob patterns since v0.18.0) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
@@ -198,6 +200,8 @@ class Replica {
     void reset();
     Seq current_seq() const;
     HashStats hash_stats() const;
+    void set_scope(std::optional<Scope> scope);
+    const std::optional<Scope>& scope() const;
     std::optional<Seq> observed_remote_seq() const;
     SchemaVersion schema_version() const;
     State state() const;
@@ -320,6 +324,8 @@ class Subscription {
 | `Message deserialize(std::span<const uint8_t>)` | **Stable** |
 | `std::vector<uint8_t> serialize(const PeerMessage&)` | **Stable** |
 | `PeerMessage deserialize_peer(std::span<const uint8_t>)` | **Stable** |
+| `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
+| `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; C++ only, SQLite only) |
 | `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
 | `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |
 | `void sync_handshake(Master&, Relay&)` | **Stable** (throws if the exchange includes an `ErrorMsg`) |

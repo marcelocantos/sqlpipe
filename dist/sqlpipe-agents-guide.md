@@ -446,6 +446,47 @@ for (auto& om : peer_msgs) {
 - `serialize(PeerMessage)` / `deserialize_peer(buf)` — wire format:
   `[4B LE length][1B role][1B tag][payload]`
 
+### Scoped replication
+
+A replica holds every row of its tracked tables unless it has a scope.
+C++ and SQLite only; design in `docs/scoped-replication.md`.
+
+```cpp
+// Scope: per table, rows matching any clause; a clause is terms ANDed
+// with follows. A table not listed has no rows in scope.
+Scope s;
+s.where("customers", {{"region", ScopeOp::Eq, {std::string("EU")}}});
+s.where("orders", {}, {{"customer_id", "customers"}});  // orders of those customers
+s.whole("notes");
+
+replica.set_scope(s);                 // or std::nullopt for everything
+send(replica.converge());             // the scope travels with every round
+
+MasterView view(master, {.limit = may_see, .fixed = std::nullopt});
+send(view.handle_message(msg));       // NOT master.handle_message for this replica
+send(view.filter(master.flush()));    // every flush, in order
+```
+
+- `MasterViewConfig::limit` — upper bound the replica cannot widen.
+  `fixed` — the server decides; the replica's scope is ignored.
+- `view.filter()` returns a `ChangesetMsg` with `scoped = true` for every
+  flushed changeset, even when it is empty, so the replica's sequence
+  keeps up. Do not feed a scoped replica the unfiltered flush.
+- A row leaving the scope is deleted on the replica; rows that follow it
+  go too. A table the scope stops listing is emptied: keep the replica's
+  own local tables out of `ReplicaConfig::table_filter`.
+- `scope_of_query(db, sql)` — a scope that holds everything `sql` reads;
+  narrows by literal comparisons, and leaves tables whole for outer
+  joins, subqueries, parameters and self-joins.
+- `ReplicaConfig::scope_from_subscriptions = true` — each `converge()`
+  asks for the union of `scope_of_query` over the current subscriptions.
+  Call `converge()` after `subscribe()` / `unsubscribe()`.
+- A bad scope (unknown table or column, cyclic follows) is answered with
+  `ErrorMsg{ProtocolError}` for that round. Names are checked and quoted
+  and values written as literals; a scope is never spliced into SQL.
+- A scoped replica skips the foreign-key check after a diff: it may hold
+  a row whose parent it was not sent.
+
 ### Error codes
 
 `SqliteError`, `ProtocolError`, `SchemaMismatch`, `InvalidState`,

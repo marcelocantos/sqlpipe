@@ -675,6 +675,36 @@ intent vs paint): see
 [`dist/sqlpipe-agents-guide.md`](dist/sqlpipe-agents-guide.md) § *Optimistic
 prediction*. Edge-case tests: `tests/test_prediction_queue.cpp`.
 
+### Scoped replication (a replica that holds part of the database)
+
+A replica can hold only the rows it needs: what its subscriptions read,
+what one user may see, or a set the server fixes. On the master, give each
+such replica a `MasterView`:
+
+```cpp
+// Master side: one view per replica that gets less than everything.
+MasterViewConfig cfg;
+cfg.limit = Scope().where("docs", {{"owner", ScopeOp::Eq, {user_id}}});
+MasterView view(master, cfg);
+
+send(view.handle_message(from_replica));   // in place of master.handle_message
+auto flushed = master.flush();             // once, for all replicas
+send(view.filter(flushed));                // this replica's share
+
+// Replica side: say what to hold, then converge.
+replica.set_scope(Scope().where("docs", {{"folder", ScopeOp::Eq, {std::int64_t{7}}}}));
+send(replica.converge());
+```
+
+The replica ends up holding exactly the rows that are in its scope and
+inside the server's limit, and stays that way as rows are written, enter
+the scope or leave it. `scope_of_query(db, sql)` derives a scope from a
+query, and `ReplicaConfig::scope_from_subscriptions` keeps the scope equal
+to what the replica's subscriptions read. Changing the scope needs no
+change log: the next `converge()` fetches what is now in scope and deletes
+the rest. C++ and SQLite only for now. Design and limits:
+[docs/scoped-replication.md](docs/scoped-replication.md).
+
 ### Reconnection
 
 **Convergence loop** (preferred): Call `converge()` at any time to sync

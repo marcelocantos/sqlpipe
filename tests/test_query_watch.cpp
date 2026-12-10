@@ -253,3 +253,60 @@ TEST_CASE("query watch: row deltas by key") {
     CHECK(watch.subscription_count() == before);
     sqlite3_close(db);
 }
+
+// 🎯T127. A changeset row that fails a comparison the query makes is
+// skipped without re-running the query. That is only sound when failing
+// the comparison means the row cannot matter, which these shapes break.
+TEST_CASE("query watch: a row that fails a comparison can still change the result") {
+    DB m, r;
+    const char* schema =
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, region TEXT);"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL);";
+    m.exec(schema);
+    r.exec(schema);
+    m.exec("INSERT INTO customers VALUES (1, 'Ada', 'EU'), (2, 'Grace', 'US'), (3, 'Linus', 'EU')");
+    Master master(m.db);
+    Replica replica(r.db);
+    sync_handshake(master, replica);
+
+    struct Case {
+        const char* what;
+        const char* sql;
+        const char* write;
+    };
+    for (const Case& c : {
+            Case{"an anti-join: the inserted order fails `o.id IS NULL`",
+                 "SELECT c.name FROM customers c LEFT JOIN orders o "
+                 "ON o.customer_id = c.id WHERE o.id IS NULL ORDER BY c.id",
+                 "INSERT INTO orders VALUES (NULL, 1, 9.0)"},
+            Case{"a subquery reads the table again without the comparison",
+                 "SELECT name FROM customers WHERE region = 'EU' AND "
+                 "(SELECT count(*) FROM customers) > 3 ORDER BY id",
+                 "INSERT INTO customers VALUES (NULL, 'Ken', 'APAC')"},
+            Case{"a self-join: the other side is not restricted",
+                 "SELECT b.name FROM customers a JOIN customers b "
+                 "ON a.region = b.region WHERE a.id = 1 ORDER BY b.id",
+                 "UPDATE customers SET region = 'US' WHERE id = 3"}}) {
+        std::string what = c.what;
+        CAPTURE(what);
+        auto id = replica.subscribe(c.sql);
+        // The first result arrives with the next applied change.
+        m.exec("UPDATE customers SET name = name WHERE id = 2");
+        m.exec("INSERT INTO orders VALUES (NULL, NULL, 0.0)");
+        for (auto& om : master.flush()) replica.handle_message(om.msg);
+        auto before = query(r.db, c.sql).rows;
+
+        m.exec(c.write);
+        std::vector<QueryResult> fired;
+        for (auto& om : master.flush()) {
+            for (auto& s : replica.handle_message(om.msg).subscriptions) {
+                if (s.id == id) fired.push_back(s);
+            }
+        }
+        auto after = query(r.db, c.sql).rows;
+        REQUIRE(after != before);  // the write did change the answer
+        CHECK(fired.size() == 1);
+        if (fired.size() == 1) CHECK(fired[0].rows == after);
+        replica.unsubscribe(id);
+    }
+}

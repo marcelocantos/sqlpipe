@@ -252,6 +252,18 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Table filtering**: `nullopt` = all, empty set = none.
 - **Row / bucket hashing**: 64-bit FNV-1a; buckets default 1024 rowids;
   bucket hash = XOR of `fnv1a(rowid || row_hash)`.
+- **Scoped replication** (`Scope`, `MasterView`, `Replica::set_scope`;
+  docs/scoped-replication.md). A replica's scope travels in every
+  `BucketHashesMsg`; the replica still hashes all its rows, the master
+  (through that replica's `MasterView`) hashes and diffs only the rows
+  the scope admits, so rows out of scope are deleted by the ordinary
+  diff. `detail::ScopeCompiler` turns a scope into one SQL predicate per
+  table after checking every name; never build SQL from a scope any
+  other way. `Master::Impl::scoped_share` is a replica's share of a
+  flush: touched rows re-read from the database, upserted if in scope
+  and deleted if not, plus the rows that follow a row that moved. The
+  session machines know nothing of scopes: it all lives in effects, and
+  a scoped message is never trusted on its sequence.
 - **Rows outside change capture.** A master's sequence says what a
   replica holds only if every row change became a changeset. Two things
   break that: a commit that was never flushed before the process stopped
@@ -364,6 +376,7 @@ Add new tests to the file matching the component:
 - `test_postgres_sync.cpp` — live Postgres engine replication and prediction
 - `test_peer_handshake_writes.cpp` — queued writes during peer handshake
 - `test_chunked_diff.cpp` — partial diffs over several rounds, interruption, protocol 7/9 negotiation
+- `test_scoped.cpp` — scoped replication against SQL on the master: scopes, follows, limits, live shares, derived scopes
 - `test_foreign_writes.cpp` — commits by another connection, the resync notice, a row never flushed before a restart
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages

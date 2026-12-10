@@ -64,6 +64,7 @@ const char* code_name(ErrorCode code) {
     case ErrorCode::PostgresError: return "PostgresError";
     case ErrorCode::UnsupportedTable: return "UnsupportedTable";
     case ErrorCode::QueryFailed: return "QueryFailed";
+    case ErrorCode::ResyncNeeded: return "ResyncNeeded";
     }
     return "?";
 }

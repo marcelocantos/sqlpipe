@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -256,9 +258,10 @@ struct RowHashInfo {
 };
 
 /// Compute per-row hashes for rows in [lo, hi] rowid range.
+/// `where`, when given, is a further predicate on the table's rows.
 std::vector<RowHashInfo> compute_row_hashes(
     sqlite3* db, const std::string& table,
-    std::int64_t lo, std::int64_t hi);
+    std::int64_t lo, std::int64_t hi, const std::string* where = nullptr);
 
 struct BucketInfo {
     std::int64_t  lo, hi;
@@ -516,10 +519,155 @@ private:
     std::size_t pos_;
 };
 
+// Sizes a decoded scope may reach. A scope is written by hand or derived
+// from a few queries; these only stop a hostile one.
+constexpr std::uint32_t kMaxScopeTables = 1024;
+constexpr std::uint32_t kMaxScopeClauses = 256;
+constexpr std::uint32_t kMaxScopeTerms = 256;
+constexpr std::uint32_t kMaxScopeValues = 65536;
+
+// A scope literal: [u8 type] then i64, f64 bits, or length-prefixed bytes.
+enum class ScopeValueTag : std::uint8_t { Integer = 1, Real = 2, Text = 3, Blob = 4 };
+
+void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope) {
+    put_u32(buf, static_cast<std::uint32_t>(scope.tables.size()));
+    for (const auto& table : scope.tables) {
+        put_string(buf, table.table);
+        put_u32(buf, static_cast<std::uint32_t>(table.any_of.size()));
+        for (const auto& clause : table.any_of) {
+            put_u32(buf, static_cast<std::uint32_t>(clause.terms.size()));
+            for (const auto& term : clause.terms) {
+                put_string(buf, term.column);
+                put_u8(buf, static_cast<std::uint8_t>(term.op));
+                put_u32(buf, static_cast<std::uint32_t>(term.values.size()));
+                for (const auto& value : term.values) {
+                    if (auto* i = std::get_if<std::int64_t>(&value)) {
+                        put_u8(buf, static_cast<std::uint8_t>(ScopeValueTag::Integer));
+                        put_i64(buf, *i);
+                    } else if (auto* d = std::get_if<double>(&value)) {
+                        put_u8(buf, static_cast<std::uint8_t>(ScopeValueTag::Real));
+                        std::uint64_t bits;
+                        std::memcpy(&bits, d, sizeof bits);
+                        put_u64(buf, bits);
+                    } else if (auto* s = std::get_if<std::string>(&value)) {
+                        put_u8(buf, static_cast<std::uint8_t>(ScopeValueTag::Text));
+                        put_string(buf, *s);
+                    } else if (auto* b = std::get_if<std::vector<std::uint8_t>>(&value)) {
+                        put_u8(buf, static_cast<std::uint8_t>(ScopeValueTag::Blob));
+                        put_bytes(buf, b->data(), static_cast<std::uint32_t>(b->size()));
+                    } else {
+                        throw Error(ErrorCode::InvalidState,
+                                    "a scope value cannot be NULL; use IsNull");
+                    }
+                }
+            }
+            put_u32(buf, static_cast<std::uint32_t>(clause.follows.size()));
+            for (const auto& follow : clause.follows) {
+                put_string(buf, follow.column);
+                put_string(buf, follow.parent);
+            }
+        }
+    }
+}
+
+Scope read_scope(Reader& r) {
+    auto bounded = [&](std::uint32_t limit, const char* what) {
+        auto n = r.read_u32();
+        if (n > limit) {
+            throw Error(ErrorCode::ProtocolError,
+                        std::string("scope has too many ") + what);
+        }
+        return n;
+    };
+    Scope scope;
+    scope.tables.resize(bounded(kMaxScopeTables, "tables"));
+    for (auto& table : scope.tables) {
+        table.table = r.read_string();
+        table.any_of.resize(bounded(kMaxScopeClauses, "clauses"));
+        for (auto& clause : table.any_of) {
+            clause.terms.resize(bounded(kMaxScopeTerms, "terms"));
+            for (auto& term : clause.terms) {
+                term.column = r.read_string();
+                auto op = r.read_u8();
+                if (op > static_cast<std::uint8_t>(ScopeOp::In)) {
+                    throw Error(ErrorCode::ProtocolError, "unknown scope operator");
+                }
+                term.op = static_cast<ScopeOp>(op);
+                term.values.resize(bounded(kMaxScopeValues, "values"));
+                for (auto& value : term.values) {
+                    switch (static_cast<ScopeValueTag>(r.read_u8())) {
+                    case ScopeValueTag::Integer:
+                        value = r.read_i64();
+                        break;
+                    case ScopeValueTag::Real: {
+                        auto bits = r.read_u64();
+                        double d;
+                        std::memcpy(&d, &bits, sizeof d);
+                        value = d;
+                        break;
+                    }
+                    case ScopeValueTag::Text:
+                        value = r.read_string();
+                        break;
+                    case ScopeValueTag::Blob:
+                        value = r.read_fingerprint();  // length-prefixed bytes
+                        break;
+                    default:
+                        throw Error(ErrorCode::ProtocolError, "unknown scope value type");
+                    }
+                }
+            }
+            clause.follows.resize(bounded(kMaxScopeTerms, "follows"));
+            for (auto& follow : clause.follows) {
+                follow.column = r.read_string();
+                follow.parent = r.read_string();
+            }
+        }
+    }
+    return scope;
+}
+
+void put_deletes(std::vector<std::uint8_t>& buf,
+                 const std::vector<TableDeletes>& deletes) {
+    put_u32(buf, static_cast<std::uint32_t>(deletes.size()));
+    for (const auto& td : deletes) {
+        put_string(buf, td.table);
+        put_u32(buf, static_cast<std::uint32_t>(td.rowids.size()));
+        for (auto rid : td.rowids) {
+            put_i64(buf, rid);
+        }
+    }
+}
+
+std::vector<TableDeletes> read_deletes(Reader& r) {
+    auto check_count = [](std::uint32_t n) {
+        if (n > kMaxArrayCount) {
+            throw Error(ErrorCode::ProtocolError,
+                        "array count exceeds limit (" + std::to_string(n) + ")");
+        }
+    };
+    auto del_count = r.read_u32();
+    check_count(del_count);
+    std::vector<TableDeletes> deletes(del_count);
+    for (auto& td : deletes) {
+        td.table = r.read_string();
+        auto rid_count = r.read_u32();
+        check_count(rid_count);
+        td.rowids.resize(rid_count);
+        for (auto& rid : td.rowids) rid = r.read_i64();
+    }
+    return deletes;
+}
+
 } // namespace
 
 /// Bits of the optional flags byte that follows a DiffReady's deletes.
 constexpr std::uint8_t kDiffReadyPartial = 1;
+constexpr std::uint8_t kDiffReadyScoped = 2;
+/// The byte that introduces a scoped changeset's deletes, and a scope
+/// after a BucketHashes round id.
+constexpr std::uint8_t kChangesetScoped = 1;
+constexpr std::uint8_t kBucketHashesScope = 1;
 
 // ── serialize ───────────────────────────────────────────────────────
 
@@ -545,6 +693,12 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::Changeset));
             put_i64(buf, m.seq);
             put_changeset(buf, m.data);
+            // Present only for a scoped changeset, so every other one
+            // keeps its encoding.
+            if (m.scoped) {
+                put_u8(buf, kChangesetScoped);
+                put_deletes(buf, m.deletes);
+            }
         }
         else if constexpr (std::is_same_v<T, AckMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::Ack));
@@ -571,7 +725,11 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
                 put_u64(buf, b.hash);
                 put_i64(buf, b.row_count);
             }
-            if (m.round != 0) put_u64(buf, m.round);
+            if (m.round != 0 || m.scope) put_u64(buf, m.round);
+            if (m.scope) {
+                put_u8(buf, kBucketHashesScope);
+                put_scope(buf, *m.scope);
+            }
         }
         else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::NeedBuckets));
@@ -605,18 +763,13 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::DiffReady));
             put_i64(buf, m.seq);
             put_changeset(buf, m.patchset);
-            put_u32(buf, static_cast<std::uint32_t>(m.deletes.size()));
-            for (const auto& td : m.deletes) {
-                put_string(buf, td.table);
-                put_u32(buf, static_cast<std::uint32_t>(td.rowids.size()));
-                for (auto rid : td.rowids) {
-                    put_i64(buf, rid);
-                }
-            }
-            // A flags byte and the round id, present only when either is
+            put_deletes(buf, m.deletes);
+            // A flags byte and the round id, present only when one is
             // set, so a protocol-7 diff keeps its encoding.
-            if (m.partial || m.round != 0) {
-                put_u8(buf, m.partial ? kDiffReadyPartial : 0);
+            if (m.partial || m.scoped || m.round != 0) {
+                put_u8(buf, static_cast<std::uint8_t>(
+                    (m.partial ? kDiffReadyPartial : 0) |
+                    (m.scoped ? kDiffReadyScoped : 0)));
                 put_u64(buf, m.round);
             }
         }
@@ -680,6 +833,14 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             ChangesetMsg m;
             m.seq = r.read_i64();
             m.data = r.read_changeset();
+            if (!r.at_end()) {
+                if (r.read_u8() != kChangesetScoped) {
+                    throw Error(ErrorCode::ProtocolError,
+                                "unknown Changeset flags");
+                }
+                m.scoped = true;
+                m.deletes = read_deletes(r);
+            }
             return m;
         }
         case MessageTag::Ack: {
@@ -712,6 +873,13 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 m.buckets[i].row_count = r.read_i64();
             }
             if (!r.at_end()) m.round = r.read_u64();
+            if (!r.at_end()) {
+                if (r.read_u8() != kBucketHashesScope) {
+                    throw Error(ErrorCode::ProtocolError,
+                                "unknown BucketHashes extension");
+                }
+                m.scope = read_scope(r);
+            }
             return m;
         }
         case MessageTag::NeedBuckets: {
@@ -767,25 +935,15 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             DiffReadyMsg m;
             m.seq = r.read_i64();
             m.patchset = r.read_changeset();
-            auto del_count = r.read_u32();
-            check_count(del_count);
-            m.deletes.resize(del_count);
-            for (std::uint32_t i = 0; i < del_count; ++i) {
-                m.deletes[i].table = r.read_string();
-                auto rid_count = r.read_u32();
-                check_count(rid_count);
-                m.deletes[i].rowids.resize(rid_count);
-                for (std::uint32_t j = 0; j < rid_count; ++j) {
-                    m.deletes[i].rowids[j] = r.read_i64();
-                }
-            }
+            m.deletes = read_deletes(r);
             if (!r.at_end()) {
                 auto flags = r.read_u8();
-                if (flags & ~kDiffReadyPartial) {
+                if (flags & ~(kDiffReadyPartial | kDiffReadyScoped)) {
                     throw Error(ErrorCode::ProtocolError,
                                 "unknown DiffReady flags");
                 }
                 m.partial = (flags & kDiffReadyPartial) != 0;
+                m.scoped = (flags & kDiffReadyScoped) != 0;
                 m.round = r.read_u64();
             }
             return m;
@@ -1489,10 +1647,11 @@ WritableColumns writable_columns(sqlite3* db, const std::string& table) {
 
 std::vector<RowHashInfo> compute_row_hashes(
         sqlite3* db, const std::string& table,
-        std::int64_t lo, std::int64_t hi) {
+        std::int64_t lo, std::int64_t hi, const std::string* where) {
     auto columns = writable_columns(db, table);
     std::string sql = "SELECT rowid, " + columns.names + " FROM " + quote_ident(table) +
-                      " WHERE rowid >= ? AND rowid <= ? ORDER BY rowid";
+                      " WHERE rowid >= ? AND rowid <= ?" +
+                      (where ? " AND (" + *where + ")" : "") + " ORDER BY rowid";
     auto stmt = prepare(db, sql.c_str());
     sqlite3_bind_int64(stmt.get(), 1, lo);
     sqlite3_bind_int64(stmt.get(), 2, hi);
@@ -1905,6 +2064,302 @@ private:
     std::vector<std::pair<std::string, Buckets>> tables_;
     SessionGuard tracker_;
 };
+
+// ── Scopes ──────────────────────────────────────────────────────
+//
+// A Scope is data from the other side. It is never pasted into SQL: each
+// name in it is checked against this database and quoted, and each value
+// is written out as a literal. What comes out is a predicate per table.
+
+/// A scope turned into SQL for one database.
+struct ScopeSql {
+    /// Table → predicate over its rows. A table that is absent has no rows
+    /// in scope.
+    std::map<std::string, std::string> where;
+    /// Parent table → the (table, column) pairs whose scope follows it.
+    std::map<std::string, std::set<std::pair<std::string, std::string>>> followers;
+    /// Table → positions of the columns its own predicate reads.
+    std::map<std::string, std::set<int>> reads;
+};
+
+/// Compiles `requested`, narrowed to `limit`, against the tables in
+/// `tracked`. Either may be null: no limit admits everything, and nothing
+/// requested asks for everything the limit admits. Throws ProtocolError
+/// for a name this database does not have, a value that cannot be written
+/// as a literal, or follows that form a cycle.
+class ScopeCompiler {
+public:
+    ScopeCompiler(sqlite3* db, const std::vector<std::string>& tracked,
+                  const Scope* limit, const Scope* requested)
+        : db_(db), tracked_(tracked.begin(), tracked.end()),
+          limit_(limit), requested_(requested) {}
+
+    ScopeSql compile() {
+        for (const Scope* scope : {limit_, requested_}) {
+            if (!scope) continue;
+            for (const auto& t : scope->tables) {
+                if (!tracked_.contains(t.table)) {
+                    fail("scope names a table that is not replicated: " + t.table);
+                }
+            }
+        }
+        for (const auto& table : tracked_) {
+            if (auto w = effective(table)) out_.where[table] = *w;
+        }
+        return std::move(out_);
+    }
+
+private:
+    [[noreturn]] static void fail(const std::string& what) {
+        throw Error(ErrorCode::ProtocolError, what);
+    }
+
+    const std::map<std::string, int>& columns(const std::string& table) {
+        auto it = columns_.find(table);
+        if (it != columns_.end()) return it->second;
+        auto& cols = columns_[table];
+        auto stmt = prepare(db_, "SELECT cid, name FROM pragma_table_info(?1)");
+        sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            cols[reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1))] =
+                sqlite3_column_int(stmt.get(), 0);
+        }
+        return cols;
+    }
+
+    /// The quoted column, after checking the table has it.
+    std::string column(const std::string& table, const std::string& name) {
+        const auto& cols = columns(table);
+        auto it = cols.find(name);
+        if (it == cols.end()) {
+            fail("scope names a column " + table + " does not have: " + name);
+        }
+        out_.reads[table].insert(it->second);
+        return quote_ident(name);
+    }
+
+    static std::string literal(const Value& value) {
+        if (auto* i = std::get_if<std::int64_t>(&value)) return std::to_string(*i);
+        if (auto* d = std::get_if<double>(&value)) {
+            if (!std::isfinite(*d)) fail("scope value is not a finite number");
+            char buf[40];
+            std::snprintf(buf, sizeof buf, "%.17g", *d);
+            std::string text(buf);
+            // Keep it a REAL literal.
+            if (text.find_first_of(".eE") == std::string::npos) text += ".0";
+            return text;
+        }
+        if (auto* s = std::get_if<std::string>(&value)) {
+            std::string text = "'";
+            for (char c : *s) {
+                if (c == '\0') fail("scope text value contains a NUL");
+                text += c;
+                if (c == '\'') text += '\'';
+            }
+            return text + "'";
+        }
+        if (auto* b = std::get_if<std::vector<std::uint8_t>>(&value)) {
+            static const char* hex = "0123456789ABCDEF";
+            std::string text = "X'";
+            for (auto byte : *b) {
+                text += hex[byte >> 4];
+                text += hex[byte & 15];
+            }
+            return text + "'";
+        }
+        fail("a scope value cannot be NULL; use IsNull");
+    }
+
+    std::string term(const std::string& table, const ScopeTerm& t) {
+        auto col = column(table, t.column);
+        auto one = [&](const char* op) {
+            if (t.values.size() != 1) fail("scope comparison takes one value");
+            return col + " " + op + " " + literal(t.values[0]);
+        };
+        switch (t.op) {
+        case ScopeOp::Eq: return one("=");
+        case ScopeOp::Ne: return one("<>");
+        case ScopeOp::Lt: return one("<");
+        case ScopeOp::Le: return one("<=");
+        case ScopeOp::Gt: return one(">");
+        case ScopeOp::Ge: return one(">=");
+        case ScopeOp::IsNull:
+        case ScopeOp::IsNotNull:
+            if (!t.values.empty()) fail("scope null test takes no value");
+            return col + (t.op == ScopeOp::IsNull ? " IS NULL" : " IS NOT NULL");
+        case ScopeOp::In: {
+            if (t.values.empty()) fail("scope In takes at least one value");
+            std::string list;
+            for (const auto& v : t.values) {
+                if (!list.empty()) list += ", ";
+                list += literal(v);
+            }
+            return col + " IN (" + list + ")";
+        }
+        }
+        fail("unknown scope operator");
+    }
+
+    /// The predicate `scope` gives for `table`, or nullopt when it does
+    /// not list the table. A follow reads the parent's scope through
+    /// `parent`.
+    template <typename ParentWhere>
+    std::optional<std::string> where_of(const Scope& scope, const std::string& table,
+                                        ParentWhere parent) {
+        bool listed = false;
+        std::string any;
+        for (const auto& t : scope.tables) {
+            if (t.table != table) continue;
+            listed = true;
+            for (const auto& clause : t.any_of) {
+                std::string all;
+                auto add = [&](const std::string& part) {
+                    if (!all.empty()) all += " AND ";
+                    all += part;
+                };
+                for (const auto& tm : clause.terms) add(term(table, tm));
+                for (const auto& f : clause.follows) {
+                    auto col = column(table, f.column);
+                    if (!tracked_.contains(f.parent)) {
+                        fail("scope follows a table that is not replicated: " + f.parent);
+                    }
+                    out_.followers[f.parent].insert({table, f.column});
+                    auto pw = parent(f.parent);
+                    add(pw ? col + " IN (SELECT rowid FROM " + quote_ident(f.parent) +
+                                 " WHERE " + *pw + ")"
+                           : std::string("0"));
+                }
+                if (!any.empty()) any += " OR ";
+                any += all.empty() ? "1" : "(" + all + ")";
+            }
+        }
+        if (!listed) return std::nullopt;
+        return any.empty() ? "0" : any;
+    }
+
+    /// Memoised, and refuses a table that is reached again while it is
+    /// still being worked out.
+    template <typename Compute>
+    std::optional<std::string> memo(
+            std::map<std::string, std::optional<std::string>>& done,
+            std::set<std::string>& busy, const std::string& table, Compute compute) {
+        if (auto it = done.find(table); it != done.end()) return it->second;
+        if (!busy.insert(table).second) {
+            fail("scope follows form a cycle through " + table);
+        }
+        auto result = compute();
+        busy.erase(table);
+        done[table] = result;
+        return result;
+    }
+
+    /// What the limit alone admits of `table`.
+    std::optional<std::string> limited(const std::string& table) {
+        if (!limit_) return std::string("1");
+        return memo(limit_done_, limit_busy_, table, [&] {
+            return where_of(*limit_, table,
+                            [&](const std::string& p) { return limited(p); });
+        });
+    }
+
+    /// What this replica gets of `table`: the request, inside the limit.
+    std::optional<std::string> effective(const std::string& table) {
+        return memo(done_, busy_, table, [&]() -> std::optional<std::string> {
+            auto l = limited(table);
+            if (!l) return std::nullopt;
+            if (!requested_) return l;
+            auto r = where_of(*requested_, table,
+                              [&](const std::string& p) { return effective(p); });
+            if (!r) return std::nullopt;
+            return "(" + *l + ") AND (" + *r + ")";
+        });
+    }
+
+    sqlite3* db_;
+    std::set<std::string> tracked_;
+    const Scope* limit_;
+    const Scope* requested_;
+    std::map<std::string, std::map<std::string, int>> columns_;
+    std::map<std::string, std::optional<std::string>> limit_done_, done_;
+    std::set<std::string> limit_busy_, busy_;
+    ScopeSql out_;
+};
+
+/// Bucket hashes over the rows a scope admits. Read in one pass per table,
+/// so a selective, indexed predicate does not walk the whole table.
+std::vector<BucketHashEntry> compute_scoped_buckets(
+        sqlite3* db, const std::set<std::string>* filter,
+        const ScopeSql& scope, std::int64_t bucket_size) {
+    require_positive_bucket_size(bucket_size);
+    std::vector<BucketHashEntry> result;
+    for (const auto& table : get_tracked_tables(db, filter)) {
+        auto it = scope.where.find(table);
+        if (it == scope.where.end()) continue;
+        auto rows = compute_row_hashes(
+            db, table, std::numeric_limits<std::int64_t>::min(),
+            std::numeric_limits<std::int64_t>::max(), &it->second);
+        for (std::size_t i = 0; i < rows.size();) {
+            auto k = floor_div_bucket(rows[i].rowid, bucket_size);
+            auto blo = saturating_mul_bucket(k, bucket_size);
+            BucketHashEntry entry{table, blo, bucket_hi_inclusive(blo, bucket_size), 0, 0};
+            for (; i < rows.size() &&
+                   floor_div_bucket(rows[i].rowid, bucket_size) == k; ++i) {
+                entry.hash ^= hash_bucket_entry(rows[i].rowid, rows[i].hash);
+                ++entry.row_count;
+            }
+            result.push_back(std::move(entry));
+        }
+    }
+    return result;
+}
+
+/// Whether the row is there and the scope admits it.
+bool row_in_scope(sqlite3* db, const ScopeSql& scope,
+                  const std::string& table, std::int64_t rowid) {
+    auto it = scope.where.find(table);
+    if (it == scope.where.end()) return false;
+    std::string sql = "SELECT 1 FROM " + quote_ident(table) +
+                      " WHERE rowid = ? AND (" + it->second + ")";
+    auto stmt = prepare(db, sql.c_str());
+    sqlite3_bind_int64(stmt.get(), 1, rowid);
+    return sqlite3_step(stmt.get()) == SQLITE_ROW;
+}
+
+/// A row that follows a parent moves in or out of scope when the parent
+/// does, without being written itself. Adds to `rows` every row that
+/// follows one of `moved`, and the rows that follow those. Returns false,
+/// leaving `rows` incomplete, once more than `max_rows` have been added:
+/// the caller then asks the replica to converge instead.
+bool add_followers(sqlite3* db, const ScopeSql& scope,
+                   std::map<std::string, std::set<std::int64_t>>& rows,
+                   std::map<std::string, std::set<std::int64_t>> moved,
+                   std::size_t max_rows) {
+    std::size_t added = 0;
+    while (!moved.empty()) {
+        std::map<std::string, std::set<std::int64_t>> next;
+        for (const auto& [parent, parent_rows] : moved) {
+            auto it = scope.followers.find(parent);
+            if (it == scope.followers.end()) continue;
+            for (const auto& [table, column] : it->second) {
+                std::string sql = "SELECT rowid FROM " + quote_ident(table) +
+                                  " WHERE " + quote_ident(column) + " = ?";
+                auto stmt = prepare(db, sql.c_str());
+                for (auto parent_row : parent_rows) {
+                    sqlite3_reset(stmt.get());
+                    sqlite3_bind_int64(stmt.get(), 1, parent_row);
+                    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                        auto rid = sqlite3_column_int64(stmt.get(), 0);
+                        if (!rows[table].insert(rid).second) continue;
+                        if (++added > max_rows) return false;
+                        next[table].insert(rid);
+                    }
+                }
+            }
+        }
+        moved = std::move(next);
+    }
+    return true;
+}
 
 Changeset build_insert_patchset(
         sqlite3* db, const std::string& table,
@@ -3648,9 +4103,16 @@ struct Master::Impl {
         /// matched is in no requested range; the diff carries it instead.
         std::map<std::string, std::set<std::int64_t>> closed;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
+        /// The scope the bucket comparison used, when the round came
+        /// through a MasterView. The diff is built against the same one,
+        /// whatever the view's replica has asked for since.
+        std::optional<detail::ScopeSql> scope;
     };
     std::map<RoundId, Round> rounds;
     std::uint64_t rounds_opened = 0;
+    /// The scope of the replica whose message is being handled, set by a
+    /// MasterView for the length of the call.
+    const detail::ScopeSql* active_scope = nullptr;
     /// A replica has offered the base protocol version to this master.
     bool served_base_version = false;
     /// A replica that vanishes mid-round leaves its round behind. Past this
@@ -3949,9 +4411,15 @@ struct Master::Impl {
         // Compute our own bucket hashes.
         self.report(DiffPhase::ComputingBuckets, {},
                0, static_cast<std::int64_t>(self.tracked_tables.size()));
-        auto my_buckets = self.bucket_cache.all(
-            self.db, self.filter(), self.config.bucket_size,
-            self.config.incremental_hashes);
+        // A scope's hashes are of the rows it admits and are not kept:
+        // the cache is of whole tables.
+        auto my_buckets = self.active_scope
+            ? detail::compute_scoped_buckets(
+                  self.db, self.filter(), *self.active_scope,
+                  self.config.bucket_size)
+            : self.bucket_cache.all(
+                  self.db, self.filter(), self.config.bucket_size,
+                  self.config.incremental_hashes);
         self.report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(self.tracked_tables.size()),
                static_cast<std::int64_t>(self.tracked_tables.size()));
@@ -4055,6 +4523,8 @@ struct Master::Impl {
         /// at the byte budget when `bounded`.
         Build build_diff(bool bounded) {
             const auto& msg = std::get<RowHashesMsg>(*this->msg);
+            const detail::ScopeSql* scope =
+                round->scope ? &*round->scope : nullptr;
         // Build map of replica's rows: table → (rowid → hash).
         std::map<std::string,
                  std::map<std::int64_t, std::uint64_t>> replica_rows;
@@ -4100,8 +4570,17 @@ struct Master::Impl {
             auto replica_it = replica_rows.find(table);
 
             for (const auto& [lo, hi] : ranges) {
-                // Compute master's row hashes for this range.
-                auto master_rows = detail::compute_row_hashes(self.db, table, lo, hi);
+                // Compute master's row hashes for this range. Under a
+                // scope the master's rows are the ones it admits: a row
+                // the replica holds that has left the scope is found
+                // missing here and deleted there.
+                std::vector<detail::RowHashInfo> master_rows;
+                if (!scope) {
+                    master_rows = detail::compute_row_hashes(self.db, table, lo, hi);
+                } else if (auto w = scope->where.find(table); w != scope->where.end()) {
+                    master_rows = detail::compute_row_hashes(
+                        self.db, table, lo, hi, &w->second);
+                }
 
                 // Build replica's row hash map for this range.
                 std::map<std::int64_t, std::uint64_t> rep_range;
@@ -4151,11 +4630,22 @@ struct Master::Impl {
         for (const auto& [table, rowids] : round->closed) {
             touched[table].insert(rowids.begin(), rowids.end());
         }
+        if (scope) {
+            // A write to a row that others follow can move them in or out
+            // of scope. If there are too many to list, the diff says what
+            // it can and the next round finds the rest by hash.
+            detail::add_followers(self.db, *scope, touched, touched,
+                                  kMaxScopedRows);
+        }
         for (const auto& [table, rowids] : touched) {
             // A table dropped since those writes has nothing to send.
             if (!known.contains(table)) continue;
+            if (scope && !scope->where.contains(table)) continue;
             for (auto rid : rowids) {
-                if (self.row_exists(table, rid)) {
+                bool present = scope
+                    ? detail::row_in_scope(self.db, *scope, table, rid)
+                    : self.row_exists(table, rid);
+                if (present) {
                     table_upserts[table].insert(rid);
                 } else {
                     table_deletes[table].insert(rid);
@@ -4375,7 +4865,8 @@ struct Master::Impl {
                 break;
             case K::send_replay:
                 // An empty diff moves the replica to Live at its own
-                // sequence; the queued changesets follow.
+                // sequence; the queued changesets follow. Never under a
+                // scope, whose replicas are not trusted on their sequence.
                 answer(NeedBucketsMsg{});
                 answer(DiffReadyMsg{in.last_seq, {}, {}});
                 append_queued_after(in.last_seq, out);
@@ -4390,27 +4881,37 @@ struct Master::Impl {
                 if (config.exclusive_replica) recreate_session();
                 else stash_session();
                 break;
-            case K::send_all_match:
+            case K::send_all_match: {
                 answer(NeedBucketsMsg{});
-                answer(DiffReadyMsg{seq, {}, {}});
+                DiffReadyMsg none{seq, {}, {}};
+                none.scoped = active_scope != nullptr;
+                answer(std::move(none));
                 break;
+            }
             case K::open_round:
                 opened = Round{};
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
+                if (active_scope) opened->scope = *active_scope;
                 SQLPIPE_LOG(config.on_log, LogLevel::Info,
                             "{} mismatched bucket ranges", fx.need.ranges.size());
                 break;
             case K::send_need_buckets:
                 answer(std::move(fx.need));
                 break;
-            case K::send_diff:
-                answer(DiffReadyMsg{seq, std::move(fx.patchset), std::move(fx.deletes)});
+            case K::send_diff: {
+                DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes)};
+                diff.scoped = open && slot->second.scope.has_value();
+                answer(std::move(diff));
                 break;
-            case K::send_partial_diff:
-                answer(DiffReadyMsg{seq, std::move(fx.patchset),
-                                    std::move(fx.deletes), true});
+            }
+            case K::send_partial_diff: {
+                DiffReadyMsg diff{seq, std::move(fx.patchset),
+                                  std::move(fx.deletes), true};
+                diff.scoped = open && slot->second.scope.has_value();
+                answer(std::move(diff));
                 break;
+            }
             case K::rethrow:
                 raise = fx.error;
                 break;
@@ -4433,8 +4934,138 @@ struct Master::Impl {
         return out;
     }
 
-    std::vector<OutMessage> handle(const Message& msg) {
+    /// Most rows a scoped message lists because rows they follow moved.
+    /// Past it the replica is asked to converge, which is bounded.
+    static constexpr std::size_t kMaxScopedRows = 100'000;
+
+    /// One replica's share of what a flush returned: for each changeset,
+    /// the rows it touched that the scope admits, as they now stand, and
+    /// the rows it touched that the scope does not admit, to delete. Read
+    /// from the database rather than from the changeset, so a row that
+    /// entered the scope arrives whole and one that left it is removed.
+    std::vector<OutMessage> scoped_share(const std::vector<OutMessage>& flushed,
+                                         const detail::ScopeSql& scope) {
+        std::vector<OutMessage> out;
+        bool converge = false;
+        const std::size_t budget = config.diff_chunk_bytes > 0
+            ? config.diff_chunk_bytes : kDefaultDiffChunkBytes;
+        for (const auto& om : flushed) {
+            auto* cs = std::get_if<ChangesetMsg>(&om.msg);
+            if (!cs || cs->scoped) {
+                out.push_back(om);
+                continue;
+            }
+            // The rows the changeset touched, and those among them that
+            // others follow and whose own place in the scope may have
+            // changed: any insert or delete, and an update to a column
+            // the scope reads.
+            std::map<std::string, std::set<std::int64_t>> rows, moved;
+            if (!cs->data.empty()) {
+                sqlite3_changeset_iter* raw = nullptr;
+                if (sqlite3changeset_start(
+                        &raw, static_cast<int>(cs->data.size()),
+                        const_cast<void*>(static_cast<const void*>(cs->data.data())))
+                    != SQLITE_OK) {
+                    throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
+                }
+                struct Finalize {
+                    sqlite3_changeset_iter* it;
+                    ~Finalize() { sqlite3changeset_finalize(it); }
+                } finalize{raw};
+                int rc;
+                while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
+                    const char* name = nullptr;
+                    int ncol = 0, op = 0, indirect = 0;
+                    sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
+                    std::string table = name ? name : "";
+                    const bool in_scope = scope.where.contains(table);
+                    const bool followed = scope.followers.contains(table);
+                    if (!in_scope && !followed) continue;
+                    unsigned char* is_pk = nullptr;
+                    int npk = 0;
+                    sqlite3changeset_pk(raw, &is_pk, &npk);
+                    std::optional<std::int64_t> rowid;
+                    for (int c = 0; c < npk && !rowid; ++c) {
+                        if (!is_pk[c]) continue;
+                        sqlite3_value* v = nullptr;
+                        if (op == SQLITE_INSERT) sqlite3changeset_new(raw, c, &v);
+                        else sqlite3changeset_old(raw, c, &v);
+                        if (v) rowid = sqlite3_value_int64(v);
+                    }
+                    if (!rowid) continue;
+                    if (in_scope) rows[table].insert(*rowid);
+                    if (!followed) continue;
+                    bool may_move = op != SQLITE_UPDATE;
+                    if (!may_move) {
+                        if (auto reads = scope.reads.find(table); reads != scope.reads.end()) {
+                            for (int c : reads->second) {
+                                sqlite3_value* v = nullptr;
+                                if (c < ncol) sqlite3changeset_new(raw, c, &v);
+                                if (v) { may_move = true; break; }
+                            }
+                        }
+                    }
+                    if (may_move) moved[table].insert(*rowid);
+                }
+                if (rc != SQLITE_DONE) {
+                    throw Error(ErrorCode::SqliteError, "sqlite3changeset_next failed");
+                }
+            }
+
+            ChangesetMsg share{cs->seq, {}, true, {}};
+            bool whole = detail::add_followers(db, scope, rows, std::move(moved),
+                                               kMaxScopedRows);
+            std::vector<Changeset> patchsets;
+            std::size_t used = 0;
+            for (const auto& [table, rowids] : rows) {
+                if (!whole) break;
+                std::vector<std::int64_t> upserts, gone;
+                for (auto rid : rowids) {
+                    (detail::row_in_scope(db, scope, table, rid) ? upserts : gone)
+                        .push_back(rid);
+                }
+                if (!upserts.empty()) {
+                    auto ps = detail::build_insert_patchset(db, table, upserts);
+                    used += ps.size();
+                    if (!ps.empty()) patchsets.push_back(std::move(ps));
+                }
+                used += gone.size() * sizeof(std::int64_t);
+                if (!gone.empty()) {
+                    share.deletes.push_back(TableDeletes{table, std::move(gone)});
+                }
+                if (used > budget) whole = false;
+            }
+            if (whole) {
+                share.data = detail::combine_patchsets(patchsets);
+            } else {
+                // Too much for one message. The replica still gets the
+                // sequence number, and then converges for the rows.
+                share.deletes.clear();
+                converge = true;
+            }
+            out.push_back(OutMessage{Message{std::move(share)}, om.delivery});
+        }
+        if (converge) {
+            out.push_back(tagged(Message{ErrorMsg{
+                ErrorCode::ResyncNeeded,
+                "more rows changed scope than one message carries", {}, {}}}));
+        }
+        return out;
+    }
+
+    /// `scope`, when given, is the scope of the replica that sent `msg`
+    /// (through a MasterView). It limits the bucket comparison and the
+    /// diff, and such a replica is never answered from its sequence or
+    /// the changeset queue, neither of which knows what it holds.
+    std::vector<OutMessage> handle(const Message& msg,
+                                   const detail::ScopeSql* scope = nullptr) {
+        struct Active {
+            Impl& self;
+            ~Active() { self.active_scope = nullptr; }
+        } active{*this};
+        active_scope = scope;
         auto [event, in] = classify(msg);
+        if (scope) in.trusted = false;
         if ((event == machine::MasterEvent::recv_hello ||
              event == machine::MasterEvent::recv_bucket_hashes) &&
             in.version < kProtocolVersion) {
@@ -4535,6 +5166,77 @@ std::vector<OutMessage> Master::handle_message(const Message& msg) {
 
 HashStats Master::hash_stats() const {
     return {impl_->bucket_cache.rows_hashed, impl_->bucket_cache.full_scans};
+}
+
+// ── MasterView ──────────────────────────────────────────────────
+
+struct MasterView::Impl {
+    Master*          master;
+    MasterViewConfig config;
+    /// The scope the replica asked for in its last round.
+    std::optional<Scope> requested;
+
+    bool scoped() const {
+        return config.limit || config.fixed || requested;
+    }
+
+    /// The scope in force, as SQL for the database as it is now.
+    detail::ScopeSql compile() const {
+        auto& m = *master->impl_;
+        const Scope* wanted = config.fixed ? &*config.fixed
+                            : requested ? &*requested : nullptr;
+        return detail::ScopeCompiler(
+            m.db, detail::get_tracked_tables(m.db, m.filter()),
+            config.limit ? &*config.limit : nullptr, wanted).compile();
+    }
+};
+
+MasterView::MasterView(Master& master, MasterViewConfig config)
+    : impl_(std::make_unique<Impl>()) {
+#ifdef SQLPIPE_HAVE_POSTGRES
+#ifndef EMSCRIPTEN
+    if (master.impl_->pg) {
+        throw Error(ErrorCode::InvalidState,
+                    "MasterView is not supported on the Postgres engine");
+    }
+#endif
+#endif
+    impl_->master = &master;
+    impl_->config = std::move(config);
+    // A scope written into the server's own configuration that does not
+    // fit the database is a mistake to report now, not per message.
+    if (impl_->scoped()) (void)impl_->compile();
+}
+
+MasterView::~MasterView() = default;
+MasterView::MasterView(MasterView&&) noexcept = default;
+MasterView& MasterView::operator=(MasterView&&) noexcept = default;
+
+bool MasterView::scoped() const { return impl_->scoped(); }
+
+std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
+    auto& m = *impl_->master->impl_;
+    auto* buckets = std::get_if<BucketHashesMsg>(&msg);
+    if (buckets) impl_->requested = buckets->scope;
+    if (!impl_->scoped()) return m.handle(msg);
+
+    detail::ScopeSql scope;
+    try {
+        scope = impl_->compile();
+    } catch (const Error& e) {
+        // The replica asked for something this database does not have.
+        // Forget it, so later flushes are not filtered by it.
+        impl_->requested.reset();
+        ErrorMsg refusal{ErrorCode::ProtocolError, e.what()};
+        if (buckets) refusal.round = buckets->round;
+        return {OutMessage{Message{std::move(refusal)}, Delivery::Reliable}};
+    }
+    return m.handle(msg, &scope);
+}
+
+std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
+    if (!impl_->scoped()) return flushed;
+    return impl_->master->impl_->scoped_share(flushed, impl_->compile());
 }
 
 Seq Master::current_seq() const {
@@ -5659,6 +6361,14 @@ RAPtr inject_propagated_predicates(
 
 // RA-RA transforms for optimization.
 RAPtr optimize_ra(RAPtr ra);
+
+/// Whether the literal comparisons found in `ra` are necessary conditions:
+/// a row of a table that fails one cannot change the query's result. Not
+/// so with an outer join (rows that fail decide which rows are padded
+/// with NULLs), a subquery (it may read the table without the
+/// comparison), or a table scanned twice (the comparison restricts one
+/// scan). Defined with scope_of_query, which asks the same question.
+bool comparisons_are_necessary(const std::string& sql, const RANode* ra);
 
 /// Transform a SELECT AST into an RA tree.
 RAPtr select_to_ra(const LpNode* select, const SchemaMap& schema,
@@ -7086,10 +7796,13 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     detail::RAPtr ra;
     std::vector<detail::ResolvedPredicate> predicates;
     auto tables = impl_->analyze_query(sql, ra, predicates);
-    if (!params.empty()) {
+    if (!params.empty() ||
+        !detail::comparisons_are_necessary(sql, ra.get())) {
         // The predicates were extracted from text whose placeholders have
-        // no value yet. Without them the subscription is re-evaluated on
-        // any change to a table it reads, which is always correct.
+        // no value yet, or the query's shape lets a row that fails one
+        // still change the result (T127). Without them the subscription
+        // is re-evaluated on any change to a table it reads, which is
+        // always correct.
         ra.reset();
         predicates.clear();
     }
@@ -7210,6 +7923,252 @@ QueryResult query(sqlite3* db, const std::string& sql,
     auto stmt = detail::prepare_single(db, sql);
     detail::bind_values(db, stmt.get(), params);
     return run_query(db, stmt.get());
+}
+
+// ── Scope of a query ────────────────────────────────────────────
+
+namespace {
+
+/// What a scan of the SQL text finds that the relational form does not
+/// say: how many SELECTs there are, and whether there is an outer join or
+/// a bound parameter. String literals, quoted names and comments are
+/// skipped.
+struct QueryShape {
+    int  selects = 0;
+    bool outer_join = false;
+    bool parameters = false;
+};
+
+QueryShape scan_query_shape(const std::string& sql) {
+    QueryShape shape;
+    auto is_word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    for (std::size_t i = 0; i < sql.size();) {
+        char c = sql[i];
+        if (c == '\'' || c == '"' || c == '`') {
+            // A doubled quote stays inside the literal.
+            for (++i; i < sql.size(); ++i) {
+                if (sql[i] != c) continue;
+                if (i + 1 < sql.size() && sql[i + 1] == c) { ++i; continue; }
+                break;
+            }
+            ++i;
+        } else if (c == '[') {
+            while (i < sql.size() && sql[i] != ']') ++i;
+            ++i;
+        } else if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+            while (i < sql.size() && sql[i] != '\n') ++i;
+        } else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+            auto end = sql.find("*/", i + 2);
+            i = end == std::string::npos ? sql.size() : end + 2;
+        } else if (c == '?' || c == ':' || c == '@' || c == '$') {
+            shape.parameters = true;
+            ++i;
+        } else if (is_word(c)) {
+            std::string word;
+            for (; i < sql.size() && is_word(sql[i]); ++i) {
+                word += static_cast<char>(
+                    std::toupper(static_cast<unsigned char>(sql[i])));
+            }
+            if (word == "SELECT") ++shape.selects;
+            if (word == "LEFT" || word == "RIGHT" || word == "FULL" ||
+                word == "OUTER") {
+                shape.outer_join = true;
+            }
+        } else {
+            ++i;
+        }
+    }
+    return shape;
+}
+
+int count_set_ops(const detail::RANode* node) {
+    using detail::RANode;
+    if (!node) return 0;
+    switch (node->kind) {
+    case RANode::Filter:
+        return count_set_ops(static_cast<const detail::RAFilter*>(node)->child.get());
+    case RANode::Project:
+        return count_set_ops(static_cast<const detail::RAProject*>(node)->child.get());
+    case RANode::Aggregate:
+        return count_set_ops(static_cast<const detail::RAAggregate*>(node)->child.get());
+    case RANode::Join: {
+        auto* j = static_cast<const detail::RAJoin*>(node);
+        return count_set_ops(j->left.get()) + count_set_ops(j->right.get());
+    }
+    case RANode::SetOp: {
+        auto* s = static_cast<const detail::RASetOp*>(node);
+        return 1 + count_set_ops(s->left.get()) + count_set_ops(s->right.get());
+    }
+    default:
+        return 0;
+    }
+}
+
+/// For each scan of a table, the literal comparisons on that table found
+/// on the way down to it. Every one of them must hold for a row to reach
+/// the query's result.
+void scan_predicates(
+        const detail::RANode* node, std::vector<detail::ResolvedPredicate> above,
+        std::map<std::string, std::vector<std::vector<detail::ResolvedPredicate>>>& out) {
+    using detail::RANode;
+    if (!node) return;
+    switch (node->kind) {
+    case RANode::Scan: {
+        const auto& table = static_cast<const detail::RAScan*>(node)->table;
+        std::vector<detail::ResolvedPredicate> mine;
+        for (auto& p : above) {
+            if (p.table == table) mine.push_back(std::move(p));
+        }
+        out[table].push_back(std::move(mine));
+        break;
+    }
+    case RANode::Filter: {
+        auto* f = static_cast<const detail::RAFilter*>(node);
+        above.insert(above.end(), f->predicates.begin(), f->predicates.end());
+        scan_predicates(f->child.get(), std::move(above), out);
+        break;
+    }
+    case RANode::Project:
+        scan_predicates(static_cast<const detail::RAProject*>(node)->child.get(),
+                        std::move(above), out);
+        break;
+    case RANode::Aggregate:
+        scan_predicates(static_cast<const detail::RAAggregate*>(node)->child.get(),
+                        std::move(above), out);
+        break;
+    case RANode::Join: {
+        auto* j = static_cast<const detail::RAJoin*>(node);
+        scan_predicates(j->left.get(), above, out);
+        scan_predicates(j->right.get(), std::move(above), out);
+        break;
+    }
+    case RANode::SetOp: {
+        // A comparison above a set operation is on its result, not on
+        // either side's table.
+        auto* s = static_cast<const detail::RASetOp*>(node);
+        scan_predicates(s->left.get(), {}, out);
+        scan_predicates(s->right.get(), {}, out);
+        break;
+    }
+    }
+}
+
+/// The comparison as a scope term, or nullopt when a scope cannot say it
+/// (leaving it out only widens the scope).
+std::optional<ScopeTerm> to_scope_term(const detail::ResolvedPredicate& p) {
+    using detail::CheckOp;
+    auto literal = [](const Value& v) {
+        return !std::holds_alternative<std::monostate>(v);
+    };
+    ScopeTerm term;
+    term.column = p.column;
+    switch (p.op) {
+    case CheckOp::Eq: term.op = p.negated ? ScopeOp::Ne : ScopeOp::Eq; break;
+    case CheckOp::Ne: term.op = p.negated ? ScopeOp::Eq : ScopeOp::Ne; break;
+    case CheckOp::Lt: term.op = p.negated ? ScopeOp::Ge : ScopeOp::Lt; break;
+    case CheckOp::Le: term.op = p.negated ? ScopeOp::Gt : ScopeOp::Le; break;
+    case CheckOp::Gt: term.op = p.negated ? ScopeOp::Le : ScopeOp::Gt; break;
+    case CheckOp::Ge: term.op = p.negated ? ScopeOp::Lt : ScopeOp::Ge; break;
+    case CheckOp::IsNull:
+        term.op = p.negated ? ScopeOp::IsNotNull : ScopeOp::IsNull;
+        return term;
+    case CheckOp::IsNotNull:
+        term.op = p.negated ? ScopeOp::IsNull : ScopeOp::IsNotNull;
+        return term;
+    case CheckOp::InList:
+        if (p.negated || p.values.empty()) return std::nullopt;
+        for (const auto& v : p.values) {
+            if (!literal(v)) return std::nullopt;
+        }
+        term.op = ScopeOp::In;
+        term.values = p.values;
+        return term;
+    }
+    if (!literal(p.value)) return std::nullopt;
+    term.values = {p.value};
+    return term;
+}
+
+} // namespace
+
+bool detail::comparisons_are_necessary(const std::string& sql, const RANode* ra) {
+    if (!ra) return false;
+    auto shape = scan_query_shape(sql);
+    if (shape.outer_join || shape.selects != 1 + count_set_ops(ra)) return false;
+    std::map<std::string, std::vector<std::vector<ResolvedPredicate>>> scans;
+    scan_predicates(ra, {}, scans);
+    for (const auto& [table, times] : scans) {
+        if (times.size() != 1) return false;
+    }
+    return true;
+}
+
+Scope scope_of_query(sqlite3* db, const std::string& sql) {
+    // Every table SQLite reads to run the query, whatever its shape.
+    std::set<std::string> tables;
+    sqlite3_set_authorizer(db, [](void* ctx, int action,
+            const char* a1, const char*, const char*, const char*) -> int {
+        if (action == SQLITE_READ && a1) {
+            std::string name(a1);
+            if (name.compare(0, 9, "_sqlpipe_") != 0 &&
+                name.compare(0, 7, "sqlite_") != 0) {
+                static_cast<std::set<std::string>*>(ctx)->insert(name);
+            }
+        }
+        return SQLITE_OK;
+    }, &tables);
+    sqlite3_stmt* raw = nullptr;
+    int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr);
+    std::string error = rc == SQLITE_OK ? "" : sqlite3_errmsg(db);
+    if (raw) sqlite3_finalize(raw);
+    sqlite3_set_authorizer(db, nullptr, nullptr);
+    if (rc != SQLITE_OK) {
+        throw Error(ErrorCode::QueryFailed, "scope_of_query: " + error);
+    }
+
+    // Narrow a table only when the relational form accounts for the whole
+    // query: one SELECT per branch of a set operation and nothing else (a
+    // subquery may read the same table without the comparison), no outer
+    // join (whose unmatched rows matter), no bound parameter (whose value
+    // is not in the text), and one scan of the table (a self-join's other
+    // side is not restricted).
+    std::map<std::string, std::vector<std::vector<detail::ResolvedPredicate>>> scans;
+    auto shape = scan_query_shape(sql);
+    if (!shape.outer_join && !shape.parameters) {
+        auto ra = detail::sql_to_ra(sql, detail::build_schema_map(db));
+        if (ra && shape.selects == 1 + count_set_ops(ra.get())) {
+            scan_predicates(ra.get(), {}, scans);
+        }
+    }
+
+    Scope scope;
+    for (const auto& table : tables) {
+        ScopeClause clause;
+        auto it = scans.find(table);
+        if (it != scans.end() && it->second.size() == 1) {
+            for (const auto& p : it->second[0]) {
+                if (auto term = to_scope_term(p)) clause.terms.push_back(std::move(*term));
+            }
+        }
+        scope.tables.push_back({table, {std::move(clause)}});
+    }
+    return scope;
+}
+
+Scope scope_union(const Scope& a, const Scope& b) {
+    Scope out = a;
+    for (const auto& t : b.tables) {
+        auto it = std::find_if(out.tables.begin(), out.tables.end(),
+            [&](const TableScope& o) { return o.table == t.table; });
+        if (it == out.tables.end()) {
+            out.tables.push_back(t);
+        } else {
+            it->any_of.insert(it->any_of.end(), t.any_of.begin(), t.any_of.end());
+        }
+    }
+    return out;
 }
 
 } // namespace sqlpipe
@@ -8107,6 +9066,13 @@ struct Replica::Impl {
     ReplicaConfig  config;
     QueryWatch     watch;
     detail::BucketCache bucket_cache;
+    /// The rows this replica holds, when that is not all of them. It still
+    /// reports every row of every table it tracks in a round: its rows are
+    /// its claim, and the master answers with what to add and what to
+    /// drop, so a table the scope stops listing is emptied.
+    std::optional<Scope>  scope;
+    /// What each subscription reads (ReplicaConfig::scope_from_subscriptions).
+    std::map<SubscriptionId, Scope> subscription_scopes;
     /// Remote sequence last supplied by the master. Empty until known.
     std::optional<Seq> observed_remote_seq;
 
@@ -8185,6 +9151,7 @@ struct Replica::Impl {
         auto tracked = detail::get_tracked_tables(db, filter());
         return {tracked.begin(), tracked.end()};
     }
+
 
     // ── Effects: the database operations the machine names ──────────
 
@@ -8384,7 +9351,9 @@ struct Replica::Impl {
         // final state before committing while FK actions are still disabled.
         // A partial diff is not a final state: the rows it refers to may
         // arrive in a later round, and the last round checks them all.
-        if (fk_was_on && !m.partial) {
+        // Nor does a replica that holds part of the database have every
+        // parent its rows refer to.
+        if (fk_was_on && !m.partial && !m.scoped) {
             auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
             int rc = sqlite3_step(check.get());
             if (rc == SQLITE_ROW) {
@@ -8464,6 +9433,18 @@ struct Replica::Impl {
 
         machine::ReplicaApplyChangesetOutcome apply_changeset() {
             const auto& m = std::get<ChangesetMsg>(*msg);
+            if (m.scoped) {
+                // Rows as they now stand, and rows to drop: what a diff
+                // carries, applied the way a diff is.
+                DiffReadyMsg rows{m.seq, m.data, m.deletes};
+                rows.scoped = true;
+                return guarded<machine::ReplicaApplyChangesetOutcome>(
+                    [&] { self.check_diff_tables(rows); },
+                    [&] {
+                        self.bucket_cache.trim();
+                        return self.apply_diff_rows(rows);
+                    });
+            }
             return guarded<machine::ReplicaApplyChangesetOutcome>(
                 [&] { detail::require_tables(m.data, self.tracked_set(), "changeset"); },
                 [&] { return self.apply_changeset_rows(m.data, m.seq); });
@@ -8490,6 +9471,13 @@ struct Replica::Impl {
     // ── Commands: what the machine tells the executor to do ─────────
 
     OutMessage bucket_hashes_msg(const machine::ReplicaVars& v) {
+        if (config.scope_from_subscriptions) {
+            Scope wanted;
+            for (const auto& [id, s] : subscription_scopes) {
+                wanted = scope_union(wanted, s);
+            }
+            scope = std::move(wanted);
+        }
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
         auto buckets = bucket_cache.all(
             db, filter(), config.bucket_size, config.incremental_hashes);
@@ -8499,9 +9487,20 @@ struct Replica::Impl {
         auto sv = detail::compute_schema_fingerprint(db, filter());
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
                     "sending {} bucket hashes (seq={})", buckets.size(), v.seq);
-        return tagged(Message{BucketHashesMsg{
+        BucketHashesMsg msg{
             std::move(buckets), machine::replica_claimed_seq(v),
-            v.wire_version, sv, v.round}});
+            v.wire_version, sv, v.round, {}};
+        if (scope) {
+            if (v.wire_version < kProtocolVersion) {
+                throw Error(ErrorCode::InvalidState,
+                            "a scope needs protocol version " +
+                            std::to_string(kProtocolVersion) +
+                            "; this session runs at " +
+                            std::to_string(v.wire_version));
+            }
+            msg.scope = scope;
+        }
+        return tagged(Message{std::move(msg)});
     }
 
     OutMessage row_hashes_msg(const NeedBucketsMsg& m, RoundId round) {
@@ -8930,16 +9929,27 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 }
 
 SubscriptionId Replica::subscribe(const std::string& sql) {
-    return impl_->watch.subscribe(sql);
+    auto id = impl_->watch.subscribe(sql);
+    if (impl_->config.scope_from_subscriptions && impl_->db) {
+        impl_->subscription_scopes[id] = scope_of_query(impl_->db, sql);
+    }
+    return id;
 }
 
 SubscriptionId Replica::subscribe(const std::string& sql,
                                   SubscribeOptions options) {
-    return impl_->watch.subscribe(sql, std::move(options));
+    auto id = impl_->watch.subscribe(sql, std::move(options));
+    if (impl_->config.scope_from_subscriptions && impl_->db) {
+        // A bound parameter's value is not in the text, so such a query
+        // gets its tables whole.
+        impl_->subscription_scopes[id] = scope_of_query(impl_->db, sql);
+    }
+    return id;
 }
 
 void Replica::unsubscribe(SubscriptionId id) {
     impl_->watch.unsubscribe(id);
+    impl_->subscription_scopes.erase(id);
 }
 
 void Replica::begin_prediction() {
@@ -9061,6 +10071,16 @@ void Replica::reset() {
 HashStats Replica::hash_stats() const {
     return {impl_->bucket_cache.rows_hashed, impl_->bucket_cache.full_scans};
 }
+
+void Replica::set_scope(std::optional<Scope> scope) {
+    if (!impl_->db) {
+        throw Error(ErrorCode::InvalidState,
+                    "a scope is not supported on the Postgres engine");
+    }
+    impl_->scope = std::move(scope);
+}
+
+const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
 
 Seq Replica::current_seq() const {
 #ifdef SQLPIPE_HAVE_POSTGRES

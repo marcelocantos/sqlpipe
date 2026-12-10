@@ -706,10 +706,102 @@ struct HelloMsg {
                         ///< diff sync is skipped (fast reconnect).
 };
 
+// ── Scoped replication ──────────────────────────────────────────────
+//
+// A scope says which rows a replica holds. By default a replica holds
+// every row of every table it tracks. A replica with a scope holds only
+// the rows the scope admits, and the master sends it only those
+// (docs/scoped-replication.md).
+
+/// Comparison in a ScopeTerm.
+enum class ScopeOp : std::uint8_t {
+    Eq = 0, Ne, Lt, Le, Gt, Ge,
+    IsNull,     ///< Takes no value.
+    IsNotNull,  ///< Takes no value.
+    In,         ///< Takes one or more values.
+};
+
+/// `column <op> value`. Values are literals: integer, real, text or blob.
+struct ScopeTerm {
+    std::string        column;
+    ScopeOp            op = ScopeOp::Eq;
+    std::vector<Value> values;  ///< One for a comparison, several for In.
+};
+
+/// A row is in scope only if the row of `parent` it refers to is: `column`
+/// holds the rowid (INTEGER PRIMARY KEY) of a row of `parent`, and that
+/// row is in the parent's scope. How "the orders of the customers I can
+/// see" is written.
+struct ScopeFollow {
+    std::string column;
+    std::string parent;
+};
+
+/// Every term and every follow must hold. A clause with neither admits
+/// every row of the table.
+struct ScopeClause {
+    std::vector<ScopeTerm>   terms;
+    std::vector<ScopeFollow> follows;
+};
+
+/// The rows of one table: those that satisfy any of the clauses. No
+/// clauses admits no rows.
+struct TableScope {
+    std::string              table;
+    std::vector<ScopeClause> any_of;
+};
+
+/// The rows of a database a replica holds. A table that is not listed has
+/// no rows in scope.
+struct Scope {
+    std::vector<TableScope> tables;
+
+    /// Admit every row of `table`.
+    Scope& whole(std::string table) {
+        tables.push_back({std::move(table), {ScopeClause{}}});
+        return *this;
+    }
+    /// Admit the rows of `table` that satisfy every term.
+    Scope& where(std::string table, std::vector<ScopeTerm> terms,
+                 std::vector<ScopeFollow> follows = {}) {
+        for (auto& t : tables) {
+            if (t.table == table) {
+                t.any_of.push_back({std::move(terms), std::move(follows)});
+                return *this;
+            }
+        }
+        tables.push_back({std::move(table),
+                          {ScopeClause{std::move(terms), std::move(follows)}}});
+        return *this;
+    }
+};
+
+/// The rows either scope admits.
+Scope scope_union(const Scope& a, const Scope& b);
+
+/// A scope that holds every row `sql` can read: for each table, the
+/// literal comparisons the query makes on it (`WHERE region = 'EU'`,
+/// including those that follow from an equijoin), or the whole table when
+/// there are none or the query has an outer join. Always a superset of
+/// what the query needs. Narrow it further by hand with ScopeFollow.
+Scope scope_of_query(sqlite3* db, const std::string& sql);
+
+/// Per-table list of rowids to delete.
+struct TableDeletes {
+    std::string               table;
+    std::vector<std::int64_t> rowids;
+};
+
 /// A single changeset (one flush() worth of changes). Used in live streaming.
 struct ChangesetMsg {
     Seq       seq;   ///< Sequence number assigned by the master.
     Changeset data;  ///< Raw SQLite changeset blob.
+    /// Set by a MasterView for a replica with a scope. `data` is then a
+    /// patchset of rows as they now stand, to insert or replace, and
+    /// `deletes` names rows that are gone or have left the scope. Deleting
+    /// a row the replica does not hold is not an error.
+    bool                      scoped = false;
+    std::vector<TableDeletes> deletes;
 };
 
 /// Acknowledgement sent by the replica after applying a changeset.
@@ -751,6 +843,10 @@ struct BucketHashesMsg {
     std::uint32_t      protocol_version = 0;    ///< Sender's protocol version (0 = legacy).
     SchemaVersion      schema_version;          ///< Sender's schema fingerprint (empty = legacy).
     RoundId            round = 0;               ///< This round's id (protocol 9; 0 otherwise).
+    /// The rows this replica wants to hold (protocol 9). nullopt = every
+    /// row of every table it tracks. Sent with every round, so the master
+    /// keeps nothing between rounds that a lost message could leave stale.
+    std::optional<Scope> scope;
 };
 
 /// One bucket range the master needs row-level detail for.
@@ -788,12 +884,6 @@ struct RowHashesMsg {
     RoundId                     round = 0;  ///< The round these hashes belong to.
 };
 
-/// Per-table list of rowids to delete.
-struct TableDeletes {
-    std::string               table;
-    std::vector<std::int64_t> rowids;
-};
-
 /// Sent by master with the computed diff. Carries an INSERT patchset for
 /// rows to add/update and per-table rowid lists for rows to delete.
 struct DiffReadyMsg {
@@ -807,6 +897,9 @@ struct DiffReadyMsg {
     /// session at protocol version 9 or later.
     bool                       partial = false;
     RoundId                    round = 0;   ///< Echo of BucketHashesMsg::round.
+    /// The diff was computed against a scope: the replica holds part of
+    /// the database, so a row may refer to a parent it was not sent.
+    bool                       scoped = false;
 };
 
 using Message = std::variant<
@@ -1013,6 +1106,57 @@ public:
     HashStats hash_stats() const;
 
 private:
+    friend class MasterView;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct MasterViewConfig {
+    /// The rows this replica may ever be sent. Whatever scope it asks for
+    /// is narrowed to this, so a replica cannot widen it. nullopt = every
+    /// row the master tracks.
+    std::optional<Scope> limit;
+
+    /// The replica's scope, decided here. A scope the replica sends is
+    /// ignored. nullopt = the replica chooses, inside `limit`.
+    std::optional<Scope> fixed;
+};
+
+/// One replica's view of a Master: the part of the database that replica
+/// holds. Use one per connected replica that is to receive less than
+/// everything, in place of the Master's own message calls:
+///
+///     MasterView view(master, {.limit = rows_this_user_may_see});
+///     send(view.handle_message(from_replica));     // not master.handle_message
+///     auto flushed = master.flush();               // once, for all replicas
+///     send(view.filter(flushed));                  // this replica's share
+///
+/// A replica says what it wants with Replica::set_scope, which travels in
+/// every round it starts. The view compares and diffs only the rows in
+/// scope, and filter() turns each flushed changeset into the rows that
+/// replica should now hold and the rows it should drop. With no limit, no
+/// fixed scope and a replica that asks for none, a view changes nothing.
+///
+/// SQLite engine only. The view must not outlive its Master.
+class MasterView {
+public:
+    explicit MasterView(Master& master, MasterViewConfig config = {});
+    ~MasterView();
+    MasterView(MasterView&&) noexcept;
+    MasterView& operator=(MasterView&&) noexcept;
+
+    /// Process a message from this view's replica.
+    std::vector<OutMessage> handle_message(const Message& msg);
+
+    /// This replica's share of what Master::flush() returned. Call it for
+    /// every flush, in order: a scoped replica is sent a message for each
+    /// sequence number even when none of its rows changed.
+    std::vector<OutMessage> filter(const std::vector<OutMessage>& flushed);
+
+    /// Whether this replica currently receives less than everything.
+    bool scoped() const;
+
+private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -1049,6 +1193,14 @@ struct ReplicaConfig {
     /// another connection commits, the schema changes, or the round runs
     /// inside an open transaction. false reads every row every round.
     bool incremental_hashes = true;
+
+    /// Keep the replica's scope equal to what its subscriptions read: each
+    /// converge() asks for the union of scope_of_query() over the queries
+    /// subscribed at that moment, so after subscribe() or unsubscribe(),
+    /// converge() fetches the rows now needed and drops the rest. With no
+    /// subscriptions the replica holds nothing. Needs a master that serves
+    /// this replica through a MasterView.
+    bool scope_from_subscriptions = false;
 
     /// Protocol version to offer first. A master that refuses it is offered
     /// kBaseProtocolVersion without the application doing anything. Set to
@@ -1209,6 +1361,19 @@ public:
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;
+
+    /// Hold only the rows `scope` admits; nullopt goes back to holding
+    /// everything. Takes effect with the next converge(), which carries
+    /// the scope to the master, fetches the rows that are now in scope and
+    /// deletes the ones that are not. A table the scope does not list is
+    /// emptied: keep a table of the replica's own out of
+    /// ReplicaConfig::table_filter, as always. The master must serve this
+    /// replica through a MasterView, or it is sent everything. SQLite
+    /// engine only.
+    void set_scope(std::optional<Scope> scope);
+
+    /// The scope last set, or derived from the subscriptions.
+    const std::optional<Scope>& scope() const;
 
     /// Last remote sequence observed from the master. `nullopt` until a
     /// Hello, DiffReady, or applied changeset reports one (unknown).
