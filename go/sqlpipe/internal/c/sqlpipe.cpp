@@ -1692,6 +1692,220 @@ std::vector<BucketHashEntry> compute_all_buckets(
     return result;
 }
 
+// ── Incremental bucket hashes ───────────────────────────────────
+//
+// A converge hashes every row of every tracked table on both sides, even
+// when nothing changed. BucketCache keeps the bucket hashes from the last
+// computation and a session that records which rows this connection has
+// written since, so the next computation rehashes only the buckets those
+// rows fall in.
+//
+// The cache is derived state. Anything it cannot account for throws it
+// away and the next computation is a full one:
+//   - a commit by another connection (PRAGMA data_version moved);
+//   - a schema change (PRAGMA schema_version moved);
+//   - a computation inside an open transaction or savepoint, whose rows
+//     may yet be rolled back, which no session reports. Such a call reads
+//     the tables in full and leaves the cache as it was;
+//   - a tracker that has grown past kMaxTrackerBytes.
+// A new Master or Replica starts with no cache.
+class BucketCache {
+public:
+    /// The tracker holds the old values of every row written since the last
+    /// computation. Past this much, rehashing everything is the cheaper way
+    /// to find out what changed.
+    static constexpr sqlite3_int64 kMaxTrackerBytes = 8 * 1024 * 1024;
+
+    /// Rows read and hashed for bucket hashes since construction.
+    std::uint64_t rows_hashed = 0;
+    /// Computations that read every tracked row.
+    std::uint64_t full_scans = 0;
+
+    /// What compute_all_buckets returns, for the same arguments.
+    std::vector<BucketHashEntry> all(
+            sqlite3* db, const std::set<std::string>* filter,
+            std::int64_t bucket_size, bool incremental) {
+        require_positive_bucket_size(bucket_size);
+        if (!incremental || sqlite3_get_autocommit(db) == 0) {
+            if (!incremental) drop();
+            auto result = compute_all_buckets(db, filter, bucket_size);
+            for (const auto& b : result) {
+                rows_hashed += static_cast<std::uint64_t>(b.row_count);
+            }
+            ++full_scans;
+            return result;
+        }
+
+        // Read both versions before any row: a foreign commit that lands
+        // while the rows are being read then shows up on the next call.
+        auto data_version = pragma_int(db, "PRAGMA data_version");
+        auto schema_version = pragma_int(db, "PRAGMA schema_version");
+        if (valid_ && (data_version != data_version_ ||
+                       schema_version != schema_version_ ||
+                       bucket_size != bucket_size_)) {
+            drop();
+        }
+
+        if (!valid_) {
+            tables_.clear();
+            for (const auto& table : get_tracked_tables(db, filter)) {
+                auto& buckets = tables_.emplace_back(table, Buckets{}).second;
+                for (const auto& b : compute_table_buckets(db, table, bucket_size)) {
+                    rows_hashed += static_cast<std::uint64_t>(b.count);
+                    buckets[floor_div_bucket(b.lo, bucket_size)] = b;
+                }
+            }
+            ++full_scans;
+            data_version_ = data_version;
+            schema_version_ = schema_version;
+            bucket_size_ = bucket_size;
+            valid_ = true;
+        } else {
+            for (auto& [table, dirty] : take_dirty(db, bucket_size)) {
+                auto it = std::find_if(tables_.begin(), tables_.end(),
+                    [&](const auto& t) { return t.first == table; });
+                if (it == tables_.end()) continue;
+                for (auto k : dirty) {
+                    auto blo = saturating_mul_bucket(k, bucket_size);
+                    auto bhi = bucket_hi_inclusive(blo, bucket_size);
+                    auto rows = compute_row_hashes(db, table, blo, bhi);
+                    rows_hashed += rows.size();
+                    if (rows.empty()) {
+                        it->second.erase(k);
+                        continue;
+                    }
+                    std::uint64_t hash = 0;
+                    for (const auto& row : rows) {
+                        hash ^= hash_bucket_entry(row.rowid, row.hash);
+                    }
+                    it->second[k] = BucketInfo{
+                        blo, bhi, hash, static_cast<std::int64_t>(rows.size())};
+                }
+            }
+        }
+        start_tracker(db);
+
+        std::vector<BucketHashEntry> result;
+        for (const auto& [table, buckets] : tables_) {
+            for (const auto& [k, b] : buckets) {
+                result.push_back(BucketHashEntry{table, b.lo, b.hi, b.hash, b.count});
+            }
+        }
+        return result;
+    }
+
+    /// Forget everything. The next computation reads every row.
+    void drop() {
+        tracker_ = SessionGuard{};
+        tables_.clear();
+        valid_ = false;
+    }
+
+    /// Call after writing through the connection: gives the cache up once
+    /// keeping track of the writes costs more than it will save.
+    void trim() {
+        if (tracker_.get() &&
+            sqlite3session_memory_used(tracker_.get()) > kMaxTrackerBytes) {
+            drop();
+        }
+    }
+
+private:
+    using Buckets = std::map<std::int64_t, BucketInfo>;  // by bucket index
+
+    static std::int64_t pragma_int(sqlite3* db, const char* sql) {
+        auto stmt = prepare(db, sql);
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        return sqlite3_column_int64(stmt.get(), 0);
+    }
+
+    void start_tracker(sqlite3* db) {
+        tracker_ = SessionGuard{};
+        sqlite3_session* raw = nullptr;
+        int rc = sqlite3session_create(db, "main", &raw);
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError,
+                        std::string("sqlite3session_create: ") + sqlite3_errmsg(db));
+        }
+        tracker_ = SessionGuard(raw);
+        for (const auto& [table, buckets] : tables_) {
+            rc = sqlite3session_attach(raw, table.c_str());
+            if (rc != SQLITE_OK) {
+                throw Error(ErrorCode::SqliteError,
+                            std::string("sqlite3session_attach: ") + sqlite3_errmsg(db));
+            }
+        }
+    }
+
+    /// The buckets holding a row written since the tracker was started.
+    /// A row whose write was undone is not reported: its hash is unchanged.
+    std::map<std::string, std::set<std::int64_t>> take_dirty(
+            sqlite3* db, std::int64_t bucket_size) {
+        std::map<std::string, std::set<std::int64_t>> dirty;
+        if (!tracker_.get()) return dirty;
+        int n = 0;
+        void* p = nullptr;
+        int rc = sqlite3session_patchset(tracker_.get(), &n, &p);
+        struct Free {
+            void* p;
+            ~Free() { sqlite3_free(p); }
+        } free_blob{p};
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError,
+                        std::string("sqlite3session_patchset: ") + sqlite3_errmsg(db));
+        }
+        if (n == 0 || !p) return dirty;
+
+        sqlite3_changeset_iter* raw = nullptr;
+        rc = sqlite3changeset_start(&raw, n, p);
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
+        }
+        struct Finalize {
+            sqlite3_changeset_iter* it;
+            ~Finalize() { sqlite3changeset_finalize(it); }
+        } finalize{raw};
+        while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
+            const char* table = nullptr;
+            int ncol = 0, op = 0, indirect = 0;
+            sqlite3changeset_op(raw, &table, &ncol, &op, &indirect);
+            unsigned char* is_pk = nullptr;
+            int npk = 0;
+            sqlite3changeset_pk(raw, &is_pk, &npk);
+            for (int c = 0; c < npk; ++c) {
+                if (!is_pk[c]) continue;
+                sqlite3_value* v = nullptr;
+                if (op == SQLITE_INSERT) {
+                    sqlite3changeset_new(raw, c, &v);
+                } else {
+                    sqlite3changeset_old(raw, c, &v);
+                }
+                if (!v) {
+                    throw Error(ErrorCode::SqliteError,
+                                "bucket tracker: change without a primary key");
+                }
+                dirty[table].insert(
+                    floor_div_bucket(sqlite3_value_int64(v), bucket_size));
+                break;
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            throw Error(ErrorCode::SqliteError, "sqlite3changeset_next failed");
+        }
+        return dirty;
+    }
+
+    bool valid_ = false;
+    std::int64_t data_version_ = 0;
+    std::int64_t schema_version_ = 0;
+    std::int64_t bucket_size_ = 0;
+    /// In get_tracked_tables order, which is the order of the result.
+    std::vector<std::pair<std::string, Buckets>> tables_;
+    SessionGuard tracker_;
+};
+
 Changeset build_insert_patchset(
         sqlite3* db, const std::string& table,
         const std::vector<std::int64_t>& rowids) {
@@ -3372,6 +3586,7 @@ struct Master::Impl {
     std::vector<std::string> tracked_tables;
     Seq                      seq = 0;
     SchemaVersion            cached_sv;  // empty until first computed
+    detail::BucketCache      bucket_cache;
 
     // Changeset queue for replay on reconnect.
     struct QueuedChangeset {
@@ -3474,6 +3689,7 @@ struct Master::Impl {
     }
 
     std::vector<OutMessage> emit_pending() {
+        bucket_cache.trim();
         auto sv = detail::compute_schema_fingerprint(db, filter());
         const bool schema_changed = sv != cached_sv;
         if (schema_changed) note_schema();
@@ -3672,8 +3888,9 @@ struct Master::Impl {
         // Compute our own bucket hashes.
         self.report(DiffPhase::ComputingBuckets, {},
                0, static_cast<std::int64_t>(self.tracked_tables.size()));
-        auto my_buckets = detail::compute_all_buckets(
-            self.db, self.filter(), self.config.bucket_size);
+        auto my_buckets = self.bucket_cache.all(
+            self.db, self.filter(), self.config.bucket_size,
+            self.config.incremental_hashes);
         self.report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(self.tracked_tables.size()),
                static_cast<std::int64_t>(self.tracked_tables.size()));
@@ -4251,6 +4468,10 @@ std::vector<OutMessage> Master::handle_message(const Message& msg) {
 #endif
 #endif
     return impl_->handle(msg);
+}
+
+HashStats Master::hash_stats() const {
+    return {impl_->bucket_cache.rows_hashed, impl_->bucket_cache.full_scans};
 }
 
 Seq Master::current_seq() const {
@@ -7822,6 +8043,7 @@ struct Replica::Impl {
 #endif
     ReplicaConfig  config;
     QueryWatch     watch;
+    detail::BucketCache bucket_cache;
     /// Remote sequence last supplied by the master. Empty until known.
     std::optional<Seq> observed_remote_seq;
 
@@ -7906,6 +8128,7 @@ struct Replica::Impl {
     /// Rows and sequence of one live changeset, in one transaction. The
     /// caller has checked the sequence and the tables.
     std::vector<ChangeEvent> apply_changeset_rows(const Changeset& data, Seq new_seq) {
+        bucket_cache.trim();
         // The suppressor outlives the transaction guard so a rollback cannot
         // run the same user triggers the apply just skipped.
         detail::IgnoreTriggerWrites ignore_triggers(db);
@@ -8205,8 +8428,8 @@ struct Replica::Impl {
 
     OutMessage bucket_hashes_msg(const machine::ReplicaVars& v) {
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
-        auto buckets = detail::compute_all_buckets(
-            db, filter(), config.bucket_size);
+        auto buckets = bucket_cache.all(
+            db, filter(), config.bucket_size, config.incremental_hashes);
         report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(buckets.size()),
                static_cast<std::int64_t>(buckets.size()));
@@ -8769,6 +8992,10 @@ void Replica::reset() {
     impl_->prediction_queue.clear();
     impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->vars.seq);
+}
+
+HashStats Replica::hash_stats() const {
+    return {impl_->bucket_cache.rows_hashed, impl_->bucket_cache.full_scans};
 }
 
 Seq Replica::current_seq() const {

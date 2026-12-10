@@ -348,6 +348,7 @@ subscription is automatically removed.
 struct MasterConfig {
     std::optional<std::set<std::string>> table_filter;  // nullopt = all tables
     std::int64_t bucket_size = 1024;
+    bool incremental_hashes = true;          // rehash only buckets written since the last round
     ProgressCallback on_progress = nullptr;
     SchemaMismatchCallback on_schema_mismatch = nullptr;
     FlushCallback on_flush = nullptr;        // auto-flush on commit (vector<OutMessage>)
@@ -364,6 +365,7 @@ public:
     std::vector<OutMessage> handle_message(const Message& msg);
     Seq current_seq() const;
     SchemaVersion schema_version() const;
+    HashStats hash_stats() const;                          // rows hashed for diff rounds
 };
 ```
 
@@ -374,6 +376,7 @@ struct ReplicaConfig {
     ConflictCallback on_conflict = nullptr;
     std::optional<std::set<std::string>> table_filter;
     std::int64_t bucket_size = 1024;
+    bool incremental_hashes = true;          // rehash only buckets written since the last round
     ProgressCallback on_progress = nullptr;
     SchemaMismatchCallback on_schema_mismatch = nullptr;
     LogCallback on_log = nullptr;

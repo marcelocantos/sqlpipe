@@ -232,6 +232,14 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Table filtering**: `nullopt` = all, empty set = none.
 - **Row / bucket hashing**: 64-bit FNV-1a; buckets default 1024 rowids;
   bucket hash = XOR of `fnv1a(rowid || row_hash)`.
+- **Incremental bucket hashes** (`detail::BucketCache`): a Master and a
+  Replica each keep the bucket hashes of the last round and a second
+  session that records the rows written since; the next round rehashes
+  only those buckets. The cache is derived state and is dropped when
+  `PRAGMA data_version` or `schema_version` moves, or bypassed inside an
+  open transaction. `hash_stats()` counts rows hashed;
+  `tests/test_incremental_hashes.cpp` compares every case with a full
+  scan and holds the cost ratchet (rows hashed, not milliseconds).
 - **Primary key**: every tracked table must have a single
   ascending `INTEGER PRIMARY KEY` (rowid alias). Descending, composite,
   and non-`INTEGER` keys → `ErrorCode::WithoutRowidTable`.
@@ -322,6 +330,7 @@ Add new tests to the file matching the component:
 - `test_postgres_sync.cpp` — live Postgres engine replication and prediction
 - `test_peer_handshake_writes.cpp` — queued writes during peer handshake
 - `test_chunked_diff.cpp` — partial diffs over several rounds, interruption, protocol 7/9 negotiation
+- `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated

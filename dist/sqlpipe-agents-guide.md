@@ -118,6 +118,14 @@ master.schema_version();                     // schema fingerprint
   A non-positive size is rejected when buckets are computed. The last
   bucket includes a rowid near the top of the int64 range for any
   positive size, not only powers of two.
+- `incremental_hashes` — `bool`, default `true` (also on `ReplicaConfig`).
+  Bucket hashes are kept between diff rounds and only buckets written
+  through this connection since are rehashed, so a `converge()` on an
+  unchanged database reads no rows. A commit by another connection, a
+  schema change, or a round inside an open transaction makes the next
+  round read every row. `hash_stats()` on `Master` and `Replica` reports
+  `rows_hashed` and `full_scans`. The kept hashes cost one extra change
+  session per Master or Replica; `false` turns both off.
 - `exclusive_replica` — this Master serves exactly one replica (Peer sets
   it). The flush session restarts when the handshake diff is built, and
   rows it recorded ride in that diff, so a write committed mid-handshake

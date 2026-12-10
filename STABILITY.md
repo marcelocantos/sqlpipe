@@ -98,6 +98,7 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 | `ChangeEvent` | `table, op, pk_flags, old_values, new_values` | **Stable** |
 | `QueryResult` | `id, columns, rows` | **Stable** |
 | `DiffProgress` | `phase, table, items_done, items_total` | **Stable** |
+| `HashStats` | `rows_hashed, full_scans` | **Fluid** (new) |
 | `HandleResult` | `messages: vector<OutMessage>, changes, subscriptions` | **Fluid** (carried `vector<Message>` v0.17.0–v0.23.0) |
 | `PeerHandleResult` | `messages: vector<PeerOutMessage>, changes, subscriptions` | **Fluid** (carried `vector<PeerMessage>` v0.17.0–v0.23.0) |
 | `PeerMessage` | `sender_role, payload` | **Stable** |
@@ -127,8 +128,8 @@ Snapshot as of v0.37.0. Items annotated with stability assessments.
 
 | Struct | Fields | Stability |
 |---|---|---|
-| `MasterConfig` | `table_filter, seq_key, bucket_size, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
-| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
+| `MasterConfig` | `table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
+| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_progress, on_schema_mismatch, on_log` | **Stable** (owned_tables accepts glob patterns since v0.18.0) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
@@ -167,6 +168,7 @@ class Master {
     std::vector<OutMessage> handle_message(const Message& msg);
     Seq current_seq() const;
     SchemaVersion schema_version() const;
+    HashStats hash_stats() const;
 };
 ```
 
@@ -195,6 +197,7 @@ class Replica {
     bool queues_while_predicting() const;
     void reset();
     Seq current_seq() const;
+    HashStats hash_stats() const;
     std::optional<Seq> observed_remote_seq() const;
     SchemaVersion schema_version() const;
     State state() const;

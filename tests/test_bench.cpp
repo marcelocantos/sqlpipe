@@ -219,6 +219,32 @@ TEST_CASE("bench: diff sync 1M rows already in sync") {
     MESSAGE("diff sync (1M rows, in sync): " << ms << " ms");
     CHECK(ms < 30000.0);  // 30 second budget for 1M
     CHECK(replica_db.count("t1") == 1000000);
+
+    // 🎯T112: both sides kept their bucket hashes, so asking again reads no
+    // rows, whatever the table's size.
+    auto converge = [&] {
+        auto to_master = replica.converge();
+        while (!to_master.empty()) {
+            std::vector<OutMessage> next;
+            for (auto& out : to_master) {
+                for (auto& reply : master.handle_message(out.msg)) {
+                    auto hr = replica.handle_message(reply.msg);
+                    next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+                }
+            }
+            to_master = std::move(next);
+        }
+    };
+    converge();  // the first one after a handshake that skipped the diff
+    auto rows_before = master.hash_stats().rows_hashed +
+                       replica.hash_stats().rows_hashed;
+    start = Clock::now();
+    converge();
+    double again_ms = elapsed_ms(start);
+    MESSAGE("converge again (1M rows, nothing changed): " << again_ms << " ms");
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(master.hash_stats().rows_hashed + replica.hash_stats().rows_hashed ==
+          rows_before);
 }
 
 TEST_CASE("bench: diff sync 10k rows with continuous writes during handshake") {

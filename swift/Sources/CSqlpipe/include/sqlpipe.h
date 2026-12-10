@@ -889,6 +889,16 @@ using FlushCallback = std::function<void(const std::vector<OutMessage>&)>;
 // ── master.h ────────────────────────────────────────────────────
 namespace sqlpipe {
 
+/// How much row hashing a Master or Replica has done for bucket hashes.
+/// With incremental hashes, a converge on a database that has not changed
+/// adds nothing to rows_hashed.
+struct HashStats {
+    /// Rows read and hashed to compute bucket hashes.
+    std::uint64_t rows_hashed = 0;
+    /// Computations that had to read every tracked row.
+    std::uint64_t full_scans = 0;
+};
+
 struct MasterConfig {
     /// If set, only track these tables. nullopt = track all.
     /// An empty set means track nothing.
@@ -906,6 +916,13 @@ struct MasterConfig {
     /// memory stays near this figure. 0 sends any difference in one message.
     /// A single row larger than kMaxMessageSize cannot be sent at all.
     std::size_t diff_chunk_bytes = kDefaultDiffChunkBytes;
+
+    /// Keep bucket hashes between diff rounds and rehash only the buckets
+    /// written since, so a round costs time proportional to what changed.
+    /// The kept hashes are dropped, and the next round reads every row, when
+    /// another connection commits, the schema changes, or the round runs
+    /// inside an open transaction. false reads every row every round.
+    bool incremental_hashes = true;
 
     /// Diff sync progress callback. nullptr = no reporting.
     ProgressCallback on_progress = nullptr;
@@ -979,6 +996,9 @@ public:
     Seq current_seq() const;
     SchemaVersion schema_version() const;
 
+    /// Row hashing done for diff rounds so far (zero on Postgres).
+    HashStats hash_stats() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -1009,6 +1029,13 @@ struct ReplicaConfig {
 
     /// Rows per bucket for the diff protocol.
     std::int64_t bucket_size = kDefaultBucketSize;
+
+    /// Keep bucket hashes between diff rounds and rehash only the buckets
+    /// written since, so a round costs time proportional to what changed.
+    /// The kept hashes are dropped, and the next round reads every row, when
+    /// another connection commits, the schema changes, or the round runs
+    /// inside an open transaction. false reads every row every round.
+    bool incremental_hashes = true;
 
     /// Protocol version to offer first. A master that refuses it is offered
     /// kBaseProtocolVersion without the application doing anything. Set to
@@ -1166,6 +1193,9 @@ public:
     void reset();
 
     Seq current_seq() const;
+
+    /// Row hashing done for diff rounds so far (zero on Postgres).
+    HashStats hash_stats() const;
 
     /// Last remote sequence observed from the master. `nullopt` until a
     /// Hello, DiffReady, or applied changeset reports one (unknown).
