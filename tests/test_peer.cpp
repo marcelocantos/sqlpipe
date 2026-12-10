@@ -840,3 +840,52 @@ TEST_CASE("peer: a changeset or diff on a table the sender does not own is refus
     deliver(client.flush(), server);
     CHECK(server_db.query_val("SELECT val FROM t1 WHERE id=1") == "mine");
 }
+
+TEST_CASE("peer: a schema mismatch on their table never touches ours") {
+    // 🎯T125. With no on_schema_mismatch callback the inner Replica used to
+    // adopt the server's schema by comparing it against every local table,
+    // with drops allowed. The server's schema lists only its own tables, so
+    // the plan dropped the client's table and its rows, and the peer still
+    // went Live.
+    for (bool adopt : {false, true}) {
+        CAPTURE(adopt);
+        DB client_db, server_db;
+        client_db.exec("CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT);"
+                       "CREATE INDEX ix_mine ON mine(v);"
+                       "INSERT INTO mine VALUES (1, 'precious');"
+                       "CREATE TABLE theirs (id INTEGER PRIMARY KEY, v TEXT)");
+        server_db.exec("CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT);"
+                       "CREATE TABLE theirs (id INTEGER PRIMARY KEY, v TEXT, extra TEXT);"
+                       "INSERT INTO theirs VALUES (1, 'x', 'y')");
+        PeerConfig client_cfg;
+        client_cfg.owned_tables = {"mine"};
+        if (adopt) client_cfg.schema_policy = SchemaPolicy::Adopt;
+        Peer client(client_db.db, client_cfg);
+        PeerConfig server_cfg;
+        server_cfg.role = PeerRole::Server;
+        Peer server(server_db.db, server_cfg);
+
+        auto to_server = client.start();
+        for (int i = 0; i < 20 && !to_server.empty(); ++i) {
+            std::vector<PeerOutMessage> to_client;
+            for (const auto& m : to_server) {
+                auto r = server.handle_message(m.msg);
+                to_client.insert(to_client.end(), r.messages.begin(), r.messages.end());
+            }
+            to_server.clear();
+            for (const auto& m : to_client) {
+                auto r = client.handle_message(m.msg);
+                to_server.insert(to_server.end(), r.messages.begin(), r.messages.end());
+            }
+        }
+
+        CHECK(client_db.query_val("SELECT v FROM mine WHERE id = 1") == "precious");
+        CHECK(client_db.query_val(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'ix_mine'") == "1");
+        // Refusing leaves their table as it was; adopting gives it the
+        // server's columns.
+        CHECK(client_db.query_val("SELECT count(*) FROM pragma_table_info('theirs')")
+              == (adopt ? "3" : "2"));
+        if (!adopt) CHECK(client.state() == Peer::State::Error);
+    }
+}

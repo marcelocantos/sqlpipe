@@ -201,6 +201,13 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Claimed sequence.** After a partial diff a replica's rows have moved
   without its sequence, so its Hello and BucketHashes report -1 until a
   complete diff lands (`dirty` in machines/replica.yaml).
+- **Schema policy.** A replica refuses a schema mismatch by default
+  (`SchemaPolicy::Refuse`). Under `Adopt` it migrates to the master's
+  schema, but only the tables in its `table_filter`, with their indexes
+  and triggers (views only when there is no filter). A Peer's inner
+  Replica filters to the other side's tables, so adoption can never touch
+  what this side owns. A protocol-9 master sends the fuller schema
+  (`get_adoptable_schema_sql`); a protocol-7 one sends tables only.
 - **Round ids** (protocol 9): the replica stamps each diff round with a
   `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
   `DiffReady` and round errors, and keeps per-round state (`Master::Impl::

@@ -460,6 +460,23 @@ Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
 the C-API prediction symbols. The owner gate runs `swift test`.
 
+### Schema mismatch
+
+A replica whose schema differs from its master's stops with
+`SchemaMismatch` and changes nothing: an application compiled against a
+schema owns it. Two ways to do otherwise:
+
+- `ReplicaConfig::on_schema_mismatch` — your callback migrates and returns
+  true, or returns false to stop.
+- `ReplicaConfig::schema_policy = SchemaPolicy::Adopt` — the replica
+  migrates its replicated tables to the master's schema, indexes and
+  triggers included, dropping what the master no longer has. For scripted
+  or hot-deployed applications whose schema follows the server's. Tables
+  outside `table_filter` (in a `Peer`: the tables this side owns) are never
+  touched.
+
+After a resolved mismatch the replica is in `Init`: call `converge()` again.
+
 ## Gotchas
 
 - `Database` owns the `sqlite3*` handle. `Master`, `Replica`, and `Peer` do

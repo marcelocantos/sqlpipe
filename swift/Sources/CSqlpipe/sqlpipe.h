@@ -331,6 +331,20 @@ using ProgressCallback = std::function<void(const DiffProgress&)>;
 /// Log severity level.
 enum class LogLevel : uint8_t { Debug = 0, Info, Warn, Error };
 
+/// What a replica does when its master's schema differs from its own and no
+/// on_schema_mismatch callback decides.
+enum class SchemaPolicy : std::uint8_t {
+    /// Stop with SchemaMismatch and change nothing. The default: an
+    /// application compiled against a schema owns it.
+    Refuse,
+    /// Migrate the replicated tables, with their indexes and triggers, to
+    /// the master's schema, dropping columns and tables it no longer has.
+    /// Tables outside ReplicaConfig::table_filter are never touched. For
+    /// scripted or hot-deployed applications whose schema follows the
+    /// server's.
+    Adopt,
+};
+
 /// Called with the tables that replication just changed.
 using ChangesCallback = std::function<void(const std::set<std::string>& tables)>;
 
@@ -974,6 +988,10 @@ struct ReplicaConfig {
     /// state (default behaviour).
     SchemaMismatchCallback on_schema_mismatch = nullptr;
 
+    /// What to do about a schema mismatch when on_schema_mismatch is not
+    /// set (see SchemaPolicy).
+    SchemaPolicy schema_policy = SchemaPolicy::Refuse;
+
     /// Log callback. nullptr = discard all log output.
     LogCallback on_log = nullptr;
 
@@ -1189,6 +1207,10 @@ struct PeerConfig {
     /// Called when a schema mismatch is detected during handshake.
     /// Forwarded to both the internal Master and Replica.
     SchemaMismatchCallback on_schema_mismatch = nullptr;
+
+    /// Passed to the inner Replica (see ReplicaConfig::schema_policy). Only
+    /// the tables the other side owns are ever migrated.
+    SchemaPolicy schema_policy = SchemaPolicy::Refuse;
 
     /// Log callback. nullptr = discard all log output.
     /// Forwarded to both the internal Master and Replica.

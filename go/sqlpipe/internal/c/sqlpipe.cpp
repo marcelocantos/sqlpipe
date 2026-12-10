@@ -221,7 +221,13 @@ std::string get_table_create_sql(sqlite3* db, const std::string& table);
 /// Migrate the local schema to match the remote schema using sqlift.
 /// Returns true if migration succeeded, false on error.
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
+                         const std::set<std::string>* filter,
                          const LogCallback& on_log);
+
+/// The schema a replica can adopt: the tracked tables with their indexes
+/// and triggers, and, when no filter limits the tables, the views.
+std::string get_adoptable_schema_sql(
+    sqlite3* db, const std::set<std::string>* filter = nullptr);
 
 /// Check if a table uses WITHOUT ROWID.
 bool is_without_rowid(sqlite3* db, const std::string& table);
@@ -1170,73 +1176,130 @@ void reconcile_schema_hash(sqlite3* db) {
     sqlite3_step(update.get());
 }
 
+std::string get_adoptable_schema_sql(
+        sqlite3* db, const std::set<std::string>* filter) {
+    auto tables = get_tracked_tables(db, filter);
+    const std::set<std::string> tracked(tables.begin(), tables.end());
+    // sqlite_master keeps creation order, which is an order the statements
+    // can be replayed in.
+    auto stmt = prepare(db,
+        "SELECT type, tbl_name, sql FROM sqlite_master "
+        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT LIKE '\\_sqlpipe\\_%' ESCAPE '\\' "
+        "AND name NOT LIKE '\\_sqlift\\_%' ESCAPE '\\' ORDER BY rowid");
+    std::string sql;
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        auto text = [&](int col) {
+            auto* t = sqlite3_column_text(stmt.get(), col);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        const std::string type = text(0), table = text(1);
+        // A view belongs to no one table, so it travels only when every
+        // table does.
+        const bool wanted = type == "view" ? filter == nullptr
+                                           : tracked.contains(table);
+        if (!wanted) continue;
+        sql += text(2);
+        sql += ";\n";
+    }
+    return sql;
+}
+
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
+                         const std::set<std::string>* filter,
                          const LogCallback& on_log) {
     int err_type = 0;
     char* err_msg = nullptr;
-
-    // Parse the remote (desired) schema.
-    char* desired_json = sqlift_parse(remote_schema_sql.c_str(),
-                                      &err_type, &err_msg);
-    if (!desired_json) {
-        SQLPIPE_LOG(on_log, LogLevel::Error,
-                    "auto_migrate: failed to parse remote schema: {}",
-                    err_msg ? err_msg : "unknown");
+    auto fail = [&](const char* what) {
+        SQLPIPE_LOG(on_log, LogLevel::Error, "adopt schema: {}: {}",
+                    what, err_msg ? err_msg : "unknown");
         sqlift_free(err_msg);
         return false;
-    }
+    };
 
-    // Get the local user-table schema (excludes _sqlpipe_meta and other
-    // internal tables), then parse it with sqlift.
-    auto local_sql = get_schema_sql(db);
-    char* current_json = sqlift_parse(
-        local_sql.empty() ? "" : local_sql.c_str(),
-        &err_type, &err_msg);
-    if (!current_json) {
-        SQLPIPE_LOG(on_log, LogLevel::Error,
-                    "auto_migrate: failed to parse local schema: {}",
-                    err_msg ? err_msg : "unknown");
-        sqlift_free(err_msg);
-        sqlift_free(desired_json);
-        return false;
-    }
+    char* parsed = sqlift_parse(remote_schema_sql.c_str(), &err_type, &err_msg);
+    if (!parsed) return fail("the master's schema does not parse");
+    auto desired = nlohmann::json::parse(parsed, nullptr, false);
+    sqlift_free(parsed);
 
-    // Diff current → desired.
-    char* plan_json = sqlift_diff(current_json, desired_json,
-                                  &err_type, &err_msg);
-    sqlift_free(current_json);
-    sqlift_free(desired_json);
-    if (!plan_json) {
-        SQLPIPE_LOG(on_log, LogLevel::Error,
-                    "auto_migrate: failed to diff schemas: {}",
-                    err_msg ? err_msg : "unknown");
-        sqlift_free(err_msg);
-        return false;
-    }
-
-    // Apply the migration plan (allow rebuilds + destructive — master is authoritative).
-    reconcile_schema_hash(db);
     sqlift_db* sdb = sqlift_db_wrap(db);
-    int rc = sqlift_apply(sdb, plan_json, {.allow = SQLIFT_ALLOW_ALL},
+    char* extracted = sqlift_extract(sdb, &err_type, &err_msg);
+    if (!extracted) {
+        sqlift_db_close(sdb);
+        return fail("cannot read the local schema");
+    }
+    auto current = nlohmann::json::parse(extracted, nullptr, false);
+    sqlift_free(extracted);
+    if (desired.is_discarded() || current.is_discarded()) {
+        sqlift_db_close(sdb);
+        SQLPIPE_LOG(on_log, LogLevel::Error, "adopt schema: invalid schema JSON");
+        return false;
+    }
+    strip_own_objects(current);
+
+    // Only what this replica takes from the master may change (T125). A
+    // table outside the filter belongs to someone else: to this side of a
+    // Peer, or to the application. It, its indexes and its triggers are
+    // left out of both sides of the comparison, so no plan can touch them.
+    // Views span tables, so under a filter they are left alone too.
+    auto restrict_to = [&](nlohmann::json& schema) {
+        if (!filter) return;
+        auto keep = [&](const std::string& table) { return filter->contains(table); };
+        if (schema.contains("tables") && schema["tables"].is_object()) {
+            auto& tables = schema["tables"];
+            for (auto it = tables.begin(); it != tables.end();) {
+                it = keep(it.key()) ? std::next(it) : tables.erase(it);
+            }
+        }
+        for (const char* section : {"indexes", "triggers"}) {
+            if (!schema.contains(section) || !schema[section].is_object()) continue;
+            auto& entries = schema[section];
+            for (auto it = entries.begin(); it != entries.end();) {
+                const bool mine = it->is_object() && it->contains("table_name") &&
+                    (*it)["table_name"].is_string() &&
+                    keep((*it)["table_name"].get<std::string>());
+                it = mine ? std::next(it) : entries.erase(it);
+            }
+        }
+        schema["views"] = nlohmann::json::object();
+    };
+    restrict_to(current);
+    restrict_to(desired);
+
+    // A master on protocol 7 sends its tables only. Reading that as "no
+    // indexes, views or triggers" would drop the replica's.
+    auto empty = [&](const char* section) {
+        return !desired.contains(section) || desired[section].empty();
+    };
+    if (empty("indexes") && empty("views") && empty("triggers")) {
+        for (const char* section : {"indexes", "views", "triggers"}) {
+            current[section] = nlohmann::json::object();
+        }
+    }
+
+    char* plan = sqlift_diff(current.dump().c_str(), desired.dump().c_str(),
+                             &err_type, &err_msg);
+    if (!plan) {
+        sqlift_db_close(sdb);
+        return fail("cannot plan the migration");
+    }
+    // The master is the authority for these tables, so every kind of
+    // change is allowed, drops included.
+    reconcile_schema_hash(db);
+    int rc = sqlift_apply(sdb, plan, {.allow = SQLIFT_ALLOW_ALL},
                           &err_type, &err_msg);
     if (rc != 0) {
-        // format_sqlift_failure is defined later in this TU (with Database).
-        // Inline the same shape here for log-only auto-migrate failures.
-        std::string detail = err_msg ? err_msg : "unknown";
         SQLPIPE_LOG(on_log, LogLevel::Error,
-                    "auto_migrate: failed to apply migration [sqlift err_type={}]: {} | plan={}",
-                    err_type, detail, plan_json ? plan_json : "");
+                    "adopt schema: migration failed [sqlift err_type={}]: {} | plan={}",
+                    err_type, err_msg ? err_msg : "unknown", plan);
         sqlift_free(err_msg);
-        sqlift_free(plan_json);
-        sqlift_db_close(sdb);
-        return false;
+    } else {
+        SQLPIPE_LOG(on_log, LogLevel::Info,
+                    "adopt schema: migrated to match the master");
     }
-    sqlift_free(plan_json);
+    sqlift_free(plan);
     sqlift_db_close(sdb);
-
-    SQLPIPE_LOG(on_log, LogLevel::Info,
-                "auto_migrate: schema migrated to match master");
-    return true;
+    return rc == 0;
 }
 
 std::string get_table_create_sql(sqlite3* db, const std::string& table) {
@@ -2846,8 +2909,10 @@ enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, failed }
 /// Apply a live changeset and store its sequence, in one transaction.
 enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
 
-/// Ask the application, or adopt the master's schema, after a
-/// SchemaMismatch.
+/// Decide a SchemaMismatch: ask on_schema_mismatch if the application set
+/// it; otherwise, under SchemaPolicy::Adopt, migrate the replicated tables
+/// to the master's schema. unresolved: the callback said no, the policy is
+/// Refuse (the default), or the migration failed.
 enum class ReplicaResolveSchemaOutcome : std::uint8_t { resolved, unresolved };
 
 enum class ReplicaCmdKind : std::uint8_t {
@@ -3960,10 +4025,16 @@ struct Master::Impl {
                 const auto& theirs = std::holds_alternative<HelloMsg>(*msg)
                     ? std::get<HelloMsg>(*msg).schema_version
                     : std::get<BucketHashesMsg>(*msg).schema_version;
+                // A protocol-7 replica expects table definitions only; the
+                // fuller schema would make it try to create indexes it
+                // already has.
                 answer(ErrorMsg{ErrorCode::SchemaMismatch,
                     "schema mismatch: replica=" + detail::fingerprint_hex(theirs) +
                     " master=" + detail::fingerprint_hex(fx.my_sv),
-                    fx.my_sv, detail::get_schema_sql(db, filter())});
+                    fx.my_sv,
+                    in.version >= kProtocolVersion
+                        ? detail::get_adoptable_schema_sql(db, filter())
+                        : detail::get_schema_sql(db, filter())});
                 break;
             }
             case K::reply_error:
@@ -7975,9 +8046,11 @@ struct Replica::Impl {
                 auto my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
                 resolved = self.config.on_schema_mismatch(
                     m.remote_schema_version, my_sv, m.remote_schema_sql);
-            } else if (!m.remote_schema_sql.empty()) {
+            } else if (self.config.schema_policy == SchemaPolicy::Adopt &&
+                       !m.remote_schema_sql.empty()) {
                 resolved = detail::auto_migrate_schema(
-                    self.db, m.remote_schema_sql, self.config.on_log);
+                    self.db, m.remote_schema_sql, self.filter(),
+                    self.config.on_log);
             }
             return resolved ? machine::ReplicaResolveSchemaOutcome::resolved
                             : machine::ReplicaResolveSchemaOutcome::unresolved;
@@ -8762,6 +8835,7 @@ struct Peer::Impl {
         rc.seq_key = "replica_seq";
         rc.on_progress = config.on_progress;
         rc.on_schema_mismatch = config.on_schema_mismatch;
+        rc.schema_policy = config.schema_policy;
         rc.on_log = config.on_log;
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN

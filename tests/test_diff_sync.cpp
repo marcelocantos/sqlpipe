@@ -491,7 +491,9 @@ TEST_CASE("diff sync: auto-migrate empty replica to master schema") {
         "INSERT INTO items VALUES (2, 'world', 2.72)");
 
     Master master(master_db.db);
-    Replica replica(replica_db.db);  // no schema, no tables
+    ReplicaConfig follow;
+    follow.schema_policy = SchemaPolicy::Adopt;
+    Replica replica(replica_db.db, follow);  // no schema, no tables
 
     // First handshake attempt: schema mismatch → auto-migration → reset.
     auto pending = master.handle_message(replica.hello().msg);
@@ -518,7 +520,9 @@ TEST_CASE("diff sync: auto-migrate adds new column") {
     replica_db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
 
     Master master(master_db.db);
-    Replica replica(replica_db.db);
+    ReplicaConfig follow;
+    follow.schema_policy = SchemaPolicy::Adopt;
+    Replica replica(replica_db.db, follow);
 
     // Initial sync.
     sync_handshake(master, replica);
@@ -1789,4 +1793,57 @@ TEST_CASE("convergence: row hashes for other ranges are ignored (protocol 7)") {
     deliver(master.handle_message(rows.messages.front().msg), replica);
     CHECK(replica.state() == Replica::State::Live);
     CHECK(target.count("t") == 0);
+}
+
+TEST_CASE("schema mismatch: the default refuses and changes nothing") {
+    // 🎯T121: adoption is something the application asks for.
+    DB master_db, replica_db;
+    master_db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL);"
+                   "INSERT INTO t VALUES (1, 'a', 1.5)");
+    replica_db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);"
+                    "INSERT INTO t VALUES (7, 'local')");
+    Master master(master_db.db);
+    Replica replica(replica_db.db);
+    auto answer = master.handle_message(replica.converge().front().msg);
+    REQUIRE(answer.size() == 1);
+    REQUIRE(std::get<ErrorMsg>(answer[0].msg).code == ErrorCode::SchemaMismatch);
+    replica.handle_message(answer[0].msg);
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(replica_db.query_val("SELECT count(*) FROM pragma_table_info('t')") == "2");
+    CHECK(replica_db.query_val("SELECT name FROM t WHERE id = 7") == "local");
+}
+
+TEST_CASE("schema adoption: indexes, triggers and views come with the tables") {
+    // 🎯T121.
+    DB master_db, replica_db;
+    master_db.exec(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL);"
+        "CREATE TABLE log (id INTEGER PRIMARY KEY, what TEXT);"
+        "CREATE INDEX ix_t_name ON t(name);"
+        "CREATE VIEW v_t AS SELECT id, name FROM t;"
+        "CREATE TRIGGER tr_t AFTER INSERT ON t BEGIN "
+        "  INSERT INTO log (what) VALUES ('t'); END;"
+        "INSERT INTO t VALUES (1, 'a', 1.5)");
+    replica_db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);"
+                    "CREATE TABLE gone (id INTEGER PRIMARY KEY);"
+                    "CREATE INDEX ix_old ON t(id, name)");
+    Master master(master_db.db);
+    ReplicaConfig follow;
+    follow.schema_policy = SchemaPolicy::Adopt;
+    Replica replica(replica_db.db, follow);
+
+    auto answer = master.handle_message(replica.converge().front().msg);
+    replica.handle_message(answer.at(0).msg);
+    REQUIRE(replica.state() == Replica::State::Init);
+    sync_handshake(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+
+    auto objects = replica_db.query_val(
+        "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_master "
+        "WHERE name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%' ORDER BY name)");
+    CHECK(objects == "ix_t_name,log,t,tr_t,v_t");
+    CHECK(replica_db.query_val("SELECT name FROM v_t WHERE id = 1") == "a");
+    // The master's log row is replicated once; the adopted trigger does not
+    // fire for replicated rows.
+    CHECK(replica_db.count("log") == master_db.count("log"));
 }

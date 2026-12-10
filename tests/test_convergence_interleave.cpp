@@ -164,7 +164,11 @@ struct World {
 
     explicit World(std::uint32_t seed = kSeed) : master(create_schema(), master_config()), rng(seed) {
         for (int i = 0; i < kReplicas; ++i) {
-            replica[i] = std::make_unique<Replica>(replica_db[i].db);
+            // The master changes its schema during these runs, and the
+            // replicas are meant to follow it.
+            ReplicaConfig follow;
+            follow.schema_policy = SchemaPolicy::Adopt;
+            replica[i] = std::make_unique<Replica>(replica_db[i].db, follow);
             sync_handshake(master, *replica[i]);
         }
     }
@@ -576,7 +580,9 @@ TEST_CASE("convergence: interleaved writes schema changes and lossy resync") {
     DB behind_db;
     behind_db.exec(user_schema(world.master_db.db));
     behind_db.exec("INSERT INTO parent VALUES (1), (2)");
-    Replica behind(behind_db.db);
+    ReplicaConfig follow;
+    follow.schema_policy = SchemaPolicy::Adopt;
+    Replica behind(behind_db.db, follow);
     auto stale = world.capture_diff(behind);
     REQUIRE(stale.has_value());
     world.master_db.exec("UPDATE t SET val = 'after-stale' WHERE id = " +

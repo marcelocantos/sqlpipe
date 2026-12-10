@@ -130,8 +130,10 @@ effects:
   resolve_schema:
     outcomes: [resolved, unresolved]
     desc: >-
-      Ask the application, or adopt the master's schema, after a
-      SchemaMismatch.
+      Decide a SchemaMismatch: ask on_schema_mismatch if the application
+      set it; otherwise, under SchemaPolicy::Adopt, migrate the replicated
+      tables to the master's schema. unresolved: the callback said no, the
+      policy is Refuse (the default), or the migration failed.
 
 commands:
   send_hello: {desc: 'send HelloMsg at wire_version, reporting claimed_seq'}
