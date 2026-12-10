@@ -331,6 +331,9 @@ using ProgressCallback = std::function<void(const DiffProgress&)>;
 /// Log severity level.
 enum class LogLevel : uint8_t { Debug = 0, Info, Warn, Error };
 
+/// Called with the tables that replication just changed.
+using ChangesCallback = std::function<void(const std::set<std::string>& tables)>;
+
 /// Callback for library log output. If not set, logs are silently discarded.
 using LogCallback = std::function<void(LogLevel level, std::string_view message)>;
 
@@ -382,6 +385,11 @@ private:
     std::unique_ptr<Impl> impl_;
     Subscription(std::unique_ptr<Impl> impl);
 };
+
+class Replica;
+class Peer;
+struct ReplicaConfig;
+struct PeerConfig;
 
 /// Unified database handle with schema migration and query subscriptions.
 ///
@@ -447,6 +455,15 @@ public:
     /// Fire subscriptions by scanning all tracked tables.
     /// Convenience overload when you don't know which tables changed.
     void notify();
+
+    /// A Replica, or a Peer, on this database whose applied changes fire
+    /// this Database's subscriptions, with no call to notify(). The
+    /// Database must outlive it. A Master needs no counterpart: writes made
+    /// through exec() already fire subscriptions, so use
+    /// `Master(db.handle(), config)`.
+    Replica replica();
+    Replica replica(ReplicaConfig config);
+    Peer peer(PeerConfig config);
 
     /// Active subscription registrations. Zero after each Subscription
     /// is destroyed or the database is closed.
@@ -926,6 +943,12 @@ struct ReplicaConfig {
     /// Default (nullptr): ConflictAction::Abort.
     ConflictCallback on_conflict = nullptr;
 
+    /// Called after a message from the master changed rows, with the tables
+    /// it touched, once the change is committed. `Database::replica` sets
+    /// this so the Database's subscriptions fire; set it yourself to learn
+    /// of applied changes without reading every HandleResult.
+    ChangesCallback on_changes = nullptr;
+
     /// If set, only manage these tables during diff sync.
     /// nullopt = all tracked tables (default). Empty set = nothing.
     std::optional<std::set<std::string>> table_filter;
@@ -1154,6 +1177,10 @@ struct PeerConfig {
 
     /// Conflict callback for the internal Replica.
     ConflictCallback on_conflict = nullptr;
+
+    /// Called after a message from the other side changed rows, with the
+    /// tables it touched (see ReplicaConfig::on_changes).
+    ChangesCallback on_changes = nullptr;
 
     /// Diff sync progress callback. nullptr = no reporting.
     /// Forwarded to both the internal Master and Replica.

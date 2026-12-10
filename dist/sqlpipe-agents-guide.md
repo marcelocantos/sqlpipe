@@ -57,9 +57,12 @@ auto mine = db.subscribe("SELECT val FROM t WHERE id > ?",
                          {Value{std::int64_t{10}}},
                          [](const QueryResult& r) { /* ... */ });
 
-// For replication: expose the sqlite3* handle (Database retains ownership).
-Master master(db.handle());
-// After replication applies changes, fire Database subscriptions manually:
+// Replication on the same database. A Replica or Peer made by the
+// Database fires the Database's subscriptions whenever it applies changes.
+Master master(db.handle());              // local writes already fire them
+Replica replica = db.replica();          // or db.replica(config)
+Peer peer = db.peer(peer_config);
+// Only a Replica or Peer you construct yourself on db.handle() needs:
 db.notify();           // scan all tracked tables
 db.notify({"t"});      // specific tables only
 

@@ -7288,6 +7288,58 @@ void Database::notify() {
     notify(table_set);
 }
 
+namespace {
+
+// Fire the Database's subscriptions for the tables replication changed,
+// after whatever the application asked for itself. The Database may be
+// gone by the time a late message arrives; then there is nothing to fire.
+template <class Dispatch>
+ChangesCallback chain_changes(ChangesCallback theirs, Dispatch fire) {
+    return [theirs = std::move(theirs), fire = std::move(fire)](
+               const std::set<std::string>& tables) {
+        if (theirs) theirs(tables);
+        fire(tables);
+    };
+}
+
+} // namespace
+
+Replica Database::replica() {
+    return replica(ReplicaConfig{});
+}
+
+Replica Database::replica(ReplicaConfig config) {
+    std::weak_ptr<Impl> weak = impl_;
+    config.on_changes = chain_changes(std::move(config.on_changes),
+        [weak](const std::set<std::string>& tables) {
+            auto impl = weak.lock();
+            if (!impl || impl->callbacks.empty()) return;
+            impl->dispatch(impl->watch.notify(tables));
+        });
+#ifdef SQLPIPE_HAVE_POSTGRES
+#ifndef EMSCRIPTEN
+    if (impl_->engine == Engine::Postgres) return Replica(impl_->pg, std::move(config));
+#endif
+#endif
+    return Replica(impl_->db, std::move(config));
+}
+
+Peer Database::peer(PeerConfig config) {
+    std::weak_ptr<Impl> weak = impl_;
+    config.on_changes = chain_changes(std::move(config.on_changes),
+        [weak](const std::set<std::string>& tables) {
+            auto impl = weak.lock();
+            if (!impl || impl->callbacks.empty()) return;
+            impl->dispatch(impl->watch.notify(tables));
+        });
+#ifdef SQLPIPE_HAVE_POSTGRES
+#ifndef EMSCRIPTEN
+    if (impl_->engine == Engine::Postgres) return Peer(impl_->pg, std::move(config));
+#endif
+#endif
+    return Peer(impl_->db, std::move(config));
+}
+
 std::size_t Database::subscription_count() const {
     return impl_->callbacks.size();
 }
@@ -8038,6 +8090,16 @@ struct Replica::Impl {
         return out;
     }
 
+    /// Tell the application which tables a message changed (on_changes).
+    void announce(const HandleResult& result) {
+        if (!config.on_changes || result.changes.empty()) return;
+        std::set<std::string> tables;
+        for (const auto& ev : result.changes) {
+            if (!ev.table.empty()) tables.insert(ev.table);
+        }
+        if (!tables.empty()) config.on_changes(tables);
+    }
+
     /// One message from the master. When changeset_for_notify is set and
     /// the message is a live changeset that was applied, it receives that
     /// blob so the single-message path can pass it to QueryWatch::notify.
@@ -8124,6 +8186,7 @@ HandleResult Replica::handle_message(const Message& msg) {
             }
             result.subscriptions = impl_->watch.notify(affected);
         }
+        impl_->announce(result);
         return result;
     }
 #endif
@@ -8176,6 +8239,7 @@ HandleResult Replica::handle_message(const Message& msg) {
         }
     }
 
+    impl_->announce(result);
     return result;
 }
 
@@ -8193,6 +8257,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
             combined.subscriptions.insert(combined.subscriptions.end(),
                 r.subscriptions.begin(), r.subscriptions.end());
         }
+        impl_->announce(combined);
         return combined;
     }
 #endif
@@ -8242,6 +8307,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         }
     }
 
+    impl_->announce(combined);
     return combined;
 }
 
@@ -8577,6 +8643,7 @@ struct Peer::Impl {
     void create_replica() {
         ReplicaConfig rc;
         rc.on_conflict = config.on_conflict;
+        rc.on_changes = config.on_changes;
         rc.table_filter = their_tables;
         rc.seq_key = "replica_seq";
         rc.on_progress = config.on_progress;

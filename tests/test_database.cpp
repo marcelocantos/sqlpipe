@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <doctest.h>
 #include <sqlpipe.h>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -549,4 +550,91 @@ TEST_CASE("database: exec, query and subscribe bind parameters") {
     // sqldeep syntax goes through with its placeholders in order.
     r = db.query("SELECT {id, s} FROM t WHERE id = ?", {Value{std::int64_t{1}}});
     REQUIRE(r.rows.size() == 1);
+}
+
+TEST_CASE("database: a replica made by the Database fires its subscriptions") {
+    // 🎯T111: no notify() call anywhere in this test.
+    const char* ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);"
+                      "CREATE TABLE other (id INTEGER PRIMARY KEY)";
+    Database source(":memory:", ddl);
+    Database target(":memory:", ddl);
+    Master master(source.handle());
+
+    std::vector<std::set<std::string>> seen_by_app;
+    ReplicaConfig rc;
+    rc.on_changes = [&](const std::set<std::string>& tables) {
+        seen_by_app.push_back(tables);
+    };
+    Replica replica = target.replica(rc);
+
+    std::vector<std::int64_t> counts;
+    int other_calls = 0;
+    auto sub = target.subscribe("SELECT count(*) FROM t", [&](const QueryResult& r) {
+        counts.push_back(std::get<std::int64_t>(r.rows[0][0]));
+    });
+    auto other = target.subscribe("SELECT count(*) FROM other",
+                                  [&](const QueryResult&) { ++other_calls; });
+    REQUIRE(counts == std::vector<std::int64_t>{0});
+    REQUIRE(other_calls == 1);
+
+    // A diff brings a row over.
+    source.exec("INSERT INTO t VALUES (1, 'one')");
+    sync_handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    CHECK(counts == std::vector<std::int64_t>{0, 1});
+
+    // So does a live changeset.
+    source.exec("INSERT INTO t VALUES (2, 'two')");
+    for (const auto& out : master.flush()) replica.handle_message(out.msg);
+    CHECK(counts == std::vector<std::int64_t>{0, 1, 2});
+
+    // A subscription on a table replication did not touch is left alone,
+    // and the application's own callback still runs.
+    CHECK(other_calls == 1);
+    REQUIRE(seen_by_app.size() == 2);
+    CHECK(seen_by_app[1] == std::set<std::string>{"t"});
+
+    // The manual path still works.
+    target.notify();
+    CHECK(counts == std::vector<std::int64_t>{0, 1, 2});
+}
+
+TEST_CASE("database: a peer made by the Database fires its subscriptions") {
+    const char* ddl = "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT);"
+                      "CREATE TABLE theirs (id INTEGER PRIMARY KEY, v TEXT)";
+    Database client_db(":memory:", ddl);
+    Database server_db(":memory:", ddl);
+    PeerConfig client_cfg;
+    client_cfg.owned_tables = {"mine"};
+    Peer client = client_db.peer(client_cfg);
+    PeerConfig server_cfg;
+    server_cfg.role = PeerRole::Server;
+    Peer server = server_db.peer(server_cfg);
+
+    std::vector<std::int64_t> counts;
+    auto sub = server_db.subscribe("SELECT count(*) FROM mine", [&](const QueryResult& r) {
+        counts.push_back(std::get<std::int64_t>(r.rows[0][0]));
+    });
+
+    // Exchange until quiet.
+    auto pump = [&](std::vector<PeerOutMessage> to_server) {
+        while (!to_server.empty()) {
+            std::vector<PeerOutMessage> to_client;
+            for (const auto& m : to_server) {
+                auto r = server.handle_message(m.msg);
+                to_client.insert(to_client.end(), r.messages.begin(), r.messages.end());
+            }
+            to_server.clear();
+            for (const auto& m : to_client) {
+                auto r = client.handle_message(m.msg);
+                to_server.insert(to_server.end(), r.messages.begin(), r.messages.end());
+            }
+        }
+    };
+    pump(client.start());
+    REQUIRE(server.state() == Peer::State::Live);
+
+    client_db.exec("INSERT INTO mine VALUES (1, 'from the client')");
+    pump(client.flush());
+    CHECK(counts.back() == 1);
 }
