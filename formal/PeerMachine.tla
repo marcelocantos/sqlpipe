@@ -128,4 +128,19 @@ PeerStep(state, v, event, msg, fx) ==
             [] fx.forward_to_replica = "threw_fatal" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "for_replica", ran |-> <<"forward_to_replica">>])
 
+\* The machine's own properties (machines/peer.yaml, `properties:`).
+\* Checked in PeerAny.tla against an environment that does anything.
+\* The pair counts as Live only when both inner sessions have finished their
+\* handshake.
+PeerInv_live_needs_both(state, v) ==
+    ((state /= "Live") \/ ((v.has_roles /\ v.master_done) /\ v.replica_done))
+
+\* An inner session that does not exist has not finished anything.
+PeerInv_handshakes_need_roles(state, v) ==
+    (v.has_roles \/ (~(v.master_done) /\ ~(v.replica_done)))
+
+\* A Peer that has failed says so until reset().
+PeerStepProp_only_reset_leaves_error(state, v, event, msg, next, nv) ==
+    (((state /= "Error") \/ (next = "Error")) \/ (event = "call_reset"))
+
 ====

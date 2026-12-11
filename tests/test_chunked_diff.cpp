@@ -354,3 +354,34 @@ TEST_CASE("chunked diff: a replica restarted after a partial diff does not claim
     CHECK(std::get<BucketHashesMsg>(again.converge().at(0).msg).last_seq ==
           master.current_seq());
 }
+
+TEST_CASE("chunked diff: a Hello naming the sequence does not make a replica Live on partial rows") {
+    // Found by TLC (formal/ReplicaAny.tla). After a partial diff the rows
+    // have moved and the sequence has not. A Hello that names that
+    // sequence (a late one, sent before the diff) took the fast path
+    // straight to Live.
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    MasterConfig mc;
+    mc.diff_chunk_bytes = 32 * 1024;
+    Master master(m.db, mc);
+    Replica replica(r.db);
+    m.exec("INSERT INTO small VALUES (1, 'one')");
+    pump(master, replica, replica.converge());
+    REQUIRE(replica.state() == Replica::State::Live);
+    const Seq synced = replica.current_seq();
+    REQUIRE(synced > 0);
+
+    fill(m, 100, 4096);
+    auto t = pump(master, replica, replica.converge(), /*stop_after_partials=*/1);
+    REQUIRE(t.partial_diffs == 1);
+    REQUIRE(replica.current_seq() == synced);
+
+    (void)replica.hello();
+    auto out = replica.handle_message(
+        Message{HelloMsg{kProtocolVersion, {}, {}, synced}});
+    CHECK(replica.state() == Replica::State::DiffBuckets);
+    REQUIRE(out.messages.size() == 1);
+    CHECK(std::get<BucketHashesMsg>(out.messages[0].msg).last_seq == -1);
+}

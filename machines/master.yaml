@@ -269,3 +269,28 @@ transitions:
     desc: >-
       A replica that vanishes mid-round leaves its round behind. Its
       replica, if it returns, simply converges again.
+
+# Checked against an environment that picks every event, every fact and
+# every outcome (formal/MasterAny.tla, generated).
+properties:
+  - name: only_bucket_hashes_open_a_round
+    kind: step
+    expr: 'next.state != AwaitingRowHashes || state == AwaitingRowHashes || event == recv_bucket_hashes'
+    desc: >-
+      A round opens on a BucketHashes and on nothing else.
+
+  - name: a_round_keeps_its_version
+    kind: step
+    expr: >-
+      state != AwaitingRowHashes || next.state != AwaitingRowHashes ||
+      next.version == version || event == recv_bucket_hashes
+    desc: >-
+      An open round runs at the version it was opened at until a
+      BucketHashes starts it again (replicas without round ids share one
+      round, and a new BucketHashes restarts it).
+
+  - name: round_version_is_spoken
+    kind: invariant
+    expr: 'version >= base_version'
+    desc: >-
+      A round never runs below the oldest version this build speaks.

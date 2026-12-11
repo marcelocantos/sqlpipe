@@ -98,4 +98,20 @@ MasterStep(state, v, event, msg, fx) ==
     [] event = "evict" ->
         [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "evicted", ran |-> <<>>]
 
+\* The machine's own properties (machines/master.yaml, `properties:`).
+\* Checked in MasterAny.tla against an environment that does anything.
+\* A round opens on a BucketHashes and on nothing else.
+MasterStepProp_only_bucket_hashes_open_a_round(state, v, event, msg, next, nv) ==
+    (((next /= "AwaitingRowHashes") \/ (state = "AwaitingRowHashes")) \/ (event = "recv_bucket_hashes"))
+
+\* An open round runs at the version it was opened at until a BucketHashes
+\* starts it again (replicas without round ids share one round, and a new
+\* BucketHashes restarts it).
+MasterStepProp_a_round_keeps_its_version(state, v, event, msg, next, nv) ==
+    ((((state /= "AwaitingRowHashes") \/ (next /= "AwaitingRowHashes")) \/ (nv.version = v.version)) \/ (event = "recv_bucket_hashes"))
+
+\* A round never runs below the oldest version this build speaks.
+MasterInv_round_version_is_spoken(state, v) ==
+    (v.version >= 7)
+
 ====

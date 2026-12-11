@@ -20,18 +20,22 @@ import (
 //	sum     := unary (('+' | '-') unary)*
 //	unary   := '!' unary | primary
 //	primary := number | 'true' | 'false' | name | name '(' ')'
-//	         | 'msg' '.' name | '(' expr ')'
+//	         | 'msg' '.' name | 'next' '.' name | '(' expr ')'
+//
+// `next.<name>` is the machine after a step, and is only meaningful in a
+// step property.
 
 type Expr interface{}
 
 type (
-	Num    struct{ Text string }
-	Bool   struct{ Value bool }
-	Name   struct{ Ident string }
-	Call   struct{ Ident string }
-	MsgRef struct{ Field string }
-	Not    struct{ X Expr }
-	Binary struct {
+	Num     struct{ Text string }
+	Bool    struct{ Value bool }
+	Name    struct{ Ident string }
+	Call    struct{ Ident string }
+	MsgRef  struct{ Field string }
+	NextRef struct{ Field string }
+	Not     struct{ X Expr }
+	Binary  struct {
 		Op   string
 		L, R Expr
 	}
@@ -215,6 +219,13 @@ func (p *exprParser) primary() (Expr, error) {
 		field := p.peek()
 		p.pos++
 		return MsgRef{field}, nil
+	case tok == "next":
+		if !p.accept(".") {
+			return nil, fmt.Errorf("expected '.' after next")
+		}
+		field := p.peek()
+		p.pos++
+		return NextRef{field}, nil
 	case unicode.IsLetter(rune(tok[0])) || tok[0] == '_':
 		if p.accept("(") {
 			if !p.accept(")") {
@@ -250,6 +261,12 @@ func printExpr(e Expr, s Scope) (string, error) {
 		return s.Call(e.Ident)
 	case MsgRef:
 		return s.Msg(e.Field)
+	case NextRef:
+		after, ok := s.(interface{ Next(string) (string, error) })
+		if !ok {
+			return "", fmt.Errorf("next.%s is only meaningful in a step property", e.Field)
+		}
+		return after.Next(e.Field)
 	case Not:
 		x, err := printExpr(e.X, s)
 		if err != nil {

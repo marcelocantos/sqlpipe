@@ -45,10 +45,11 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# The model a configuration belongs to: Peer.cfg checks Peer.tla, and every
-# other one checks Sync.tla.
+# The model a configuration belongs to: <Name>Any.cfg checks the generated
+# <Name>Any.tla, Peer.cfg checks Peer.tla, and every other one Sync.tla.
 model_of() {
     case "$1" in
+        *Any) echo "$1" ;;
         Peer*) echo Peer ;;
         *) echo Sync ;;
     esac
@@ -87,7 +88,8 @@ check_mutant() {
     local dir="$work/$name" log="$work/$name.log"
     mkdir -p "$dir"
     cp "$formal"/Sync.tla "$formal"/ReplicaMachine.tla "$formal"/MasterMachine.tla \
-        "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal/$config.cfg" "$dir/"
+        "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal"/*Any.tla \
+        "$formal/$config.cfg" "$dir/"
     while [[ $# -ge 3 ]]; do
         local module="$1" from="$2" to="$3"
         shift 3
@@ -136,6 +138,32 @@ check_mutant peer-error-promoted Peer \
     PeerMachine 'IF (((state /= "Error") /\ v.master_done) /\ v.replica_done) THEN' \
                 'IF (v.master_done /\ v.replica_done) THEN'
 
+# Each machine alone, against an environment that picks every event, fact
+# and outcome: its own properties (machines/*.yaml, `properties:`), in the
+# generated <Name>Any.tla.
+check_passes ReplicaAny
+check_passes MasterAny
+check_passes PeerAny
+
+# A replica that takes a Hello naming its sequence as proof its rows are
+# there, after a partial diff has moved them.
+check_mutant fast-reconnect-on-partial-rows ReplicaAny \
+    "Error: Invariant Inv_live_holds_its_sequence is violated." \
+    ReplicaMachine '((msg.last_seq > 0) /\ (msg.last_seq = v.seq)) /\ ~(v.dirty)' \
+                   '((msg.last_seq > 0) /\ (msg.last_seq = v.seq)) /\ TRUE'
+
+# A master that opens a round on row hashes.
+check_mutant row-hashes-open-a-round MasterAny \
+    "step property only_bucket_hashes_open_a_round fails" \
+    MasterMachine '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "rows_for_closed_round"' \
+                  '[next |-> "AwaitingRowHashes", vars |-> v, cmds |-> <<>>, transition |-> "rows_for_closed_round"'
+
+# The Peer that goes Live on its Replica's word alone, caught by the
+# machine's own property as well as by Peer.tla's record of the truth.
+check_mutant peer-live-without-master-any PeerAny \
+    "Error: Invariant Inv_live_needs_both is violated." \
+    PeerMachine 'IF v.master_done THEN' 'IF TRUE THEN'
+
 check_passes SyncSafety
 check_passes SyncRounds
 check_passes SyncFanout
@@ -150,6 +178,8 @@ check_passes SyncLiveFaults
 check_passes SyncLiveRestart
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
+# LiveMatchesHistory or SettledAgrees, whichever TLC's workers reach first.
+rows_broken="Error: Invariant "
 never_converges="Error: Temporal properties were violated."
 
 # A master that restarts an open round on a duplicate BucketHashes and
@@ -193,16 +223,16 @@ check_mutant stopped-replica-applies SyncFaults \
 # A master that takes no sequence number for rows that changed with no
 # changeset. A replica applies the changesets that follow and reaches the
 # master's sequence without those rows: after a restart,
-check_mutant restart-without-mark SyncRestart "$live_broken" \
+check_mutant restart-without-mark SyncRestart "$rows_broken" \
     Sync 'Mark(seq) == seq + 1' 'Mark(seq) == seq'
 
 # and after another connection's commit.
-check_mutant foreign-commit-without-mark SyncForeign "$live_broken" \
+check_mutant foreign-commit-without-mark SyncForeign "$rows_broken" \
     Sync 'Mark(seq) == seq + 1' 'Mark(seq) == seq'
 
 # A master that keeps its open rounds across another connection's commit:
 # their buckets were compared before it, and the diff leaves the rows out.
-check_mutant foreign-commit-keeps-rounds SyncForeign "$live_broken" \
+check_mutant foreign-commit-keeps-rounds SyncForeign "$rows_broken" \
     Sync 'IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]' \
          'IF FALSE THEN [id \in AllRounds |-> IdleRound]'
 
@@ -223,4 +253,4 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 13 configurations passed; 15 mutants failed as they must"
+echo "tlc: 16 configurations passed; 18 mutants failed as they must"

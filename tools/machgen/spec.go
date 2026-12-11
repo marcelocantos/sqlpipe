@@ -62,6 +62,24 @@ type Machine struct {
 	Commands     Ordered[Command]   `yaml:"commands"`
 	Events       Ordered[Described] `yaml:"events"`
 	Transitions  []Transition       `yaml:"transitions"`
+	Properties   []Property         `yaml:"properties"`
+}
+
+// Property is something the machine must do whatever its environment
+// does: an invariant over its state and variables, or a condition on
+// every step. machgen prints it as a TLA+ operator and checks it in
+// formal/<Name>Any.tla, where the environment picks every event, every
+// fact about the message and every effect outcome.
+//
+// An invariant may name `state`, the variables, state names and
+// constants. A step property may also name `event` and event names, the
+// message's facts (`msg.<field>`), and the machine after the step
+// (`next.state`, `next.<var>`).
+type Property struct {
+	Name string `yaml:"name"`
+	Kind string `yaml:"kind"`
+	Expr string `yaml:"expr"`
+	Desc string `yaml:"desc"`
 }
 
 type Described struct {
@@ -77,12 +95,21 @@ type Constant struct {
 type Var struct {
 	Type    string `yaml:"type"`
 	Initial string `yaml:"initial"`
-	Desc    string `yaml:"desc"`
+	// Configured lists the values the executor may give the variable
+	// before the machine's first step (ReplicaConfig::protocol_version,
+	// say). The any-environment model starts from each.
+	Configured []string `yaml:"configured"`
+	Desc       string   `yaml:"desc"`
 }
 
 type Field struct {
 	Type string `yaml:"type"`
-	Desc string `yaml:"desc"`
+	// Mirrors, on an extern, names the variable whose stored copy it
+	// reads: the any-environment model gives it that variable's value.
+	Mirrors string `yaml:"mirrors"`
+	// Nonzero, on an extern, says it never returns 0.
+	Nonzero bool   `yaml:"nonzero"`
+	Desc    string `yaml:"desc"`
 }
 
 type Operator struct {
@@ -307,6 +334,36 @@ func (m *Machine) validate() error {
 	for _, name := range m.Operators.Keys {
 		if _, err := parseExpr(m.Operators.Values[name].Expr); err != nil {
 			return fmt.Errorf("operator %s: %w", name, err)
+		}
+	}
+
+	seenProp := map[string]bool{}
+	for _, prop := range m.Properties {
+		where := "property " + prop.Name
+		if prop.Name == "" {
+			return fmt.Errorf("a property has no name")
+		}
+		if seenProp[prop.Name] {
+			return fmt.Errorf("%s: name used twice", where)
+		}
+		seenProp[prop.Name] = true
+		if prop.Kind != "invariant" && prop.Kind != "step" {
+			return fmt.Errorf("%s: kind is invariant or step", where)
+		}
+		if _, err := (tlaPropScope{tlaScope{m}, prop.Kind == "step"}).print(prop.Expr); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+	}
+	for _, name := range m.Externs.Keys {
+		if mirrors := m.Externs.Values[name].Mirrors; mirrors != "" && !m.Vars.Has(mirrors) {
+			return fmt.Errorf("extern %s: mirrors unknown var %q", name, mirrors)
+		}
+	}
+	for _, name := range m.Vars.Keys {
+		for _, value := range m.Vars.Values[name].Configured {
+			if _, err := parseExpr(value); err != nil {
+				return fmt.Errorf("var %s configured: %w", name, err)
+			}
 		}
 	}
 

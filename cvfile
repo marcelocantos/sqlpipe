@@ -60,6 +60,21 @@ build/loopback: build/examples/loopback.o build/libsqlpipe.a
 build/fault_consumer: build/examples/fault_consumer.o build/libsqlpipe.a
     $cxx $cxxflags -o $target $inputs $pq_libs
 
+# Records runs of a real Master and Replicas for TLC to check against
+# formal/Sync.tla (scripts/check-traces.sh).
+build/world_trace: build/tests/world_trace.o build/libsqlpipe.a
+    $cxx $cxxflags -o $target $inputs $pq_libs
+
+# The same harness on a copy of the library with one fault seeded in its
+# executor. scripts/check-traces.sh writes build/mutant/sqlpipe.cpp, and
+# TLC must reject what this records: a check that passes anything proves
+# nothing.
+build/mutant/world_trace: build/tests/world_trace.o build/mutant/sqlpipe.o build/sqlite3.o build/lz4.o $dp_objs
+    $cxx $cxxflags -o $target $inputs $pq_libs
+
+build/mutant/sqlpipe.o: build/mutant/sqlpipe.cpp dist/sqlpipe_pg.cpp dist/sqlpipe.h
+    $cxx $cxxflags $incflags $pq_cflags $pq_def -c $input -o $target
+
 build/fuzz_deserialize: build/tests/fuzz_deserialize.o build/fuzz/sqlpipe.o build/sqlite3.o build/lz4.o $dp_objs
     $fuzz_cxx $cxxflags -fsanitize=fuzzer,address -o $target $inputs $pq_libs
 

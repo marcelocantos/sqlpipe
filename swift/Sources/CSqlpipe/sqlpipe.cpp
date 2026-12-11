@@ -2764,6 +2764,30 @@ void require_tables(const Changeset& data,
 void (*machine_trace)(const char* machine, const std::string& record) = nullptr;
 std::int64_t (*machine_trace_round)(RoundId) = nullptr;
 
+// A second seam, for tests/world_trace.cpp: when `world_probes` is set, a
+// Master or Replica made on a database can be asked what it holds in
+// memory (its sequence, what its capture sessions have recorded, its open
+// rounds; its machine state and variables), as JSON. The harness writes
+// that down in formal/Sync.tla's variables after every action, and TLC
+// checks the run is a behaviour of that model. Reading changes nothing.
+bool world_probes = false;
+std::map<sqlite3*, std::function<std::string()>>& master_probes() {
+    static std::map<sqlite3*, std::function<std::string()>> probes;
+    return probes;
+}
+std::map<sqlite3*, std::function<std::string()>>& replica_probes() {
+    static std::map<sqlite3*, std::function<std::string()>> probes;
+    return probes;
+}
+std::string probe_master(sqlite3* db) {
+    auto it = master_probes().find(db);
+    return it == master_probes().end() ? std::string() : it->second();
+}
+std::string probe_replica(sqlite3* db) {
+    auto it = replica_probes().find(db);
+    return it == replica_probes().end() ? std::string() : it->second();
+}
+
 inline void trace_int(std::string& r, std::int64_t v) { r += std::to_string(v); }
 inline void trace_bool(std::string& r, bool v) { r += v ? "TRUE" : "FALSE"; }
 inline void trace_round(std::string& r, RoundId id) {
@@ -4196,7 +4220,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.cmds.push_back({ReplicaCmdKind::reply_error, ErrorCode::ProtocolError, "unsupported protocol version"});
             return step;
         }
-        if ((state == S::Handshake) && ((msg.last_seq > 0) && (msg.last_seq == v.seq))) {
+        if ((state == S::Handshake) && (((msg.last_seq > 0) && (msg.last_seq == v.seq)) && !(v.dirty))) {
             step.transition = ReplicaTransition::hello_fast_reconnect;
             step.next = S::Live;
             step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
@@ -5055,6 +5079,9 @@ struct Master::Impl {
         if (config.on_flush) {
             sqlite3_commit_hook(db, &Impl::commit_hook_cb, this);
         }
+        if (detail::world_probes) {
+            detail::master_probes()[db] = [this] { return probe(); };
+        }
 
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "master initialized at seq={}", seq);
     }
@@ -5123,6 +5150,53 @@ struct Master::Impl {
             }
         }
         return out;
+    }
+
+    /// What a capture session would send, as JSON: [["I", rowid], ...].
+    std::string probe_session(sqlite3_session* from) {
+        std::string out = "[";
+        for (const auto& ev : detail::collect_events(extract_changeset(from))) {
+            const auto& values = ev.op == OpType::Insert ? ev.new_values : ev.old_values;
+            for (std::size_t i = 0; i < ev.pk_flags.size() && i < values.size(); ++i) {
+                if (!ev.pk_flags[i]) continue;
+                if (auto* id = std::get_if<std::int64_t>(&values[i])) {
+                    if (out.size() > 1) out += ",";
+                    out += std::string("[\"") +
+                        (ev.op == OpType::Insert ? "I" : ev.op == OpType::Delete ? "D" : "U") +
+                        "\"," + std::to_string(*id) + "]";
+                }
+            }
+        }
+        return out + "]";
+    }
+
+    /// The test seam detail::probe_master (see world_probes).
+    std::string probe() {
+        std::string out = "{\"seq\":" + std::to_string(seq) +
+            ",\"untrusted\":" + std::to_string(untrusted_through) +
+            ",\"session\":" + probe_session(session.get()) + ",\"withheld\":[";
+        for (std::size_t i = 0; i < withheld.size(); ++i) {
+            out += (i ? "," : "") + std::to_string(withheld[i].seq);
+        }
+        out += "],\"queue\":[";
+        for (std::size_t i = 0; i < changeset_queue.size(); ++i) {
+            out += (i ? "," : "") + std::to_string(changeset_queue[i].seq);
+        }
+        out += "],\"rounds\":[";
+        bool first = true;
+        for (const auto& [id, round] : rounds) {
+            out += first ? "" : ",";
+            first = false;
+            out += "{\"id\":\"" + std::to_string(id) + "\",\"state\":\"" +
+                machine::master_state_name(round.state) + "\",\"version\":" +
+                std::to_string(round.vars.version) + ",\"need\":[";
+            for (std::size_t i = 0; i < round.pending.size(); ++i) {
+                out += (i ? ",[" : "[") + std::to_string(round.pending[i].lo) + "," +
+                    std::to_string(round.pending[i].hi) + "]";
+            }
+            out += "],\"since\":" + probe_session(round.since.get()) + "}";
+        }
+        return out + "]}";
     }
 
     bool row_exists(const std::string& table, std::int64_t rowid) {
@@ -5946,6 +6020,9 @@ Master::Master(sqlite3* db, const MasterConfig& config)
 Master::~Master() {
     if (impl_ && impl_->db && impl_->config.on_flush) {
         sqlite3_commit_hook(impl_->db, nullptr, nullptr);
+    }
+    if (impl_ && impl_->db && detail::world_probes) {
+        detail::master_probes().erase(impl_->db);
     }
 }
 Master::Master(Master&&) noexcept = default;
@@ -10218,8 +10295,28 @@ struct Replica::Impl {
         }
     }
 
+    /// The test seam detail::probe_replica (see world_probes).
+    std::string probe() const {
+        std::string out = std::string("{\"state\":\"") +
+            machine::replica_state_name(state) + "\",\"seq\":" + std::to_string(vars.seq) +
+            ",\"round\":\"" + std::to_string(vars.round) + "\",\"round_open\":" +
+            (vars.round_open ? "true" : "false") + ",\"wire_version\":" +
+            std::to_string(vars.wire_version) + ",\"dirty\":" +
+            (vars.dirty ? "true" : "false") + ",\"unpaired\":" +
+            std::to_string(vars.unpaired) + ",\"held\":[";
+        bool first = true;
+        for (const auto& [seq, data] : held) {
+            out += (first ? "" : ",") + std::to_string(seq);
+            first = false;
+        }
+        return out + "]}";
+    }
+
     void init() {
         detail::ensure_meta_table(db);
+        if (detail::world_probes) {
+            detail::replica_probes()[db] = [this] { return probe(); };
+        }
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         // Validate tracked tables up front so an unsupported table (WITHOUT
         // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
@@ -10879,7 +10976,11 @@ Replica::Replica(sqlite3* db, ReplicaConfig config)
     impl_->init();
 }
 
-Replica::~Replica() = default;
+Replica::~Replica() {
+    if (impl_ && impl_->db && detail::world_probes) {
+        detail::replica_probes().erase(impl_->db);
+    }
+}
 Replica::Replica(Replica&&) noexcept = default;
 Replica& Replica::operator=(Replica&&) noexcept = default;
 

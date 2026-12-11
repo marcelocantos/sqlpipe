@@ -58,12 +58,17 @@ ran tlc
 echo "→ generated wrapper lockstep"
 python3 scripts/sync-wrappers.py --check
 echo "→ cv test (SQLite + live Postgres, includes fault-suite:*)"
-cv test
+# The same run records every step the session machines take, for the
+# trace check below.
+step_records="$PWD/build/trace/StepRecords.tla"
+mkdir -p build/trace
+rm -f "$step_records"
+SQLPIPE_STEP_TRACE="$step_records" cv test
 echo "✓ cv test"
 ran cpp
 
-echo "→ recorded C++ runs against the TLA+ models"
-/bin/bash scripts/check-traces.sh
+echo "→ recorded C++ steps and runs against the TLA+ models"
+SQLPIPE_STEP_RECORDS="$step_records" /bin/bash scripts/check-traces.sh
 echo "✓ traces"
 
 echo "→ cv test-sanitize (the same suite under ASan and UBSan)"

@@ -277,3 +277,26 @@ transitions:
       failed: {to: Error, emits: [send_forwarded]}
       threw: {to: same, emits: [rethrow]}
       threw_fatal: {to: Error, emits: [rethrow]}
+
+# Checked against an environment that picks every event, every fact and
+# every outcome (formal/PeerAny.tla, generated). formal/Peer.tla checks,
+# besides, that these variables say what the inner sessions really did.
+properties:
+  - name: live_needs_both
+    kind: invariant
+    expr: 'state != Live || (has_roles && master_done && replica_done)'
+    desc: >-
+      The pair counts as Live only when both inner sessions have finished
+      their handshake.
+
+  - name: handshakes_need_roles
+    kind: invariant
+    expr: 'has_roles || (!master_done && !replica_done)'
+    desc: >-
+      An inner session that does not exist has not finished anything.
+
+  - name: only_reset_leaves_error
+    kind: step
+    expr: 'state != Error || next.state == Error || event == call_reset'
+    desc: >-
+      A Peer that has failed says so until reset().

@@ -204,6 +204,20 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
+- **A machine's own properties.** A definition may end with
+  `properties:`: an `invariant` over the state and variables, or a `step`
+  property that may also name `event`, `msg.<field>` and the machine
+  after the step (`next.state`, `next.<var>`), written in the same
+  expression form as guards. machgen prints them into `<Name>Machine.tla`
+  and generates `formal/<Name>Any.tla`, in which the environment picks
+  every event, every fact the event's transitions read and every outcome
+  and extern value: the properties must hold whatever it picks, so they
+  hold under any executor and any peer. An extern that reads back a
+  variable's stored copy says so (`mirrors:`), and a variable the
+  executor sets before the first step lists its values (`configured:`).
+  `scripts/run-tlc.sh` checks each with a mutant. State here what must
+  hold of the machine alone; what needs the network or the rows belongs
+  in `Sync.tla`.
 - **Recorded steps.** `scripts/check-traces.sh` runs the C++ suite with
   every machine step recorded (`SQLPIPE_STEP_TRACE`, through
   `<name>_step_traced` and the test seam `detail::machine_trace`, which
@@ -212,6 +226,22 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   (`formal/StepTrace.tla`, generated). The suite must take every
   transition of every machine; one it cannot take is named, with the
   reason, in `formal/StepUncovered.tla`. The gate runs it.
+- **Recorded runs.** The same script builds `tests/world_trace.cpp`,
+  which drives a real Master and two Replicas as `Sync.tla`'s environment
+  would (writes, another connection's commits, flush, restarts,
+  converge, reset, and messages delivered, duplicated and dropped, on a
+  seeded schedule) and writes the model's variables down after every
+  action. TLC must accept each run as a behaviour of `Sync.tla`
+  (`formal/SyncTrace.tla`): this is what holds the hand-written executor
+  to what the model says its effects and commands mean. It reads what the
+  code holds in memory through a second seam, `detail::probe_master` and
+  `detail::probe_replica`, live only when `detail::world_probes` is set.
+  The script also builds the harness on copies of `dist/sqlpipe.cpp` with
+  one fault seeded in the executor, and TLC must refuse each. When you
+  change what an effect or a command does, run it; when `Sync.tla` gains a
+  variable, `world_trace.cpp` must write it. A rejected run names the run
+  and the state: `build/world_trace 1 <steps> <seed> out.tla` records it
+  again to read.
 - Generated: Replica, Master (one instance per diff round, keyed by
   round id) and Peer (ownership, and when the pair counts as Live; it
   forwards to the two inner machines through effects). Both engines run
@@ -392,6 +422,7 @@ dist/sqlpipe.h                 Public C++ API
 dist/sqlpipe.cpp               Implementation (sqlift + sqldeep bundled)
 dist/sqlpipe-agents-guide.md   Condensed C++ consumer / agent API
 tests/                         doctest files + fuzz_deserialize.cpp
+tests/world_trace.cpp          Harness: records runs of a real Master and Replicas for TLC
 examples/loopback.cpp          Owner-gated loopback replication
 vendor/                        sqlite3, lz4, json, doctest, submodules
 go/sqlpipe/                    Go CGo wrapper + C-API
@@ -407,9 +438,11 @@ machines/                      Session machine definitions (the source)
 tools/machgen/                 Generator: machines/*.yaml -> C++ and TLA+
 formal/Sync.tla                Model: master, replicas, lossy network (hand-written)
 formal/Peer.tla                Model: the Peer machine against any environment (hand-written)
-formal/*Machine.tla            Generated step operators (from machines/*.yaml)
+formal/*Machine.tla            Generated step operators and properties (from machines/*.yaml)
+formal/*Any.tla, *Any.cfg      Generated: each machine's properties against any environment
 formal/*.cfg                   TLC configurations run by scripts/run-tlc.sh
 formal/StepTrace.tla           Generated: recorded C++ steps against the generated operators
+formal/SyncTrace.tla           Recorded C++ runs as behaviours of Sync.tla (hand-written)
 formal/StepUncovered.tla       Transitions the suite is excused from taking (hand-written)
 formal/Convergence.tla         Older abstract convergence model (manual)
 cvfile                         Build system
@@ -451,7 +484,7 @@ Do not cite a frozen case count in docs; read `cv test` output.
 There is no GitHub Actions workflow. The owner oracle is local `make gate`,
 which runs, in order: the docs and generated-code checks; TLC on the
 session machines (`scripts/run-tlc.sh`); `cv test` with live Postgres;
-the recorded C++ steps against the TLA+ models (`scripts/check-traces.sh`);
+the recorded C++ steps and runs against the TLA+ models (`scripts/check-traces.sh`);
 `cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
 Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the

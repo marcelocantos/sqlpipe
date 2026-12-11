@@ -21,6 +21,10 @@
 #   names of vars, `state`, state names, constants, `msg.<field>`,
 #   integers, true/false, == != < <= > >= && || ! + - ?: and parentheses,
 #   and calls op() of an operator or extern declared below.
+#
+# `properties:` at the end says what must hold of this machine whatever its
+# executor and its peer do. They are checked by a generated model in which
+# the environment picks everything (formal/ReplicaAny.tla).
 
 name: Replica
 state_type: 'Replica::State'
@@ -52,6 +56,7 @@ vars:
   wire_version:
     type: u32
     initial: current_version
+    configured: [current_version, base_version, base_version + 1]
     desc: >-
       Protocol version this replica is offering. Starts at
       ReplicaConfig::protocol_version and drops to base_version when a
@@ -114,9 +119,9 @@ derived:
 
 # Values only the executor can supply.
 externs:
-  fresh_round: {type: round, desc: a round id this replica has not used before}
-  stored_seq: {type: seq, desc: the sequence stored in the database}
-  stored_dirty: {type: bool, desc: 'the database records a partial diff with no complete diff after it'}
+  fresh_round: {type: round, nonzero: true, desc: a round id this replica has not used before}
+  stored_seq: {type: seq, mirrors: seq, desc: the sequence stored in the database}
+  stored_dirty: {type: bool, mirrors: dirty, desc: 'the database records a partial diff with no complete diff after it'}
 
 # Database operations whose outcome picks the branch.
 effects:
@@ -218,10 +223,15 @@ transitions:
   - name: hello_fast_reconnect
     on: recv_hello
     from: [Handshake]
-    guard: 'msg.last_seq > 0 && msg.last_seq == seq'
+    guard: 'msg.last_seq > 0 && msg.last_seq == seq && !dirty'
     to: Live
     emits: [note_remote_seq, send_ack_seq, release_held]
     log: {level: Info, text: 'fast reconnect: seq match, skipping diff sync'}
+    desc: >-
+      Only while the rows correspond to the sequence. After a partial diff
+      they do not, whatever sequence a Hello names: a late Hello from
+      before the diff would otherwise put the replica Live on them (found
+      by TLC, formal/ReplicaAny.tla).
 
   - name: hello_begin_round
     on: recv_hello
@@ -535,3 +545,46 @@ transitions:
     from: '*'
     to: same
     emits: [{reply_error: {code: InvalidState, text: unexpected message type from master}}]
+
+# What the machine must do whatever its executor, its master and the
+# transport do. Checked against an environment that picks every event,
+# every fact and every outcome (formal/ReplicaAny.tla, generated).
+properties:
+  - name: seq_never_backwards
+    kind: step
+    expr: 'next.seq >= seq'
+    desc: >-
+      No message, call or outcome takes the sequence back.
+
+  - name: live_holds_its_sequence
+    kind: invariant
+    expr: 'state != Live || !dirty'
+    desc: >-
+      A Live replica's rows correspond to its sequence: it never goes Live
+      on rows a partial diff moved.
+
+  - name: only_the_application_leaves_error
+    kind: step
+    expr: >-
+      state != Error || next.state == Error || event == call_hello ||
+      event == call_converge || event == call_reset || event == start ||
+      (event == recv_error && msg.schema_mismatch)
+    desc: >-
+      A replica that has stopped stays stopped until the application
+      calls it, or resolves a schema mismatch it is asked about.
+
+  - name: a_message_changes_the_sequence_only_when_live_or_by_a_diff
+    kind: step
+    expr: >-
+      next.seq == seq || event == recv_diff_ready ||
+      ((event == recv_changeset || event == recv_held) && state == Live)
+    desc: >-
+      The sequence moves by a complete diff, or by a changeset applied
+      while Live. Nothing else moves it.
+
+  - name: open_round_has_an_id
+    kind: invariant
+    expr: '!round_open || round != 0 || wire_version < current_version'
+    desc: >-
+      A round in progress at the current protocol version has an id, so
+      answers to an earlier round can be told from its own.

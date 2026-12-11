@@ -43,7 +43,7 @@ ReplicaStep(state, v, event, msg, fx) ==
         IF state \in {"Handshake"} /\ (msg.version /= v.wire_version) THEN
           [next |-> "Error", vars |-> v, cmds |-> <<"reply_error">>, transition |-> "hello_wrong_version", ran |-> <<>>]
         ELSE
-        IF state \in {"Handshake"} /\ ((msg.last_seq > 0) /\ (msg.last_seq = v.seq)) THEN
+        IF state \in {"Handshake"} /\ (((msg.last_seq > 0) /\ (msg.last_seq = v.seq)) /\ ~(v.dirty)) THEN
           [next |-> "Live", vars |-> v, cmds |-> <<"note_remote_seq", "send_ack_seq", "release_held">>, transition |-> "hello_fast_reconnect", ran |-> <<>>]
         ELSE
         IF state \in {"Handshake"} THEN
@@ -163,5 +163,31 @@ ReplicaStep(state, v, event, msg, fx) ==
         [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_fatal", ran |-> <<>>]
     [] event = "recv_other" ->
         [next |-> state, vars |-> v, cmds |-> <<"reply_error">>, transition |-> "unexpected_message", ran |-> <<>>]
+
+\* The machine's own properties (machines/replica.yaml, `properties:`).
+\* Checked in ReplicaAny.tla against an environment that does anything.
+\* No message, call or outcome takes the sequence back.
+ReplicaStepProp_seq_never_backwards(state, v, event, msg, next, nv) ==
+    (nv.seq >= v.seq)
+
+\* A Live replica's rows correspond to its sequence: it never goes Live on
+\* rows a partial diff moved.
+ReplicaInv_live_holds_its_sequence(state, v) ==
+    ((state /= "Live") \/ ~(v.dirty))
+
+\* A replica that has stopped stays stopped until the application calls it,
+\* or resolves a schema mismatch it is asked about.
+ReplicaStepProp_only_the_application_leaves_error(state, v, event, msg, next, nv) ==
+    (((((((state /= "Error") \/ (next = "Error")) \/ (event = "call_hello")) \/ (event = "call_converge")) \/ (event = "call_reset")) \/ (event = "start")) \/ ((event = "recv_error") /\ msg.schema_mismatch))
+
+\* The sequence moves by a complete diff, or by a changeset applied while
+\* Live. Nothing else moves it.
+ReplicaStepProp_a_message_changes_the_sequence_only_when_live_or_by_a_diff(state, v, event, msg, next, nv) ==
+    (((nv.seq = v.seq) \/ (event = "recv_diff_ready")) \/ (((event = "recv_changeset") \/ (event = "recv_held")) /\ (state = "Live")))
+
+\* A round in progress at the current protocol version has an id, so answers
+\* to an earlier round can be told from its own.
+ReplicaInv_open_round_has_an_id(state, v) ==
+    ((~(v.round_open) \/ (v.round /= 0)) \/ (v.wire_version < 9))
 
 ====
