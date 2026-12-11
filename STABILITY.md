@@ -26,35 +26,41 @@ API surface complexity:
 
 The clock starts from the last breaking change to the interaction surface.
 
-Current surface: ~107 items → 3 months. Last breaking change: v0.26.0
-(Schema fingerprint widened to the full sqlift structural hash. `SchemaVersion`
-changes from `std::int32_t` to opaque variable-length bytes
-(`std::vector<std::uint8_t>`) of the form `[algorithm-id][digest]` — previously
-the SHA-256 structural hash was folded to 32-bit FNV-1a, leaving a ~2^-32
-false-match in the compatibility gate. The wire now carries the fingerprint as
-length-prefixed bytes in HelloMsg/BucketHashesMsg/ErrorMsg, and `kProtocolVersion`
-/ `ProtocolVersion` bump 6→7 so a v6↔v7 pair rejects cleanly rather than
-mis-parsing. `SchemaMismatchCallback`, `Master`/`Replica::schema_version()`, the
-Go/Swift/TS `SchemaVersion` types, and the C ABI (`sqlpipe_*_schema_version`,
-`sqlpipe_schema_mismatch_fn`) all change to opaque bytes. The representation is
-algorithm-agnostic: a future hash change bumps the algorithm-id + digest and
-needs no further wire or protocol change. 2026-07-06).
-Eligible: 2026-10-06.
+Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
+(2026-12-12). What an existing caller has to change:
+
+- A replica refuses a schema mismatch by default (`SchemaPolicy::Refuse`);
+  adopting the master's schema is opt-in (`SchemaPolicy::Adopt`).
+- A master's sequence is no longer a count of changesets. It takes a number
+  that no changeset carries when it restarts on a database a master has run
+  on, when another connection commits, and when its schema changes. A replica
+  that has not converged since gets `ProtocolError` (a sequence gap) from
+  `handle_message` where it used to apply the changeset, and must call
+  `converge()`.
+- `flush()` returns `ResyncNeeded` and `SchemaMismatch` notices ahead of its
+  changesets, where `ResyncNeeded` used to come last.
+- The SQLite engine speaks protocol 9 and still serves 7; `kProtocolVersion`
+  is 9.
+- Go: `ChangesetMsg`, `BucketHashesMsg` and `DiffReadyMsg` gained fields, so
+  unkeyed struct literals of them no longer compile.
+- Wasm: `sqlpipe_replica_new` in the shim gained a parameter.
+
+Eligible: 2027-04-12.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.37.0. Items annotated with stability assessments.
+Snapshot as of v0.38.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.37.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.38.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
-| `SQLPIPE_VERSION_MINOR` | `36` | **Stable** |
+| `SQLPIPE_VERSION_MINOR` | `38` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
 | `SQLDEEP_VERSION` | `"0.23.0"` | **Stable** (bundled) |
-| `SQLIFT_VERSION` | `"0.18.0"` | **Stable** (bundled) |
+| `SQLIFT_VERSION` | `"0.19.0"` | **Stable** (bundled) |
 
 ### Type aliases
 
