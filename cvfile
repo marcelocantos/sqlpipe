@@ -6,8 +6,8 @@ fuzz_cxx = $ccache $[shell command -v clang++-21 2>/dev/null || (if test -x /opt
 ar  = ar
 
 sqlite_flags = -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_DESERIALIZE
-cflags   = -w $sqlite_flags
-cxxflags = -Wall -Wextra -Wpedantic $sqlite_flags
+cflags   = -O1 -w $sqlite_flags
+cxxflags = -O1 -Wall -Wextra -Wpedantic $sqlite_flags
 
 vendor      = vendor
 deepparser  = go/sqlpipe/internal/c/deepparser

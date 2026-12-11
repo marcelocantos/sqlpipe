@@ -236,7 +236,7 @@ check_mutant foreign-commit-without-mark SyncForeign "$rows_broken" \
 # A master that keeps its open rounds across another connection's commit:
 # their buckets were compared before it, and the diff leaves the rows out.
 check_mutant foreign-commit-keeps-rounds SyncForeign "$rows_broken" \
-    Sync 'IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]' \
+    Sync 'IF marking THEN [id \in AllRounds |-> IdleRound]' \
          'IF FALSE THEN [id \in AllRounds |-> IdleRound]'
 
 # A master that makes no mark when its schema changes: a replica on the
@@ -277,4 +277,4 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 19 configurations passed; 22 mutants failed as they must"
+echo "tlc: 19 configurations passed; 21 mutants failed as they must"

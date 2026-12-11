@@ -2753,6 +2753,33 @@ void require_tables(const Changeset& data,
     }
 }
 
+/// The schema fingerprint of one database under one table filter, worked
+/// out again only when SQLite says the schema has moved. Computing it
+/// parses every table's SQL, and a session asks for it on every flush and
+/// every round. PRAGMA schema_version counts every change of schema, by
+/// any connection.
+class FingerprintCache {
+public:
+    const SchemaVersion& get(sqlite3* db, const std::set<std::string>* filter) {
+        auto stmt = prepare(db, "PRAGMA schema_version");
+        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        const std::int64_t now = sqlite3_column_int64(stmt.get(), 0);
+        if (!known_ || now != version_) {
+            fingerprint_ = compute_schema_fingerprint(db, filter);
+            version_ = now;
+            known_ = true;
+        }
+        return fingerprint_;
+    }
+
+private:
+    bool          known_ = false;
+    std::int64_t  version_ = 0;
+    SchemaVersion fingerprint_;
+};
+
 // ── Test seam: recorded machine steps ───────────────────────────────
 // Not API, and not in sqlpipe.h: the tests declare these themselves
 // (tests/doctest_main.cpp, tests/world_trace.cpp). When `machine_trace` is
@@ -4893,6 +4920,10 @@ struct Master::Impl {
     /// many, the oldest is dropped; its replica simply converges again.
     static constexpr std::size_t kMaxOpenRounds = 64;
 
+    mutable detail::FingerprintCache schema_cache;
+    /// This database's schema fingerprint, as it is now.
+    const SchemaVersion& schema_now() const { return schema_cache.get(db, filter()); }
+
     void enqueue_changeset(Seq s, const Changeset& data) {
         if (config.changeset_queue_size == 0) return;
         changeset_queue.push_back({s, data});
@@ -4969,7 +5000,7 @@ struct Master::Impl {
     // The tracked set changed. Keep rows committed against the old set.
     void note_schema() {
         stash_session();
-        cached_sv = detail::compute_schema_fingerprint(db, filter());
+        cached_sv = schema_now();
         scan_tables();
         recreate_session();
     }
@@ -5006,7 +5037,7 @@ struct Master::Impl {
             foreign_commit = now != seen_data_version;
             seen_data_version = now;
         }
-        auto sv = detail::compute_schema_fingerprint(db, filter());
+        auto sv = schema_now();
         const bool schema_changed = sv != cached_sv;
         // Two things a changeset cannot carry a replica across: rows that
         // changed with no changeset (another connection's commit), and a
@@ -5075,7 +5106,7 @@ struct Master::Impl {
     void init() {
         detail::ensure_meta_table(db);
         seq = detail::read_seq(db, config.seq_key);
-        cached_sv = detail::compute_schema_fingerprint(db, filter());
+        cached_sv = schema_now();
         scan_tables();
         recreate_session();
         seen_data_version = data_version();
@@ -5277,7 +5308,7 @@ struct Master::Impl {
                 my_sv = self.pg->fingerprint();
                 return *theirs == my_sv ? O::match : O::mismatch;
             }
-            my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
+            my_sv = self.schema_now();
             if (*theirs == my_sv) return O::match;
             if (self.config.on_schema_mismatch &&
                 self.config.on_schema_mismatch(*theirs, my_sv, "")) {
@@ -5649,7 +5680,7 @@ struct Master::Impl {
     /// formal/Sync.tla, SyncSchema).
     bool trusts(Seq replica_seq) const {
         if (replica_seq <= untrusted_through) return false;
-        return pg || detail::compute_schema_fingerprint(db, filter()) == cached_sv;
+        return pg || schema_now() == cached_sv;
     }
 
     /// The event a message is, and the facts about it the guards read.
@@ -5680,7 +5711,7 @@ struct Master::Impl {
                 in.round = m.round;
                 if (auto slot = rounds.find(m.round); slot != rounds.end() && !pg) {
                     in.schema_moved = slot->second.schema !=
-                        detail::compute_schema_fingerprint(db, filter());
+                        schema_now();
                 }
                 // The replica sends one entry per range it was asked for.
                 using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
@@ -5761,7 +5792,7 @@ struct Master::Impl {
                 const auto version = hello || buckets ? in.version
                                                       : slot->second.vars.version;
                 if (!hello && !buckets) {
-                    fx.my_sv = detail::compute_schema_fingerprint(db, filter());
+                    fx.my_sv = schema_now();
                 }
                 // A protocol-7 replica expects table definitions only; the
                 // fuller schema would make it try to create indexes it
@@ -5825,7 +5856,7 @@ struct Master::Impl {
                 // Postgres needs none: rows written since sit in its outbox.
                 if (!pg) {
                     opened->since = new_session();
-                    opened->schema = detail::compute_schema_fingerprint(db, filter());
+                    opened->schema = schema_now();
                 }
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
@@ -6178,7 +6209,7 @@ Seq Master::current_seq() const {
 
 SchemaVersion Master::schema_version() const {
     if (impl_->pg) return impl_->pg->fingerprint();
-    return detail::compute_schema_fingerprint(impl_->db, impl_->filter());
+    return impl_->schema_now();
 }
 
 } // namespace sqlpipe
@@ -10327,6 +10358,10 @@ struct Replica::Impl {
         return config.table_filter ? &*config.table_filter : nullptr;
     }
 
+    mutable detail::FingerprintCache schema_cache;
+    /// This database's schema fingerprint, as it is now.
+    const SchemaVersion& schema_now() const { return schema_cache.get(db, filter()); }
+
     /// Where the database records that a partial diff moved the rows
     /// without the sequence (machines/replica.yaml, `dirty`).
     std::string dirty_key() const { return config.seq_key + "_dirty"; }
@@ -10378,7 +10413,7 @@ struct Replica::Impl {
 
     SchemaVersion fingerprint() {
         if (pg) return pg->fingerprint();
-        return detail::compute_schema_fingerprint(db, filter());
+        return schema_now();
     }
 
 
@@ -10710,13 +10745,13 @@ struct Replica::Impl {
                 // schema mismatch stops the replica.
             } else if (!m.remote_schema_version.empty() &&
                        m.remote_schema_version ==
-                           detail::compute_schema_fingerprint(self.db, self.filter())) {
+                           self.schema_now()) {
                 // The master names the schema this replica already has: the
                 // application changed both, or the notice is late. There is
                 // nothing to adopt and nothing to refuse.
                 resolved = true;
             } else if (self.config.on_schema_mismatch) {
-                auto my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
+                auto my_sv = self.schema_now();
                 resolved = self.config.on_schema_mismatch(
                     m.remote_schema_version, my_sv, m.remote_schema_sql);
             } else if (self.config.schema_policy == SchemaPolicy::Adopt &&
@@ -10751,7 +10786,7 @@ struct Replica::Impl {
         report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(buckets.size()),
                static_cast<std::int64_t>(buckets.size()));
-        auto sv = detail::compute_schema_fingerprint(db, filter());
+        auto sv = schema_now();
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
                     "sending {} bucket hashes (seq={})", buckets.size(), v.seq);
         BucketHashesMsg msg{

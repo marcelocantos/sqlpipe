@@ -23,7 +23,8 @@ Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
 Requires C++23, Docker, and govulncheck for the owner gate. Fuzz needs
 a compiler with libFuzzer (Homebrew LLVM on macOS; clang++ on Linux).
 SQLite is compiled with `-DSQLITE_ENABLE_SESSION
--DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile).
+-DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile). The cvfile builds at `-O1`:
+unoptimised, the suite took eight times as long to run.
 
 `cv example` runs a handshake and live insert/update/delete, checks final
 convergence, and runs in the owner gate. Fuzz uses an instrumented core
@@ -276,6 +277,9 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   that fold was removed in v0.26.0). The fingerprint is sqlift's v1 hash
   (`sqlift_schema_hash_v1`): it must stay what protocol-7 peers compute, so
   it is blind to UNIQUE constraints and column-level CHECKs.
+  Computing it parses every table's SQL, so a Master and a Replica keep
+  it (`detail::FingerprintCache`, `schema_now()`) and work it out again
+  only when `PRAGMA schema_version` moves.
 - **Protocol versions**: SQLite engine speaks 9 (`kProtocolVersion`) and
   still serves 7 (`kBaseProtocolVersion`); 8 is the Postgres engine. A
   session runs at the version the replica offers; a replica refused at 9
