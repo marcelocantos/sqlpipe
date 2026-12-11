@@ -423,7 +423,8 @@ session machines (`scripts/run-tlc.sh`); `cv test` with live Postgres;
 `cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
 Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the
-TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker. A suite whose
+TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker,
+run on a copy of the tracked files only (a file the build needs must be tracked). A suite whose
 toolchain is missing fails the gate unless `SQLPIPE_GATE_SKIP` names it
 (`swift`, `wasm`, `linux`); the attestation lists what ran and what was
 skipped. Security scans are declared in `hygiene.yaml`.

@@ -60,8 +60,12 @@ docker run --rm --platform "$PLATFORM" \
             libpq-dev git golang-go >/dev/null
         curl -fsSL "https://github.com/marcelocantos/cv/releases/download/${CV_VERSION}/cv-${CV_VER}-${CV_ARCH}.tar.gz" \
             | tar xz -C /usr/local/bin cv
-        cp -a /src /work
-        rm -rf /work/build /work/.cv
+        # Only what git tracks, submodules included: the tree a clone
+        # has. A copy of the whole directory also takes build output and
+        # anything else left lying in it (TLC state dumps ran to 19 GB).
+        mkdir /work
+        git -c safe.directory="*" -C /src ls-files -z --recurse-submodules \
+            | tar -C /src --null -T - -cf - | tar -C /work -xf -
         cd /work
         cv test
         (cd go/sqlpipe && GOWORK=off go test -count=1 ./...)
