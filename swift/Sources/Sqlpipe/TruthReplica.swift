@@ -16,7 +16,12 @@ public final class TruthReplica: @unchecked Sendable {
     /// - Parameters:
     ///   - dbPath: File path or ":memory:".
     ///   - queueWhilePredicting: Hold inbound truth during a gesture (freehand).
-    public init(dbPath: String, queueWhilePredicting: Bool = true) throws {
+    ///   - scopeFromSubscriptions: Hold only what the subscriptions read:
+    ///     each `converge()` asks for the union of `scopeOfQuery` over the
+    ///     queries subscribed then. The master must serve this replica
+    ///     through a `MasterView`.
+    public init(dbPath: String, queueWhilePredicting: Bool = true,
+                scopeFromSubscriptions: Bool = false) throws {
         let rc = sqlite3_open_v2(
             dbPath,
             &db,
@@ -39,6 +44,7 @@ public final class TruthReplica: @unchecked Sendable {
 
         var cfg = sqlpipe_replica_config()
         cfg.queue_while_predicting = queueWhilePredicting ? 1 : 0
+        cfg.scope_from_subscriptions = scopeFromSubscriptions ? 1 : 0
         var rep: OpaquePointer?
         let err = sqlpipe_replica_new(db, cfg, &rep)
         if err.code != 0 {
@@ -177,6 +183,35 @@ public final class TruthReplica: @unchecked Sendable {
             guard outBuf.data != nil, outBuf.len > 0 else { return nil }
             return Data(bytes: outBuf.data, count: Int(outBuf.len))
         }
+    }
+
+    /// Hold only the rows `scope` admits; nil goes back to holding
+    /// everything. Takes effect at the next `converge()`, which fetches
+    /// the rows now in scope and deletes the rest. The master must serve
+    /// this replica through a `MasterView`, or it is sent everything.
+    public func setScope(_ scope: Scope?) throws {
+        guard let replica else { throw SqlpipeError.closed }
+        try withScopeJSON(scope) { json in
+            try check(sqlpipe_replica_set_scope(replica, json), SqlpipeError.execFailed)
+        }
+    }
+
+    /// The scope last set, or derived from the subscriptions; nil when the
+    /// replica holds everything.
+    public func scope() throws -> Scope? {
+        guard let replica else { throw SqlpipeError.closed }
+        var buf = sqlpipe_buf()
+        try check(sqlpipe_replica_scope(replica, &buf), SqlpipeError.execFailed)
+        return try take(buf).map { try Scope(json: $0) }
+    }
+
+    /// A scope that holds every row `sql` can read on this database:
+    /// always a superset of what the query needs.
+    public func scopeOfQuery(_ sql: String) throws -> Scope {
+        guard let db else { throw SqlpipeError.closed }
+        var buf = sqlpipe_buf()
+        try check(sqlpipe_scope_of_query(db, sql, &buf), SqlpipeError.execFailed)
+        return try take(buf).map { try Scope(json: $0) } ?? Scope()
     }
 
     public func subscribe(_ sql: String) throws -> UInt64 {

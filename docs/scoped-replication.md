@@ -5,9 +5,10 @@ lets it hold part of the database: the rows its subscriptions read, the
 rows one user may see, or a set the server fixes. The master sends such a
 replica only those rows, live and in diffs.
 
-This note settles the design (🎯T113). The API is in `dist/sqlpipe.h`
-(`Scope`, `MasterView`, `Replica::set_scope`, `scope_of_query`); the tests
-are `tests/test_scoped.cpp`.
+This note settles the design (🎯T113, 🎯T128). The API is in
+`dist/sqlpipe.h` (`Scope`, `MasterView`, `Replica::set_scope`,
+`scope_of_query`); the tests are `tests/test_scoped.cpp`. Go, Swift and
+TypeScript have the same API (see "Bindings" below).
 
 ## The idea in one paragraph
 
@@ -53,8 +54,23 @@ that round.
 table SQLite reads to run the query, and narrows a table to the literal
 comparisons the query makes on it, including one that carries across an
 equijoin (`JOIN customers c ON o.customer_id = c.id WHERE c.id = 3` also
-gives `orders.customer_id = 3`). It narrows only when it can account for
-the whole query. Each of these leaves every table whole:
+gives `orders.customer_id = 3`). A table joined by an inner equijoin to
+the key of a narrowed table follows it:
+
+```sql
+SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id
+WHERE c.region = 'EU'
+-- customers: region = 'EU'      orders: customer_id follows customers
+```
+
+The join may be written with `JOIN ... ON` or as a comparison in `WHERE`,
+and follows chain through several joins. A follow is derived only for a
+join on the parent's `INTEGER PRIMARY KEY`, only when the parent is
+narrowed (following a whole table gains nothing), and never so as to form
+a cycle.
+
+It narrows only when it can account for the whole query. Each of these
+leaves every table whole and derives no follow:
 
 | Shape | Why |
 |---|---|
@@ -70,9 +86,10 @@ the same answer on the rows its scope admits as on the whole database
 (`tests/test_scoped.cpp`, "a query answers the same on the rows its scope
 admits").
 
-It does not derive follows. A join filtered on a non-key column of the
-parent (`WHERE c.region = 'EU'`) narrows `customers` and leaves `orders`
-whole. To narrow the child, write the follow by hand, as above.
+`scope_union` joins two scopes. If the follows of one run against the
+follows of the other (orders follow customers in one, customers follow
+orders in the other), the union drops the follows that would close the
+cycle, which only widens it.
 
 ## How a row leaves scope
 
@@ -159,6 +176,65 @@ not forwarded: it gives the answer the held rows give. A subscription's
 own query is always answered correctly when the scope came from
 `scope_of_query` for it.
 
+## What a round costs
+
+A replica and a master each keep the bucket hashes of the last round and
+rehash only the buckets written since (`MasterConfig::incremental_hashes`).
+The master keeps them per table and predicate, so:
+
+- a scoped round on a database that has not changed hashes no rows;
+- a write to a scoped table rehashes the buckets written, through the
+  predicate;
+- a write to a table that others follow drops the hashes of the tables
+  that follow it, since their rows can move without being written;
+- after a scope change, only the tables whose predicate changed are
+  hashed afresh. Going back to an earlier scope finds its hashes kept.
+
+A master keeps at most 256 such entries and drops the least recently
+used. A commit by another connection, a schema change, or a round inside
+an open transaction falls back to reading the rows, as for whole tables.
+`hash_stats().rows_hashed` counts the rows read.
+
+## Bindings
+
+A scope crosses into the native library as JSON (`scope_to_json`,
+`scope_from_json` in C++):
+
+```json
+{"tables": [
+  {"table": "customers", "any_of": [
+    {"terms": [{"column": "region", "op": "=", "values": ["EU"]}]}]},
+  {"table": "orders", "any_of": [
+    {"follows": [{"column": "customer_id", "parent": "customers"}]}]}]}
+```
+
+`op` is one of `=`, `<>`, `<`, `<=`, `>`, `>=`, `is null`, `is not null`,
+`in`. A value is an integer, a string, `{"real": n}`, `{"int": "…"}` for
+an integer beyond 2^53, or `{"blob": "hex"}`.
+
+| | Scope | Replica | Master side |
+|---|---|---|---|
+| Go | `sqlpipe.Scope` | `Replica.SetScope`, `Replica.Scope`, `ReplicaConfig.ScopeFromSubscriptions`, `ScopeOfQuery` | `NewMasterView`, `MasterView.HandleMessage`, `MasterView.Filter` |
+| Swift | `Scope` | `TruthReplica.setScope`, `scope()`, `scopeOfQuery`, `scopeFromSubscriptions:` | `Master`, `MasterView` |
+| TypeScript | `Scope` | `Replica.setScope`, `Replica.scope`, `scopeFromSubscriptions`, `Sqlpipe.scopeOfQuery` | `Sqlpipe.createMasterView`, `MasterView.handleMessage`, `MasterView.filter` |
+
+The Go WebSocket server serves each connection through its own view when
+`ws.Server.View` is set: it is called with the upgrade request and
+returns that replica's `MasterViewConfig`, or an error to refuse it.
+
+```go
+server := &ws.Server{Master: master, View: func(r *http.Request) (*sqlpipe.MasterViewConfig, error) {
+    tenant, err := authenticate(r)
+    if err != nil {
+        return nil, err // 403
+    }
+    limit := &sqlpipe.Scope{}
+    limit.Where("documents", []sqlpipe.ScopeTerm{
+        {Column: "tenant_id", Op: sqlpipe.ScopeEq, Values: []sqlpipe.Value{tenant}}}, nil)
+    return &sqlpipe.MasterViewConfig{Limit: limit}, nil
+}}
+```
+
 ## What is unchanged
 
 A replica that sets no scope, served directly or through a `MasterView`
@@ -168,13 +244,14 @@ fields, present only when used, and only in a protocol-9 session.
 
 ## Limits of this version
 
-- SQLite engine and C++ only. `MasterView` and `set_scope` are not in the
-  C API, so not in Go, Swift or TypeScript. The Go wire codec does not
-  carry the new fields and refuses a message that has them.
-- A scoped round hashes the scope's rows afresh on the master; the
-  incremental bucket cache holds whole tables only.
-- A scope change compares the whole new scope.
-- A follow must reference the parent's rowid.
+- SQLite engine only. A `MasterView` on a Postgres master is refused.
+- A follow must reference the parent's rowid, and `scope_of_query`
+  derives one only from a join on it.
+- A write to a followed table drops the kept hashes of every table that
+  follows it, however few rows moved.
 - `filter()` must see every flush, in order.
+- `transport.Link` (the stream-plus-datagram runners) serves a Master
+  directly, with no view; scoped replication over Go's transports is
+  `transport/ws`.
 - The session machines are unchanged, so the model in `formal/Sync.tla`
   says nothing about scopes.

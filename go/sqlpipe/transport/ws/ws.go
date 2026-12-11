@@ -122,14 +122,33 @@ type Server struct {
 	// replica closing it.
 	OnError func(error)
 
-	mu      sync.Mutex
-	conns   map[*Conn]struct{}
+	// View, if set, decides what each replica may hold (scoped
+	// replication). It is called with the upgrade request, before the
+	// connection is accepted. The connection is then served through a
+	// MasterView built from the config it returns: its Limit bounds
+	// whatever scope the replica asks for, and its Fixed scope replaces
+	// it. A nil config serves the replica everything; an error refuses
+	// the connection with 403. With View unset, a scope a replica asks
+	// for is ignored and it is sent everything.
+	View func(r *http.Request) (*sqlpipe.MasterViewConfig, error)
+
+	mu sync.Mutex
+	// Each connection, with its view if it is served through one.
+	conns   map[*Conn]*sqlpipe.MasterView
 	closed  bool
 	serving sync.WaitGroup
 }
 
 // ServeHTTP upgrades the request and serves the replica until it leaves.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var viewConfig *sqlpipe.MasterViewConfig
+	if s.View != nil {
+		var err error
+		if viewConfig, err = s.View(r); err != nil {
+			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+			return
+		}
+	}
 	raw, err := websocket.Accept(w, r, s.AcceptOptions)
 	if err != nil {
 		return // Accept has written the HTTP error.
@@ -142,27 +161,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		return
 	}
-	if s.conns == nil {
-		s.conns = map[*Conn]struct{}{}
+	var view *sqlpipe.MasterView
+	if viewConfig != nil {
+		// A view calls into the master, so it is made, used and closed
+		// under the lock.
+		if view, err = sqlpipe.NewMasterView(s.Master, *viewConfig); err != nil {
+			s.mu.Unlock()
+			if s.OnError != nil {
+				s.OnError(err)
+			}
+			return
+		}
 	}
-	s.conns[conn] = struct{}{}
+	if s.conns == nil {
+		s.conns = map[*Conn]*sqlpipe.MasterView{}
+	}
+	s.conns[conn] = view
 	s.serving.Add(1)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.conns, conn)
+		if view != nil {
+			view.Close()
+		}
 		s.mu.Unlock()
 		s.serving.Done()
 	}()
 
-	err = s.serve(r.Context(), conn)
+	err = s.serve(r.Context(), conn, view)
 	if s.OnError != nil && err != nil && websocket.CloseStatus(err) == -1 &&
 		!errors.Is(err, context.Canceled) {
 		s.OnError(err)
 	}
 }
 
-func (s *Server) serve(ctx context.Context, conn *Conn) error {
+func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView) error {
 	for {
 		data, err := conn.Recv(ctx)
 		if err != nil {
@@ -175,7 +209,12 @@ func (s *Server) serve(ctx context.Context, conn *Conn) error {
 		// The answer is written under the lock, so it cannot be overtaken
 		// by a changeset that Flush broadcasts.
 		s.mu.Lock()
-		replies, err := s.Master.HandleMessage(msg)
+		var replies []sqlpipe.OutMessage
+		if view != nil {
+			replies, err = view.HandleMessage(msg)
+		} else {
+			replies, err = s.Master.HandleMessage(msg)
+		}
 		if err == nil {
 			err = sendAll(ctx, conn, replies)
 		}
@@ -197,8 +236,20 @@ func (s *Server) Flush(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for conn := range s.conns {
-		if err := sendAll(ctx, conn, msgs); err != nil {
+	for conn, view := range s.conns {
+		share := msgs
+		if view != nil {
+			// A view must see every flush, so one that fails here is of
+			// no further use: its replica converges when it dials again.
+			if share, err = view.Filter(msgs); err != nil {
+				if s.OnError != nil {
+					s.OnError(err)
+				}
+				conn.Close()
+				continue
+			}
+		}
+		if err := sendAll(ctx, conn, share); err != nil {
 			conn.Close() // its ServeHTTP removes it
 		}
 	}

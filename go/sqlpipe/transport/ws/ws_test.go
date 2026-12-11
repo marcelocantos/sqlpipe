@@ -293,3 +293,72 @@ func TestHandlerErrorEndsRun(t *testing.T) {
 		t.Fatal("Run did not return")
 	}
 }
+
+// Each connection is served through the view Server.View gives it: here a
+// tenant named in the URL sees its own rows, live and after a reconnect,
+// and an unknown tenant is refused.
+func TestViewScopesEachConnection(t *testing.T) {
+	f := newFixture(t, nil)
+	f.server.View = func(r *http.Request) (*sqlpipe.MasterViewConfig, error) {
+		tenant := r.URL.Query().Get("tenant")
+		switch tenant {
+		case "all":
+			return nil, nil
+		case "a", "b":
+			fixed := &sqlpipe.Scope{}
+			fixed.Where("t", []sqlpipe.ScopeTerm{{Column: "v", Op: sqlpipe.ScopeEq, Values: []sqlpipe.Value{tenant}}}, nil)
+			return &sqlpipe.MasterViewConfig{Fixed: fixed}, nil
+		}
+		return nil, errors.New("unknown tenant")
+	}
+	f.write(1, "a")
+	f.write(2, "b")
+	f.write(3, "a")
+
+	a := startReplica(t, f.url+"?tenant=a")
+	b := startReplica(t, f.url+"?tenant=b")
+	all := startReplica(t, f.url+"?tenant=all")
+	nobody := startReplica(t, f.url+"?tenant=x")
+	holds := func(r *replicaSide, want string) func() bool {
+		return func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			res, err := r.db.Query("SELECT group_concat(id || v, ' ') FROM (SELECT * FROM t ORDER BY id)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := res.Rows[0][0].(string)
+			return got == want
+		}
+	}
+	eventually(t, "tenant a's rows", holds(a, "1a 3a"))
+	eventually(t, "tenant b's rows", holds(b, "2b"))
+	eventually(t, "every row", holds(all, "1a 2b 3a"))
+
+	// Live: each change reaches the tenants that may see it.
+	f.write(4, "b")
+	f.write(5, "a")
+	if err := f.masterDB.Exec("UPDATE t SET v = 'b' WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "tenant a after the changes", holds(a, "3a 5a"))
+	eventually(t, "tenant b after the changes", holds(b, "1b 2b 4b"))
+	eventually(t, "every row after the changes", holds(all, "1b 2b 3a 4b 5a"))
+
+	// A dropped link: the new connection gets a new view and converges.
+	f.links.drop()
+	f.write(6, "a")
+	eventually(t, "tenant a after reconnecting", holds(a, "3a 5a 6a"))
+	eventually(t, "tenant b after reconnecting", holds(b, "1b 2b 4b"))
+
+	eventually(t, "the unknown tenant to be refused", func() bool { return nobody.disconnects.Load() >= 2 })
+	if nobody.connects.Load() != 0 {
+		t.Error("an unknown tenant connected")
+	}
+	if n := nobody.rows(); n != 0 {
+		t.Errorf("an unknown tenant holds %d rows", n)
+	}
+}

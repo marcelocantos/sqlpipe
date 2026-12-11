@@ -35,6 +35,12 @@ struct sqlpipe_peer {
         : impl(db, std::move(cfg)) {}
 };
 
+struct sqlpipe_master_view {
+    sqlpipe::MasterView impl;
+    sqlpipe_master_view(sqlpipe::Master& master, sqlpipe::MasterViewConfig cfg)
+        : impl(master, std::move(cfg)) {}
+};
+
 struct sqlpipe_query_watch {
     sqlpipe::QueryWatch impl;
     sqlpipe_query_watch(sqlite3* db) : impl(db) {}
@@ -469,14 +475,17 @@ int sqlpipe_replica_new(
     sqlpipe_progress_fn on_progress, int progress_ctx,
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
+    int scope_from_subscriptions,
     sqlpipe_replica** out, sqlpipe_error* err) {
     try {
-        *out = new sqlpipe_replica(db, to_replica_config(
+        auto config = to_replica_config(
             on_conflict, conflict_ctx,
             table_filter, table_filter_count, seq_key, bucket_size,
             on_progress, progress_ctx,
             on_schema_mismatch, schema_mismatch_ctx,
-            on_log, log_ctx));
+            on_log, log_ctx);
+        config.scope_from_subscriptions = scope_from_subscriptions != 0;
+        *out = new sqlpipe_replica(db, std::move(config));
         *err = ok();
         return 0;
     } catch (const sqlpipe::Error& e) {
@@ -517,6 +526,121 @@ int sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error
         return 0;
     } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
       catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+// ── Scoped replication ──────────────────────────────────────────
+//
+// A scope crosses this boundary as JSON (sqlpipe::scope_to_json).
+
+// scope_json == NULL goes back to holding everything.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json, sqlpipe_error* err) {
+    try {
+        r->impl.set_scope(scope_json
+            ? std::optional<sqlpipe::Scope>(sqlpipe::scope_from_json(scope_json))
+            : std::nullopt);
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+// The replica's scope as JSON; an empty buffer when it has none.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
+    try {
+        const auto& scope = r->impl.scope();
+        std::string json = scope ? sqlpipe::scope_to_json(*scope) : std::string{};
+        *out = to_buf(Buf(json.begin(), json.end()));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out, sqlpipe_error* err) {
+    try {
+        std::string json = sqlpipe::scope_to_json(sqlpipe::scope_of_query(db, sql));
+        *out = to_buf(Buf(json.begin(), json.end()));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+// limit_json and fixed_json are scopes or NULL. Free the view before its master.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_master_view_new(
+    sqlpipe_master* m, const char* limit_json, const char* fixed_json,
+    sqlpipe_master_view** out, sqlpipe_error* err) {
+    *out = nullptr;
+    try {
+        sqlpipe::MasterViewConfig cfg;
+        if (limit_json) cfg.limit = sqlpipe::scope_from_json(limit_json);
+        if (fixed_json) cfg.fixed = sqlpipe::scope_from_json(fixed_json);
+        *out = new sqlpipe_master_view(m->impl, std::move(cfg));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void sqlpipe_master_view_free(sqlpipe_master_view* v) { delete v; }
+
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_master_view_handle_message(
+    sqlpipe_master_view* v,
+    const uint8_t* msg_data, size_t msg_len,
+    sqlpipe_buf* out, sqlpipe_error* err) {
+    try {
+        auto msg = sqlpipe::deserialize(
+            std::span<const uint8_t>(msg_data, msg_len));
+        *out = to_buf(encode_messages(v->impl.handle_message(msg)));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+// This replica's share of a flush. `flushed` is the flushed messages end
+// to end, each with its 4-byte length prefix. Call it for every flush.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_master_view_filter(
+    sqlpipe_master_view* v,
+    const uint8_t* flushed, size_t flushed_len,
+    sqlpipe_buf* out, sqlpipe_error* err) {
+    try {
+        std::vector<sqlpipe::OutMessage> msgs;
+        for (size_t pos = 0; pos < flushed_len;) {
+            if (flushed_len - pos < 4) {
+                throw sqlpipe::Error(sqlpipe::ErrorCode::ProtocolError,
+                                     "truncated message buffer");
+            }
+            size_t total = 4 + (static_cast<size_t>(flushed[pos]) |
+                                static_cast<size_t>(flushed[pos + 1]) << 8 |
+                                static_cast<size_t>(flushed[pos + 2]) << 16 |
+                                static_cast<size_t>(flushed[pos + 3]) << 24);
+            if (flushed_len - pos < total) {
+                throw sqlpipe::Error(sqlpipe::ErrorCode::ProtocolError,
+                                     "truncated message buffer");
+            }
+            msgs.push_back({sqlpipe::deserialize(
+                std::span<const uint8_t>(flushed + pos, total)),
+                sqlpipe::Delivery::Reliable});
+            pos += total;
+        }
+        *out = to_buf(encode_messages(v->impl.filter(msgs)));
+        *err = ok();
+        return 0;
+    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
+      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_master_view_scoped(sqlpipe_master_view* v) {
+    return v->impl.scoped() ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE

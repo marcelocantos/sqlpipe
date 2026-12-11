@@ -10,9 +10,12 @@
 #include <sqlpipe.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <random>
 #include <sqlite3.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace sqlpipe;
@@ -22,6 +25,7 @@ namespace {
 struct DB {
     sqlite3* db = nullptr;
     DB() { sqlite3_open(":memory:", &db); }
+    explicit DB(const std::string& path) { sqlite3_open(path.c_str(), &db); }
     ~DB() { if (db) sqlite3_close(db); }
     void exec(const std::string& sql) {
         char* err = nullptr;
@@ -680,6 +684,134 @@ TEST_CASE("scoped: random writes keep the replica equal to the scope's rows") {
     CHECK(std::get<NeedBucketsMsg>(replies[0].msg).ranges.empty());
 }
 
+// 🎯T128: a scoped round costs what changed. The master keeps the bucket
+// hashes of the rows a scope admits, per table and predicate. The measure
+// is rows hashed, not time.
+TEST_CASE("scoped: the master keeps a scope's bucket hashes between rounds") {
+    Pair p;
+    p.m.exec("WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 3999) "
+             "INSERT INTO customers SELECT i, 'c', CASE i % 2 WHEN 0 THEN 'EU' ELSE 'US' END FROM n");
+    p.m.exec("WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 6999) "
+             "INSERT INTO orders SELECT i, 1000 + i % 3000, 1.0 FROM n");
+    Master master(p.m.db);
+    MasterView view(master);
+    Replica replica(p.r.db);
+
+    auto scope_with = [](bool all_notes) {
+        Scope s;
+        s.where("customers", {eq("region", std::string("EU"))});
+        s.where("orders", {}, {{"customer_id", "customers"}});
+        if (all_notes) s.whole("notes");
+        else s.where("notes", {eq("id", std::int64_t{1})});
+        return s;
+    };
+    auto check = [&](const char* notes) {
+        REQUIRE(replica.state() == Replica::State::Live);
+        CHECK(p.r.dump("SELECT * FROM customers ORDER BY id") ==
+              p.m.dump(std::string("SELECT * FROM customers WHERE ") + kEuCustomers + " ORDER BY id"));
+        CHECK(p.r.dump("SELECT * FROM orders ORDER BY id") ==
+              p.m.dump(std::string("SELECT * FROM orders WHERE ") + kEuOrders + " ORDER BY id"));
+        CHECK(p.r.dump("SELECT * FROM notes ORDER BY id") ==
+              p.m.dump(std::string("SELECT * FROM notes WHERE ") + notes + " ORDER BY id"));
+    };
+    // Rows the master hashed for bucket hashes during one converge.
+    auto round = [&] {
+        auto before = master.hash_stats().rows_hashed;
+        converge(view, replica);
+        return master.hash_stats().rows_hashed - before;
+    };
+    const auto eu_customers = static_cast<std::uint64_t>(p.m.count("customers", kEuCustomers));
+    const auto eu_orders = static_cast<std::uint64_t>(p.m.count("orders", kEuOrders));
+    const auto notes = static_cast<std::uint64_t>(p.m.count("notes"));
+    const std::uint64_t bucket = kDefaultBucketSize;
+    REQUIRE(eu_orders > 2 * bucket);
+
+    replica.set_scope(scope_with(true));
+    CHECK(round() == eu_customers + eu_orders + notes);
+    check("1");
+
+    SUBCASE("nothing changed: nothing is hashed") {
+        CHECK(round() == 0);
+        CHECK(round() == 0);
+    }
+    SUBCASE("a write to a scoped table rehashes its bucket") {
+        p.m.exec("UPDATE orders SET total = 2.0 WHERE id = 1500");
+        (void)master.flush();  // lost
+        auto hashed = round();
+        CHECK(hashed > 0);
+        CHECK(hashed <= bucket);
+        check("1");
+        CHECK(round() == 0);
+    }
+    SUBCASE("a row that leaves scope by its own column rehashes its bucket") {
+        p.m.exec("UPDATE customers SET region = 'US' WHERE id = 1000");
+        (void)master.flush();
+        // customers: one bucket. orders follow customers, so all of them.
+        auto hashed = round();
+        CHECK(hashed >= static_cast<std::uint64_t>(p.m.count("orders", kEuOrders)));
+        CHECK(hashed <= bucket + eu_orders);
+        check("1");
+        CHECK(p.r.count("customers", "id = 1000") == 0);
+        CHECK(p.r.count("orders", "customer_id = 1000") == 0);
+        CHECK(round() == 0);
+    }
+    SUBCASE("a scope change hashes the tables whose scope changed") {
+        replica.set_scope(scope_with(false));
+        CHECK(round() == 1);  // the one note now in scope
+        check("id = 1");
+        // And back: the earlier entry is still kept.
+        replica.set_scope(scope_with(true));
+        CHECK(round() == 0);
+        check("1");
+    }
+    SUBCASE("incremental_hashes = false reads the scope's rows every round") {
+        MasterConfig mc;
+        mc.incremental_hashes = false;
+        DB m2;
+        m2.exec(kSchema);
+        m2.exec(kData);
+        DB r2;
+        r2.exec(kSchema);
+        Master plain(m2.db, mc);
+        MasterView plain_view(plain);
+        Replica rep(r2.db);
+        rep.set_scope(scope_with(true));
+        converge(plain_view, rep);
+        auto before = plain.hash_stats().rows_hashed;
+        converge(plain_view, rep);
+        CHECK(plain.hash_stats().rows_hashed - before > 0);
+    }
+}
+
+TEST_CASE("scoped: a commit by another connection drops the kept scope hashes") {
+    std::string path = "/tmp/sqlpipe_scoped_" + std::to_string(::getpid()) + ".db";
+    std::remove(path.c_str());
+    {
+        DB m(path), other(path), r;
+        m.exec(kSchema);
+        m.exec(kData);
+        r.exec(kSchema);
+        Master master(m.db);
+        MasterView view(master);
+        Replica replica(r.db);
+        replica.set_scope(eu_scope());
+        converge(view, replica);
+        check_eu(m, r);
+        auto before = master.hash_stats().rows_hashed;
+        converge(view, replica);
+        CHECK(master.hash_stats().rows_hashed == before);
+
+        // No session on the master's connection sees this row move.
+        other.exec("UPDATE customers SET region = 'EU' WHERE id = 2");
+        converge(view, replica);
+        CHECK(master.hash_stats().rows_hashed > before);
+        check_eu(m, r);
+        CHECK(r.count("customers", "id = 2") == 1);
+        CHECK(r.count("orders", "customer_id = 2") == 1);
+    }
+    std::remove(path.c_str());
+}
+
 TEST_CASE("scoped: more rows moving than one message holds becomes a converge") {
     DB m, r;
     m.exec(kSchema);
@@ -767,12 +899,51 @@ TEST_CASE("scoped: scope_of_query narrows only what it can account for") {
     CHECK(clause_count(joined, "customers") == 1);
     CHECK(clause_count(joined, "orders") == 1);
 
-    // No comparison on a table: all of it.
-    auto unfiltered = scope_of_query(d.db,
+    // An inner equijoin on the key of a narrowed parent: the child follows.
+    auto follows_of = [](const Scope& s, const std::string& table) {
+        std::string out;
+        for (auto& t : s.tables) {
+            if (t.table != table) continue;
+            for (auto& f : t.any_of[0].follows) out += f.column + ">" + f.parent + " ";
+        }
+        return out;
+    };
+    auto followed = scope_of_query(d.db,
         "SELECT o.total FROM orders o JOIN customers c ON o.customer_id = c.id "
         "WHERE c.region = 'EU'");
-    CHECK(clause_count(unfiltered, "customers") == 1);
-    CHECK(clause_count(unfiltered, "orders") == 0);
+    CHECK(clause_count(followed, "customers") == 1);
+    CHECK(clause_count(followed, "orders") == 0);
+    CHECK(follows_of(followed, "orders") == "customer_id>customers ");
+    CHECK(follows_of(followed, "customers") == "");
+    // Through a chain, written with commas, and with the key on the left.
+    auto chain = scope_of_query(d.db,
+        "SELECT i.sku FROM items i, orders o, customers c "
+        "WHERE o.id = i.order_id AND o.customer_id = c.id AND c.region = 'EU'");
+    CHECK(follows_of(chain, "items") == "order_id>orders ");
+    CHECK(follows_of(chain, "orders") == "customer_id>customers ");
+    // A parent that is not narrowed is not worth following.
+    auto whole_parent = scope_of_query(d.db,
+        "SELECT o.total FROM orders o JOIN customers c ON o.customer_id = c.id "
+        "WHERE o.total > 5");
+    CHECK(follows_of(whole_parent, "orders") == "");
+    CHECK(clause_count(whole_parent, "customers") == 0);
+    CHECK(follows_of(whole_parent, "customers") == "");
+    // A join that is not on the parent's key says nothing about rowids.
+    auto off_key = scope_of_query(d.db,
+        "SELECT o.total FROM orders o JOIN customers c ON o.total = c.name "
+        "WHERE c.region = 'EU'");
+    CHECK(follows_of(off_key, "orders") == "");
+    // Key to key, both narrowed: one follows the other, never both.
+    auto keys = scope_of_query(d.db,
+        "SELECT 1 FROM orders o JOIN customers c ON o.id = c.id "
+        "WHERE c.region = 'EU' AND o.total > 5");
+    CHECK((follows_of(keys, "orders") + follows_of(keys, "customers")).size() ==
+          std::string("id>customers ").size());
+    // An outer join's unmatched rows matter: nothing is derived.
+    auto outer = scope_of_query(d.db,
+        "SELECT o.total FROM orders o LEFT JOIN customers c ON o.customer_id = c.id "
+        "WHERE c.region = 'EU'");
+    CHECK(follows_of(outer, "orders") == "");
 
     // Shapes it cannot account for: whole tables.
     for (const char* sql : {
@@ -801,6 +972,70 @@ TEST_CASE("scoped: scope_of_query narrows only what it can account for") {
     CHECK_THROWS_AS(scope_of_query(d.db, "SELECT * FROM nowhere"), Error);
 }
 
+TEST_CASE("scoped: a scope goes to JSON and back unchanged") {
+    Scope s = eu_scope();
+    s.where("orders", {{"total", ScopeOp::In, {1.5, std::int64_t{2}, std::string("it's")}},
+                       {"total", ScopeOp::IsNotNull, {}},
+                       {"id", ScopeOp::Ge, {std::numeric_limits<std::int64_t>::min()}},
+                       {"id", ScopeOp::Ne, {std::vector<std::uint8_t>{0x00, 0xab, 0xff}}},
+                       {"total", ScopeOp::Lt, {2.0}}});
+    s.whole("notes");
+    auto json = scope_to_json(s);
+    CHECK(serialize(Message{BucketHashesMsg{.scope = scope_from_json(json)}}) ==
+          serialize(Message{BucketHashesMsg{.scope = s}}));
+    CHECK(scope_to_json(scope_from_json(json)) == json);
+    CHECK(scope_to_json(Scope{}) == R"({"tables":[]})");
+
+    // What a binding may write by hand.
+    auto hand = scope_from_json(R"({"tables": [
+        {"table": "customers", "any_of": [{"terms": [
+            {"column": "region", "op": "=", "values": ["EU"]},
+            {"column": "id", "op": "in", "values": [1, {"int": "9007199254740993"}, 2.5]}]}]},
+        {"table": "orders", "any_of": [{"follows": [
+            {"column": "customer_id", "parent": "customers"}]}]},
+        {"table": "notes", "any_of": [{}]}]})");
+    REQUIRE(hand.tables.size() == 3);
+    CHECK(hand.tables[0].any_of[0].terms[1].values ==
+          std::vector<Value>{std::int64_t{1}, std::int64_t{9007199254740993}, 2.5});
+    CHECK(hand.tables[1].any_of[0].follows[0].parent == "customers");
+    CHECK(hand.tables[2].any_of[0].terms.empty());
+
+    for (const char* bad : {
+            "", "[]", "nonsense", R"({"tables": {}})", R"({"tables": [1]})",
+            R"({"tables": [{"any_of": []}]})",
+            R"({"tables": [{"table": "t", "any_of": [{"terms": [{"column": "c", "op": "like", "values": ["x"]}]}]}]})",
+            R"({"tables": [{"table": "t", "any_of": [{"terms": [{"column": "c", "op": "=", "values": [null]}]}]}]})",
+            R"({"tables": [{"table": "t", "any_of": [{"terms": [{"column": "c", "op": "=", "values": [{"blob": "abc"}]}]}]}]})",
+            R"({"tables": [{"table": "t", "any_of": [{"terms": [{"column": "c", "op": "=", "values": [18446744073709551615]}]}]}]})",
+            R"({"tables": [{"table": "t", "any_of": [{"follows": [{"column": "c"}]}]}]})"}) {
+        CAPTURE(bad);
+        CHECK_THROWS_AS(scope_from_json(bad), Error);
+    }
+}
+
+TEST_CASE("scoped: a union of scopes that follow each other still compiles") {
+    Pair p;
+    p.m.exec("ALTER TABLE customers ADD COLUMN last_order INTEGER");
+    p.r.exec("ALTER TABLE customers ADD COLUMN last_order INTEGER");
+    p.m.exec("UPDATE customers SET last_order = 13 WHERE id = 2");
+    Scope a, b;
+    a.where("customers", {eq("region", std::string("EU"))});
+    a.where("orders", {}, {{"customer_id", "customers"}});
+    b.where("orders", {{"total", ScopeOp::Gt, {7.5}}});
+    b.where("customers", {}, {{"last_order", "orders"}});
+    Master master(p.m.db);
+    MasterView view(master);
+    Replica replica(p.r.db);
+    replica.set_scope(scope_union(a, b));
+    converge(view, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    // Everything either scope admits is there.
+    CHECK(p.r.count("customers", "region = 'EU'") == p.m.count("customers", "region = 'EU'"));
+    CHECK(p.r.count("customers", "id = 2") == 1);
+    CHECK(p.r.count("orders", "total > 7.5") == p.m.count("orders", "total > 7.5"));
+    CHECK(p.r.count("orders", kEuOrders) == p.m.count("orders", kEuOrders));
+}
+
 // The property that makes a derived scope usable: run on the rows the
 // scope admits, the query gives the answer it gives on the whole database.
 TEST_CASE("scoped: a query answers the same on the rows its scope admits") {
@@ -808,7 +1043,36 @@ TEST_CASE("scoped: a query answers the same on the rows its scope admits") {
     p.m.exec("INSERT INTO orders VALUES (40, NULL, 3.0), (41, 3, NULL)");
     Master master(p.m.db);
     MasterView view(master);
+    // A derived follow narrows: the replica is not sent every order.
+    {
+        DB r;
+        r.exec(kSchema);
+        Replica replica(r.db);
+        replica.set_scope(scope_of_query(p.m.db,
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id "
+            "WHERE c.region = 'EU'"));
+        converge(view, replica);
+        CHECK(r.dump("SELECT id FROM orders ORDER BY id") ==
+              p.m.dump(std::string("SELECT id FROM orders WHERE ") + kEuOrders + " ORDER BY id"));
+        CHECK(r.count("orders") < p.m.count("orders"));
+    }
     for (const char* sql : {
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id "
+            "WHERE c.region = 'EU' ORDER BY o.id",
+            "SELECT c.region, count(*), sum(o.total) FROM orders o JOIN customers c "
+            "ON o.customer_id = c.id WHERE c.region <> 'US' GROUP BY c.region ORDER BY 1",
+            "SELECT i.sku, c.name FROM items i, orders o, customers c "
+            "WHERE o.id = i.order_id AND o.customer_id = c.id AND c.region = 'EU' ORDER BY i.id",
+            "SELECT i.sku FROM items i JOIN orders o ON i.order_id = o.id "
+            "WHERE o.total > 6 ORDER BY i.id",
+            "SELECT o.id FROM orders o JOIN customers c ON o.id = c.id + 9 "
+            "WHERE c.region = 'EU' ORDER BY o.id",
+            "SELECT o.id, c.id FROM orders o JOIN customers c ON o.id = c.id "
+            "WHERE c.region = 'EU' AND o.total > 0 ORDER BY 1",
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id "
+            "WHERE c.region = 'EU' UNION SELECT id FROM items WHERE sku > 'b' ORDER BY 1",
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id "
+            "WHERE c.region = 'EU' OR o.total > 8 ORDER BY o.id",
             "SELECT name FROM customers WHERE region = 'EU' ORDER BY id",
             "SELECT id FROM orders WHERE total >= 6.5 AND customer_id = 1 ORDER BY id",
             "SELECT id FROM orders WHERE total IS NULL ORDER BY id",

@@ -1,7 +1,8 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-import { createSqlpipe, ReplicaState, LogLevel } from '../index.js';
+import { createSqlpipe, ReplicaState, LogLevel, SqlpipeError, scopeFromJSON, scopeToJSON } from '../index.js';
+import type { Scope } from '../index.js';
 
 function assert(cond: boolean, msg: string): asserts cond {
   if (!cond) throw new Error(`assertion failed: ${msg}`);
@@ -148,6 +149,113 @@ assert(lateDb.query('SELECT count(*) FROM items').rows[0][0] === masterRows, 'co
 late.close();
 lateDb.close();
 console.log(`converge: ${lateRows} rows without a handshake, and a lost row repaired`);
+
+// ── scoped replication ──────────────────────────────────────────
+
+// A replica that holds part of the database, served through a MasterView.
+// The oracle is SQL on the master.
+{
+  const scopedSchema = `
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, region TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);`;
+  const mDb = sp.openDatabase(':memory:');
+  mDb.exec(scopedSchema);
+  mDb.exec(`
+    INSERT INTO customers VALUES (1, 'Ada', 'EU'), (2, 'Grace', 'US'), (3, 'Linus', 'EU');
+    INSERT INTO orders VALUES (10, 1, 5.0), (11, 1, 6.5), (12, 2, 7.0), (13, 3, 8.0);
+    INSERT INTO notes VALUES (1, 'public');`);
+  const rDb = sp.openDatabase(':memory:');
+  rDb.exec(scopedSchema);
+  const scopedMaster = sp.createMaster(mDb);
+  const view = sp.createMasterView(scopedMaster);
+  const scopedReplica = sp.createReplica(rDb);
+
+  const pump = (first: { data: Uint8Array }[]) => {
+    let pending = first;
+    for (let round = 0; round < 32 && pending.length > 0; round++) {
+      const next = [];
+      for (const out of pending) {
+        for (const reply of view.handleMessage(out.data)) {
+          next.push(...scopedReplica.handleMessage(reply.data).messages);
+        }
+      }
+      pending = next;
+    }
+    assert(pending.length === 0, 'scoped: replica and view did not quiesce');
+  };
+  const write = (sql: string) => {
+    mDb.exec(sql);
+    const back = [];
+    for (const m of view.filter(scopedMaster.flush())) {
+      back.push(...scopedReplica.handleMessage(m.data).messages);
+    }
+    pump(back);
+  };
+  const ids = (table: string) =>
+    rDb.query(`SELECT id FROM ${table} ORDER BY id`).rows.map((r) => Number(r[0])).join(',');
+
+  const scope: Scope = {
+    tables: [
+      { table: 'customers', anyOf: [{ terms: [{ column: 'region', op: '=', values: ['EU'] }], follows: [] }] },
+      { table: 'orders', anyOf: [{ terms: [], follows: [{ column: 'customer_id', parent: 'customers' }] }] },
+    ],
+  };
+  assert(!view.scoped, 'scoped: a view with nothing to restrict is scoped');
+  scopedReplica.setScope(scope);
+  pump([scopedReplica.converge()]);
+  assert(scopedReplica.state === ReplicaState.Live, 'scoped: replica not Live');
+  assert(view.scoped, 'scoped: view not scoped after a scoped round');
+  assert(ids('customers') === '1,3', `scoped: customers ${ids('customers')}`);
+  assert(ids('orders') === '10,11,13', `scoped: orders ${ids('orders')}`);
+  assert(ids('notes') === '', `scoped: notes ${ids('notes')}`);
+  assert(JSON.stringify(scopedReplica.scope) === JSON.stringify(scope),
+    `scoped: scope read back as ${JSON.stringify(scopedReplica.scope)}`);
+
+  // Live: a row enters by its parent, a row leaves, a row is written.
+  write("UPDATE customers SET region = 'EU' WHERE id = 2");
+  assert(ids('customers') === '1,2,3' && ids('orders') === '10,11,12,13', 'scoped: row did not enter');
+  write("UPDATE customers SET region = 'US' WHERE id = 1");
+  assert(ids('customers') === '2,3' && ids('orders') === '12,13', 'scoped: row did not leave');
+  write('INSERT INTO orders VALUES (20, 3, 1.0), (21, 1, 2.0)');
+  assert(ids('orders') === '12,13,20', `scoped: orders after insert ${ids('orders')}`);
+  assert(scopedReplica.currentSeq === scopedMaster.currentSeq, 'scoped: seq out of step');
+
+  // The scope a query needs.
+  const derived = sp.scopeOfQuery(mDb,
+    "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'");
+  assert(JSON.stringify(derived) === JSON.stringify(scope), `scoped: derived ${JSON.stringify(derived)}`);
+
+  // Every kind of value survives the JSON form.
+  const values: Scope = { tables: [{ table: 't', anyOf: [{
+    terms: [{ column: 'a', op: 'in', values: [-7, 2.5, { real: 3 }, "it's", 9007199254740993n, new Uint8Array([0, 255])] }],
+    follows: [] }] }] };
+  const back = scopeFromJSON(scopeToJSON(values)).tables[0].anyOf[0].terms![0].values!;
+  assert(back[0] === -7 && back[1] === 2.5 && (back[2] as { real: number }).real === 3 &&
+    back[3] === "it's" && back[4] === 9007199254740993n &&
+    (back[5] as Uint8Array)[1] === 255, `scoped: values came back as ${scopeToJSON({ tables: [{ table: 't', anyOf: [{ terms: [{ column: 'a', op: 'in', values: back }] }] }] })}`);
+
+  // null goes back to everything; a limit bounds whatever is asked for.
+  scopedReplica.setScope(null);
+  pump([scopedReplica.converge()]);
+  assert(ids('customers') === '1,2,3' && ids('notes') === '1', 'scoped: null scope did not restore everything');
+  assert(scopedReplica.scope === null, 'scoped: scope not null');
+
+  let refused = false;
+  try {
+    sp.createMasterView(scopedMaster, { limit: { tables: [{ table: 'nowhere', anyOf: [{}] }] } });
+  } catch (e) {
+    refused = e instanceof SqlpipeError;
+  }
+  assert(refused, 'scoped: a limit on a missing table was accepted');
+
+  view.close();
+  scopedReplica.close();
+  scopedMaster.close();
+  mDb.close();
+  rDb.close();
+  console.log('scoped: a replica held its scope through converge, live changes and a scope change');
+}
 
 // ── sqldeep ─────────────────────────────────────────────────────
 

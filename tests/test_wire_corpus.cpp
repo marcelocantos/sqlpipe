@@ -14,6 +14,19 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
     constexpr RoundId kRound = 0x1122334455667788ULL;
     ErrorMsg round_error{ErrorCode::InvalidState, "round"};
     round_error.round = kRound;
+    Scope scope;
+    scope.where("customers", {{"region", ScopeOp::Eq, {std::string("EU")}},
+                              {"id", ScopeOp::In, {std::int64_t{-7}, 2.5,
+                                                   std::vector<std::uint8_t>{0, 255}}},
+                              {"name", ScopeOp::IsNotNull, {}}});
+    scope.where("customers", {{"id", ScopeOp::Ge, {std::int64_t{9007199254740993}}}});
+    scope.where("orders", {}, {{"customer_id", "customers"}});
+    scope.whole("notes");
+    ChangesetMsg scoped_changeset{7, {1, 2, 255}};
+    scoped_changeset.scoped = true;
+    scoped_changeset.deletes = {{"t", {-2, 4}}, {"u", {}}};
+    DiffReadyMsg scoped_diff{99, {1, 2, 255}, {{"t", {-2, 4}}}, true, kRound};
+    scoped_diff.scoped = true;
     std::vector<Message> cases{
         HelloMsg{kProtocolVersion, {1, 3}, {"a", "z"}, -1},
         ChangesetMsg{7, {1, 2, 255}},
@@ -31,13 +44,20 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         RowHashesMsg{{{"t", -2, 1023, {{-2, 2, {0xaa, 0xffffffffffffffffULL}}}}}, kRound},
         DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, false, kRound},
         DiffReadyMsg{99, {1, 2, 255}, {{"t", {-2, 4}}}, true, kRound},
-        round_error
+        round_error,
+        // Scoped replication: a scope with every kind of value, a scoped
+        // changeset, and a scoped diff.
+        BucketHashesMsg{{{"t", -2, 1023, 0xabcdef0123456789ULL, 100}}, 42, kProtocolVersion,
+                        {1, 3}, kRound, scope},
+        BucketHashesMsg{{}, -1, kProtocolVersion, {1, 3}, 0, Scope{}},
+        scoped_changeset,
+        scoped_diff
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 8);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 12);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);

@@ -76,7 +76,12 @@ wasm_emflags = -sMODULARIZE=1 -sEXPORT_NAME=createSqlpipeModule \
     -sEXPORTED_RUNTIME_METHODS='["cwrap","ccall","getValue","setValue","UTF8ToString","stringToUTF8","stringToUTF8OnStack","lengthBytesUTF8","stackAlloc","stackSave","stackRestore","addFunction","removeFunction","HEAPU8"]' \
     -sEXPORTED_FUNCTIONS='["_malloc","_free"]' \
     -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=16777216 -sALLOW_MEMORY_GROWTH=1 \
-    -sSTACK_SIZE=1048576 -sDISABLE_EXCEPTION_CATCHING=0
+    -sSTACK_SIZE=1048576 -fexceptions
+
+# Emscripten compiles catch blocks out unless exceptions are enabled when
+# each object is compiled, not only at link. Without this no native error
+# is caught and every one reaches JavaScript as a raw CppException.
+wasm_cxxflags = $cxxflags -fexceptions
 
 wasm_dp_objs = $[patsubst %,build/wasm/deepparser/%.o,$dp_srcs]
 
@@ -93,13 +98,13 @@ web/dist/sqlpipe.mjs: $wasm_objs
     em++ -std=c++23 $wasm_emflags -sEXPORT_ES6=1 -o $target $inputs
 
 build/wasm/sqlpipe_wapi.o: web/sqlpipe_wapi.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
-    em++ -std=c++23 $cxxflags $incflags -c $input -o $target
+    em++ -std=c++23 $wasm_cxxflags $incflags -c $input -o $target
 
 build/wasm/sqldeep_wapi.o: web/sqldeep_wapi.cpp
-    em++ -std=c++23 $cxxflags $incflags -c $input -o $target
+    em++ -std=c++23 $wasm_cxxflags $incflags -c $input -o $target
 
 build/wasm/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h
-    em++ -std=c++23 $cxxflags $incflags -c $input -o $target
+    em++ -std=c++23 $wasm_cxxflags $incflags -c $input -o $target
 
 build/wasm/sqlite3.o: $vendor/src/sqlite3.c
     emcc $cflags -c $input -o $target

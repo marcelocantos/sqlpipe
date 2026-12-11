@@ -17,22 +17,37 @@ func TestWireCorpus(t *testing.T) {
 		large[i] = byte(i % 7)
 	}
 	const round RoundID = 0x1122334455667788
+	scope := &Scope{}
+	scope.Where("customers", []ScopeTerm{
+		{"region", ScopeEq, []Value{"EU"}},
+		{"id", ScopeIn, []Value{int64(-7), 2.5, []byte{0, 255}}},
+		{"name", ScopeIsNotNull, nil},
+	}, nil)
+	scope.Where("customers", []ScopeTerm{{"id", ScopeGe, []Value{int64(9007199254740993)}}}, nil)
+	scope.Where("orders", nil, []ScopeFollow{{"customer_id", "customers"}})
+	scope.Whole("notes")
 	cases := []Message{
 		HelloMsg{ProtocolVersion, SchemaVersion{1, 3}, []string{"z", "a", "z"}, -1},
-		ChangesetMsg{7, Changeset{1, 2, 255}}, ChangesetMsg{99, large}, AckMsg{55},
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}}, ChangesetMsg{Seq: 99, Data: large}, AckMsg{55},
 		ErrorMsg{ErrSchemaMismatch, "schema differs", SchemaVersion{1, 42}, "CREATE TABLE t(id INTEGER PRIMARY KEY)", 0},
-		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, 0},
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, 0, nil},
 		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, 0},
 		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, 0},
-		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false, 0},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, 0},
+		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false, 0, false},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, 0, false},
 		// Protocol 9: the same messages carrying a round id.
-		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round},
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, nil},
 		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, round},
 		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, round},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round, false},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, false},
 		ErrorMsg{ErrInvalidState, "round", nil, "", round},
+		// Scoped replication: a scope with every kind of value, a scoped
+		// changeset, and a scoped diff.
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, scope},
+		BucketHashesMsg{nil, -1, ProtocolVersion, SchemaVersion{1, 3}, 0, &Scope{}},
+		ChangesetMsg{7, Changeset{1, 2, 255}, true, []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, true},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {
@@ -62,6 +77,42 @@ func TestWireCorpus(t *testing.T) {
 		}
 	}
 }
+
+// The JSON a Go scope marshals to is the JSON the native side writes for
+// the same scope, and reads back to the same wire bytes.
+func TestScopeJSONMatchesNative(t *testing.T) {
+	scope := &Scope{}
+	scope.Where("customers", []ScopeTerm{
+		{"region", ScopeEq, []Value{"EU"}},
+		{"id", ScopeIn, []Value{int64(-7), 2.5, 3.0, []byte{0, 255}, 4}},
+		{"name", ScopeIsNotNull, nil},
+	}, nil)
+	scope.Where("customers", []ScopeTerm{{"id", ScopeGe, []Value{int64(9007199254740993)}}}, nil)
+	scope.Where("orders", nil, []ScopeFollow{{"customer_id", "customers"}})
+	scope.Whole("notes")
+	text, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Scope
+	if err := json.Unmarshal(text, &back); err != nil {
+		t.Fatal(err)
+	}
+	want := Serialize(BucketHashesMsg{Scope: scope})
+	if got := Serialize(BucketHashesMsg{Scope: &back}); !bytes.Equal(got, want) {
+		t.Errorf("scope changed through JSON:\n%s", text)
+	}
+	for _, bad := range []string{`[]`, `{"tables":[{"table":"t","any_of":[{"terms":[{"column":"c","op":"like","values":[]}]}]}]}`,
+		`{"tables":[{"table":"t","any_of":[{"terms":[{"column":"c","op":"=","values":[null]}]}]}]}`} {
+		if err := json.Unmarshal([]byte(bad), &back); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	if _, err := json.Marshal(Scope{Tables: []TableScope{{"t", []ScopeClause{{Terms: []ScopeTerm{{"c", ScopeEq, []Value{nil}}}}}}}}); err == nil {
+		t.Error("marshalled a nil scope value")
+	}
+}
+
 func TestPeerFrameBounds(t *testing.T) {
 	for _, n := range []uint32{0, 1, MaxMessageSize + 1, 0xffffffff} {
 		b := make([]byte, 6)

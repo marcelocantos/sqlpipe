@@ -325,6 +325,7 @@ class Subscription {
 | `std::vector<uint8_t> serialize(const PeerMessage&)` | **Stable** |
 | `PeerMessage deserialize_peer(std::span<const uint8_t>)` | **Stable** |
 | `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
+| `std::string scope_to_json(const Scope&)`, `Scope scope_from_json(std::string_view)` | **Fluid** (new; the form the bindings pass a scope in) |
 | `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; C++ only, SQLite only) |
 | `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
 | `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |

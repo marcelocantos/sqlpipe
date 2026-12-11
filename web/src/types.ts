@@ -133,6 +133,66 @@ export interface ReplicaConfig {
   onProgress?: ProgressCallback;
   onSchemaMismatch?: SchemaMismatchCallback;
   onLog?: LogCallback;
+  /**
+   * Hold only what the subscriptions read: each converge() asks for the
+   * union of scopeOfQuery() over the queries subscribed then. The master
+   * must serve this replica through a MasterView.
+   */
+  scopeFromSubscriptions?: boolean;
+}
+
+// ── Scoped replication ──────────────────────────────────────────
+
+/**
+ * A literal in a scope. A number that is an integer is an INTEGER and any
+ * other number a REAL; write `{real: 3}` for a REAL with an integral value
+ * and a bigint for an integer beyond 2^53. Never null: use `'is null'`.
+ */
+export type ScopeValue = number | bigint | string | Uint8Array | { real: number };
+
+/** The comparison in a ScopeTerm. `'is null'` and `'is not null'` take no value; `'in'` takes one or more. */
+export type ScopeOp = '=' | '<>' | '<' | '<=' | '>' | '>=' | 'is null' | 'is not null' | 'in';
+
+/** `column <op> literal`. */
+export interface ScopeTerm {
+  column: string;
+  op: ScopeOp;
+  values?: ScopeValue[];
+}
+
+/** Admits a row only if the row of `parent` whose rowid `column` holds is in scope. */
+export interface ScopeFollow {
+  column: string;
+  parent: string;
+}
+
+/** Holds when every term and every follow does. An empty clause admits every row. */
+export interface ScopeClause {
+  terms?: ScopeTerm[];
+  follows?: ScopeFollow[];
+}
+
+/** Admits a row of `table` when any clause holds. */
+export interface TableScope {
+  table: string;
+  anyOf: ScopeClause[];
+}
+
+/**
+ * Which rows a replica holds. A table it does not list has no rows in
+ * scope. Set one with Replica.setScope and serve the replica through a
+ * MasterView.
+ */
+export interface Scope {
+  tables: TableScope[];
+}
+
+/** Configuration of a MasterView. */
+export interface MasterViewConfig {
+  /** The rows this replica may ever be sent; whatever it asks for is narrowed to it. */
+  limit?: Scope;
+  /** The replica's scope, decided here; a scope the replica sends is ignored. */
+  fixed?: Scope;
 }
 
 /** Peer configuration. */

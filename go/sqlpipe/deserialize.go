@@ -259,7 +259,56 @@ func deserializeChangeset(r *reader) (ChangesetMsg, error) {
 	if err != nil {
 		return ChangesetMsg{}, err
 	}
-	return ChangesetMsg{Seq: Seq(seq), Data: data}, nil
+	msg := ChangesetMsg{Seq: Seq(seq), Data: data}
+	if !r.atEnd() {
+		flag, err := r.readU8()
+		if err != nil {
+			return ChangesetMsg{}, err
+		}
+		if flag != changesetScoped {
+			return ChangesetMsg{}, errorf(ErrProtocol, "unknown Changeset flags")
+		}
+		msg.Scoped = true
+		if msg.Deletes, err = r.readDeletes(); err != nil {
+			return ChangesetMsg{}, err
+		}
+	}
+	return msg, nil
+}
+
+// readDeletes reads per-table rowids to delete.
+func (r *reader) readDeletes() ([]TableDeletes, error) {
+	delCount, err := r.readU32()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCount(delCount); err != nil {
+		return nil, err
+	}
+	deletes := make([]TableDeletes, delCount)
+	for i := uint32(0); i < delCount; i++ {
+		table, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+		ridCount, err := r.readU32()
+		if err != nil {
+			return nil, err
+		}
+		if err := checkCount(ridCount); err != nil {
+			return nil, err
+		}
+		rowids := make([]int64, ridCount)
+		for j := uint32(0); j < ridCount; j++ {
+			rid, err := r.readI64()
+			if err != nil {
+				return nil, err
+			}
+			rowids[j] = rid
+		}
+		deletes[i] = TableDeletes{Table: table, Rowids: rowids}
+	}
+	return deletes, nil
 }
 
 func deserializeAck(r *reader) (AckMsg, error) {
@@ -350,12 +399,26 @@ func deserializeBucketHashes(r *reader) (BucketHashesMsg, error) {
 	if err != nil {
 		return BucketHashesMsg{}, err
 	}
+	var scope *Scope
+	if !r.atEnd() {
+		flag, err := r.readU8()
+		if err != nil {
+			return BucketHashesMsg{}, err
+		}
+		if flag != bucketHashesScope {
+			return BucketHashesMsg{}, errorf(ErrProtocol, "unknown BucketHashes extension")
+		}
+		if scope, err = r.readScope(); err != nil {
+			return BucketHashesMsg{}, err
+		}
+	}
 	return BucketHashesMsg{
 		Buckets:         buckets,
 		LastSeq:         Seq(lastSeq),
 		ProtocolVersion: protoVer,
 		SchemaVersion:   schemaVer,
 		Round:           round,
+		Scope:           scope,
 	}, nil
 }
 
@@ -464,52 +527,27 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 	if err != nil {
 		return DiffReadyMsg{}, err
 	}
-	delCount, err := r.readU32()
+	deletes, err := r.readDeletes()
 	if err != nil {
 		return DiffReadyMsg{}, err
 	}
-	if err := checkCount(delCount); err != nil {
-		return DiffReadyMsg{}, err
-	}
-	deletes := make([]TableDeletes, delCount)
-	for i := uint32(0); i < delCount; i++ {
-		table, err := r.readString()
-		if err != nil {
-			return DiffReadyMsg{}, err
-		}
-		ridCount, err := r.readU32()
-		if err != nil {
-			return DiffReadyMsg{}, err
-		}
-		if err := checkCount(ridCount); err != nil {
-			return DiffReadyMsg{}, err
-		}
-		rowids := make([]int64, ridCount)
-		for j := uint32(0); j < ridCount; j++ {
-			rid, err := r.readI64()
-			if err != nil {
-				return DiffReadyMsg{}, err
-			}
-			rowids[j] = rid
-		}
-		deletes[i] = TableDeletes{Table: table, Rowids: rowids}
-	}
-	var partial bool
+	var partial, scoped bool
 	var round RoundID
 	if !r.atEnd() {
 		flags, err := r.readU8()
 		if err != nil {
 			return DiffReadyMsg{}, err
 		}
-		if flags&^diffReadyPartial != 0 {
+		if flags&^(diffReadyPartial|diffReadyScoped) != 0 {
 			return DiffReadyMsg{}, errorf(ErrProtocol, "unknown DiffReady flags")
 		}
 		partial = flags&diffReadyPartial != 0
+		scoped = flags&diffReadyScoped != 0
 		id, err := r.readU64()
 		if err != nil {
 			return DiffReadyMsg{}, err
 		}
 		round = RoundID(id)
 	}
-	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial, Round: round}, nil
+	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial, Scoped: scoped, Round: round}, nil
 }

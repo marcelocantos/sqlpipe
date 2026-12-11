@@ -29,6 +29,7 @@ typedef struct sqlpipe_master  sqlpipe_master;
 typedef struct sqlpipe_replica sqlpipe_replica;
 typedef struct sqlpipe_peer    sqlpipe_peer;
 typedef struct sqlpipe_query_watch sqlpipe_query_watch;
+typedef struct sqlpipe_master_view sqlpipe_master_view;
 
 // ── Byte buffer ─────────────────────────────────────────────────
 
@@ -118,6 +119,9 @@ typedef struct {
     // When non-zero, inbound messages queue while a prediction is active
     // (Drafting or Committed). Drain with end_prediction / rollback_prediction.
     uint8_t                     queue_while_predicting;
+    // When non-zero, each converge asks for the union of scope_of_query
+    // over the queries subscribed then (ReplicaConfig::scope_from_subscriptions).
+    uint8_t                     scope_from_subscriptions;
 } sqlpipe_replica_config;
 
 typedef struct {
@@ -193,6 +197,40 @@ sqlpipe_error sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id);
 
 sqlpipe_error sqlpipe_replica_converge(
     sqlpipe_replica* r, sqlpipe_buf* out);
+
+// ── Scoped replication ──────────────────────────────────────────
+//
+// A scope crosses this boundary as JSON (sqlpipe::scope_to_json). SQLite
+// engine only.
+
+// Hold only the rows the scope admits; NULL goes back to holding
+// everything. Takes effect at the next converge.
+sqlpipe_error sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json);
+// The scope last set or derived from the subscriptions, as JSON. An empty
+// buffer means the replica has no scope.
+sqlpipe_error sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out);
+// The scope that holds every row `sql` can read (sqlpipe::scope_of_query).
+sqlpipe_error sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out);
+
+// One replica's view of a master (sqlpipe::MasterView). limit_json and
+// fixed_json are scopes or NULL. Free the view before its master.
+sqlpipe_error sqlpipe_master_view_new(
+    sqlpipe_master* m, const char* limit_json, const char* fixed_json,
+    sqlpipe_master_view** out);
+void sqlpipe_master_view_free(sqlpipe_master_view* v);
+// As sqlpipe_master_handle_message, for this view's replica.
+sqlpipe_error sqlpipe_master_view_handle_message(
+    sqlpipe_master_view* v,
+    const uint8_t* msg_data, size_t msg_len,
+    sqlpipe_buf* out);
+// This replica's share of a flush. `flushed` is the buffer
+// sqlpipe_master_flush returned ([u32 count][[msg][u8 delivery]]...); the
+// result has the same form. Call it for every flush, in order.
+sqlpipe_error sqlpipe_master_view_filter(
+    sqlpipe_master_view* v,
+    const uint8_t* flushed, size_t flushed_len,
+    sqlpipe_buf* out);
+uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v);
 
 void sqlpipe_replica_reset(sqlpipe_replica* r);
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r);

@@ -1,0 +1,435 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package sqlpipe
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+)
+
+// ScopeOp is the comparison in a ScopeTerm.
+type ScopeOp uint8
+
+const (
+	ScopeEq ScopeOp = iota
+	ScopeNe
+	ScopeLt
+	ScopeLe
+	ScopeGt
+	ScopeGe
+	ScopeIsNull    // Takes no value.
+	ScopeIsNotNull // Takes no value.
+	ScopeIn        // Takes one or more values.
+)
+
+// scopeOpNames is the JSON spelling of each ScopeOp, by value.
+var scopeOpNames = [...]string{"=", "<>", "<", "<=", ">", ">=", "is null", "is not null", "in"}
+
+// ScopeTerm is `column <op> literal`. Values holds int64, float64, string
+// or []byte (int is accepted and sent as int64); never nil, use ScopeIsNull.
+type ScopeTerm struct {
+	Column string
+	Op     ScopeOp
+	Values []Value
+}
+
+// ScopeFollow admits a row only if the row of Parent it refers to is in
+// scope: Column holds that parent row's rowid.
+type ScopeFollow struct {
+	Column string
+	Parent string
+}
+
+// ScopeClause holds when every term and every follow does. An empty clause
+// admits every row.
+type ScopeClause struct {
+	Terms   []ScopeTerm
+	Follows []ScopeFollow
+}
+
+// TableScope admits a row of Table when any clause holds.
+type TableScope struct {
+	Table string
+	AnyOf []ScopeClause
+}
+
+// Scope says which rows a replica holds (docs/scoped-replication.md). A
+// table it does not list has no rows in scope. Set one with
+// Replica.SetScope and serve the replica through a MasterView.
+type Scope struct {
+	Tables []TableScope
+}
+
+// Whole adds every row of table.
+func (s *Scope) Whole(table string) *Scope {
+	return s.Where(table, nil, nil)
+}
+
+// Where adds the rows of table for which every term and follow holds. A
+// second call for the same table adds an alternative.
+func (s *Scope) Where(table string, terms []ScopeTerm, follows []ScopeFollow) *Scope {
+	clause := ScopeClause{Terms: terms, Follows: follows}
+	for i := range s.Tables {
+		if s.Tables[i].Table == table {
+			s.Tables[i].AnyOf = append(s.Tables[i].AnyOf, clause)
+			return s
+		}
+	}
+	s.Tables = append(s.Tables, TableScope{Table: table, AnyOf: []ScopeClause{clause}})
+	return s
+}
+
+// ── JSON: the form a scope crosses the C boundary in ────────────
+
+// maxSafeJSONInt is the largest magnitude a JSON number holds exactly in
+// every reader (2^53); integers beyond it are written as {"int": "…"}.
+const maxSafeJSONInt = 1 << 53
+
+type scopeJSON struct {
+	Tables []tableScopeJSON `json:"tables"`
+}
+
+type tableScopeJSON struct {
+	Table string            `json:"table"`
+	AnyOf []scopeClauseJSON `json:"any_of"`
+}
+
+type scopeClauseJSON struct {
+	Terms   []scopeTermJSON   `json:"terms"`
+	Follows []scopeFollowJSON `json:"follows"`
+}
+
+type scopeTermJSON struct {
+	Column string            `json:"column"`
+	Op     string            `json:"op"`
+	Values []json.RawMessage `json:"values"`
+}
+
+type scopeFollowJSON struct {
+	Column string `json:"column"`
+	Parent string `json:"parent"`
+}
+
+// scopeInt normalises the integer types a caller may put in Values.
+func scopeInt(v Value) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	}
+	return 0, false
+}
+
+func scopeValueJSON(v Value) (json.RawMessage, error) {
+	if n, ok := scopeInt(v); ok {
+		if n > -maxSafeJSONInt && n < maxSafeJSONInt {
+			return json.Marshal(n)
+		}
+		return json.Marshal(map[string]string{"int": strconv.FormatInt(n, 10)})
+	}
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, errorf(ErrProtocol, "scope value is not a finite number")
+		}
+		return json.Marshal(map[string]float64{"real": x})
+	case string:
+		return json.Marshal(x)
+	case []byte:
+		return json.Marshal(map[string]string{"blob": hex.EncodeToString(x)})
+	}
+	return nil, errorf(ErrProtocol, "scope value of type %T; use int64, float64, string or []byte", v)
+}
+
+// MarshalJSON writes the form sqlpipe::scope_from_json reads.
+func (s Scope) MarshalJSON() ([]byte, error) {
+	out := scopeJSON{Tables: []tableScopeJSON{}}
+	for _, t := range s.Tables {
+		jt := tableScopeJSON{Table: t.Table, AnyOf: []scopeClauseJSON{}}
+		for _, c := range t.AnyOf {
+			jc := scopeClauseJSON{Terms: []scopeTermJSON{}, Follows: []scopeFollowJSON{}}
+			for _, term := range c.Terms {
+				if int(term.Op) >= len(scopeOpNames) {
+					return nil, errorf(ErrProtocol, "unknown scope operator %d", term.Op)
+				}
+				jterm := scopeTermJSON{Column: term.Column, Op: scopeOpNames[term.Op], Values: []json.RawMessage{}}
+				for _, v := range term.Values {
+					raw, err := scopeValueJSON(v)
+					if err != nil {
+						return nil, err
+					}
+					jterm.Values = append(jterm.Values, raw)
+				}
+				jc.Terms = append(jc.Terms, jterm)
+			}
+			for _, f := range c.Follows {
+				jc.Follows = append(jc.Follows, scopeFollowJSON(f))
+			}
+			jt.AnyOf = append(jt.AnyOf, jc)
+		}
+		out.Tables = append(out.Tables, jt)
+	}
+	return json.Marshal(out)
+}
+
+func scopeValueFromJSON(raw json.RawMessage) (Value, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, errorf(ErrProtocol, "scope JSON: %v", err)
+	}
+	switch x := v.(type) {
+	case string:
+		return x, nil
+	case json.Number:
+		if n, err := strconv.ParseInt(x.String(), 10, 64); err == nil {
+			return n, nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return nil, errorf(ErrProtocol, "scope JSON: number %s", x)
+		}
+		return f, nil
+	case map[string]any:
+		if len(x) == 1 {
+			if text, ok := x["int"].(string); ok {
+				n, err := strconv.ParseInt(text, 10, 64)
+				if err != nil {
+					return nil, errorf(ErrProtocol, `scope JSON: "int" is not a 64-bit integer`)
+				}
+				return n, nil
+			}
+			if num, ok := x["real"].(json.Number); ok {
+				f, err := num.Float64()
+				if err != nil {
+					return nil, errorf(ErrProtocol, "scope JSON: number %s", num)
+				}
+				return f, nil
+			}
+			if text, ok := x["blob"].(string); ok {
+				b, err := hex.DecodeString(text)
+				if err != nil {
+					return nil, errorf(ErrProtocol, `scope JSON: "blob" is not hex`)
+				}
+				return b, nil
+			}
+		}
+	}
+	return nil, errorf(ErrProtocol, "scope JSON: unsupported value %s", raw)
+}
+
+// UnmarshalJSON reads the form sqlpipe::scope_to_json writes.
+func (s *Scope) UnmarshalJSON(data []byte) error {
+	var in scopeJSON
+	if err := json.Unmarshal(data, &in); err != nil {
+		return errorf(ErrProtocol, "scope JSON: %v", err)
+	}
+	out := Scope{}
+	for _, jt := range in.Tables {
+		t := TableScope{Table: jt.Table}
+		for _, jc := range jt.AnyOf {
+			var c ScopeClause
+			for _, jterm := range jc.Terms {
+				term := ScopeTerm{Column: jterm.Column}
+				known := false
+				for op, name := range scopeOpNames {
+					if name == jterm.Op {
+						term.Op, known = ScopeOp(op), true
+					}
+				}
+				if !known {
+					return errorf(ErrProtocol, "scope JSON: unknown operator %q", jterm.Op)
+				}
+				for _, raw := range jterm.Values {
+					v, err := scopeValueFromJSON(raw)
+					if err != nil {
+						return err
+					}
+					term.Values = append(term.Values, v)
+				}
+				c.Terms = append(c.Terms, term)
+			}
+			for _, jf := range jc.Follows {
+				c.Follows = append(c.Follows, ScopeFollow(jf))
+			}
+			t.AnyOf = append(t.AnyOf, c)
+		}
+		out.Tables = append(out.Tables, t)
+	}
+	*s = out
+	return nil
+}
+
+// ── Wire: BucketHashesMsg.Scope ─────────────────────────────────
+
+// Sizes a decoded scope may reach; the native decoder enforces the same.
+const (
+	maxScopeTables  = 1024
+	maxScopeClauses = 256
+	maxScopeTerms   = 256
+	maxScopeValues  = 65536
+)
+
+// A scope literal on the wire: [u8 type] then i64, f64 bits, or
+// length-prefixed bytes.
+const (
+	scopeValueInteger byte = 1
+	scopeValueReal    byte = 2
+	scopeValueText    byte = 3
+	scopeValueBlob    byte = 4
+)
+
+// putScope appends a scope. A value of a type the wire cannot carry panics:
+// Serialize has no error return, and such a scope is a programming error.
+func putScope(buf []byte, s *Scope) []byte {
+	buf = putU32(buf, uint32(len(s.Tables)))
+	for _, t := range s.Tables {
+		buf = putString(buf, t.Table)
+		buf = putU32(buf, uint32(len(t.AnyOf)))
+		for _, c := range t.AnyOf {
+			buf = putU32(buf, uint32(len(c.Terms)))
+			for _, term := range c.Terms {
+				buf = putString(buf, term.Column)
+				buf = append(buf, byte(term.Op))
+				buf = putU32(buf, uint32(len(term.Values)))
+				for _, v := range term.Values {
+					if n, ok := scopeInt(v); ok {
+						buf = putI64(append(buf, scopeValueInteger), n)
+						continue
+					}
+					switch x := v.(type) {
+					case float64:
+						buf = putU64(append(buf, scopeValueReal), math.Float64bits(x))
+					case string:
+						buf = putString(append(buf, scopeValueText), x)
+					case []byte:
+						buf = putU32(append(buf, scopeValueBlob), uint32(len(x)))
+						buf = append(buf, x...)
+					default:
+						panic(fmt.Sprintf("sqlpipe: scope value of type %T; use int64, float64, string or []byte", v))
+					}
+				}
+			}
+			buf = putU32(buf, uint32(len(c.Follows)))
+			for _, f := range c.Follows {
+				buf = putString(buf, f.Column)
+				buf = putString(buf, f.Parent)
+			}
+		}
+	}
+	return buf
+}
+
+func (r *reader) readBounded(limit uint32, what string) (uint32, error) {
+	n, err := r.readU32()
+	if err != nil {
+		return 0, err
+	}
+	if n > limit {
+		return 0, errorf(ErrProtocol, "scope has too many %s", what)
+	}
+	return n, nil
+}
+
+func (r *reader) readScope() (*Scope, error) {
+	s := &Scope{}
+	tables, err := r.readBounded(maxScopeTables, "tables")
+	if err != nil {
+		return nil, err
+	}
+	s.Tables = make([]TableScope, tables)
+	for ti := range s.Tables {
+		t := &s.Tables[ti]
+		if t.Table, err = r.readString(); err != nil {
+			return nil, err
+		}
+		clauses, err := r.readBounded(maxScopeClauses, "clauses")
+		if err != nil {
+			return nil, err
+		}
+		t.AnyOf = make([]ScopeClause, clauses)
+		for ci := range t.AnyOf {
+			c := &t.AnyOf[ci]
+			terms, err := r.readBounded(maxScopeTerms, "terms")
+			if err != nil {
+				return nil, err
+			}
+			for range terms {
+				var term ScopeTerm
+				if term.Column, err = r.readString(); err != nil {
+					return nil, err
+				}
+				op, err := r.readU8()
+				if err != nil {
+					return nil, err
+				}
+				if ScopeOp(op) > ScopeIn {
+					return nil, errorf(ErrProtocol, "unknown scope operator")
+				}
+				term.Op = ScopeOp(op)
+				values, err := r.readBounded(maxScopeValues, "values")
+				if err != nil {
+					return nil, err
+				}
+				for range values {
+					v, err := r.readScopeValue()
+					if err != nil {
+						return nil, err
+					}
+					term.Values = append(term.Values, v)
+				}
+				c.Terms = append(c.Terms, term)
+			}
+			follows, err := r.readBounded(maxScopeTerms, "follows")
+			if err != nil {
+				return nil, err
+			}
+			for range follows {
+				var f ScopeFollow
+				if f.Column, err = r.readString(); err != nil {
+					return nil, err
+				}
+				if f.Parent, err = r.readString(); err != nil {
+					return nil, err
+				}
+				c.Follows = append(c.Follows, f)
+			}
+		}
+	}
+	return s, nil
+}
+
+func (r *reader) readScopeValue() (Value, error) {
+	tag, err := r.readU8()
+	if err != nil {
+		return nil, err
+	}
+	switch tag {
+	case scopeValueInteger:
+		return r.readI64()
+	case scopeValueReal:
+		bits, err := r.readU64()
+		if err != nil {
+			return nil, err
+		}
+		return math.Float64frombits(bits), nil
+	case scopeValueText:
+		return r.readString()
+	case scopeValueBlob:
+		fp, err := r.readFingerprint() // length-prefixed bytes
+		if err != nil {
+			return nil, err
+		}
+		return []byte(fp), nil
+	}
+	return nil, errorf(ErrProtocol, "unknown scope value type")
+}

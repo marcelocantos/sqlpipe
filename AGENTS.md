@@ -52,8 +52,9 @@ channels, for QUIC-like stacks). Each `Link` runner (`RunMaster`,
 transport: `ws.Server` serves a Master to many replicas and makes every
 call into it under its own lock (`Server.Flush`, not `Master.Flush`;
 `Server.Close` before `Master.Close`), and `ws.Client` keeps a Replica
-connected, redialling with backoff and converging on every connect. Its
-tests run over a real socket. It adds the module's second dependency,
+connected, redialling with backoff and converging on every connect.
+`ws.Server.View` gives each connection its own `MasterView` (scoped
+replication). Its tests run over a real socket. It adds the module's second dependency,
 `github.com/coder/websocket`.
 
 When the core or bundled dependencies change, run `scripts/bundle-deps.sh`.
@@ -108,7 +109,11 @@ cd web && npx tsc && node dist/test/smoke.test.js
 
 **Reduced surface:** no prediction API. All bindings share HandleResult
 framing: `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild Wasm and
-TS together. Smoke covers handshake + live insert + QueryWatch + converge.
+TS together. Smoke covers handshake + live insert + QueryWatch + converge
++ scoped replication. Every Wasm object is compiled with `-fexceptions`
+(`wasm_cxxflags`): without it Emscripten drops the shim's catch blocks and
+a native error reaches JavaScript as a `CppException`, not a
+`SqlpipeError`. The smoke test requires a `SqlpipeError`.
 
 `cv wasm` links the module twice: `build/wasm/sqlpipe.js` for a script
 tag (the demos), and `web/dist/sqlpipe.mjs`, an ES module that ships in
@@ -279,7 +284,13 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   flush: touched rows re-read from the database, upserted if in scope
   and deleted if not, plus the rows that follow a row that moved. The
   session machines know nothing of scopes: it all lives in effects, and
-  a scoped message is never trusted on its sequence.
+  a scoped message is never trusted on its sequence. The master's
+  `BucketCache` also keeps hashes per (table, predicate); an entry is
+  dropped when a table its predicate follows is written. The bindings
+  pass a scope as JSON (`scope_to_json` / `scope_from_json`), through
+  `sqlpipe_master_view_*` and `sqlpipe_replica_set_scope` in the C API
+  and their twins in `web/sqlpipe_wapi.cpp`; Go also carries the scoped
+  wire fields in its own codec, ratcheted in `testdata/wire.json`.
 - **Rows outside change capture.** A master's sequence says what a
   replica holds only if every row change became a changeset. Two things
   break that: a commit that was never flushed before the process stopped

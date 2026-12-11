@@ -17,6 +17,7 @@
 #include <format>
 #include <lz4.h>
 #include <nlohmann/json.hpp>
+#include <charconv>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -1868,8 +1869,24 @@ std::vector<BucketHashEntry> compute_all_buckets(
 //     the tables in full and leaves the cache as it was;
 //   - a tracker that has grown past kMaxTrackerBytes.
 // A new Master or Replica starts with no cache.
+//
+// A master also keeps the hashes of the rows a scope admits, one entry per
+// (table, predicate). Such an entry is dropped when any table its
+// predicate follows is written, since that can move rows in or out of
+// scope without their being written; a write to its own table rehashes
+// the buckets written, through the predicate.
+struct ScopeSql;
+
 class BucketCache {
 public:
+    /// Scoped entries kept at most; the least recently used go first.
+    static constexpr std::size_t kMaxScopedEntries = 256;
+
+    /// What compute_scoped_buckets returns, for the same arguments.
+    std::vector<BucketHashEntry> scoped(
+            sqlite3* db, const std::set<std::string>* filter,
+            const ScopeSql& scope, std::int64_t bucket_size, bool incremental);
+
     /// The tracker holds the old values of every row written since the last
     /// computation. Past this much, rehashing everything is the cheaper way
     /// to find out what changed.
@@ -1895,17 +1912,8 @@ public:
             return result;
         }
 
-        // Read both versions before any row: a foreign commit that lands
-        // while the rows are being read then shows up on the next call.
-        auto data_version = pragma_int(db, "PRAGMA data_version");
-        auto schema_version = pragma_int(db, "PRAGMA schema_version");
-        if (valid_ && (data_version != data_version_ ||
-                       schema_version != schema_version_ ||
-                       bucket_size != bucket_size_)) {
-            drop();
-        }
-
-        if (!valid_) {
+        sync(db, bucket_size);
+        if (!whole_) {
             tables_.clear();
             for (const auto& table : get_tracked_tables(db, filter)) {
                 auto& buckets = tables_.emplace_back(table, Buckets{}).second;
@@ -1915,33 +1923,17 @@ public:
                 }
             }
             ++full_scans;
-            data_version_ = data_version;
-            schema_version_ = schema_version;
-            bucket_size_ = bucket_size;
-            valid_ = true;
+            whole_ = true;
         } else {
-            for (auto& [table, dirty] : take_dirty(db, bucket_size)) {
-                auto it = std::find_if(tables_.begin(), tables_.end(),
-                    [&](const auto& t) { return t.first == table; });
-                if (it == tables_.end()) continue;
-                for (auto k : dirty) {
-                    auto blo = saturating_mul_bucket(k, bucket_size);
-                    auto bhi = bucket_hi_inclusive(blo, bucket_size);
-                    auto rows = compute_row_hashes(db, table, blo, bhi);
-                    rows_hashed += rows.size();
-                    if (rows.empty()) {
-                        it->second.erase(k);
-                        continue;
-                    }
-                    std::uint64_t hash = 0;
-                    for (const auto& row : rows) {
-                        hash ^= hash_bucket_entry(row.rowid, row.hash);
-                    }
-                    it->second[k] = BucketInfo{
-                        blo, bhi, hash, static_cast<std::int64_t>(rows.size())};
+            for (auto& [table, buckets] : tables_) {
+                auto it = pending_.find(table);
+                if (it == pending_.end()) continue;
+                for (auto k : it->second) {
+                    rehash(db, table, nullptr, k, bucket_size, buckets);
                 }
             }
         }
+        pending_.clear();
         start_tracker(db);
 
         std::vector<BucketHashEntry> result;
@@ -1957,6 +1949,9 @@ public:
     void drop() {
         tracker_ = SessionGuard{};
         tables_.clear();
+        pending_.clear();
+        scoped_.clear();
+        whole_ = false;
         valid_ = false;
     }
 
@@ -1980,6 +1975,69 @@ private:
         return sqlite3_column_int64(stmt.get(), 0);
     }
 
+    /// One kept scoped table: the buckets of the rows `where` admits.
+    struct ScopedEntry {
+        Buckets buckets;
+        /// The tables its predicate follows, directly or through others.
+        std::set<std::string> parents;
+        /// Buckets written since they were last hashed.
+        std::set<std::int64_t> pending;
+        std::uint64_t used = 0;
+    };
+
+    /// Bring the cache up to the database as it is now: drop it if
+    /// something it cannot account for happened, otherwise note which
+    /// buckets this connection has written since the last call.
+    void sync(sqlite3* db, std::int64_t bucket_size) {
+        // Read both versions before any row: a foreign commit that lands
+        // while the rows are being read then shows up on the next call.
+        auto data_version = pragma_int(db, "PRAGMA data_version");
+        auto schema_version = pragma_int(db, "PRAGMA schema_version");
+        if (valid_ && (data_version != data_version_ ||
+                       schema_version != schema_version_ ||
+                       bucket_size != bucket_size_)) {
+            drop();
+        }
+        if (!valid_) {
+            data_version_ = data_version;
+            schema_version_ = schema_version;
+            bucket_size_ = bucket_size;
+            valid_ = true;
+            return;
+        }
+        for (auto& [table, dirty] : take_dirty(db, bucket_size)) {
+            if (whole_) pending_[table].insert(dirty.begin(), dirty.end());
+            for (auto it = scoped_.begin(); it != scoped_.end();) {
+                if (it->second.parents.contains(table)) {
+                    it = scoped_.erase(it);
+                    continue;
+                }
+                if (it->first.first == table) {
+                    it->second.pending.insert(dirty.begin(), dirty.end());
+                }
+                ++it;
+            }
+        }
+    }
+
+    /// Hash bucket `k` of `table` again, through `where` if given.
+    void rehash(sqlite3* db, const std::string& table, const std::string* where,
+                std::int64_t k, std::int64_t bucket_size, Buckets& buckets) {
+        auto blo = saturating_mul_bucket(k, bucket_size);
+        auto bhi = bucket_hi_inclusive(blo, bucket_size);
+        auto rows = compute_row_hashes(db, table, blo, bhi, where);
+        rows_hashed += rows.size();
+        if (rows.empty()) {
+            buckets.erase(k);
+            return;
+        }
+        std::uint64_t hash = 0;
+        for (const auto& row : rows) {
+            hash ^= hash_bucket_entry(row.rowid, row.hash);
+        }
+        buckets[k] = BucketInfo{blo, bhi, hash, static_cast<std::int64_t>(rows.size())};
+    }
+
     void start_tracker(sqlite3* db) {
         tracker_ = SessionGuard{};
         sqlite3_session* raw = nullptr;
@@ -1989,7 +2047,13 @@ private:
                         std::string("sqlite3session_create: ") + sqlite3_errmsg(db));
         }
         tracker_ = SessionGuard(raw);
-        for (const auto& [table, buckets] : tables_) {
+        std::set<std::string> watched;
+        for (const auto& [table, buckets] : tables_) watched.insert(table);
+        for (const auto& [key, entry] : scoped_) {
+            watched.insert(key.first);
+            watched.insert(entry.parents.begin(), entry.parents.end());
+        }
+        for (const auto& table : watched) {
             rc = sqlite3session_attach(raw, table.c_str());
             if (rc != SQLITE_OK) {
                 throw Error(ErrorCode::SqliteError,
@@ -2056,12 +2120,21 @@ private:
         return dirty;
     }
 
+    /// The versions below are recorded and the tracker has seen every write
+    /// since. Says nothing about which hashes are kept.
     bool valid_ = false;
+    /// tables_ holds every tracked table.
+    bool whole_ = false;
     std::int64_t data_version_ = 0;
     std::int64_t schema_version_ = 0;
     std::int64_t bucket_size_ = 0;
     /// In get_tracked_tables order, which is the order of the result.
     std::vector<std::pair<std::string, Buckets>> tables_;
+    /// Table → buckets of tables_ written since they were last hashed.
+    std::map<std::string, std::set<std::int64_t>> pending_;
+    /// (table, predicate) → the buckets of the rows the predicate admits.
+    std::map<std::pair<std::string, std::string>, ScopedEntry> scoped_;
+    std::uint64_t clock_ = 0;
     SessionGuard tracker_;
 };
 
@@ -2310,6 +2383,79 @@ std::vector<BucketHashEntry> compute_scoped_buckets(
             result.push_back(std::move(entry));
         }
     }
+    return result;
+}
+
+std::vector<BucketHashEntry> BucketCache::scoped(
+        sqlite3* db, const std::set<std::string>* filter,
+        const ScopeSql& scope, std::int64_t bucket_size, bool incremental) {
+    require_positive_bucket_size(bucket_size);
+    if (!incremental || sqlite3_get_autocommit(db) == 0) {
+        if (!incremental) drop();
+        auto result = compute_scoped_buckets(db, filter, scope, bucket_size);
+        for (const auto& b : result) {
+            rows_hashed += static_cast<std::uint64_t>(b.row_count);
+        }
+        return result;
+    }
+    sync(db, bucket_size);
+
+    // Table → every table its predicate reads rows of, besides its own.
+    std::map<std::string, std::set<std::string>> parents;
+    for (const auto& [parent, followers] : scope.followers) {
+        for (const auto& [table, column] : followers) parents[table].insert(parent);
+    }
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (auto& [table, mine] : parents) {
+            auto before = mine.size();
+            for (const auto& p : std::set<std::string>(mine)) {
+                if (auto it = parents.find(p); it != parents.end() && p != table) {
+                    mine.insert(it->second.begin(), it->second.end());
+                }
+            }
+            grew = grew || mine.size() != before;
+        }
+    }
+
+    std::vector<BucketHashEntry> result;
+    for (const auto& table : get_tracked_tables(db, filter)) {
+        auto w = scope.where.find(table);
+        if (w == scope.where.end()) continue;
+        auto [it, fresh] = scoped_.try_emplace({table, w->second});
+        auto& entry = it->second;
+        if (fresh) {
+            entry.parents = parents[table];
+            auto rows = compute_row_hashes(
+                db, table, std::numeric_limits<std::int64_t>::min(),
+                std::numeric_limits<std::int64_t>::max(), &w->second);
+            rows_hashed += rows.size();
+            for (const auto& row : rows) {
+                auto k = floor_div_bucket(row.rowid, bucket_size);
+                auto blo = saturating_mul_bucket(k, bucket_size);
+                auto [b, made] = entry.buckets.try_emplace(
+                    k, BucketInfo{blo, bucket_hi_inclusive(blo, bucket_size), 0, 0});
+                b->second.hash ^= hash_bucket_entry(row.rowid, row.hash);
+                ++b->second.count;
+            }
+        } else {
+            for (auto k : entry.pending) {
+                rehash(db, table, &w->second, k, bucket_size, entry.buckets);
+            }
+        }
+        entry.pending.clear();
+        entry.used = ++clock_;
+        for (const auto& [k, b] : entry.buckets) {
+            result.push_back(BucketHashEntry{table, b.lo, b.hi, b.hash, b.count});
+        }
+    }
+    while (scoped_.size() > kMaxScopedEntries) {
+        scoped_.erase(std::min_element(
+            scoped_.begin(), scoped_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            }));
+    }
+    start_tracker(db);
     return result;
 }
 
@@ -4470,13 +4616,11 @@ struct Master::Impl {
         // Compute our own bucket hashes.
         self.report(DiffPhase::ComputingBuckets, {},
                0, static_cast<std::int64_t>(self.tracked_tables.size()));
-        // A scope's hashes are of the rows it admits and are not kept:
-        // the cache is of whole tables.
         auto my_buckets = self.pg ? self.pg->buckets()
             : self.active_scope
-            ? detail::compute_scoped_buckets(
+            ? self.bucket_cache.scoped(
                   self.db, self.filter(), *self.active_scope,
-                  self.config.bucket_size)
+                  self.config.bucket_size, self.config.incremental_hashes)
             : self.bucket_cache.all(
                   self.db, self.filter(), self.config.bucket_size,
                   self.config.incremental_hashes);
@@ -8201,24 +8345,270 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     // is not in the text), and one scan of the table (a self-join's other
     // side is not restricted).
     std::map<std::string, std::vector<std::vector<detail::ResolvedPredicate>>> scans;
+    std::vector<detail::JoinEquality> joins;
     auto shape = scan_query_shape(sql);
     if (!shape.outer_join && !shape.parameters) {
         auto ra = detail::sql_to_ra(sql, detail::build_schema_map(db));
         if (ra && shape.selects == 1 + count_set_ops(ra.get())) {
             scan_predicates(ra.get(), {}, scans);
+            detail::collect_equijoins(ra.get(), joins);
+        }
+    }
+    auto scanned_once = [&](const std::string& table) {
+        auto it = scans.find(table);
+        return it != scans.end() && it->second.size() == 1;
+    };
+
+    std::map<std::string, ScopeClause> clauses;
+    for (const auto& table : tables) {
+        auto& clause = clauses[table];
+        if (!scanned_once(table)) continue;
+        for (const auto& p : scans[table][0]) {
+            if (auto term = to_scope_term(p)) clause.terms.push_back(std::move(*term));
+        }
+    }
+
+    // An inner equijoin on a parent's key: a row of the child reaches the
+    // result only beside the parent row it names, so the child needs only
+    // the rows that name a parent row in scope. Worth saying when the
+    // parent is narrowed, and only while the follows form no cycle.
+    auto rowid_alias = [&](const std::string& table) -> std::string {
+        auto stmt = detail::prepare(db,
+            "SELECT name, upper(type) FROM pragma_table_info(?1) WHERE pk > 0");
+        sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+        std::string name;
+        int keys = 0;
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            ++keys;
+            auto* type = sqlite3_column_text(stmt.get(), 1);
+            if (type && std::string(reinterpret_cast<const char*>(type)) == "INTEGER") {
+                name = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+            }
+        }
+        if (keys != 1 || name.empty()) return {};
+        // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
+        auto idx = detail::prepare(db,
+            "SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk'");
+        sqlite3_bind_text(idx.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+        return sqlite3_step(idx.get()) == SQLITE_ROW ? std::string{} : name;
+    };
+    auto reaches = [&](const std::string& from, const std::string& to) {
+        std::set<std::string> seen;
+        std::vector<std::string> todo{from};
+        while (!todo.empty()) {
+            auto table = std::move(todo.back());
+            todo.pop_back();
+            if (table == to) return true;
+            if (!seen.insert(table).second) continue;
+            for (const auto& f : clauses[table].follows) todo.push_back(f.parent);
+        }
+        return false;
+    };
+    for (bool added = true; added;) {
+        added = false;
+        for (const auto& eq : joins) {
+            for (bool swap : {false, true}) {
+                const auto& child = swap ? eq.right_table : eq.left_table;
+                const auto& column = swap ? eq.right_column : eq.left_column;
+                const auto& parent = swap ? eq.left_table : eq.right_table;
+                const auto& key = swap ? eq.left_column : eq.right_column;
+                if (child == parent || !scanned_once(child) || !scanned_once(parent) ||
+                    !clauses.contains(child) || !clauses.contains(parent)) {
+                    continue;
+                }
+                const auto& pc = clauses[parent];
+                if (pc.terms.empty() && pc.follows.empty()) continue;
+                auto alias = rowid_alias(parent);
+                if (alias.empty() || sqlite3_stricmp(alias.c_str(), key.c_str()) != 0) continue;
+                auto& follows = clauses[child].follows;
+                bool have = std::any_of(follows.begin(), follows.end(), [&](const auto& f) {
+                    return f.parent == parent &&
+                           sqlite3_stricmp(f.column.c_str(), column.c_str()) == 0;
+                });
+                if (have || reaches(parent, child)) continue;
+                follows.push_back({column, parent});
+                added = true;
+            }
         }
     }
 
     Scope scope;
-    for (const auto& table : tables) {
-        ScopeClause clause;
-        auto it = scans.find(table);
-        if (it != scans.end() && it->second.size() == 1) {
-            for (const auto& p : it->second[0]) {
-                if (auto term = to_scope_term(p)) clause.terms.push_back(std::move(*term));
-            }
-        }
+    for (auto& [table, clause] : clauses) {
         scope.tables.push_back({table, {std::move(clause)}});
+    }
+    return scope;
+}
+
+// ── Scopes as JSON ──────────────────────────────────────────────
+//
+// The form the bindings pass a scope in. Like the wire form it is data:
+// nothing in it reaches SQL without ScopeCompiler.
+
+namespace {
+
+constexpr std::pair<ScopeOp, const char*> kScopeOpNames[] = {
+    {ScopeOp::Eq, "="},        {ScopeOp::Ne, "<>"},
+    {ScopeOp::Lt, "<"},        {ScopeOp::Le, "<="},
+    {ScopeOp::Gt, ">"},        {ScopeOp::Ge, ">="},
+    {ScopeOp::IsNull, "is null"}, {ScopeOp::IsNotNull, "is not null"},
+    {ScopeOp::In, "in"},
+};
+
+[[noreturn]] void bad_scope_json(const std::string& what) {
+    throw Error(ErrorCode::ProtocolError, "scope JSON: " + what);
+}
+
+nlohmann::json scope_value_to_json(const Value& v) {
+    if (auto* i = std::get_if<std::int64_t>(&v)) {
+        // Beyond 2^53 a JSON number does not survive JavaScript.
+        constexpr std::int64_t kSafe = std::int64_t{1} << 53;
+        if (*i > -kSafe && *i < kSafe) return *i;
+        return {{"int", std::to_string(*i)}};
+    }
+    if (auto* d = std::get_if<double>(&v)) return {{"real", *d}};
+    if (auto* t = std::get_if<std::string>(&v)) return *t;
+    if (auto* b = std::get_if<std::vector<std::uint8_t>>(&v)) {
+        static const char* hex = "0123456789abcdef";
+        std::string text;
+        for (auto byte : *b) {
+            text += hex[byte >> 4];
+            text += hex[byte & 15];
+        }
+        return {{"blob", text}};
+    }
+    bad_scope_json("a value cannot be NULL");
+}
+
+Value scope_value_from_json(const nlohmann::json& j) {
+    if (j.is_number_unsigned() &&
+        j.get<std::uint64_t>() > static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max())) {
+        bad_scope_json("an integer does not fit in 64 bits");
+    }
+    if (j.is_number_integer()) return j.get<std::int64_t>();
+    if (j.is_number_float()) return j.get<double>();
+    if (j.is_string()) return j.get<std::string>();
+    if (j.is_object() && j.size() == 1) {
+        if (auto it = j.find("int"); it != j.end() && it->is_string()) {
+            const auto& text = it->get_ref<const std::string&>();
+            std::int64_t n = 0;
+            auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+            if (ec != std::errc{} || end != text.data() + text.size()) {
+                bad_scope_json("\"int\" is not a 64-bit integer");
+            }
+            return n;
+        }
+        if (auto it = j.find("real"); it != j.end() && it->is_number()) {
+            return it->get<double>();
+        }
+        if (auto it = j.find("blob"); it != j.end() && it->is_string()) {
+            const auto& text = it->get_ref<const std::string&>();
+            if (text.size() % 2) bad_scope_json("\"blob\" has an odd number of hex digits");
+            auto digit = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                bad_scope_json("\"blob\" is not hex");
+            };
+            std::vector<std::uint8_t> bytes;
+            for (std::size_t i = 0; i < text.size(); i += 2) {
+                bytes.push_back(static_cast<std::uint8_t>(
+                    digit(text[i]) << 4 | digit(text[i + 1])));
+            }
+            return bytes;
+        }
+    }
+    bad_scope_json("a value is a number, a string, {\"int\": \"…\"}, "
+                   "{\"real\": n} or {\"blob\": \"hex\"}");
+}
+
+const nlohmann::json& scope_member(const nlohmann::json& j, const char* key,
+                                   nlohmann::json::value_t type) {
+    auto it = j.find(key);
+    if (it == j.end() || it->type() != type) {
+        bad_scope_json(std::string("missing or mistyped \"") + key + "\"");
+    }
+    return *it;
+}
+
+/// An array member that may be left out.
+const nlohmann::json& scope_list(const nlohmann::json& j, const char* key) {
+    static const nlohmann::json empty = nlohmann::json::array();
+    auto it = j.find(key);
+    if (it == j.end()) return empty;
+    if (!it->is_array()) bad_scope_json(std::string("\"") + key + "\" is not an array");
+    return *it;
+}
+
+}  // namespace
+
+std::string scope_to_json(const Scope& scope) {
+    using nlohmann::json;
+    json tables = json::array();
+    for (const auto& t : scope.tables) {
+        json any_of = json::array();
+        for (const auto& clause : t.any_of) {
+            json terms = json::array(), follows = json::array();
+            for (const auto& term : clause.terms) {
+                const char* op = nullptr;
+                for (const auto& [code, name] : kScopeOpNames) {
+                    if (code == term.op) op = name;
+                }
+                if (!op) bad_scope_json("unknown operator");
+                json values = json::array();
+                for (const auto& v : term.values) values.push_back(scope_value_to_json(v));
+                terms.push_back({{"column", term.column}, {"op", op}, {"values", values}});
+            }
+            for (const auto& f : clause.follows) {
+                follows.push_back({{"column", f.column}, {"parent", f.parent}});
+            }
+            any_of.push_back({{"terms", terms}, {"follows", follows}});
+        }
+        tables.push_back({{"table", t.table}, {"any_of", any_of}});
+    }
+    return json{{"tables", tables}}.dump();
+}
+
+Scope scope_from_json(std::string_view text) {
+    using nlohmann::json;
+    auto root = json::parse(text, nullptr, false);
+    if (!root.is_object()) bad_scope_json("not a JSON object");
+    Scope scope;
+    for (const auto& t : scope_list(root, "tables")) {
+        if (!t.is_object()) bad_scope_json("a table is not an object");
+        TableScope table;
+        table.table = scope_member(t, "table", json::value_t::string).get<std::string>();
+        for (const auto& c : scope_list(t, "any_of")) {
+            if (!c.is_object()) bad_scope_json("a clause is not an object");
+            ScopeClause clause;
+            for (const auto& tm : scope_list(c, "terms")) {
+                if (!tm.is_object()) bad_scope_json("a term is not an object");
+                ScopeTerm term;
+                term.column = scope_member(tm, "column", json::value_t::string).get<std::string>();
+                const auto& op = scope_member(tm, "op", json::value_t::string)
+                                     .get_ref<const std::string&>();
+                bool known = false;
+                for (const auto& [code, name] : kScopeOpNames) {
+                    if (op == name) {
+                        term.op = code;
+                        known = true;
+                    }
+                }
+                if (!known) bad_scope_json("unknown operator \"" + op + "\"");
+                for (const auto& v : scope_list(tm, "values")) {
+                    term.values.push_back(scope_value_from_json(v));
+                }
+                clause.terms.push_back(std::move(term));
+            }
+            for (const auto& f : scope_list(c, "follows")) {
+                if (!f.is_object()) bad_scope_json("a follow is not an object");
+                clause.follows.push_back({
+                    scope_member(f, "column", json::value_t::string).get<std::string>(),
+                    scope_member(f, "parent", json::value_t::string).get<std::string>()});
+            }
+            table.any_of.push_back(std::move(clause));
+        }
+        scope.tables.push_back(std::move(table));
     }
     return scope;
 }
@@ -8232,6 +8622,34 @@ Scope scope_union(const Scope& a, const Scope& b) {
             out.tables.push_back(t);
         } else {
             it->any_of.insert(it->any_of.end(), t.any_of.begin(), t.any_of.end());
+        }
+    }
+    // Each side's follows may run the other way (orders follow customers
+    // in one, customers follow orders in the other). Together that is a
+    // cycle, which no master will compile. Dropping a follow only widens
+    // its clause, so drop the ones that close a cycle.
+    auto reaches = [&](const std::string& from, const std::string& to) {
+        std::set<std::string> seen;
+        std::vector<std::string> todo{from};
+        while (!todo.empty()) {
+            auto table = std::move(todo.back());
+            todo.pop_back();
+            if (table == to) return true;
+            if (!seen.insert(table).second) continue;
+            for (const auto& t : out.tables) {
+                if (t.table != table) continue;
+                for (const auto& clause : t.any_of) {
+                    for (const auto& f : clause.follows) todo.push_back(f.parent);
+                }
+            }
+        }
+        return false;
+    };
+    for (auto& t : out.tables) {
+        for (auto& clause : t.any_of) {
+            std::erase_if(clause.follows, [&](const ScopeFollow& f) {
+                return reaches(f.parent, t.table);
+            });
         }
     }
     return out;

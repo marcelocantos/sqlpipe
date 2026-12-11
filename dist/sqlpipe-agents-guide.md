@@ -449,7 +449,8 @@ for (auto& om : peer_msgs) {
 ### Scoped replication
 
 A replica holds every row of its tracked tables unless it has a scope.
-C++ and SQLite only; design in `docs/scoped-replication.md`.
+SQLite engine only; design and the Go, Swift and TypeScript forms in
+`docs/scoped-replication.md`.
 
 ```cpp
 // Scope: per table, rows matching any clause; a clause is terms ANDed
@@ -476,8 +477,14 @@ send(view.filter(master.flush()));    // every flush, in order
   go too. A table the scope stops listing is emptied: keep the replica's
   own local tables out of `ReplicaConfig::table_filter`.
 - `scope_of_query(db, sql)` — a scope that holds everything `sql` reads;
-  narrows by literal comparisons, and leaves tables whole for outer
-  joins, subqueries, parameters and self-joins.
+  narrows by literal comparisons, makes a table follow a narrowed table
+  it is inner-joined to on that table's key, and leaves tables whole for
+  outer joins, subqueries, parameters and self-joins.
+- `scope_to_json(scope)` / `scope_from_json(text)` — the form the
+  bindings pass; `scope_from_json` throws `ProtocolError` on bad input.
+- `scope_union(a, b)` drops a follow that would close a cycle.
+- A master keeps bucket hashes per (table, predicate): an unchanged
+  scoped round hashes no rows (`master.hash_stats()`).
 - `ReplicaConfig::scope_from_subscriptions = true` — each `converge()`
   asks for the union of `scope_of_query` over the current subscriptions.
   Call `converge()` after `subscribe()` / `unsubscribe()`.

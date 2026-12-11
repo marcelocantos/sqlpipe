@@ -108,9 +108,9 @@ drops a duplicate changeset, as a SQLite one does.
 | Language | Location | Install | Surface vs C++ |
 |---|---|---|---|
 | C++ | `dist/sqlpipe.h` + `dist/sqlpipe.cpp` | Copy two files (includes sqlpipe + sqlift + sqldeep) | Full API, including Relay and prediction |
-| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction present; WebSocket transport in `transport/ws` |
-| Swift | `Package.swift`, sources in `swift/` | SPM dependency on this repository (`Sqlpipe`, `CSqlpipe`) | `SyncPeer`; prediction and `converge()` via `TruthReplica`; `make gate` runs `swift test` |
-| TypeScript/Wasm | `web/` | `npm install sqlpipe` (built by `cv wasm` then `npx tsc` in `web/`) | **Reduced:** no prediction API; HandleResult shares the native delivery-byte framing |
+| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction and scoped replication present; WebSocket transport in `transport/ws` |
+| Swift | `Package.swift`, sources in `swift/` | SPM dependency on this repository (`Sqlpipe`, `CSqlpipe`) | `SyncPeer`; prediction, `converge()` and scopes via `TruthReplica`; `Master` and `MasterView`; `make gate` runs `swift test` |
+| TypeScript/Wasm | `web/` | `npm install sqlpipe` (built by `cv wasm` then `npx tsc` in `web/`) | **Reduced:** no prediction API; scoped replication present; HandleResult shares the native delivery-byte framing |
 
 `scripts/bundle-deps.sh` copies `dist/` into the Go and Swift trees. The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.py --check`. Relay has no C ABI.
 
@@ -702,11 +702,15 @@ send(replica.converge());
 The replica ends up holding exactly the rows that are in its scope and
 inside the server's limit, and stays that way as rows are written, enter
 the scope or leave it. `scope_of_query(db, sql)` derives a scope from a
-query, and `ReplicaConfig::scope_from_subscriptions` keeps the scope equal
+query, following inner joins on a key (`JOIN customers c ON o.customer_id
+= c.id WHERE c.region = 'EU'` holds the orders of EU customers), and
+`ReplicaConfig::scope_from_subscriptions` keeps the scope equal
 to what the replica's subscriptions read. Changing the scope needs no
 change log: the next `converge()` fetches what is now in scope and deletes
-the rest. C++ and SQLite only for now. Design and limits:
-[docs/scoped-replication.md](docs/scoped-replication.md).
+the rest, and hashes only the tables whose scope changed. Go, Swift and
+TypeScript have the same API, and Go's `ws.Server` gives each connection
+its own view (`Server.View`). SQLite engine only. Design, bindings and
+limits: [docs/scoped-replication.md](docs/scoped-replication.md).
 
 ### Reconnection
 

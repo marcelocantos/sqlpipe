@@ -1320,6 +1320,9 @@ func NewReplica(db *Database, config ReplicaConfig) (*Replica, error) {
 	if config.QueueWhilePredicting {
 		cfg.queue_while_predicting = 1
 	}
+	if config.ScopeFromSubscriptions {
+		cfg.scope_from_subscriptions = 1
+	}
 
 	if err := convertError(C.sqlpipe_replica_new(db.db, cfg, &r.ptr)); err != nil {
 		r.handles.free()

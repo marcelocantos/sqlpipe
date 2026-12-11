@@ -180,6 +180,7 @@ sqlift_db* sqlift_db_wrap(sqlite3* handle);
 #include <sqlite3.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -776,15 +777,34 @@ struct Scope {
     }
 };
 
-/// The rows either scope admits.
+/// The rows either scope admits. A follow that would close a cycle with
+/// the other side's follows is dropped, which only widens the result.
 Scope scope_union(const Scope& a, const Scope& b);
 
 /// A scope that holds every row `sql` can read: for each table, the
 /// literal comparisons the query makes on it (`WHERE region = 'EU'`,
 /// including those that follow from an equijoin), or the whole table when
-/// there are none or the query has an outer join. Always a superset of
-/// what the query needs. Narrow it further by hand with ScopeFollow.
+/// there are none or the query has an outer join. A table joined by an
+/// inner equijoin to the key of a narrowed table follows it
+/// (`JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'`
+/// gives the orders of EU customers). Always a superset of what the
+/// query needs.
 Scope scope_of_query(sqlite3* db, const std::string& sql);
+
+/// A scope as JSON, the form the Go, Swift and TypeScript bindings pass:
+///
+///     {"tables": [{"table": "orders", "any_of": [{
+///         "terms":   [{"column": "total", "op": ">", "values": [5]}],
+///         "follows": [{"column": "customer_id", "parent": "customers"}]}]}]}
+///
+/// `op` is one of = <> < <= > >= "is null" "is not null" "in". A value is
+/// a JSON integer, a string, {"real": n}, {"int": "…"} for an integer a
+/// JSON number cannot hold exactly, or {"blob": "hex"}; a JSON number with
+/// a fraction is also read as a real. scope_from_json throws ProtocolError
+/// for anything else. Like every scope, the result is checked against the
+/// database before it is used.
+std::string scope_to_json(const Scope& scope);
+Scope scope_from_json(std::string_view json);
 
 /// Per-table list of rowids to delete.
 struct TableDeletes {

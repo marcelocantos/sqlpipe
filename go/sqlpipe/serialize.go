@@ -31,6 +31,12 @@ func Serialize(msg Message) []byte {
 		buf = append(buf, byte(TagChangeset))
 		buf = putI64(buf, int64(m.Seq))
 		buf = putChangeset(buf, m.Data)
+		// Present only for a scoped changeset, so every other one keeps
+		// its encoding.
+		if m.Scoped {
+			buf = append(buf, changesetScoped)
+			buf = putDeletes(buf, m.Deletes)
+		}
 
 	case AckMsg:
 		buf = append(buf, byte(TagAck))
@@ -57,7 +63,14 @@ func Serialize(msg Message) []byte {
 			buf = putU64(buf, b.Hash)
 			buf = putI64(buf, b.RowCount)
 		}
-		buf = putRound(buf, m.Round)
+		// The round id is written even when zero if a scope follows it.
+		if m.Round != 0 || m.Scope != nil {
+			buf = putU64(buf, uint64(m.Round))
+		}
+		if m.Scope != nil {
+			buf = append(buf, bucketHashesScope)
+			buf = putScope(buf, m.Scope)
+		}
 
 	case NeedBucketsMsg:
 		buf = append(buf, byte(TagNeedBuckets))
@@ -91,20 +104,16 @@ func Serialize(msg Message) []byte {
 		buf = append(buf, byte(TagDiffReady))
 		buf = putI64(buf, int64(m.Seq))
 		buf = putChangeset(buf, m.Patchset)
-		buf = putU32(buf, uint32(len(m.Deletes)))
-		for _, td := range m.Deletes {
-			buf = putString(buf, td.Table)
-			buf = putU32(buf, uint32(len(td.Rowids)))
-			for _, rid := range td.Rowids {
-				buf = putI64(buf, rid)
-			}
-		}
-		// A flags byte and the round id, present only when either is set,
-		// so a protocol-7 diff keeps its encoding.
-		if m.Partial || m.Round != 0 {
+		buf = putDeletes(buf, m.Deletes)
+		// A flags byte and the round id, present only when one of them is
+		// set, so a protocol-7 diff keeps its encoding.
+		if m.Partial || m.Scoped || m.Round != 0 {
 			var flags byte
 			if m.Partial {
-				flags = diffReadyPartial
+				flags |= diffReadyPartial
+			}
+			if m.Scoped {
+				flags |= diffReadyScoped
 			}
 			buf = append(buf, flags)
 			buf = putU64(buf, uint64(m.Round))
@@ -180,8 +189,31 @@ func compactTables(tables []string) []string {
 	return tables[:n]
 }
 
-// diffReadyPartial is a bit of the optional flags byte after a DiffReady's deletes.
-const diffReadyPartial byte = 1
+// Bits of the optional flags byte after a DiffReady's deletes.
+const (
+	diffReadyPartial byte = 1
+	diffReadyScoped  byte = 2
+)
+
+// changesetScoped is the byte that follows a scoped Changeset's data, ahead
+// of its deletes. bucketHashesScope is the byte ahead of a BucketHashes scope.
+const (
+	changesetScoped   byte = 1
+	bucketHashesScope byte = 1
+)
+
+// putDeletes appends per-table rowids to delete.
+func putDeletes(buf []byte, deletes []TableDeletes) []byte {
+	buf = putU32(buf, uint32(len(deletes)))
+	for _, td := range deletes {
+		buf = putString(buf, td.Table)
+		buf = putU32(buf, uint32(len(td.Rowids)))
+		for _, rid := range td.Rowids {
+			buf = putI64(buf, rid)
+		}
+	}
+	return buf
+}
 
 // putRound appends a round id when there is one. Messages without one keep
 // their protocol-7 encoding.

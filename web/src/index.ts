@@ -6,13 +6,14 @@ export * from './types.js';
 import type {
   ApproveOwnershipCallback, ConflictCallback, HandleResult,
   LogCallback, MasterConfig, WireMessage, PeerConfig, PeerHandleResult,
-  ProgressCallback, QueryResult, ReplicaConfig, SchemaMismatchCallback,
+  MasterViewConfig, ProgressCallback, QueryResult, ReplicaConfig, SchemaMismatchCallback, Scope,
 } from './types.js';
+import { scopeFromJSON, scopeToJSON } from './scope.js';
 import { ConflictAction, PeerState, ReplicaState, SqldeepBackend } from './types.js';
 import { decodeHandleResult, decodeMessages, decodePeerHandleResult, decodeQueryResult, decodeChangeEvent, Reader } from './decode.js';
 import { type WasmModule, SqlpipeError, readBuf, checkError, withStack } from './wasm.js';
 
-export { SqlpipeError };
+export { SqlpipeError, scopeFromJSON, scopeToJSON };
 
 // Re-export for tree-shaking convenience.
 export { Reader, decodeHandleResult, decodeMessages, decodePeerHandleResult, decodeQueryResult };
@@ -196,6 +197,7 @@ export class Database {
 export class Master {
   private M: WasmModule;
   private ptr: number;
+  /** @internal */ get _ptr(): number { return this.ptr; }
   private fns: RegisteredFn[] = [];
   private errPtr: number;
   private bufPtr: number;
@@ -271,6 +273,90 @@ export class Master {
   }
 }
 
+// ── MasterView ──────────────────────────────────────────────────
+
+/**
+ * One replica's view of a Master: it answers that replica's messages from
+ * the rows its scope admits, and turns each flush into the replica's
+ * share. One per connected replica; close it before its Master.
+ */
+export class MasterView {
+  private M: WasmModule;
+  private ptr: number;
+  private errPtr: number;
+  private bufPtr: number;
+
+  /** @internal */
+  constructor(M: WasmModule, master: Master, config: MasterViewConfig = {}) {
+    this.M = M;
+    this.errPtr = M._malloc(8);
+    this.bufPtr = M._malloc(8);
+    const outPtr = M._malloc(4);
+    try {
+      withStack(M, () => {
+        M._sqlpipe_master_view_new(
+          master._ptr,
+          config.limit ? M.stringToUTF8OnStack(scopeToJSON(config.limit)) : 0,
+          config.fixed ? M.stringToUTF8OnStack(scopeToJSON(config.fixed)) : 0,
+          outPtr, this.errPtr);
+      });
+      checkError(M, this.errPtr);
+      this.ptr = M.getValue(outPtr, 'i32');
+    } catch (e) {
+      M._free(this.errPtr);
+      M._free(this.bufPtr);
+      throw e;
+    } finally {
+      M._free(outPtr);
+    }
+  }
+
+  /** Handle a message from this view's replica. Returns the responses. */
+  handleMessage(msg: Uint8Array): WireMessage[] {
+    return this.call('_sqlpipe_master_view_handle_message', msg);
+  }
+
+  /**
+   * This replica's share of what Master.flush() returned. Call it for
+   * every flush, in order: a scoped replica is sent a message for each,
+   * empty if none of its rows changed, so its sequence stays in step.
+   */
+  filter(flushed: WireMessage[]): WireMessage[] {
+    if (flushed.length === 0) return [];
+    const packed = new Uint8Array(flushed.reduce((n, m) => n + m.data.length, 0));
+    let at = 0;
+    for (const m of flushed) {
+      packed.set(m.data, at);
+      at += m.data.length;
+    }
+    return this.call('_sqlpipe_master_view_filter', packed);
+  }
+
+  private call(fn: `_${string}`, bytes: Uint8Array): WireMessage[] {
+    const ptr = this.M._malloc(bytes.length);
+    this.M.HEAPU8.set(bytes, ptr);
+    try {
+      this.M[fn](this.ptr, ptr, bytes.length, this.bufPtr, this.errPtr);
+      checkError(this.M, this.errPtr);
+      const raw = readBuf(this.M, this.bufPtr);
+      return raw.length > 0 ? decodeMessages(raw) : [];
+    } finally {
+      this.M._free(ptr);
+    }
+  }
+
+  /** Whether this view restricts its replica. */
+  get scoped(): boolean {
+    return this.M._sqlpipe_master_view_scoped(this.ptr) !== 0;
+  }
+
+  close(): void {
+    this.M._sqlpipe_master_view_free(this.ptr);
+    this.M._free(this.errPtr);
+    this.M._free(this.bufPtr);
+  }
+}
+
 // ── Replica ─────────────────────────────────────────────────────
 
 export class Replica {
@@ -301,6 +387,7 @@ export class Replica {
           registerProgressCb(M, config.onProgress, this.fns), 0,
           registerSchemaMismatchCb(M, config.onSchemaMismatch, this.fns), 0,
           registerLogCb(M, config.onLog, this.fns), 0,
+          config.scopeFromSubscriptions ? 1 : 0,
           outPtr, this.errPtr);
         checkError(M, this.errPtr);
 
@@ -310,6 +397,28 @@ export class Replica {
     } finally {
       M._free(outPtr);
     }
+  }
+
+  /**
+   * Hold only the rows `scope` admits; null goes back to holding
+   * everything. Takes effect at the next converge(), which fetches the
+   * rows now in scope and deletes the rest. The master must serve this
+   * replica through a MasterView, or it is sent everything.
+   */
+  setScope(scope: Scope | null): void {
+    withStack(this.M, () => {
+      this.M._sqlpipe_replica_set_scope(
+        this.ptr, scope ? this.M.stringToUTF8OnStack(scopeToJSON(scope)) : 0, this.errPtr);
+    });
+    checkError(this.M, this.errPtr);
+  }
+
+  /** The scope last set, or derived from the subscriptions; null when the replica holds everything. */
+  get scope(): Scope | null {
+    this.M._sqlpipe_replica_scope(this.ptr, this.bufPtr, this.errPtr);
+    checkError(this.M, this.errPtr);
+    const raw = readBuf(this.M, this.bufPtr);
+    return raw.length > 0 ? scopeFromJSON(new TextDecoder().decode(raw)) : null;
   }
 
   /** Generate the HelloMsg to send to the master. */
@@ -618,6 +727,29 @@ export class Sqlpipe {
 
   createReplica(db: Database, config?: ReplicaConfig): Replica {
     return new Replica(this._M, db, config);
+  }
+
+  /** One replica's view of `master`, for scoped replication. */
+  createMasterView(master: Master, config?: MasterViewConfig): MasterView {
+    return new MasterView(this._M, master, config);
+  }
+
+  /**
+   * A scope that holds every row `sql` can read on `db`: always a superset
+   * of what the query needs.
+   */
+  scopeOfQuery(db: Database, sql: string): Scope {
+    const bufPtr = this._M._malloc(8);
+    try {
+      withStack(this._M, () => {
+        this._M._sqlpipe_scope_of_query(
+          db._ptr, this._M.stringToUTF8OnStack(sql), bufPtr, this.errPtr);
+      });
+      checkError(this._M, this.errPtr);
+      return scopeFromJSON(new TextDecoder().decode(readBuf(this._M, bufPtr)));
+    } finally {
+      this._M._free(bufPtr);
+    }
   }
 
   createPeer(db: Database, config: PeerConfig): Peer {

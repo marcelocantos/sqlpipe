@@ -98,6 +98,131 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertEqual(replica.query("SELECT value FROM items WHERE id = 1")?.first?["value"] as? String, "a")
     }
 
+    // 🎯T128: a replica that holds part of the database, served through a
+    // MasterView. The oracle is SQL on the master.
+    func testScopedReplicaHoldsItsScope() throws {
+        let schema = """
+            CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, region TEXT);
+            CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+            """
+        let master = try Master(dbPath: ":memory:", schema: schema)
+        try master.execute("""
+            INSERT INTO customers VALUES (1, 'Ada', 'EU'), (2, 'Grace', 'US'), (3, 'Linus', 'EU');
+            INSERT INTO orders VALUES (10, 1, 5.0), (11, 1, 6.5), (12, 2, 7.0), (13, 3, 8.0);
+            INSERT INTO notes VALUES (1, 'public');
+            """)
+        let view = try MasterView(master: master)
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        try replica.execute(schema)
+
+        func pump(_ first: [Data]) throws {
+            var toMaster = first
+            for _ in 0..<32 {
+                if toMaster.isEmpty { return }
+                var next: [Data] = []
+                for message in toMaster {
+                    for reply in messages(in: try view.handleMessage(message)) {
+                        next += messages(in: replica.handleMessage(reply))
+                    }
+                }
+                toMaster = next
+            }
+            XCTFail("replica and view did not quiesce")
+        }
+        func converge() throws {
+            try pump([try XCTUnwrap(replica.converge()).dropLast()])
+        }
+        // Run sql on the master and hand the replica its share of the flush.
+        func write(_ sql: String) throws {
+            try master.execute(sql)
+            var back: [Data] = []
+            for message in messages(in: try view.filter(try master.flush())) {
+                back += messages(in: replica.handleMessage(message))
+            }
+            try pump(back)
+        }
+        func ids(_ table: String) -> [Int64] {
+            (replica.query("SELECT id FROM \(table) ORDER BY id") ?? []).compactMap { $0["id"] as? Int64 }
+        }
+
+        var scope = Scope()
+        scope.where("customers", [.init("region", .eq, [.text("EU")])])
+        scope.where("orders", follows: [.init("customer_id", parent: "customers")])
+        XCTAssertFalse(view.scoped)
+        try replica.setScope(scope)
+        try converge()
+        XCTAssertTrue(view.scoped)
+        XCTAssertEqual(ids("customers"), [1, 3])
+        XCTAssertEqual(ids("orders"), [10, 11, 13])
+        XCTAssertEqual(ids("notes"), [])
+        XCTAssertEqual(try replica.scope(), scope)
+
+        // Live: a row enters by its parent, a row leaves, a row is written.
+        try write("UPDATE customers SET region = 'EU' WHERE id = 2")
+        XCTAssertEqual(ids("customers"), [1, 2, 3])
+        XCTAssertEqual(ids("orders"), [10, 11, 12, 13])
+        try write("UPDATE customers SET region = 'US' WHERE id = 1")
+        XCTAssertEqual(ids("customers"), [2, 3])
+        XCTAssertEqual(ids("orders"), [12, 13])
+        try write("INSERT INTO orders VALUES (20, 3, 1.0), (21, 1, 2.0)")
+        XCTAssertEqual(ids("orders"), [12, 13, 20])
+
+        // The scope a query needs, derived on the replica's own schema.
+        let derived = try replica.scopeOfQuery(
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'")
+        XCTAssertEqual(derived, scope)
+
+        // nil goes back to everything.
+        try replica.setScope(nil)
+        try converge()
+        XCTAssertEqual(ids("customers"), [1, 2, 3])
+        XCTAssertEqual(ids("notes"), [1])
+        XCTAssertNil(try replica.scope())
+
+        // A server-side limit bounds whatever is asked for.
+        var limit = Scope()
+        limit.where("orders", [.init("total", .gt, [.real(6.0)])])
+        limit.whole("customers")
+        let limited = try MasterView(master: master, limit: limit)
+        let second = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        try second.execute(schema)
+        var pending = [try XCTUnwrap(second.converge()).dropLast()]
+        for _ in 0..<32 where !pending.isEmpty {
+            var next: [Data] = []
+            for message in pending {
+                for reply in messages(in: try limited.handleMessage(message)) {
+                    next += messages(in: second.handleMessage(reply))
+                }
+            }
+            pending = next
+        }
+        XCTAssertEqual((second.query("SELECT id FROM orders ORDER BY id") ?? []).compactMap { $0["id"] as? Int64 },
+                       [11, 12, 13])
+        XCTAssertEqual(second.query("SELECT count(*) AS n FROM notes")?.first?["n"] as? Int64, 0)
+    }
+
+    func testScopeJSONRoundTrips() throws {
+        var scope = Scope()
+        scope.where("t", [
+            .init("a", .isIn, [.integer(-7), .real(2.5), .real(3), .text("it's"), .blob(Data([0, 255]))]),
+            .init("b", .isNotNull),
+            .init("c", .ge, [.integer(9_007_199_254_740_993)]),
+        ], follows: [.init("p", parent: "u")])
+        scope.whole("u")
+        let json = try scope.json()
+        XCTAssertEqual(try Scope(json: Data(json.utf8)), scope)
+        XCTAssertTrue(json.contains(#""int":"9007199254740993""#), json)
+        XCTAssertTrue(json.contains(#""real":3"#), json)
+        // What the native side writes by hand-written rules: lists may be absent.
+        let hand = try Scope(json: Data(#"{"tables":[{"table":"t","any_of":[{}]}]}"#.utf8))
+        XCTAssertEqual(hand.tables[0].anyOf[0], Scope.Clause())
+        var bad = Scope()
+        bad.where("t", [.init("a", .eq, [.null])])
+        XCTAssertThrowsError(try bad.json())
+        XCTAssertThrowsError(try Scope(json: Data(#"{"tables":[{"table":"t","any_of":[{"terms":[{"column":"a","op":"like"}]}]}]}"#.utf8)))
+    }
+
     func testPeerHandshakeAndLiveInsert() throws {
         let schema = "CREATE TABLE client_items(id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE server_items(id INTEGER PRIMARY KEY, value TEXT)"
         let client = try SyncPeer(dbPath: ":memory:", ownedTables: ["client_items"])

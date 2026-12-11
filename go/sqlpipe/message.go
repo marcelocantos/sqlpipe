@@ -36,6 +36,11 @@ func (HelloMsg) messageTag() MessageTag { return TagHello }
 type ChangesetMsg struct {
 	Seq  Seq
 	Data Changeset
+	// Scoped is set by a MasterView for a replica with a scope. Data is
+	// then a patchset of the touched rows now in scope, and Deletes names
+	// rows that are gone or have left the scope.
+	Scoped  bool
+	Deletes []TableDeletes
 }
 
 func (ChangesetMsg) messageTag() MessageTag { return TagChangeset }
@@ -80,6 +85,9 @@ type BucketHashesMsg struct {
 	ProtocolVersion uint32        // Sender's protocol version (0 = legacy).
 	SchemaVersion   SchemaVersion // Sender's schema fingerprint (0 = legacy).
 	Round           RoundID       // This round's id (protocol 9; 0 otherwise).
+	// Scope is the rows the replica holds; nil means every row. The master
+	// compares only the rows it admits.
+	Scope *Scope
 }
 
 func (BucketHashesMsg) messageTag() MessageTag { return TagBucketHashes }
@@ -138,6 +146,9 @@ type DiffReadyMsg struct {
 	// round. Sent only in a session at protocol version 9 or later.
 	Partial bool
 	Round   RoundID // Echo of BucketHashesMsg.Round.
+	// Scoped is true when the diff was computed against a scope: the
+	// replica holds part of the database and skips its foreign-key check.
+	Scoped bool
 }
 
 func (DiffReadyMsg) messageTag() MessageTag { return TagDiffReady }
@@ -201,6 +212,11 @@ type ReplicaConfig struct {
 	// Drafting or Committed. Drain with EndPrediction (preferred).
 	// Default false: next HandleMessage auto-clears a committed prediction.
 	QueueWhilePredicting bool
+	// ScopeFromSubscriptions keeps the replica's scope equal to what its
+	// subscriptions read: each Converge asks for the union of ScopeOfQuery
+	// over the queries subscribed then. Serve the replica through a
+	// MasterView. SQLite engine only.
+	ScopeFromSubscriptions bool
 }
 
 // PeerConfig configures a Peer.
