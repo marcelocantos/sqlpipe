@@ -62,6 +62,10 @@ cv test
 echo "✓ cv test"
 ran cpp
 
+echo "→ recorded C++ runs against the TLA+ models"
+/bin/bash scripts/check-traces.sh
+echo "✓ traces"
+
 echo "→ cv test-sanitize (the same suite under ASan and UBSan)"
 cv test-sanitize
 echo "✓ cv test-sanitize"

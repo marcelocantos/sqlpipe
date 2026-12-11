@@ -17,6 +17,8 @@ MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, tr
 
 MasterEvents == {"recv_hello", "recv_bucket_hashes", "recv_row_hashes", "recv_ack", "recv_error", "recv_other", "evict"}
 
+MasterTransitions == {"hello_unsupported_version", "hello", "buckets_duplicate", "buckets_unsupported_version", "buckets", "rows_for_closed_round", "rows_without_round", "rows_for_other_ranges", "rows_bounded", "rows_whole", "ack", "error_report", "unexpected_message", "evicted"}
+
 MasterCheckSchemaOutcomes == {"match", "mismatch"}
 MasterCompareBucketsOutcomes == {"all_match", "differ"}
 MasterBuildBoundedDiffOutcomes == {"complete", "partial", "untracked", "failed"}

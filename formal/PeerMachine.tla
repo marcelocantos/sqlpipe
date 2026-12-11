@@ -17,6 +17,8 @@ PeerNoInput == [is_hello |-> FALSE, is_server |-> FALSE]
 
 PeerEvents == {"call_start", "call_flush", "call_reset", "recv_as_replica", "recv_as_master"}
 
+PeerTransitions == {"start_again", "start_on_server", "start", "flush", "flush_not_ready", "reset", "negotiate", "for_master_without_roles", "for_master", "for_replica_without_roles", "hello_for_replica", "for_replica"}
+
 PeerChooseOwnershipOutcomes == {"ok", "none"}
 PeerNegotiateOutcomes == {"accepted", "no_tables", "outside_filter", "rejected"}
 PeerOpenAndForwardHelloOutcomes == {"ok", "diff_sent", "failed", "threw", "threw_fatal", "not_opened"}

@@ -427,3 +427,19 @@ TEST_CASE("master: changeset queue disabled (size=0) falls back to diff") {
     auto& h = std::get<HelloMsg>(resp[0].msg);
     CHECK(h.last_seq == -1);  // diff sync, not fast reconnect
 }
+
+TEST_CASE("master: a message a replica never sends is answered with an error") {
+    // Found missing by the step coverage check (formal/StepTrace.tla): no
+    // test took the Master machine's `unexpected_message` transition.
+    DB m;
+    m.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    Master master(m.db);
+    for (const Message& stray : {Message{ChangesetMsg{1, {}}},
+                                 Message{NeedBucketsMsg{}},
+                                 Message{DiffReadyMsg{1, {}, {}}}}) {
+        auto out = master.handle_message(stray);
+        REQUIRE(out.size() == 1);
+        CHECK(std::get<ErrorMsg>(out[0].msg).code == ErrorCode::InvalidState);
+    }
+    CHECK(master.current_seq() == 0);
+}

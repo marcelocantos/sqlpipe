@@ -161,6 +161,14 @@ check_mutant duplicate-restarts-round SyncSafety "$live_broken" \
     MasterMachine 'IF state \in {"AwaitingRowHashes"} /\ ~(msg.ranges_match) THEN' \
                   'IF FALSE THEN'
 
+# A master that takes "written since the buckets were compared" from its
+# own capture session, which began earlier: a row inserted before the
+# comparison and deleted after it nets out to nothing there, and the
+# replica keeps it.
+check_mutant round-reads-master-session SyncSafety "$live_broken" \
+    Sync '\cup {x \in rd.fresh : x \in m_rows}' '\cup SessionAdds' \
+    Sync '\cup {x \in rd.seen \ rd.fresh : x \notin m_rows}' '\cup SessionDels'
+
 # A replica that still claims its sequence after a partial diff: the master
 # replays queued changesets onto rows that are already past them.
 check_mutant partial-keeps-sequence SyncRounds "$live_broken" \
@@ -215,4 +223,4 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 13 configurations passed; 14 mutants failed as they must"
+echo "tlc: 13 configurations passed; 15 mutants failed as they must"

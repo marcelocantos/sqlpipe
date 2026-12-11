@@ -889,3 +889,42 @@ TEST_CASE("peer: a schema mismatch on their table never touches ours") {
         if (!adopt) CHECK(client.state() == Peer::State::Error);
     }
 }
+
+// Found missing by the step coverage check (formal/StepTrace.tla): no test
+// took these three transitions of the Peer machine.
+TEST_CASE("peer: start() twice is refused") {
+    DB d;
+    d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    PeerConfig cfg;
+    cfg.owned_tables = {"t1"};
+    Peer client(d.db, cfg);
+    REQUIRE(client.start().size() == 1);
+    CHECK_THROWS_AS(client.start(), Error);
+    CHECK(client.state() == Peer::State::Negotiating);
+}
+
+TEST_CASE("peer: a message before ownership is settled is answered with an error") {
+    DB d;
+    d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
+    PeerConfig cfg;
+    cfg.role = PeerRole::Server;
+    Peer server(d.db, cfg);
+
+    SUBCASE("for our Master") {
+        auto out = server.handle_message(
+            PeerMessage{SenderRole::AsReplica, Message{AckMsg{1}}});
+        REQUIRE(out.messages.size() == 1);
+        CHECK(out.messages[0].msg.sender_role == SenderRole::AsMaster);
+        CHECK(std::get<ErrorMsg>(out.messages[0].msg.payload).code ==
+              ErrorCode::InvalidState);
+    }
+    SUBCASE("for our Replica") {
+        auto out = server.handle_message(
+            PeerMessage{SenderRole::AsMaster, Message{ChangesetMsg{1, {}}}});
+        REQUIRE(out.messages.size() == 1);
+        CHECK(out.messages[0].msg.sender_role == SenderRole::AsReplica);
+        CHECK(std::get<ErrorMsg>(out.messages[0].msg.payload).code ==
+              ErrorCode::InvalidState);
+    }
+    CHECK(server.state() == Peer::State::Init);
+}

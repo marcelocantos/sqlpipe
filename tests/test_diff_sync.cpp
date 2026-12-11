@@ -1941,3 +1941,60 @@ TEST_CASE("schema change while live: the default stops, with the data as it was"
     CHECK(replica_db.count("t") == 1);
     CHECK(replica_db.query_val("SELECT v FROM t WHERE id = 1") == "one");
 }
+
+TEST_CASE("convergence: a row that matched and is then written is in the diff") {
+    // Found by TLC (formal/Sync.tla, SyncSafety). The master compares
+    // buckets, and a row whose bucket matched is in no range it asks for.
+    // If that row is written before the diff is built, the diff must carry
+    // it. The master took "written since" from what its capture session
+    // would send, which is the net change since the session began: a row
+    // inserted before the comparison and deleted after it nets out to
+    // nothing, and reached the replica in neither the diff nor a changeset.
+    DB m, r;
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)";
+    m.exec(schema);
+    r.exec(schema);
+    // Rows 1 and 5000 are in different buckets.
+    r.exec("INSERT INTO t VALUES (1, 'x')");
+    r.exec("INSERT INTO t VALUES (5000, 'stale')");
+    Master master(m.db);
+    Replica replica(r.db);
+
+    SUBCASE("inserted before the comparison, deleted after") {
+        m.exec("INSERT INTO t VALUES (1, 'x')");  // not flushed
+        auto need = master.handle_message(replica.converge()[0].msg);
+        REQUIRE(need.size() == 1);
+        // Only row 5000's bucket differs.
+        REQUIRE(std::get<NeedBucketsMsg>(need[0].msg).ranges.size() == 1);
+        m.exec("DELETE FROM t WHERE id = 1");
+        auto rows = replica.handle_message(need[0].msg).messages;
+        REQUIRE(rows.size() == 1);
+        for (auto& out : master.handle_message(rows[0].msg)) {
+            replica.handle_message(out.msg);
+        }
+        for (auto& out : master.flush()) replica.handle_message(out.msg);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(r.count("t") == 0);
+        CHECK(m.count("t") == 0);
+    }
+
+    SUBCASE("updated before the comparison, put back after") {
+        m.exec("INSERT INTO t VALUES (1, 'before')");
+        for (auto& out : master.flush()) (void)out;  // a new capture session
+        m.exec("UPDATE t SET v = 'x' WHERE id = 1");  // not flushed
+        auto need = master.handle_message(replica.converge()[0].msg);
+        REQUIRE(need.size() == 1);
+        REQUIRE(std::get<NeedBucketsMsg>(need[0].msg).ranges.size() == 1);
+        m.exec("UPDATE t SET v = 'before' WHERE id = 1");
+        auto rows = replica.handle_message(need[0].msg).messages;
+        REQUIRE(rows.size() == 1);
+        for (auto& out : master.handle_message(rows[0].msg)) {
+            replica.handle_message(out.msg);
+        }
+        for (auto& out : master.flush()) replica.handle_message(out.msg);
+        CHECK(replica.state() == Replica::State::Live);
+        auto got = query(r.db, "SELECT v FROM t WHERE id = 1");
+        REQUIRE(got.rows.size() == 1);
+        CHECK(std::get<std::string>(got.rows[0][0]) == "before");
+    }
+}

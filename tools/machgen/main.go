@@ -106,6 +106,8 @@ func run(check bool) error {
 		}
 	}
 
+	outputs["formal/StepTrace.tla"] = emitStepTrace(machines)
+
 	var stale []string
 	for path, want := range outputs {
 		have, err := os.ReadFile(path)

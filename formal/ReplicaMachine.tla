@@ -19,6 +19,8 @@ ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
 ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
 
+ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
+
 ReplicaApplyDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyChangesetOutcomes == {"ok", "refused", "failed"}

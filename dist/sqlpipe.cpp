@@ -2753,6 +2753,24 @@ void require_tables(const Changeset& data,
     }
 }
 
+// ── Test seam: recorded machine steps ───────────────────────────────
+// Not API, and not in sqlpipe.h: the tests declare these themselves
+// (tests/doctest_main.cpp, tests/world_trace.cpp). When `machine_trace` is
+// set, every step a session machine takes is handed to it as a TLA+
+// record, which scripts/check-traces.sh compares with what the TLA+
+// operator generated from the same definition returns. A round id is a
+// 64-bit number TLC cannot read, so `machine_trace_round` may give each
+// a small stand-in; steps only ever compare round ids for equality.
+void (*machine_trace)(const char* machine, const std::string& record) = nullptr;
+std::int64_t (*machine_trace_round)(RoundId) = nullptr;
+
+inline void trace_int(std::string& r, std::int64_t v) { r += std::to_string(v); }
+inline void trace_bool(std::string& r, bool v) { r += v ? "TRUE" : "FALSE"; }
+inline void trace_round(std::string& r, RoundId id) {
+    r += machine_trace_round ? std::to_string(machine_trace_round(id))
+                             : std::to_string(id);
+}
+
 } // namespace sqlpipe::detail
 
 // ── GENERATED SESSION MACHINES: begin (tools/machgen from machines/*.yaml; do not edit) ──
@@ -3113,6 +3131,171 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
         }
         break;
     }
+    return step;
+}
+
+inline const char* master_state_name(MasterState s) {
+    switch (s) {
+    case MasterState::Idle: return "Idle";
+    case MasterState::AwaitingRowHashes: return "AwaitingRowHashes";
+    }
+    return "?";
+}
+
+inline const char* event_name(MasterEvent e) {
+    switch (e) {
+    case MasterEvent::recv_hello: return "recv_hello";
+    case MasterEvent::recv_bucket_hashes: return "recv_bucket_hashes";
+    case MasterEvent::recv_row_hashes: return "recv_row_hashes";
+    case MasterEvent::recv_ack: return "recv_ack";
+    case MasterEvent::recv_error: return "recv_error";
+    case MasterEvent::recv_other: return "recv_other";
+    case MasterEvent::evict: return "evict";
+    }
+    return "?";
+}
+
+inline const char* cmd_name(MasterCmdKind k) {
+    switch (k) {
+    case MasterCmdKind::reply_version_refusal: return "reply_version_refusal";
+    case MasterCmdKind::reply_schema_mismatch: return "reply_schema_mismatch";
+    case MasterCmdKind::reply_error: return "reply_error";
+    case MasterCmdKind::send_hello_synced: return "send_hello_synced";
+    case MasterCmdKind::send_hello_replay: return "send_hello_replay";
+    case MasterCmdKind::send_hello_unknown: return "send_hello_unknown";
+    case MasterCmdKind::send_replay: return "send_replay";
+    case MasterCmdKind::restart_session: return "restart_session";
+    case MasterCmdKind::send_all_match: return "send_all_match";
+    case MasterCmdKind::open_round: return "open_round";
+    case MasterCmdKind::send_need_buckets: return "send_need_buckets";
+    case MasterCmdKind::send_diff: return "send_diff";
+    case MasterCmdKind::send_partial_diff: return "send_partial_diff";
+    case MasterCmdKind::rethrow: return "rethrow";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(MasterCheckSchemaOutcome o) {
+    switch (o) {
+    case MasterCheckSchemaOutcome::match: return "match";
+    case MasterCheckSchemaOutcome::mismatch: return "mismatch";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(MasterCompareBucketsOutcome o) {
+    switch (o) {
+    case MasterCompareBucketsOutcome::all_match: return "all_match";
+    case MasterCompareBucketsOutcome::differ: return "differ";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(MasterBuildBoundedDiffOutcome o) {
+    switch (o) {
+    case MasterBuildBoundedDiffOutcome::complete: return "complete";
+    case MasterBuildBoundedDiffOutcome::partial: return "partial";
+    case MasterBuildBoundedDiffOutcome::untracked: return "untracked";
+    case MasterBuildBoundedDiffOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(MasterBuildWholeDiffOutcome o) {
+    switch (o) {
+    case MasterBuildWholeDiffOutcome::complete: return "complete";
+    case MasterBuildWholeDiffOutcome::untracked: return "untracked";
+    case MasterBuildWholeDiffOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
+/// `fx` for a recorded step: passes every call through and keeps what it
+/// returned. An effect the step did not consult stays "-", an extern 0.
+template <class Fx>
+struct MasterTraced {
+    Fx& fx;
+    const char* check_schema_seen = "-";
+    const char* compare_buckets_seen = "-";
+    const char* build_bounded_diff_seen = "-";
+    const char* build_whole_diff_seen = "-";
+    Seq master_seq_seen{};
+    bool replayable_seen{};
+    bool chunking_seen{};
+    MasterCheckSchemaOutcome check_schema() {
+        auto o = fx.check_schema();
+        check_schema_seen = outcome_name(o);
+        return o;
+    }
+    MasterCompareBucketsOutcome compare_buckets() {
+        auto o = fx.compare_buckets();
+        compare_buckets_seen = outcome_name(o);
+        return o;
+    }
+    MasterBuildBoundedDiffOutcome build_bounded_diff() {
+        auto o = fx.build_bounded_diff();
+        build_bounded_diff_seen = outcome_name(o);
+        return o;
+    }
+    MasterBuildWholeDiffOutcome build_whole_diff() {
+        auto o = fx.build_whole_diff();
+        build_whole_diff_seen = outcome_name(o);
+        return o;
+    }
+    Seq master_seq() { return master_seq_seen = fx.master_seq(); }
+    bool replayable() { return replayable_seen = fx.replayable(); }
+    bool chunking() { return chunking_seen = fx.chunking(); }
+};
+
+inline void master_trace_vars(std::string& r, const MasterVars& v) {
+    r += "[";
+    r += "version |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.version));
+    r += "]";
+}
+
+/// One step as a TLA+ record: what went in, what the effects and externs
+/// returned, and what came out.
+template <class Fx>
+std::string master_trace_record(MasterState state, const MasterVars& v, MasterEvent event,
+        const MasterInput& msg, const MasterTraced<Fx>& fx, const MasterStep& step) {
+    std::string r = "[state |-> \"";
+    r += master_state_name(state);
+    r += "\", v |-> "; master_trace_vars(r, v);
+    r += ", event |-> \""; r += event_name(event);
+    r += "\", msg |-> [";
+    r += "version |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.version));
+    r += ", version_supported |-> "; detail::trace_bool(r, msg.version_supported);
+    r += ", last_seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.last_seq));
+    r += ", trusted |-> "; detail::trace_bool(r, msg.trusted);
+    r += ", round |-> "; detail::trace_round(r, msg.round);
+    r += ", ranges_match |-> "; detail::trace_bool(r, msg.ranges_match);
+    r += "], fx |-> [";
+    r += "check_schema |-> \""; r += fx.check_schema_seen; r += "\"";
+    r += ", compare_buckets |-> \""; r += fx.compare_buckets_seen; r += "\"";
+    r += ", build_bounded_diff |-> \""; r += fx.build_bounded_diff_seen; r += "\"";
+    r += ", build_whole_diff |-> \""; r += fx.build_whole_diff_seen; r += "\"";
+    r += ", master_seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(fx.master_seq_seen));
+    r += ", replayable |-> "; detail::trace_bool(r, fx.replayable_seen);
+    r += ", chunking |-> "; detail::trace_bool(r, fx.chunking_seen);
+    r += "], next |-> \""; r += master_state_name(step.next);
+    r += "\", vars |-> "; master_trace_vars(r, step.vars);
+    r += ", cmds |-> <<";
+    for (std::size_t i = 0; i < step.cmds.size(); ++i) {
+        r += i ? ", \"" : "\""; r += cmd_name(step.cmds[i].kind); r += "\"";
+    }
+    r += ">>, transition |-> \""; r += transition_name(step.transition);
+    r += "\"]";
+    return r;
+}
+
+/// master_step, recorded when a trace sink is set (a test seam).
+template <class Fx>
+MasterStep master_step_traced(MasterState state, const MasterVars& v, MasterEvent event,
+        const MasterInput& msg, Fx& fx) {
+    if (!detail::machine_trace) return master_step(state, v, event, msg, fx);
+    MasterTraced<Fx> traced{fx};
+    auto step = master_step(state, v, event, msg, traced);
+    detail::machine_trace("Master", master_trace_record(state, v, event, msg, traced, step));
     return step;
 }
 
@@ -3569,6 +3752,181 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
         }
         break;
     }
+    return step;
+}
+
+inline const char* peer_state_name(Peer::State s) {
+    switch (s) {
+    case Peer::State::Init: return "Init";
+    case Peer::State::Negotiating: return "Negotiating";
+    case Peer::State::Diffing: return "Diffing";
+    case Peer::State::Live: return "Live";
+    case Peer::State::Error: return "Error";
+    }
+    return "?";
+}
+
+inline const char* event_name(PeerEvent e) {
+    switch (e) {
+    case PeerEvent::call_start: return "call_start";
+    case PeerEvent::call_flush: return "call_flush";
+    case PeerEvent::call_reset: return "call_reset";
+    case PeerEvent::recv_as_replica: return "recv_as_replica";
+    case PeerEvent::recv_as_master: return "recv_as_master";
+    }
+    return "?";
+}
+
+inline const char* cmd_name(PeerCmdKind k) {
+    switch (k) {
+    case PeerCmdKind::create_roles: return "create_roles";
+    case PeerCmdKind::destroy_roles: return "destroy_roles";
+    case PeerCmdKind::send_own_hello: return "send_own_hello";
+    case PeerCmdKind::send_forwarded: return "send_forwarded";
+    case PeerCmdKind::flush_master: return "flush_master";
+    case PeerCmdKind::reply_error_as_master: return "reply_error_as_master";
+    case PeerCmdKind::reply_error_as_replica: return "reply_error_as_replica";
+    case PeerCmdKind::reply_outside_filter: return "reply_outside_filter";
+    case PeerCmdKind::raise: return "raise";
+    case PeerCmdKind::rethrow: return "rethrow";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(PeerChooseOwnershipOutcome o) {
+    switch (o) {
+    case PeerChooseOwnershipOutcome::ok: return "ok";
+    case PeerChooseOwnershipOutcome::none: return "none";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(PeerNegotiateOutcome o) {
+    switch (o) {
+    case PeerNegotiateOutcome::accepted: return "accepted";
+    case PeerNegotiateOutcome::no_tables: return "no_tables";
+    case PeerNegotiateOutcome::outside_filter: return "outside_filter";
+    case PeerNegotiateOutcome::rejected: return "rejected";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(PeerOpenAndForwardHelloOutcome o) {
+    switch (o) {
+    case PeerOpenAndForwardHelloOutcome::ok: return "ok";
+    case PeerOpenAndForwardHelloOutcome::diff_sent: return "diff_sent";
+    case PeerOpenAndForwardHelloOutcome::failed: return "failed";
+    case PeerOpenAndForwardHelloOutcome::threw: return "threw";
+    case PeerOpenAndForwardHelloOutcome::threw_fatal: return "threw_fatal";
+    case PeerOpenAndForwardHelloOutcome::not_opened: return "not_opened";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(PeerForwardToMasterOutcome o) {
+    switch (o) {
+    case PeerForwardToMasterOutcome::ok: return "ok";
+    case PeerForwardToMasterOutcome::diff_sent: return "diff_sent";
+    case PeerForwardToMasterOutcome::failed: return "failed";
+    case PeerForwardToMasterOutcome::threw: return "threw";
+    case PeerForwardToMasterOutcome::threw_fatal: return "threw_fatal";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(PeerForwardToReplicaOutcome o) {
+    switch (o) {
+    case PeerForwardToReplicaOutcome::ok: return "ok";
+    case PeerForwardToReplicaOutcome::live: return "live";
+    case PeerForwardToReplicaOutcome::failed: return "failed";
+    case PeerForwardToReplicaOutcome::threw: return "threw";
+    case PeerForwardToReplicaOutcome::threw_fatal: return "threw_fatal";
+    }
+    return "?";
+}
+
+/// `fx` for a recorded step: passes every call through and keeps what it
+/// returned. An effect the step did not consult stays "-", an extern 0.
+template <class Fx>
+struct PeerTraced {
+    Fx& fx;
+    const char* choose_ownership_seen = "-";
+    const char* negotiate_seen = "-";
+    const char* open_and_forward_hello_seen = "-";
+    const char* forward_to_master_seen = "-";
+    const char* forward_to_replica_seen = "-";
+    PeerChooseOwnershipOutcome choose_ownership() {
+        auto o = fx.choose_ownership();
+        choose_ownership_seen = outcome_name(o);
+        return o;
+    }
+    PeerNegotiateOutcome negotiate() {
+        auto o = fx.negotiate();
+        negotiate_seen = outcome_name(o);
+        return o;
+    }
+    PeerOpenAndForwardHelloOutcome open_and_forward_hello() {
+        auto o = fx.open_and_forward_hello();
+        open_and_forward_hello_seen = outcome_name(o);
+        return o;
+    }
+    PeerForwardToMasterOutcome forward_to_master() {
+        auto o = fx.forward_to_master();
+        forward_to_master_seen = outcome_name(o);
+        return o;
+    }
+    PeerForwardToReplicaOutcome forward_to_replica() {
+        auto o = fx.forward_to_replica();
+        forward_to_replica_seen = outcome_name(o);
+        return o;
+    }
+};
+
+inline void peer_trace_vars(std::string& r, const PeerVars& v) {
+    r += "[";
+    r += "has_roles |-> "; detail::trace_bool(r, v.has_roles);
+    r += ", master_done |-> "; detail::trace_bool(r, v.master_done);
+    r += ", replica_done |-> "; detail::trace_bool(r, v.replica_done);
+    r += "]";
+}
+
+/// One step as a TLA+ record: what went in, what the effects and externs
+/// returned, and what came out.
+template <class Fx>
+std::string peer_trace_record(Peer::State state, const PeerVars& v, PeerEvent event,
+        const PeerInput& msg, const PeerTraced<Fx>& fx, const PeerStep& step) {
+    std::string r = "[state |-> \"";
+    r += peer_state_name(state);
+    r += "\", v |-> "; peer_trace_vars(r, v);
+    r += ", event |-> \""; r += event_name(event);
+    r += "\", msg |-> [";
+    r += "is_hello |-> "; detail::trace_bool(r, msg.is_hello);
+    r += ", is_server |-> "; detail::trace_bool(r, msg.is_server);
+    r += "], fx |-> [";
+    r += "choose_ownership |-> \""; r += fx.choose_ownership_seen; r += "\"";
+    r += ", negotiate |-> \""; r += fx.negotiate_seen; r += "\"";
+    r += ", open_and_forward_hello |-> \""; r += fx.open_and_forward_hello_seen; r += "\"";
+    r += ", forward_to_master |-> \""; r += fx.forward_to_master_seen; r += "\"";
+    r += ", forward_to_replica |-> \""; r += fx.forward_to_replica_seen; r += "\"";
+    r += "], next |-> \""; r += peer_state_name(step.next);
+    r += "\", vars |-> "; peer_trace_vars(r, step.vars);
+    r += ", cmds |-> <<";
+    for (std::size_t i = 0; i < step.cmds.size(); ++i) {
+        r += i ? ", \"" : "\""; r += cmd_name(step.cmds[i].kind); r += "\"";
+    }
+    r += ">>, transition |-> \""; r += transition_name(step.transition);
+    r += "\"]";
+    return r;
+}
+
+/// peer_step, recorded when a trace sink is set (a test seam).
+template <class Fx>
+PeerStep peer_step_traced(Peer::State state, const PeerVars& v, PeerEvent event,
+        const PeerInput& msg, Fx& fx) {
+    if (!detail::machine_trace) return peer_step(state, v, event, msg, fx);
+    PeerTraced<Fx> traced{fx};
+    auto step = peer_step(state, v, event, msg, traced);
+    detail::machine_trace("Peer", peer_trace_record(state, v, event, msg, traced, step));
     return step;
 }
 
@@ -4200,6 +4558,188 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
     return step;
 }
 
+inline const char* replica_state_name(Replica::State s) {
+    switch (s) {
+    case Replica::State::Init: return "Init";
+    case Replica::State::Handshake: return "Handshake";
+    case Replica::State::DiffBuckets: return "DiffBuckets";
+    case Replica::State::DiffRows: return "DiffRows";
+    case Replica::State::Live: return "Live";
+    case Replica::State::Error: return "Error";
+    }
+    return "?";
+}
+
+inline const char* event_name(ReplicaEvent e) {
+    switch (e) {
+    case ReplicaEvent::start: return "start";
+    case ReplicaEvent::call_hello: return "call_hello";
+    case ReplicaEvent::call_converge: return "call_converge";
+    case ReplicaEvent::call_reset: return "call_reset";
+    case ReplicaEvent::recv_hello: return "recv_hello";
+    case ReplicaEvent::recv_need_buckets: return "recv_need_buckets";
+    case ReplicaEvent::recv_diff_ready: return "recv_diff_ready";
+    case ReplicaEvent::recv_changeset: return "recv_changeset";
+    case ReplicaEvent::recv_held: return "recv_held";
+    case ReplicaEvent::recv_error: return "recv_error";
+    case ReplicaEvent::recv_other: return "recv_other";
+    }
+    return "?";
+}
+
+inline const char* cmd_name(ReplicaCmdKind k) {
+    switch (k) {
+    case ReplicaCmdKind::send_hello: return "send_hello";
+    case ReplicaCmdKind::send_bucket_hashes: return "send_bucket_hashes";
+    case ReplicaCmdKind::send_row_hashes: return "send_row_hashes";
+    case ReplicaCmdKind::send_ack_seq: return "send_ack_seq";
+    case ReplicaCmdKind::send_ack_msg: return "send_ack_msg";
+    case ReplicaCmdKind::note_remote_seq: return "note_remote_seq";
+    case ReplicaCmdKind::reply_error: return "reply_error";
+    case ReplicaCmdKind::reply_stale_diff: return "reply_stale_diff";
+    case ReplicaCmdKind::hold_changeset: return "hold_changeset";
+    case ReplicaCmdKind::release_held: return "release_held";
+    case ReplicaCmdKind::forget_held: return "forget_held";
+    case ReplicaCmdKind::drop_held: return "drop_held";
+    case ReplicaCmdKind::raise_seq_gap: return "raise_seq_gap";
+    case ReplicaCmdKind::rethrow: return "rethrow";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(ReplicaApplyDiffOutcome o) {
+    switch (o) {
+    case ReplicaApplyDiffOutcome::ok: return "ok";
+    case ReplicaApplyDiffOutcome::refused: return "refused";
+    case ReplicaApplyDiffOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(ReplicaApplyPartialDiffOutcome o) {
+    switch (o) {
+    case ReplicaApplyPartialDiffOutcome::ok: return "ok";
+    case ReplicaApplyPartialDiffOutcome::refused: return "refused";
+    case ReplicaApplyPartialDiffOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(ReplicaApplyChangesetOutcome o) {
+    switch (o) {
+    case ReplicaApplyChangesetOutcome::ok: return "ok";
+    case ReplicaApplyChangesetOutcome::refused: return "refused";
+    case ReplicaApplyChangesetOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
+inline const char* outcome_name(ReplicaResolveSchemaOutcome o) {
+    switch (o) {
+    case ReplicaResolveSchemaOutcome::resolved: return "resolved";
+    case ReplicaResolveSchemaOutcome::unresolved: return "unresolved";
+    }
+    return "?";
+}
+
+/// `fx` for a recorded step: passes every call through and keeps what it
+/// returned. An effect the step did not consult stays "-", an extern 0.
+template <class Fx>
+struct ReplicaTraced {
+    Fx& fx;
+    const char* apply_diff_seen = "-";
+    const char* apply_partial_diff_seen = "-";
+    const char* apply_changeset_seen = "-";
+    const char* resolve_schema_seen = "-";
+    RoundId fresh_round_seen{};
+    Seq stored_seq_seen{};
+    bool stored_dirty_seen{};
+    ReplicaApplyDiffOutcome apply_diff() {
+        auto o = fx.apply_diff();
+        apply_diff_seen = outcome_name(o);
+        return o;
+    }
+    ReplicaApplyPartialDiffOutcome apply_partial_diff() {
+        auto o = fx.apply_partial_diff();
+        apply_partial_diff_seen = outcome_name(o);
+        return o;
+    }
+    ReplicaApplyChangesetOutcome apply_changeset() {
+        auto o = fx.apply_changeset();
+        apply_changeset_seen = outcome_name(o);
+        return o;
+    }
+    ReplicaResolveSchemaOutcome resolve_schema() {
+        auto o = fx.resolve_schema();
+        resolve_schema_seen = outcome_name(o);
+        return o;
+    }
+    RoundId fresh_round() { return fresh_round_seen = fx.fresh_round(); }
+    Seq stored_seq() { return stored_seq_seen = fx.stored_seq(); }
+    bool stored_dirty() { return stored_dirty_seen = fx.stored_dirty(); }
+};
+
+inline void replica_trace_vars(std::string& r, const ReplicaVars& v) {
+    r += "[";
+    r += "seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.seq));
+    r += ", round |-> "; detail::trace_round(r, v.round);
+    r += ", round_open |-> "; detail::trace_bool(r, v.round_open);
+    r += ", wire_version |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.wire_version));
+    r += ", dirty |-> "; detail::trace_bool(r, v.dirty);
+    r += ", unpaired |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.unpaired));
+    r += "]";
+}
+
+/// One step as a TLA+ record: what went in, what the effects and externs
+/// returned, and what came out.
+template <class Fx>
+std::string replica_trace_record(Replica::State state, const ReplicaVars& v, ReplicaEvent event,
+        const ReplicaInput& msg, const ReplicaTraced<Fx>& fx, const ReplicaStep& step) {
+    std::string r = "[state |-> \"";
+    r += replica_state_name(state);
+    r += "\", v |-> "; replica_trace_vars(r, v);
+    r += ", event |-> \""; r += event_name(event);
+    r += "\", msg |-> [";
+    r += "version |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.version));
+    r += ", last_seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.last_seq));
+    r += ", seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(msg.seq));
+    r += ", round |-> "; detail::trace_round(r, msg.round);
+    r += ", partial |-> "; detail::trace_bool(r, msg.partial);
+    r += ", ranges_empty |-> "; detail::trace_bool(r, msg.ranges_empty);
+    r += ", tables_known |-> "; detail::trace_bool(r, msg.tables_known);
+    r += ", schema_mismatch |-> "; detail::trace_bool(r, msg.schema_mismatch);
+    r += ", resync_needed |-> "; detail::trace_bool(r, msg.resync_needed);
+    r += ", version_refusal |-> "; detail::trace_bool(r, msg.version_refusal);
+    r += "], fx |-> [";
+    r += "apply_diff |-> \""; r += fx.apply_diff_seen; r += "\"";
+    r += ", apply_partial_diff |-> \""; r += fx.apply_partial_diff_seen; r += "\"";
+    r += ", apply_changeset |-> \""; r += fx.apply_changeset_seen; r += "\"";
+    r += ", resolve_schema |-> \""; r += fx.resolve_schema_seen; r += "\"";
+    r += ", fresh_round |-> "; detail::trace_round(r, fx.fresh_round_seen);
+    r += ", stored_seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(fx.stored_seq_seen));
+    r += ", stored_dirty |-> "; detail::trace_bool(r, fx.stored_dirty_seen);
+    r += "], next |-> \""; r += replica_state_name(step.next);
+    r += "\", vars |-> "; replica_trace_vars(r, step.vars);
+    r += ", cmds |-> <<";
+    for (std::size_t i = 0; i < step.cmds.size(); ++i) {
+        r += i ? ", \"" : "\""; r += cmd_name(step.cmds[i].kind); r += "\"";
+    }
+    r += ">>, transition |-> \""; r += transition_name(step.transition);
+    r += "\"]";
+    return r;
+}
+
+/// replica_step, recorded when a trace sink is set (a test seam).
+template <class Fx>
+ReplicaStep replica_step_traced(Replica::State state, const ReplicaVars& v, ReplicaEvent event,
+        const ReplicaInput& msg, Fx& fx) {
+    if (!detail::machine_trace) return replica_step(state, v, event, msg, fx);
+    ReplicaTraced<Fx> traced{fx};
+    auto step = replica_step(state, v, event, msg, traced);
+    detail::machine_trace("Replica", replica_trace_record(state, v, event, msg, traced, step));
+    return step;
+}
+
 } // namespace sqlpipe::machine
 
 // ── GENERATED SESSION MACHINES: end ──
@@ -4290,10 +4830,14 @@ struct Master::Impl {
         machine::MasterVars  vars;
         /// The ranges the replica was asked to hash.
         std::vector<NeedBucketRange> pending;
-        /// Rows in changesets closed while this round waited. The bucket
-        /// comparison has already run, so a row here in a bucket that
-        /// matched is in no requested range; the diff carries it instead.
-        std::map<std::string, std::set<std::int64_t>> closed;
+        /// A capture session of this round's own, started when its buckets
+        /// were compared: what it has recorded is what has been written
+        /// since. A row written since then in a bucket that matched is in
+        /// no requested range; the diff carries it instead. The master's
+        /// own session cannot say this. It began earlier, so a row it saw
+        /// inserted before the comparison and deleted after nets out to
+        /// nothing there (found by TLC, formal/Sync.tla).
+        detail::SessionGuard since;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
         /// The scope the bucket comparison used, when the round came
         /// through a MasterView. The diff is built against the same one,
@@ -4375,15 +4919,7 @@ struct Master::Impl {
     // replica that takes the diff skips the changeset as already applied,
     // and the replicas that did not resync still receive it.
     void stash_session() {
-        if (!rounds.empty()) {
-            auto recorded = session_rowids();
-            for (auto& [id, round] : rounds) {
-                for (const auto& [table, rowids] : recorded) {
-                    round.closed[table].insert(rowids.begin(), rowids.end());
-                }
-            }
-        }
-        auto cs = extract_changeset();
+        auto cs = extract_changeset(session.get());
         if (cs.empty()) return;
         recreate_session();
         seq++;
@@ -4531,15 +5067,18 @@ struct Master::Impl {
 
     void recreate_session() {
         session = detail::SessionGuard{};  // delete old
+        session = new_session();
+    }
 
+    /// A capture session on the tracked tables, recording from now.
+    detail::SessionGuard new_session() {
         sqlite3_session* raw = nullptr;
         int rc = sqlite3session_create(db, "main", &raw);
         if (rc != SQLITE_OK) {
             throw Error(ErrorCode::SqliteError,
                         std::string("sqlite3session_create: ") + sqlite3_errmsg(db));
         }
-        session = detail::SessionGuard(raw);
-
+        detail::SessionGuard made(raw);
         for (const auto& t : tracked_tables) {
             rc = sqlite3session_attach(raw, t.c_str());
             if (rc != SQLITE_OK) {
@@ -4547,12 +5086,13 @@ struct Master::Impl {
                             std::string("sqlite3session_attach: ") + sqlite3_errmsg(db));
             }
         }
+        return made;
     }
 
-    Changeset extract_changeset() {
+    Changeset extract_changeset(sqlite3_session* from) {
         int n = 0;
         void* p = nullptr;
-        int rc = sqlite3session_changeset(session.get(), &n, &p);
+        int rc = sqlite3session_changeset(from, &n, &p);
         if (rc != SQLITE_OK) {
             throw Error(ErrorCode::SqliteError,
                         std::string("sqlite3session_changeset: ") + sqlite3_errmsg(db));
@@ -4567,11 +5107,11 @@ struct Master::Impl {
         return cs;
     }
 
-    /// Rowids the session has recorded since it last restarted, per table:
-    /// every row written there that a flush would send.
-    std::map<std::string, std::set<std::int64_t>> session_rowids() {
+    /// Rowids a session has recorded since it began, per table: every row
+    /// that is not now as it was when the session first saw it written.
+    std::map<std::string, std::set<std::int64_t>> session_rowids(sqlite3_session* from) {
         std::map<std::string, std::set<std::int64_t>> out;
-        for (const auto& ev : detail::collect_events(extract_changeset())) {
+        for (const auto& ev : detail::collect_events(extract_changeset(from))) {
             for (std::size_t i = 0; i < ev.pk_flags.size(); ++i) {
                 if (!ev.pk_flags[i]) continue;
                 for (const auto* vals : {&ev.old_values, &ev.new_values}) {
@@ -4892,15 +5432,12 @@ struct Master::Impl {
             ++tables_done;
         }
 
-        // Rows the session recorded since it last restarted go in this diff
-        // as they now stand. The bucket comparison ran a round trip ago; a
-        // row written since then in a bucket that matched is not in the
-        // ranges above, and without this it would be in neither the diff
-        // nor any later changeset.
-        auto touched = self.session_rowids();
-        for (const auto& [table, rowids] : round->closed) {
-            touched[table].insert(rowids.begin(), rowids.end());
-        }
+        // Rows written since the buckets were compared go in this diff as
+        // they now stand. The comparison ran a round trip ago; a row
+        // written since then in a bucket that matched is not in the ranges
+        // above, and without this it would be in neither the diff nor any
+        // later changeset.
+        auto touched = self.session_rowids(round->since.get());
         if (scope) {
             // A write to a row that others follow can move them in or out
             // of scope. If there are too many to list, the diff says what
@@ -5086,7 +5623,7 @@ struct Master::Impl {
         auto slot = rounds.find(id);
         const bool open = slot != rounds.end();
         Fx fx{*this, msg, open ? &slot->second : nullptr, {}, {}, {}, {}, 0, {}};
-        auto step = machine::master_step(
+        auto step = machine::master_step_traced(
             open ? slot->second.state : S::Idle,
             open ? slot->second.vars : machine::MasterVars{}, event, in, fx);
 
@@ -5171,6 +5708,8 @@ struct Master::Impl {
             }
             case K::open_round:
                 opened = Round{};
+                // Postgres needs none: rows written since sit in its outbox.
+                if (!pg) opened->since = new_session();
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
                 if (active_scope) opened->scope = *active_scope;
@@ -10195,7 +10734,7 @@ struct Replica::Impl {
                           const Message* msg) {
         using K = machine::ReplicaCmdKind;
         Fx fx{*this, msg, {}, {}};
-        auto step = machine::replica_step(state, vars, event, in, fx);
+        auto step = machine::replica_step_traced(state, vars, event, in, fx);
 
         HandleResult out;
         out.changes = std::move(fx.events);
@@ -11040,7 +11579,7 @@ struct Peer::Impl {
         in.is_server = is_server();
         in.is_hello = msg && std::holds_alternative<HelloMsg>(msg->payload);
         Fx fx{*this, msg, {}, {}, {}};
-        auto step = machine::peer_step(state, vars, event, in, fx);
+        auto step = machine::peer_step_traced(state, vars, event, in, fx);
 
         PeerHandleResult out;
         std::exception_ptr raise;

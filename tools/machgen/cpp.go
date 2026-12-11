@@ -357,6 +357,141 @@ func emitCpp(m *Machine) (string, error) {
 		}
 		b.WriteString("        break;\n")
 	}
-	b.WriteString("    }\n    return step;\n}\n")
+	b.WriteString("    }\n    return step;\n}\n\n")
+	emitCppTrace(&b, m)
 	return b.String(), nil
+}
+
+// traceValue appends one value of a definition type to `r` as TLA+ text.
+func traceValue(typ, expr string) string {
+	switch typ {
+	case "bool":
+		return "detail::trace_bool(r, " + expr + ");"
+	case "round":
+		return "detail::trace_round(r, " + expr + ");"
+	}
+	return "detail::trace_int(r, static_cast<std::int64_t>(" + expr + "));"
+}
+
+// emitCppTrace writes what lets a step be recorded as a TLA+ record and
+// checked against the TLA+ operator generated from the same definition
+// (formal/StepTrace.tla, scripts/check-traces.sh): names for the enums, a
+// wrapper around the executor's `fx` that remembers each outcome and
+// extern value the step consulted, and <name>_step_traced, which the
+// executor calls in place of <name>_step. With no trace sink set it is
+// the plain step.
+func emitCppTrace(b *strings.Builder, m *Machine) {
+	n := m.Name
+	lower := strings.ToLower(n)
+
+	fmt.Fprintf(b, "inline const char* %s_state_name(%s s) {\n    switch (s) {\n", lower, m.StateType)
+	for _, s := range m.States {
+		fmt.Fprintf(b, "    case %s::%s: return %q;\n", m.StateType, s, s)
+	}
+	b.WriteString("    }\n    return \"?\";\n}\n\n")
+
+	fmt.Fprintf(b, "inline const char* event_name(%sEvent e) {\n    switch (e) {\n", n)
+	for _, e := range m.Events.Keys {
+		fmt.Fprintf(b, "    case %sEvent::%s: return %q;\n", n, e, e)
+	}
+	b.WriteString("    }\n    return \"?\";\n}\n\n")
+
+	fmt.Fprintf(b, "inline const char* cmd_name(%sCmdKind k) {\n    switch (k) {\n", n)
+	for _, c := range m.Commands.Keys {
+		fmt.Fprintf(b, "    case %sCmdKind::%s: return %q;\n", n, c, c)
+	}
+	b.WriteString("    }\n    return \"?\";\n}\n\n")
+
+	for _, name := range m.Effects.Keys {
+		outcome := n + camel(name) + "Outcome"
+		fmt.Fprintf(b, "inline const char* outcome_name(%s o) {\n    switch (o) {\n", outcome)
+		for _, o := range m.Effects.Values[name].Outcomes {
+			fmt.Fprintf(b, "    case %s::%s: return %q;\n", outcome, o, o)
+		}
+		b.WriteString("    }\n    return \"?\";\n}\n\n")
+	}
+
+	fmt.Fprintf(b, "/// `fx` for a recorded step: passes every call through and keeps what it\n"+
+		"/// returned. An effect the step did not consult stays \"-\", an extern 0.\n")
+	fmt.Fprintf(b, "template <class Fx>\nstruct %sTraced {\n    Fx& fx;\n", n)
+	for _, name := range m.Effects.Keys {
+		fmt.Fprintf(b, "    const char* %s_seen = \"-\";\n", name)
+	}
+	for _, name := range m.Externs.Keys {
+		fmt.Fprintf(b, "    %s %s_seen{};\n", varTypes[m.Externs.Values[name].Type], name)
+	}
+	for _, name := range m.Effects.Keys {
+		fmt.Fprintf(b, "    %s%sOutcome %s() {\n        auto o = fx.%s();\n        %s_seen = outcome_name(o);\n        return o;\n    }\n",
+			n, camel(name), name, name, name)
+	}
+	for _, name := range m.Externs.Keys {
+		fmt.Fprintf(b, "    %s %s() { return %s_seen = fx.%s(); }\n",
+			varTypes[m.Externs.Values[name].Type], name, name, name)
+	}
+	b.WriteString("};\n\n")
+
+	fmt.Fprintf(b, "inline void %s_trace_vars(std::string& r, const %sVars& v) {\n    r += \"[\";\n", lower, n)
+	for i, name := range m.Vars.Keys {
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Vars.Values[name].Type, "v."+name))
+	}
+	if len(m.Vars.Keys) == 0 {
+		b.WriteString("    (void)v;\n")
+	}
+	b.WriteString("    r += \"]\";\n}\n\n")
+
+	fmt.Fprintf(b, "/// One step as a TLA+ record: what went in, what the effects and externs\n"+
+		"/// returned, and what came out.\n")
+	fmt.Fprintf(b, "template <class Fx>\nstd::string %s_trace_record(%s state, const %sVars& v, %sEvent event,\n", lower, m.StateType, n, n)
+	fmt.Fprintf(b, "        const %sInput& msg, const %sTraced<Fx>& fx, const %sStep& step) {\n", n, n, n)
+	fmt.Fprintf(b, "    std::string r = \"[state |-> \\\"\";\n    r += %s_state_name(state);\n", lower)
+	fmt.Fprintf(b, "    r += \"\\\", v |-> \"; %s_trace_vars(r, v);\n", lower)
+	b.WriteString("    r += \", event |-> \\\"\"; r += event_name(event);\n    r += \"\\\", msg |-> [\";\n")
+	for i, name := range m.Input.Keys {
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Input.Values[name].Type, "msg."+name))
+	}
+	if len(m.Input.Keys) == 0 {
+		b.WriteString("    (void)msg;\n")
+	}
+	b.WriteString("    r += \"], fx |-> [\";\n")
+	first := true
+	for _, name := range m.Effects.Keys {
+		sep := ""
+		if !first {
+			sep = ", "
+		}
+		first = false
+		fmt.Fprintf(b, "    r += \"%s%s |-> \\\"\"; r += fx.%s_seen; r += \"\\\"\";\n", sep, name, name)
+	}
+	for _, name := range m.Externs.Keys {
+		sep := ""
+		if !first {
+			sep = ", "
+		}
+		first = false
+		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Externs.Values[name].Type, "fx."+name+"_seen"))
+	}
+	fmt.Fprintf(b, "    r += \"], next |-> \\\"\"; r += %s_state_name(step.next);\n", lower)
+	fmt.Fprintf(b, "    r += \"\\\", vars |-> \"; %s_trace_vars(r, step.vars);\n", lower)
+	b.WriteString("    r += \", cmds |-> <<\";\n")
+	b.WriteString("    for (std::size_t i = 0; i < step.cmds.size(); ++i) {\n")
+	b.WriteString("        r += i ? \", \\\"\" : \"\\\"\"; r += cmd_name(step.cmds[i].kind); r += \"\\\"\";\n    }\n")
+	b.WriteString("    r += \">>, transition |-> \\\"\"; r += transition_name(step.transition);\n")
+	b.WriteString("    r += \"\\\"]\";\n    return r;\n}\n\n")
+
+	fmt.Fprintf(b, "/// %s_step, recorded when a trace sink is set (a test seam).\n", lower)
+	fmt.Fprintf(b, "template <class Fx>\n%sStep %s_step_traced(%s state, const %sVars& v, %sEvent event,\n", n, lower, m.StateType, n, n)
+	fmt.Fprintf(b, "        const %sInput& msg, Fx& fx) {\n", n)
+	fmt.Fprintf(b, "    if (!detail::machine_trace) return %s_step(state, v, event, msg, fx);\n", lower)
+	fmt.Fprintf(b, "    %sTraced<Fx> traced{fx};\n", n)
+	fmt.Fprintf(b, "    auto step = %s_step(state, v, event, msg, traced);\n", lower)
+	fmt.Fprintf(b, "    detail::machine_trace(%q, %s_trace_record(state, v, event, msg, traced, step));\n", n, lower)
+	b.WriteString("    return step;\n}\n")
 }

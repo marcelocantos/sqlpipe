@@ -19,7 +19,8 @@
               rows among those.
    Diff       adds and dels, computed as the C++ does: by comparing the
               master's rows now against the replica's reported rows for the
-              rows asked about, plus every row the capture session touched.
+              rows asked about, plus every row written since the buckets
+              were compared that is not now as it was then.
    Partial    A master may answer with any non-empty strict part of a diff
               that has at least two entries (diff_chunk_bytes).
    Master     Fan-out mode (exclusive_replica = false): completing a diff
@@ -70,7 +71,8 @@ CONSTANTS
 VARIABLES
     m_rows,        \* the master's table
     m_seq,         \* the master's sequence (stored in the database)
-    m_session,     \* rows touched since the capture session last restarted
+    m_session,     \* rows the capture session has recorded since it restarted
+    m_fresh,       \* those among them that were not there when first written
     m_hist,        \* m_hist[s]: the master's table when sequence s was closed
     m_cs,          \* m_cs[s]: the changeset that is sequence s
     m_withheld,    \* sequences closed at a diff and not yet broadcast
@@ -89,7 +91,7 @@ VARIABLES
     net,           \* messages in flight
     adv            \* what the adversary has spent, by kind
 
-mvars == <<m_rows, m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds,
+mvars == <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds,
            m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
            m_escaped_ever>>
 rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm>>
@@ -103,8 +105,12 @@ RoundBase == CHOOSE f \in [Replicas -> 1..Cardinality(Replicas)] :
 RoundId(r, n) == RoundBase[r] * 100 + n
 AllRounds == {RoundId(r, n) : r \in Replicas, n \in 1..MaxRounds}
 
+\* A round: the Master machine's state for it, the rows it asked about
+\* (need), and its own capture session, begun when its buckets were
+\* compared: the rows written since (seen) and, among them, those that
+\* were not there when first written (fresh).
 IdleRound == [state |-> MasterInitialState, vars |-> MasterInitialVars,
-              need |-> {}, closed |-> {}]
+              need |-> {}, seen |-> {}, fresh |-> {}]
 
 Has(cmds, c) == \E i \in DOMAIN cmds : cmds[i] = c
 
@@ -135,38 +141,39 @@ ErrorToReplica(r, round, code) ==
     [type |-> "Error", to |-> r, round |-> round, code |-> code]
 
 ----
-\* The master's capture session. Closing it (stash_session in the C++)
-\* turns the rows recorded since the last close into the next changeset,
-\* and adds them to every open round so its diff carries them. The
-\* changeset is built from the table as it stands: a recorded row that is
-\* there is written, one that is not is deleted.
+\* The master's capture session. It remembers, for each row written
+\* through the master's connection, whether the row was there before the
+\* first such write. Closing it (stash_session in the C++) reads the table
+\* as it stands and makes the next changeset of the net change: a row that
+\* was not there and is, is written; one that was and is not, is deleted;
+\* one back as it started is left out. A session with no net change is not
+\* closed, and keeps what it recorded.
 
-Closing == m_session /= {}
+SessionAdds == {x \in m_fresh : x \in m_rows}
+SessionDels == {x \in m_session \ m_fresh : x \notin m_rows}
+Closing == SessionAdds \cup SessionDels /= {}
 SeqAfterClose == IF Closing THEN m_seq + 1 ELSE m_seq
 HistAfterClose == IF Closing THEN m_hist @@ ((m_seq + 1) :> m_rows) ELSE m_hist
 CsAfterClose ==
     IF Closing
-    THEN m_cs @@ ((m_seq + 1) :> [adds |-> m_session \cap m_rows,
-                                  dels |-> m_session \ m_rows])
+    THEN m_cs @@ ((m_seq + 1) :> [adds |-> SessionAdds, dels |-> SessionDels])
     ELSE m_cs
 WithheldAfterClose == IF Closing THEN m_withheld \cup {m_seq + 1} ELSE m_withheld
-RoundsAfterClose(rounds) ==
-    [id \in AllRounds |->
-        IF rounds[id].state = "AwaitingRowHashes"
-        THEN [rounds[id] EXCEPT !.closed = @ \cup m_session]
-        ELSE rounds[id]]
+SessionAfterClose == IF Closing THEN {} ELSE m_session
+FreshAfterClose == IF Closing THEN {} ELSE m_fresh
 
 CloseSession(rounds) ==
     /\ m_seq' = SeqAfterClose
     /\ m_hist' = HistAfterClose
     /\ m_cs' = CsAfterClose
     /\ m_withheld' = WithheldAfterClose
-    /\ m_session' = {}
-    /\ m_rounds' = RoundsAfterClose(rounds)
+    /\ m_session' = SessionAfterClose
+    /\ m_fresh' = FreshAfterClose
+    /\ m_rounds' = rounds
 
 KeepSession(rounds) ==
     /\ m_rounds' = rounds
-    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_session>>
+    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_session, m_fresh>>
 
 \* The replay queue: the last QueueLen changesets made since this master
 \* process started.
@@ -178,6 +185,7 @@ Init ==
     /\ m_rows = {}
     /\ m_seq = 0
     /\ m_session = {}
+    /\ m_fresh = {}
     /\ m_hist = (0 :> {})
     /\ m_cs = <<>>
     /\ m_withheld = {}
@@ -209,7 +217,15 @@ Write(x) ==
     /\ m_writes' = m_writes + 1
     /\ m_rows' = Toggled(x)
     /\ m_session' = m_session \cup {x}
-    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_rounds, m_qfloor,
+    /\ m_fresh' = IF x \in m_session \/ x \in m_rows THEN m_fresh ELSE m_fresh \cup {x}
+    \* Every open round's session records the write too.
+    /\ m_rounds' = [id \in AllRounds |->
+          IF m_rounds[id].state /= "AwaitingRowHashes" THEN m_rounds[id]
+          ELSE [m_rounds[id] EXCEPT
+                  !.seen = @ \cup {x},
+                  !.fresh = IF x \in m_rounds[id].seen \/ x \in m_rows
+                            THEN @ ELSE @ \cup {x}]]
+    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_qfloor,
                    m_untrusted, m_unnoticed, m_escaped, m_escaped_ever,
                    rvars, net, adv>>
 
@@ -223,8 +239,8 @@ ForeignWrite(x) ==
     /\ m_unnoticed' = TRUE
     /\ m_escaped' = m_escaped \cup {x}
     /\ m_escaped_ever' = m_escaped_ever \cup {x}
-    /\ UNCHANGED <<m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds,
-                   m_writes, m_qfloor, m_untrusted, rvars, net>>
+    /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
+                   m_rounds, m_writes, m_qfloor, m_untrusted, rvars, net>>
 
 \* Rows have changed with no changeset to carry the change. The master
 \* takes the next sequence number and gives it to no changeset (a mark).
@@ -253,9 +269,10 @@ Flush ==
         /\ m_hist' = IF m_unnoticed THEN HistAfterClose @@ (mark :> m_rows)
                      ELSE HistAfterClose
         /\ m_cs' = CsAfterClose
-        /\ m_session' = {}
+        /\ m_session' = SessionAfterClose
+        /\ m_fresh' = FreshAfterClose
         /\ m_rounds' = IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]
-                       ELSE RoundsAfterClose(m_rounds)
+                       ELSE m_rounds
         /\ m_withheld' = {}
         /\ m_unnoticed' = FALSE
         /\ m_untrusted' = IF m_unnoticed THEN mark ELSE m_untrusted
@@ -280,6 +297,7 @@ MasterRestart ==
     /\ m_seq' = Mark(m_seq)
     /\ m_hist' = m_hist @@ (Mark(m_seq) :> m_rows)
     /\ m_session' = {}
+    /\ m_fresh' = {}
     /\ m_escaped' = {}
     /\ m_escaped_ever' = m_escaped_ever \cup m_session \cup m_escaped
     /\ m_withheld' = {}
@@ -311,7 +329,8 @@ MasterBuckets(m, rest, base) ==
             IF step.next = "Idle" THEN IdleRound
             ELSE [state |-> step.next, vars |-> step.vars,
                   need |-> IF Has(step.cmds, "open_round") THEN need ELSE rd.need,
-                  closed |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.closed]]
+                  seen |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.seen,
+                  fresh |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.fresh]]
     IN
     /\ IF Has(step.cmds, "restart_session")
        THEN CloseSession(committed) ELSE KeepSession(committed)
@@ -336,11 +355,12 @@ MasterBuckets(m, rest, base) ==
 MasterRows(m, rest, base) ==
     LET id == m.round
         rd == m_rounds[id]
-        touched == m_session \cup rd.closed
+        \* What the round's own session would send: the rows that are not
+        \* now as they were when the buckets were compared.
         adds == {x \in rd.need : x \in m_rows /\ x \notin m.rows}
-                    \cup {x \in touched : x \in m_rows}
+                    \cup {x \in rd.fresh : x \in m_rows}
         dels == {x \in rd.need : x \notin m_rows /\ x \in m.rows}
-                    \cup {x \in touched : x \notin m_rows}
+                    \cup {x \in rd.seen \ rd.fresh : x \notin m_rows}
         input == [MasterNoInput EXCEPT !.round = id,
                                        !.ranges_match = (m.asked = rd.need)]
     IN
@@ -383,7 +403,7 @@ MasterOther(m, rest, base) ==
     /\ net' = rest \cup (IF Has(step.cmds, "reply_error")
                          THEN {ErrorToReplica(m.from, 0, "fatal")} ELSE {})
     /\ adv' = base
-    /\ UNCHANGED <<m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds>>
+    /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds>>
 
 MasterRecv(m, rest, base) ==
     /\ m.to = MasterId
@@ -506,7 +526,7 @@ InSync(r) ==
 Quiet(r) == \A m \in net : m.to /= r /\ (m.to = MasterId => m.from /= r)
 
 \* The master has nothing left to send.
-Flushed == m_session = {} /\ m_withheld = {} /\ ~m_unnoticed
+Flushed == ~Closing /\ m_withheld = {} /\ ~m_unnoticed
 
 NoMessage == [adds |-> {}, dels |-> {}, need |-> {}]
 

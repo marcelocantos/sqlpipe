@@ -204,6 +204,14 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
+- **Recorded steps.** `scripts/check-traces.sh` runs the C++ suite with
+  every machine step recorded (`SQLPIPE_STEP_TRACE`, through
+  `<name>_step_traced` and the test seam `detail::machine_trace`, which
+  is not in the header) and has TLC evaluate the generated TLA+ operator
+  on each: the two printers of machgen must agree
+  (`formal/StepTrace.tla`, generated). The suite must take every
+  transition of every machine; one it cannot take is named, with the
+  reason, in `formal/StepUncovered.tla`. The gate runs it.
 - Generated: Replica, Master (one instance per diff round, keyed by
   round id) and Peer (ownership, and when the pair counts as Live; it
   forwards to the two inner machines through effects). Both engines run
@@ -275,6 +283,10 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   current round or whose round is finished; the master ignores row hashes
   for a round that is not open. 0 means no id (protocol 7), and such
   replicas share one round. The id is on the wire only when non-zero.
+  Each open round has a capture session of its own (`Round::since`),
+  begun when its buckets are compared: the diff carries what that session
+  recorded, which is what was written since. The master's own session
+  began earlier and cannot say that.
 - **Session extension**: `sqlite3session_*` / `sqlite3changeset_apply`.
 - **Pimpl**: `Master`, `Replica`, `Peer`, `Relay`, `Database`,
   `QueryWatch` hide `Impl`. The public header is **not**
@@ -397,6 +409,8 @@ formal/Sync.tla                Model: master, replicas, lossy network (hand-writ
 formal/Peer.tla                Model: the Peer machine against any environment (hand-written)
 formal/*Machine.tla            Generated step operators (from machines/*.yaml)
 formal/*.cfg                   TLC configurations run by scripts/run-tlc.sh
+formal/StepTrace.tla           Generated: recorded C++ steps against the generated operators
+formal/StepUncovered.tla       Transitions the suite is excused from taking (hand-written)
 formal/Convergence.tla         Older abstract convergence model (manual)
 cvfile                         Build system
 ```
@@ -437,6 +451,7 @@ Do not cite a frozen case count in docs; read `cv test` output.
 There is no GitHub Actions workflow. The owner oracle is local `make gate`,
 which runs, in order: the docs and generated-code checks; TLC on the
 session machines (`scripts/run-tlc.sh`); `cv test` with live Postgres;
+the recorded C++ steps against the TLA+ models (`scripts/check-traces.sh`);
 `cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
 Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the
