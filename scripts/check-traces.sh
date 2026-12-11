@@ -37,10 +37,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # run_tlc DIR MODULE: TLC's exit status is non-zero for a failed check and
-# for a crash alike, so the callers read the log.
+# for a crash alike, so the callers read the log. Its states go when it
+# ends: the log holds the verdict, and kept states fill the disk.
 run_tlc() {
     (cd "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
         -metadir "$1/states" -config "$2.cfg" "$2.tla" >"$1/tlc.log" 2>&1) || true
+    rm -rf "$1/states"
 }
 
 # record_steps DIR: put the suite's recorded steps and their check in DIR.
