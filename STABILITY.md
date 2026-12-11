@@ -37,13 +37,24 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   that has not converged since gets `ProtocolError` (a sequence gap) from
   `handle_message` where it used to apply the changeset, and must call
   `converge()`.
-- `flush()` returns `ResyncNeeded` and `SchemaMismatch` notices ahead of its
-  changesets, where `ResyncNeeded` used to come last.
+- `flush()` can return `ErrorMsg` entries among its messages, ahead of the
+  changesets: `SchemaMismatch` when the master's schema changed, and
+  `ResyncNeeded` when another connection committed. A Live replica that
+  refuses schema changes stops on the first, and a Peer fails on it.
 - The SQLite engine speaks protocol 9 and still serves 7; `kProtocolVersion`
-  is 9.
-- Go: `ChangesetMsg`, `BucketHashesMsg` and `DiffReadyMsg` gained fields, so
-  unkeyed struct literals of them no longer compile.
-- Wasm: `sqlpipe_replica_new` in the shim gained a parameter.
+  is 9. A replica refused at 9 offers 7 by itself over `hello()`. Over
+  `converge()` it cannot: a master older than v0.38.0 cannot read a round
+  id, so it never answers. Upgrade masters first, or set
+  `ReplicaConfig::protocol_version` to 7 on replicas that must reach one.
+- `Database` opened with a schema drops indexes, views and triggers that
+  the schema does not declare.
+- npm: the package has an `exports` map with one entry, so deep imports no
+  longer resolve.
+- Go: `ChangesetMsg`, `BucketHashesMsg`, `DiffReadyMsg`, `ErrorMsg`,
+  `NeedBucketsMsg`, `RowHashesMsg`, `ReplicaConfig` and `PeerConfig` gained
+  fields, so unkeyed struct literals of them no longer compile.
+- Wasm: `sqlpipe_replica_new` and `sqlpipe_peer_new` in the shim gained
+  parameters.
 
 Eligible: 2027-04-12.
 
@@ -71,6 +82,7 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | `Changeset` | `std::vector<std::uint8_t>` | **Stable** |
 | `Value` | `std::variant<monostate, int64_t, double, string, vector<uint8_t>>` | **Stable** |
 | `SubscriptionId` | `std::uint64_t` | **Stable** |
+| `RoundId` | `std::uint64_t` (a diff round's id; 0 means none) | **Fluid** (new, protocol 9) |
 | `ConflictCallback` | `std::function<ConflictAction(ConflictType, const ChangeEvent&)>` | **Stable** |
 | `ProgressCallback` | `std::function<void(const DiffProgress&)>` | **Stable** |
 | `LogCallback` | `std::function<void(LogLevel, std::string_view)>` | **Stable** |
@@ -79,6 +91,7 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | `FlushCallback` | `std::function<void(const std::vector<OutMessage>&)>` | **Fluid** (took `Message` v0.17.0–v0.23.0; restored `OutMessage` in v0.24.0) |
 | `SinkCallback` | `std::function<void(const OutMessage&)>` | **Fluid** (took `Message` v0.17.0–v0.23.0; restored `OutMessage` in v0.24.0) |
 | `SubscriptionCallback` | `std::function<void(const QueryResult&)>` | **Fluid** (new in v0.19.0) |
+| `ChangesCallback` | `std::function<void(const std::set<std::string>& tables)>` | **Fluid** (new) |
 
 ### Enums
 
@@ -94,6 +107,7 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | `MessageTag` | `Hello=0x01, Changeset=0x03, Ack=0x08, Error=0x09, BucketHashes=0x0A, NeedBuckets=0x0B, RowHashes=0x0C, DiffReady=0x0D` | **Stable** |
 | `SenderRole` | `AsMaster=0, AsReplica=1` | **Stable** |
 | `PeerRole` | `Client, Server` | **Stable** |
+| `SchemaPolicy` | `Refuse, Adopt` | **Fluid** (new; `Refuse` is the default, where a replica used to adopt) |
 | `Replica::State` | `Init, Handshake, DiffBuckets, DiffRows, Live, Error` | **Stable** |
 | `Peer::State` | `Init, Negotiating, Diffing, Live, Error` | **Stable** |
 
@@ -102,7 +116,9 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `ChangeEvent` | `table, op, pk_flags, old_values, new_values` | **Stable** |
-| `QueryResult` | `id, columns, rows` | **Stable** |
+| `QueryResult` | `id, columns, rows, delta` | **Stable** (`delta` new: set only for a subscription made with `SubscribeOptions::deltas`) |
+| `QueryDelta` | `added, removed, changed` | **Fluid** (new) |
+| `SubscribeOptions` | `params, deltas, key` | **Fluid** (new) |
 | `DiffProgress` | `phase, table, items_done, items_total` | **Stable** |
 | `HashStats` | `rows_hashed, full_scans` | **Fluid** (new) |
 | `Scope`, `TableScope`, `ScopeClause`, `ScopeTerm`, `ScopeFollow`, `ScopeOp` | Scoped replication (docs/scoped-replication.md) | **Fluid** (new) |
@@ -120,14 +136,14 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | `HelloMsg` | `protocol_version, schema_version, owned_tables, last_seq` | **Stable** |
 | `ChangesetMsg` | `seq, data, scoped, deletes` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise) |
 | `AckMsg` | `seq` | **Stable** |
-| `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql` | **Stable** |
+| `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `BucketHashEntry` | `table, bucket_lo, bucket_hi, hash, row_count` | **Stable** |
 | `BucketHashesMsg` | `buckets, last_seq, protocol_version, schema_version, round, scope` | **Stable** (last_seq/protocol_version/schema_version added v0.16.0; `round` and `scope` are protocol 9, absent from the wire when unset) |
 | `NeedBucketRange` | `table, lo, hi` | **Stable** |
-| `NeedBucketsMsg` | `ranges` | **Stable** |
+| `NeedBucketsMsg` | `ranges, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `RowHashRun` | `start_rowid, count, hashes` | **Stable** |
 | `RowHashesEntry` | `table, lo, hi, runs` | **Stable** |
-| `RowHashesMsg` | `entries` | **Stable** |
+| `RowHashesMsg` | `entries, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `TableDeletes` | `table, rowids` | **Stable** |
 | `DiffReadyMsg` | `seq, patchset, deletes, partial, round, scoped` | **Stable** (`partial`, `round`, `scoped` are protocol 9, absent from the wire when unset) |
 | `Message` | `variant<HelloMsg, ChangesetMsg, AckMsg, ErrorMsg, BucketHashesMsg, NeedBucketsMsg, RowHashesMsg, DiffReadyMsg>` | **Stable** |
@@ -136,9 +152,9 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 
 | Struct | Fields | Stability |
 |---|---|---|
-| `MasterConfig` | `table_filter, seq_key, bucket_size, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
-| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, queue_while_predicting` | **Stable** (`queue_while_predicting` added for prediction hold) |
-| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_progress, on_schema_mismatch, on_log` | **Stable** (owned_tables accepts glob patterns since v0.18.0) |
+| `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
+| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version` and `schema_policy` are new) |
+| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0; `on_changes` and `schema_policy` are new) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
 ### Constants
@@ -148,6 +164,7 @@ Snapshot as of v0.38.0. Items annotated with stability assessments.
 | `kProtocolVersion` | `9` | **Stable** (newest version offered; 9 adds `DiffReadyMsg::partial`) |
 | `kBaseProtocolVersion` | `7` | **Stable** (oldest version still served; `protocol_supported(v)` names the set) |
 | `kDefaultBucketSize` | `1024` | **Stable** |
+| `kDefaultDiffChunkBytes` | `16 * 1024 * 1024` (16 MiB) | **Fluid** (new) |
 | `kMaxMessageSize` | `64 * 1024 * 1024` (64 MB) | **Stable** |
 | `kMaxArrayCount` | `10'000'000` (10 M) | **Stable** |
 
@@ -196,6 +213,7 @@ class Replica {
     HandleResult handle_message(const Message& msg);
     HandleResult handle_messages(std::span<const Message> msgs);
     SubscriptionId subscribe(const std::string& sql);
+    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);  // new
     void unsubscribe(SubscriptionId id);
     void begin_prediction();
     void commit_prediction();
@@ -277,6 +295,8 @@ class QueryWatch {
     QueryWatch& operator=(QueryWatch&&) noexcept;
 
     SubscriptionId subscribe(const std::string& sql);
+    SubscriptionId subscribe(const std::string& sql, std::vector<Value> params);  // new
+    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);   // new
     void unsubscribe(SubscriptionId id);
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables);
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables,
@@ -298,8 +318,18 @@ class Database {
     Database& operator=(Database&&) noexcept;
 
     void exec(const std::string& sql);
+    void exec(const std::string& sql, const std::vector<Value>& params);          // new
     QueryResult query(const std::string& sql) const;
+    QueryResult query(const std::string& sql,
+                      const std::vector<Value>& params) const;                   // new
     Subscription subscribe(const std::string& sql, SubscriptionCallback cb);
+    Subscription subscribe(const std::string& sql, std::vector<Value> params,
+                           SubscriptionCallback cb);                              // new
+    Subscription subscribe(const std::string& sql, SubscribeOptions options,
+                           SubscriptionCallback cb);                              // new
+    Replica replica();                                                            // new
+    Replica replica(ReplicaConfig config);                                        // new
+    Peer peer(PeerConfig config);                                                 // new
     void notify(const std::set<std::string>& affected_tables);
     void notify();
     std::size_t subscription_count() const;
@@ -332,11 +362,13 @@ class Subscription {
 | `PeerMessage deserialize_peer(std::span<const uint8_t>)` | **Stable** |
 | `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
 | `std::string scope_to_json(const Scope&)`, `Scope scope_from_json(std::string_view)` | **Fluid** (new; the form the bindings pass a scope in) |
-| `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; C++ only, SQLite only) |
+| `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; SQLite only; also in Go, Swift and TypeScript) |
 | `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
 | `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |
 | `void sync_handshake(Master&, Relay&)` | **Stable** (throws if the exchange includes an `ErrorMsg`) |
 | `QueryResult query(sqlite3* db, const std::string& sql)` | **Stable** |
+| `QueryResult query(sqlite3* db, const std::string& sql, const std::vector<Value>& params)` | **Fluid** (new) |
+| `constexpr bool protocol_supported(std::uint32_t v)` | **Fluid** (new) |
 | `std::string generate_migration(const std::string&, const std::string&)` | **Fluid** (new in v0.19.0) |
 
 ### Bundled C APIs (sqldeep, sqlift)
@@ -356,10 +388,12 @@ The following C APIs are bundled into `dist/sqlpipe.h` and available to consumer
 | SQLite: `xml_element_jsonml()`, `xml_attrs_jsonml()`, `jsonml_agg()` | **Fluid** (BLOB output since sqldeep 0.17.0) |
 | SQLite: `xml_element_jsx()`, `xml_attrs_jsx()`, `jsx_agg()` | **Fluid** (new in v0.24.0, JSX BLOB output) |
 | SQLite: `sqldeep_json()`, `sqldeep_json_object()`, `sqldeep_json_array()`, `sqldeep_json_group_array()` | **Fluid** (new in v0.24.0, BLOB output for JSON aggregates) |
-| `sqlift_parse()` / `sqlift_diff()` | **Stable** (matches sqlift 0.18.0; data-dependent changes are tagged on plan ops rather than thrown by `sqlift_diff`) |
+| `sqlift_parse()` / `sqlift_diff()` | **Stable** (matches sqlift 0.19.0; data-dependent changes are tagged on plan ops rather than thrown by `sqlift_diff`) |
 | `sqlift_apply()` | **Fluid** (signature stable since v0.22.0; v0.23.0 added `SQLIFT_ALLOW_LOOSEN` and `SQLIFT_ALLOW_DATA_DEPENDENT` opt-ins; `BreakingChangeError` is now an apply-time policy gate) |
 | `sqlift_extract()` / `sqlift_db_wrap()` / `sqlift_db_close()` | **Stable** |
-| `sqlift_schema_hash()` / `sqlift_detect_redundant_indexes()` | **Stable** |
+| `sqlift_schema_hash()` / `sqlift_detect_redundant_indexes()` | **Stable** (the hash string gained a `v2:` prefix in sqlift 0.19.0) |
+| `sqlift_schema_hash_v1()` | **Fluid** (new in sqlift 0.19.0: the hash as sqlift 0.18.0 computed it; sqlpipe's schema fingerprint uses it) |
+| `SQLIFT_ALLOW_DROP_DERIVED` | **Fluid** (new in sqlift 0.19.0) |
 | `sqlift_free()` | **Stable** |
 
 ### Wire format
@@ -404,7 +438,7 @@ not a second stability contract:
 | Surface | vs C++ HEAD |
 |---|---|
 | Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`) is new and **Fluid**. |
-| Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`. The owner gate runs `swift test`, including independent logs and live replication. |
+| Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`; both take a `SchemaPolicy`, and `TruthReplica` a protocol version. The owner gate runs `swift test`, including independent logs and live replication. |
 | Wasm/TS (`web/`) | `Replica.converge()` is present. **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. |
 | Relay | C++ only; no C ABI. |
 

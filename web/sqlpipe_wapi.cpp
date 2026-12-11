@@ -476,6 +476,7 @@ int sqlpipe_replica_new(
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
     int scope_from_subscriptions,
+    int schema_policy, int protocol_version,
     sqlpipe_replica** out, sqlpipe_error* err) {
     try {
         auto config = to_replica_config(
@@ -485,6 +486,10 @@ int sqlpipe_replica_new(
             on_schema_mismatch, schema_mismatch_ctx,
             on_log, log_ctx);
         config.scope_from_subscriptions = scope_from_subscriptions != 0;
+        if (schema_policy != 0) config.schema_policy = sqlpipe::SchemaPolicy::Adopt;
+        if (protocol_version != 0) {
+            config.protocol_version = static_cast<std::uint32_t>(protocol_version);
+        }
         *out = new sqlpipe_replica(db, std::move(config));
         *err = ok();
         return 0;
@@ -713,16 +718,19 @@ int sqlpipe_peer_new(
     sqlpipe_progress_fn on_progress, int progress_ctx,
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
+    int schema_policy,
     sqlpipe_peer** out, sqlpipe_error* err) {
     try {
-        *out = new sqlpipe_peer(db, to_peer_config(
+        auto config = to_peer_config(
             owned_tables, owned_table_count,
             table_filter, table_filter_count,
             approve_ownership, approve_ownership_ctx,
             on_conflict, conflict_ctx,
             on_progress, progress_ctx,
             on_schema_mismatch, schema_mismatch_ctx,
-            on_log, log_ctx));
+            on_log, log_ctx);
+        if (schema_policy != 0) config.schema_policy = sqlpipe::SchemaPolicy::Adopt;
+        *out = new sqlpipe_peer(db, std::move(config));
         *err = ok();
         return 0;
     } catch (const sqlpipe::Error& e) {

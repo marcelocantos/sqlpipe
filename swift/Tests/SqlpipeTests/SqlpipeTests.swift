@@ -45,6 +45,19 @@ final class SqlpipeTests: XCTestCase {
         return out
     }
 
+    func testTruthReplicaOffersTheProtocolVersionAsked() throws {
+        let schema = "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)"
+        let newest = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        let older = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false,
+                                     schemaPolicy: .adopt, protocolVersion: 7)
+        try newest.execute(schema)
+        try older.execute(schema)
+        let at9 = try XCTUnwrap(newest.converge())
+        let at7 = try XCTUnwrap(older.converge())
+        // A round offered at protocol 7 carries no round id: eight bytes.
+        XCTAssertEqual(at9.count - at7.count, 8)
+    }
+
     func testTruthReplicaConvergesWithoutHello() throws {
         let schema = "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)"
         var db: OpaquePointer?

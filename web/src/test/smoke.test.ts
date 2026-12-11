@@ -269,6 +269,65 @@ console.log(`sqldeep: "${transpiled}"`);
 // ── Cleanup ─────────────────────────────────────────────────────
 
 watch.close();
+// The protocol version and the schema policy reach the replica. A round
+// offered at protocol 7 carries no round id, which is eight bytes.
+{
+  const at9 = sp.openDatabase(':memory:');
+  const at7 = sp.openDatabase(':memory:');
+  at9.exec(schema);
+  at7.exec(schema);
+  const newest = sp.createReplica(at9);
+  const older = sp.createReplica(at7, { protocolVersion: 7 });
+  const bytes9 = newest.converge().data.length;
+  const bytes7 = older.converge().data.length;
+  assert(bytes9 - bytes7 === 8, `protocolVersion: converge is ${bytes9} bytes at 9 and ${bytes7} at 7`);
+  let toMaster7 = [older.converge()];
+  for (let round = 0; round < 16 && toMaster7.length > 0; round++) {
+    const next = [];
+    for (const out of toMaster7) {
+      for (const reply of master.handleMessage(out.data)) {
+        next.push(...older.handleMessage(reply.data).messages);
+      }
+    }
+    toMaster7 = next;
+  }
+  assert(older.state === ReplicaState.Live, 'protocolVersion: a protocol-7 replica did not go Live');
+  newest.close();
+  older.close();
+
+  // A replica whose table lacks a column the master has: refused by
+  // default, adopted on request.
+  const narrow = 'CREATE TABLE items (id INTEGER PRIMARY KEY)';
+  for (const policy of ['refuse', 'adopt'] as const) {
+    const db = sp.openDatabase(':memory:');
+    db.exec(narrow);
+    const r = sp.createReplica(db, { schemaPolicy: policy });
+    const round = () => {
+      let out = [r.converge()];
+      for (let i = 0; i < 16 && out.length > 0; i++) {
+        const next = [];
+        for (const m of out) {
+          for (const reply of master.handleMessage(m.data)) {
+            next.push(...r.handleMessage(reply.data).messages);
+          }
+        }
+        out = next;
+      }
+    };
+    round();
+    if (policy === 'refuse') {
+      assert(r.state === ReplicaState.Error, `schemaPolicy: refuse left the replica ${r.state}`);
+    } else {
+      round();
+      assert(r.state === ReplicaState.Live, `schemaPolicy: adopt left the replica ${r.state}`);
+    }
+    r.close();
+    db.close();
+  }
+  at9.close();
+  at7.close();
+}
+
 master.close();
 replica.close();
 masterDb.close();

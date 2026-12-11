@@ -139,7 +139,20 @@ export interface ReplicaConfig {
    * must serve this replica through a MasterView.
    */
   scopeFromSubscriptions?: boolean;
+  /**
+   * What to do when the master's schema differs from this database's and
+   * onSchemaMismatch does not decide. The default refuses.
+   */
+  schemaPolicy?: SchemaPolicy;
+  /**
+   * The protocol version to offer. Omit for the newest this build speaks;
+   * 7 converges against a master older than v0.38.0.
+   */
+  protocolVersion?: number;
 }
+
+/** What a replica does about a schema mismatch no callback decides. */
+export type SchemaPolicy = 'refuse' | 'adopt';
 
 // ── Scoped replication ──────────────────────────────────────────
 
@@ -204,6 +217,8 @@ export interface PeerConfig {
   onProgress?: ProgressCallback;
   onSchemaMismatch?: SchemaMismatchCallback;
   onLog?: LogCallback;
+  /** What the inner replica does about a schema mismatch. Default refuses. */
+  schemaPolicy?: SchemaPolicy;
 }
 
 /** Result from Replica.handleMessage(). */

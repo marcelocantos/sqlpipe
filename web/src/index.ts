@@ -388,6 +388,8 @@ export class Replica {
           registerSchemaMismatchCb(M, config.onSchemaMismatch, this.fns), 0,
           registerLogCb(M, config.onLog, this.fns), 0,
           config.scopeFromSubscriptions ? 1 : 0,
+          config.schemaPolicy === 'adopt' ? 1 : 0,
+          config.protocolVersion ?? 0,
           outPtr, this.errPtr);
         checkError(M, this.errPtr);
 
@@ -540,6 +542,7 @@ export class Peer {
           registerProgressCb(M, config.onProgress, this.fns), 0,
           registerSchemaMismatchCb(M, config.onSchemaMismatch, this.fns), 0,
           registerLogCb(M, config.onLog, this.fns), 0,
+          config.schemaPolicy === 'adopt' ? 1 : 0,
           outPtr, this.errPtr);
         checkError(M, this.errPtr);
 

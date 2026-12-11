@@ -122,6 +122,13 @@ typedef struct {
     // When non-zero, each converge asks for the union of scope_of_query
     // over the queries subscribed then (ReplicaConfig::scope_from_subscriptions).
     uint8_t                     scope_from_subscriptions;
+    // What to do about a schema mismatch when no callback decides:
+    // 0 refuses (the default), 1 adopts the master's schema
+    // (ReplicaConfig::schema_policy).
+    uint8_t                     schema_policy;
+    // The protocol version to offer; 0 means the newest this build speaks
+    // (ReplicaConfig::protocol_version). 7 is what a v0.37 master reads.
+    uint32_t                    protocol_version;
 } sqlpipe_replica_config;
 
 typedef struct {
@@ -139,6 +146,9 @@ typedef struct {
     void*                        schema_mismatch_ctx;
     sqlpipe_log_fn               on_log;
     void*                        log_ctx;
+    // 0 refuses a schema mismatch (the default), 1 adopts the other
+    // side's schema for the tables it owns (PeerConfig::schema_policy).
+    uint8_t                      schema_policy;
 } sqlpipe_peer_config;
 
 // ── Master ──────────────────────────────────────────────────────

@@ -1320,6 +1320,8 @@ func NewReplica(db *Database, config ReplicaConfig) (*Replica, error) {
 	if config.QueueWhilePredicting {
 		cfg.queue_while_predicting = 1
 	}
+	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
+	cfg.protocol_version = C.uint32_t(config.ProtocolVersion)
 	if config.ScopeFromSubscriptions {
 		cfg.scope_from_subscriptions = 1
 	}
@@ -1514,6 +1516,7 @@ type Peer struct {
 func NewPeer(db *Database, config PeerConfig) (*Peer, error) {
 	p := &Peer{db: db}
 	var cfg C.sqlpipe_peer_config
+	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
 
 	otPtrs, otCount := toCStrings(config.OwnedTables)
 	defer freeCStrings(otPtrs, otCount)

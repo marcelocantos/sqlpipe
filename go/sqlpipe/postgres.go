@@ -137,6 +137,8 @@ func NewReplicaPG(conn *PGConn, config ReplicaConfig) (*Replica, error) {
 	if config.QueueWhilePredicting {
 		cfg.queue_while_predicting = 1
 	}
+	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
+	cfg.protocol_version = C.uint32_t(config.ProtocolVersion)
 
 	if err := convertError(C.sqlpipe_replica_new_pg(conn.conn, cfg, &r.ptr)); err != nil {
 		r.handles.free()
@@ -149,6 +151,7 @@ func NewReplicaPG(conn *PGConn, config ReplicaConfig) (*Replica, error) {
 func NewPeerPG(conn *PGConn, config PeerConfig) (*Peer, error) {
 	p := &Peer{}
 	var cfg C.sqlpipe_peer_config
+	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
 
 	otPtrs, otCount := toCStrings(config.OwnedTables)
 	defer freeCStrings(otPtrs, otCount)

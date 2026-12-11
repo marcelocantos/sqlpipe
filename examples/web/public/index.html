@@ -124,6 +124,7 @@ M._sqlpipe_replica_new(db,
   0, 0,     // on_schema_mismatch, ctx
   0, 0,     // on_log, ctx
   0,        // scope_from_subscriptions
+  0, 0,     // schema_policy, protocol_version
   outPtr, errPtr);
 checkErr(errPtr);
 const replica = M.getValue(outPtr, 'i32');

@@ -199,6 +199,18 @@ type MasterConfig struct {
 	OnFlush            FlushCallback          // nil = manual flush only.
 }
 
+// SchemaPolicy is what a replica does when its master's schema differs
+// from its own and no OnSchemaMismatch callback decides.
+type SchemaPolicy uint8
+
+const (
+	// SchemaRefuse stops with SchemaMismatch and changes nothing. The
+	// default: an application compiled against a schema owns it.
+	SchemaRefuse SchemaPolicy = iota
+	// SchemaAdopt migrates the replicated tables to the master's schema.
+	SchemaAdopt
+)
+
 // ReplicaConfig configures a Replica.
 type ReplicaConfig struct {
 	OnConflict       ConflictCallback       // nil = ConflictAbort.
@@ -217,6 +229,13 @@ type ReplicaConfig struct {
 	// over the queries subscribed then. Serve the replica through a
 	// MasterView. SQLite engine only.
 	ScopeFromSubscriptions bool
+	// SchemaPolicy says what to do about a schema mismatch when
+	// OnSchemaMismatch is nil. The zero value refuses.
+	SchemaPolicy SchemaPolicy
+	// ProtocolVersion is the protocol version to offer. Zero means the
+	// newest this build speaks. Set 7 to converge against a master older
+	// than v0.38.0, which cannot read a newer round's messages.
+	ProtocolVersion uint32
 }
 
 // PeerConfig configures a Peer.
@@ -228,4 +247,7 @@ type PeerConfig struct {
 	OnProgress       ProgressCallback
 	OnSchemaMismatch SchemaMismatchCallback
 	OnLog            LogCallback // nil = discard log output.
+	// SchemaPolicy says what the inner Replica does about a schema
+	// mismatch on the other side's tables when OnSchemaMismatch is nil.
+	SchemaPolicy SchemaPolicy
 }

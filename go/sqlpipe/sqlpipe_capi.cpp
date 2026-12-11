@@ -215,6 +215,8 @@ sqlpipe::ReplicaConfig to_replica_config(sqlpipe_replica_config cfg) {
     if (cfg.bucket_size > 0) rc.bucket_size = cfg.bucket_size;
     rc.queue_while_predicting = cfg.queue_while_predicting != 0;
     rc.scope_from_subscriptions = cfg.scope_from_subscriptions != 0;
+    if (cfg.schema_policy != 0) rc.schema_policy = sqlpipe::SchemaPolicy::Adopt;
+    if (cfg.protocol_version != 0) rc.protocol_version = cfg.protocol_version;
     if (cfg.on_progress) {
         auto fn = cfg.on_progress;
         auto ctx = cfg.progress_ctx;
@@ -247,6 +249,7 @@ sqlpipe::ReplicaConfig to_replica_config(sqlpipe_replica_config cfg) {
 // Convert C config to C++ PeerConfig.
 sqlpipe::PeerConfig to_peer_config(sqlpipe_peer_config cfg) {
     sqlpipe::PeerConfig pc;
+    if (cfg.schema_policy != 0) pc.schema_policy = sqlpipe::SchemaPolicy::Adopt;
     for (size_t i = 0; i < cfg.owned_table_count; ++i)
         pc.owned_tables.insert(cfg.owned_tables[i]);
     if (cfg.table_filter && cfg.table_filter_count > 0) {

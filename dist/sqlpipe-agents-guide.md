@@ -563,6 +563,18 @@ schema owns it. Two ways to do otherwise:
   outside `table_filter` (in a `Peer`: the tables this side owns) are never
   touched.
 
+The policy is in every binding: Go `ReplicaConfig.SchemaPolicy` and
+`PeerConfig.SchemaPolicy` (`SchemaRefuse`, `SchemaAdopt`), Swift
+`schemaPolicy:` on `TruthReplica` and `SyncPeer` (`.refuse`, `.adopt`),
+TypeScript `schemaPolicy: 'refuse' | 'adopt'`.
+
+A replica offers the newest protocol version it speaks. A master older
+than v0.38.0 cannot read that version's `converge()` and never answers, so
+upgrade masters first. A replica that must reach one offers protocol 7:
+`ReplicaConfig::protocol_version = kBaseProtocolVersion`, Go
+`ProtocolVersion: 7`, Swift `protocolVersion: 7`, TypeScript
+`protocolVersion: 7`. Over `hello()` it falls back by itself.
+
 After a mismatch resolved during a handshake or a round the replica is in
 `Init`: call `converge()` again.
 

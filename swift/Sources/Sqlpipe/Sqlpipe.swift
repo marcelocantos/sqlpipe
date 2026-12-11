@@ -76,6 +76,15 @@ private final class LogContext: @unchecked Sendable {
     init(_ handler: @escaping LogHandler) { self.handler = handler }
 }
 
+/// What a replica does when the other side's schema differs from its own.
+public enum SchemaPolicy: UInt8, Sendable {
+    /// Stop with a schema mismatch and change nothing. The default: an
+    /// application compiled against a schema owns it.
+    case refuse = 0
+    /// Migrate the replicated tables to the other side's schema.
+    case adopt = 1
+}
+
 // MARK: - SyncPeer
 
 /// Swift wrapper around sqlpipe's Peer C API for bidirectional SQLite sync.
@@ -94,10 +103,13 @@ public final class SyncPeer: @unchecked Sendable {
     ///   - dbPath: Path to the SQLite database file (or ":memory:").
     ///   - ownedTables: Tables owned by this (client) peer.
     ///   - logHandler: Optional log callback.
+    ///   - schemaPolicy: What to do when the other side's schema for its
+    ///     tables differs from this database's. The default refuses.
     public init(
         dbPath: String,
         ownedTables: [String],
-        logHandler: LogHandler? = nil
+        logHandler: LogHandler? = nil,
+        schemaPolicy: SchemaPolicy = .refuse
     ) throws {
         logContext = logHandler.map(LogContext.init)
         let rc = sqlite3_open_v2(
@@ -122,6 +134,7 @@ public final class SyncPeer: @unchecked Sendable {
         }
 
         var cfg = sqlpipe_peer_config()
+        cfg.schema_policy = schemaPolicy.rawValue
 
         let cStrings = ownedTables.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }

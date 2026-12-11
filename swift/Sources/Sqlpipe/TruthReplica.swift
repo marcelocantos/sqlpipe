@@ -20,8 +20,15 @@ public final class TruthReplica: @unchecked Sendable {
     ///     each `converge()` asks for the union of `scopeOfQuery` over the
     ///     queries subscribed then. The master must serve this replica
     ///     through a `MasterView`.
+    ///   - schemaPolicy: What to do when the master's schema differs from
+    ///     this database's. The default refuses and changes nothing.
+    ///   - protocolVersion: The protocol version to offer; 0 is the newest
+    ///     this build speaks. Pass 7 to converge against a master older
+    ///     than v0.38.0.
     public init(dbPath: String, queueWhilePredicting: Bool = true,
-                scopeFromSubscriptions: Bool = false) throws {
+                scopeFromSubscriptions: Bool = false,
+                schemaPolicy: SchemaPolicy = .refuse,
+                protocolVersion: UInt32 = 0) throws {
         let rc = sqlite3_open_v2(
             dbPath,
             &db,
@@ -45,6 +52,8 @@ public final class TruthReplica: @unchecked Sendable {
         var cfg = sqlpipe_replica_config()
         cfg.queue_while_predicting = queueWhilePredicting ? 1 : 0
         cfg.scope_from_subscriptions = scopeFromSubscriptions ? 1 : 0
+        cfg.schema_policy = schemaPolicy.rawValue
+        cfg.protocol_version = protocolVersion
         var rep: OpaquePointer?
         let err = sqlpipe_replica_new(db, cfg, &rep)
         if err.code != 0 {
