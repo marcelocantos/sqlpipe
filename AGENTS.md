@@ -41,6 +41,10 @@ GOWORK=off go test ./...
 ```
 
 Self-contained CGo module: vendored SQLite with session/preupdate flags.
+`go.mod` names a `toolchain`, so the gate's tests and `govulncheck` run
+on that Go release whatever the machine has installed. When the scan
+reports a standard-library advisory fixed in a later release, raise that
+line (`go mod edit -toolchain=goX.Y.Z`); it does not bind consumers.
 Sources live in `go/sqlpipe/internal/c/` so `go get` works standalone.
 Go retains `Serialize`/`Deserialize` for transport, ratcheted against a
 native-generated corpus in `testdata/wire.json`; both use vendored LZ4.
