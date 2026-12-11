@@ -46,7 +46,9 @@ Go retains `Serialize`/`Deserialize` for transport, ratcheted against a
 native-generated corpus in `testdata/wire.json`; both use vendored LZ4.
 
 `transport/` is the `Transport` interface and `Link` (stream plus datagram
-channels, for QUIC-like stacks). `transport/ws` is the one concrete
+channels, for QUIC-like stacks). Each `Link` runner (`RunMaster`,
+`RunReplica`, `RunPeer`) makes every native call from its own loop under
+`Link.OwnerLock`; the receiver goroutines only read. `transport/ws` is the one concrete
 transport: `ws.Server` serves a Master to many replicas and makes every
 call into it under its own lock (`Server.Flush`, not `Master.Flush`;
 `Server.Close` before `Master.Close`), and `ws.Client` keeps a Replica

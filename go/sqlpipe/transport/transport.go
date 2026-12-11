@@ -23,7 +23,6 @@ package transport
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -59,11 +58,13 @@ type Transport interface {
 type Link struct {
 	t Transport
 
-	// OwnerLock optionally serializes RunPeer native calls with application DB
-	// access and subscription registration. It does not affect RunMaster or
-	// RunReplica. Configure before RunPeer, and use the same lock for every
-	// access to the peer and its database. PeerHandler runs outside this lock;
-	// native PeerConfig callbacks execute inside the native call and its lock.
+	// OwnerLock optionally serializes the runner's native calls with
+	// application DB access and subscription registration. Every runner
+	// (RunMaster, RunReplica, RunPeer) holds it around each call into its
+	// Master, Replica or Peer. Configure it before running, and use the same
+	// lock for every access to that object and its database. Handlers run
+	// outside this lock; native config callbacks execute inside the native
+	// call and its lock.
 	OwnerLock sync.Locker
 
 	// OnPeerInitialized optionally runs once per RunPeer invocation, after the
@@ -114,6 +115,54 @@ func (l *Link) sendPeer(ctx context.Context, pom sqlpipe.PeerOutMessage) error {
 	return l.t.Send(ctx, wire)
 }
 
+// received is one read from either channel of the transport.
+type received struct {
+	data       []byte
+	bestEffort bool
+	err        error
+}
+
+// receive starts one goroutine per channel that reads until ctx ends or a
+// read fails, and hands each read to the returned channel. The runners make
+// no native call from these goroutines: every call into a Master, Replica or
+// Peer is made from the runner's own loop, under the owner lock. join waits
+// for both goroutines; cancel ctx first.
+func (l *Link) receive(ctx context.Context) (incoming <-chan received, join func()) {
+	ch := make(chan received)
+	var receivers sync.WaitGroup
+	read := func(bestEffort bool) {
+		defer receivers.Done()
+		for {
+			var data []byte
+			var err error
+			if bestEffort {
+				data, err = l.t.RecvDatagram(ctx)
+			} else {
+				data, err = l.t.Recv(ctx)
+			}
+			select {
+			case ch <- received{data, bestEffort, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	receivers.Add(2)
+	go read(false)
+	go read(true)
+	return ch, receivers.Wait
+}
+
+func (l *Link) ownerLock() sync.Locker {
+	if l.OwnerLock != nil {
+		return l.OwnerLock
+	}
+	return &sync.Mutex{}
+}
+
 // ReplicaHandler is called when the replica processes incoming messages.
 type ReplicaHandler func(hr sqlpipe.HandleResult) error
 
@@ -122,88 +171,72 @@ type ReplicaHandler func(hr sqlpipe.HandleResult) error
 // to the Master, and sends responses back. It also sends flushed
 // changesets from the master.
 //
+// Every call into the Master is made from this function's loop, under
+// OwnerLock, so stream and datagram traffic never reach it at once. A
+// receive error on either channel ends the link; a malformed or refused
+// datagram is dropped.
+//
 // flushCh should emit whenever the master has new data to flush.
-// Cancel ctx to stop the link.
+// Cancel ctx to stop the link. Both receivers are joined before return.
 func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan struct{}) error {
-	errc := make(chan error, 3)
-	var once sync.Once
-	fail := func(err error) { once.Do(func() { errc <- err }) }
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lock := l.ownerLock()
+	incoming, join := l.receive(ctx)
+	defer func() { cancel(); join() }()
 
-	dispatch := func(data []byte, bestEffort bool) {
-		msg, err := sqlpipe.Deserialize(data)
-		if err != nil {
-			if bestEffort {
-				return // drop malformed datagrams
-			}
-			fail(err)
-			return
-		}
-		resp, err := m.HandleMessage(msg)
-		if err != nil {
-			if bestEffort {
-				return
-			}
-			fail(err)
-			return
-		}
-		for _, om := range resp {
+	send := func(messages []sqlpipe.OutMessage) error {
+		for _, om := range messages {
 			if err := l.send(ctx, om); err != nil {
-				fail(err)
-				return
+				return err
+			}
+		}
+		return nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case _, ok := <-flushCh:
+			if !ok {
+				// A closed channel is a final flush request, not a
+				// permanently ready select case.
+				flushCh = nil
+			}
+			lock.Lock()
+			messages, err := m.Flush()
+			lock.Unlock()
+			if err != nil {
+				return err
+			}
+			if err := send(messages); err != nil {
+				return err
+			}
+		case event := <-incoming:
+			if event.err != nil {
+				return event.err
+			}
+			msg, err := sqlpipe.Deserialize(event.data)
+			if err != nil {
+				if event.bestEffort {
+					continue
+				}
+				return err
+			}
+			lock.Lock()
+			resp, err := m.HandleMessage(msg)
+			lock.Unlock()
+			if err != nil {
+				if event.bestEffort {
+					continue
+				}
+				return err
+			}
+			if err := send(resp); err != nil {
+				return err
 			}
 		}
 	}
-
-	// Stream receiver.
-	go func() {
-		for {
-			data, err := l.t.Recv(ctx)
-			if err != nil {
-				fail(err)
-				return
-			}
-			dispatch(data, false)
-		}
-	}()
-
-	// Datagram receiver.
-	go func() {
-		for {
-			data, err := l.t.RecvDatagram(ctx)
-			if err != nil {
-				if errors.Is(err, ctx.Err()) {
-					fail(err)
-				}
-				continue
-			}
-			dispatch(data, true)
-		}
-	}()
-
-	// Flush forwarder.
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				fail(ctx.Err())
-				return
-			case <-flushCh:
-				msgs, err := m.Flush()
-				if err != nil {
-					fail(err)
-					return
-				}
-				for _, om := range msgs {
-					if err := l.send(ctx, om); err != nil {
-						fail(err)
-						return
-					}
-				}
-			}
-		}
-	}()
-
-	return <-errc
 }
 
 // RunReplica runs the replica side of the replication protocol over the
@@ -211,108 +244,87 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 // BestEffort loss is recoverable), receives messages from the remote
 // master, and sends responses back.
 //
-// handler is called for each HandleResult that contains changes or
-// subscription updates. Cancel ctx to stop the link.
+// Every call into the Replica is made from this function's loop, under
+// OwnerLock. A receive error on either channel ends the link; a malformed
+// or refused datagram is dropped.
+//
+// handler is called, outside OwnerLock, for each HandleResult that
+// contains changes or subscription updates. Cancel ctx to stop the link.
+// Both receivers are joined before return.
 func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler ReplicaHandler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lock := l.ownerLock()
+
+	converge := func() error {
+		lock.Lock()
+		probe, err := r.Converge()
+		lock.Unlock()
+		if err != nil {
+			return err
+		}
+		return l.send(ctx, probe)
+	}
 	// Initial converge probe (BestEffort → datagram).
-	probe, err := r.Converge()
-	if err != nil {
-		return err
-	}
-	if err := l.send(ctx, probe); err != nil {
+	if err := converge(); err != nil {
 		return err
 	}
 
-	errc := make(chan error, 3)
-	var once sync.Once
-	fail := func(err error) { once.Do(func() { errc <- err }) }
-
-	dispatch := func(data []byte, bestEffort bool) {
-		msg, err := sqlpipe.Deserialize(data)
-		if err != nil {
-			if bestEffort {
-				return
-			}
-			fail(err)
-			return
-		}
-		hr, err := r.HandleMessage(msg)
-		if err != nil {
-			if bestEffort {
-				return
-			}
-			fail(err)
-			return
-		}
-		for _, om := range hr.Messages {
-			if err := l.send(ctx, om); err != nil {
-				fail(err)
-				return
-			}
-		}
-		if handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0) {
-			if err := handler(hr); err != nil {
-				fail(err)
-				return
-			}
-		}
-	}
+	incoming, join := l.receive(ctx)
+	defer func() { cancel(); join() }()
 
 	// Re-converge while not Live so lost BestEffort probes recover.
-	go func() {
-		ticker := time.NewTicker(l.reConvergeInterval())
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				fail(ctx.Err())
-				return
-			case <-ticker.C:
-				if r.State() == sqlpipe.ReplicaLive {
-					// Stay running until ctx ends so the stream/datagram
-					// receivers remain the exit path; just stop probing.
-					return
-				}
-				probe, err := r.Converge()
-				if err != nil {
-					fail(err)
-					return
-				}
-				if err := l.send(ctx, probe); err != nil {
-					fail(err)
-					return
-				}
-			}
-		}
-	}()
-
-	// Stream receiver.
-	go func() {
-		for {
-			data, err := l.t.Recv(ctx)
-			if err != nil {
-				fail(err)
-				return
-			}
-			dispatch(data, false)
-		}
-	}()
-
-	// Datagram receiver.
-	go func() {
-		for {
-			data, err := l.t.RecvDatagram(ctx)
-			if err != nil {
-				if errors.Is(err, ctx.Err()) {
-					fail(err)
-				}
+	ticker := time.NewTicker(l.reConvergeInterval())
+	defer ticker.Stop()
+	probing := ticker.C
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-probing:
+			lock.Lock()
+			live := r.State() == sqlpipe.ReplicaLive
+			lock.Unlock()
+			if live {
+				ticker.Stop()
+				probing = nil
 				continue
 			}
-			dispatch(data, true)
+			if err := converge(); err != nil {
+				return err
+			}
+		case event := <-incoming:
+			if event.err != nil {
+				return event.err
+			}
+			msg, err := sqlpipe.Deserialize(event.data)
+			if err != nil {
+				if event.bestEffort {
+					continue
+				}
+				return err
+			}
+			lock.Lock()
+			hr, err := r.HandleMessage(msg)
+			lock.Unlock()
+			if err != nil {
+				if event.bestEffort {
+					continue
+				}
+				return err
+			}
+			for _, om := range hr.Messages {
+				if err := l.send(ctx, om); err != nil {
+					return err
+				}
+			}
+			if handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0) {
+				if err := handler(hr); err != nil {
+					return err
+				}
+			}
 		}
-	}()
-
-	return <-errc
+	}
 }
 
 // PeerHandler is called when the peer processes incoming messages.
@@ -334,44 +346,12 @@ type PeerHandler func(hr sqlpipe.PeerHandleResult) error
 func (l *Link) RunPeer(ctx context.Context, p *sqlpipe.Peer, isClient bool, flushCh <-chan struct{}, handler PeerHandler) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	lock := l.OwnerLock
-	if lock == nil {
-		lock = &sync.Mutex{}
-	}
+	lock := l.ownerLock()
 
 	// Only receivers run concurrently. Native peer access and outgoing message
 	// ordering belong to this loop; local database users share OwnerLock.
-	type received struct {
-		data       []byte
-		bestEffort bool
-		err        error
-	}
-	incoming := make(chan received)
-	var receivers sync.WaitGroup
-	receive := func(bestEffort bool) {
-		defer receivers.Done()
-		for {
-			var data []byte
-			var err error
-			if bestEffort {
-				data, err = l.t.RecvDatagram(ctx)
-			} else {
-				data, err = l.t.Recv(ctx)
-			}
-			select {
-			case incoming <- received{data, bestEffort, err}:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}
-	receivers.Add(2)
-	go receive(false)
-	go receive(true)
-	defer func() { cancel(); receivers.Wait() }()
+	incoming, join := l.receive(ctx)
+	defer func() { cancel(); join() }()
 
 	send := func(messages []sqlpipe.PeerOutMessage) error {
 		for _, message := range messages {
