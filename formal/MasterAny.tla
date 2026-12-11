@@ -39,8 +39,8 @@ Next ==
     \/ \E m_version \in {0, 9, (9 + 1), 7, (7 + 1)}, m_version_supported \in BOOLEAN, m_last_seq \in (0 - 1)..2, m_trusted \in BOOLEAN, m_round \in 0..2, o_check_schema \in MasterCheckSchemaOutcomes, o_compare_buckets \in MasterCompareBucketsOutcomes, x_master_seq \in (0 - 1)..2, x_replayable \in BOOLEAN :
          Take("recv_bucket_hashes", [MasterNoInput EXCEPT !.version = m_version, !.version_supported = m_version_supported, !.last_seq = m_last_seq, !.trusted = m_trusted, !.round = m_round],
               [Base EXCEPT !.check_schema = o_check_schema, !.compare_buckets = o_compare_buckets, !.master_seq = x_master_seq, !.replayable = x_replayable])
-    \/ \E m_round \in 0..2, m_ranges_match \in BOOLEAN, o_build_bounded_diff \in MasterBuildBoundedDiffOutcomes, o_build_whole_diff \in MasterBuildWholeDiffOutcomes, x_chunking \in BOOLEAN :
-         Take("recv_row_hashes", [MasterNoInput EXCEPT !.round = m_round, !.ranges_match = m_ranges_match],
+    \/ \E m_round \in 0..2, m_ranges_match \in BOOLEAN, m_schema_moved \in BOOLEAN, o_build_bounded_diff \in MasterBuildBoundedDiffOutcomes, o_build_whole_diff \in MasterBuildWholeDiffOutcomes, x_chunking \in BOOLEAN :
+         Take("recv_row_hashes", [MasterNoInput EXCEPT !.round = m_round, !.ranges_match = m_ranges_match, !.schema_moved = m_schema_moved],
               [Base EXCEPT !.build_bounded_diff = o_build_bounded_diff, !.build_whole_diff = o_build_whole_diff, !.chunking = x_chunking])
     \/ Take("recv_ack", MasterNoInput, Base)
     \/ Take("recv_error", MasterNoInput, Base)

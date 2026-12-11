@@ -41,11 +41,14 @@
               capture session had recorded, the replay queue and its rounds.
    Foreign    Another connection commits to the master's database.
    Miss       A replica is not connected when the master broadcasts.
+   Schema     The master's schema changes. A replica adopts it or refuses
+              (the constant Adopt), and one that applies rows read under
+              another schema takes any part of them and reports success.
 
  Not modelled: the hello handshake (converge() is the documented path, and
  hello assumes an ordered channel, which this network is not), protocol 7,
- schema mismatch and schema change, a failure while applying a held
- changeset, an untracked table in a diff build, AckMsg, exclusive_replica,
+ on_schema_mismatch on either side, a migration that fails, a failure
+ while applying a held changeset, an untracked table in a diff build, AckMsg, exclusive_replica,
  scopes, and the Postgres engine.
  *****************************************************************************)
 
@@ -64,6 +67,9 @@ CONSTANTS
     MaxRestarts,   \* master process restarts
     MaxMisses,     \* broadcasts a replica is not sent (it was not connected)
     MaxForeign,    \* commits by another connection to the master's database
+    MaxSchema,     \* changes of the master's schema
+    Adopt,         \* TRUE: replicas migrate to the master's schema
+                   \* (SchemaPolicy::Adopt). FALSE: they refuse a mismatch.
     QueueLen,      \* changesets the master's replay queue retains
     ConvergeWhen,  \* when the application calls converge(): see Converge
     StartEmpty     \* TRUE: replicas start with no rows. FALSE: with any rows.
@@ -83,18 +89,21 @@ VARIABLES
     m_unnoticed,   \* another connection has committed since the last flush
     m_escaped,     \* rows that changed with no changeset, since the last mark
     m_escaped_ever, \* rows that ever did
+    m_schema,      \* the master's schema, as a version number
+    m_cached,      \* the schema as of the master's last flush
     r_state, r_vars,   \* per replica: the Replica machine's state and vars
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
     r_held,        \* per replica: changesets held until it is Live
     r_alarm,       \* per replica: a call threw since its last converge()
+    r_schema,      \* per replica: its schema
     net,           \* messages in flight
     adv            \* what the adversary has spent, by kind
 
 mvars == <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds,
            m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
-           m_escaped_ever>>
-rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm>>
+           m_escaped_ever, m_schema, m_cached>>
+rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm, r_schema>>
 vars == <<mvars, rvars, net, adv>>
 
 MasterId == "master"
@@ -108,9 +117,10 @@ AllRounds == {RoundId(r, n) : r \in Replicas, n \in 1..MaxRounds}
 \* A round: the Master machine's state for it, the rows it asked about
 \* (need), and its own capture session, begun when its buckets were
 \* compared: the rows written since (seen) and, among them, those that
-\* were not there when first written (fresh).
+\* were not there when first written (fresh). And the schema its buckets
+\* were compared under.
 IdleRound == [state |-> MasterInitialState, vars |-> MasterInitialVars,
-              need |-> {}, seen |-> {}, fresh |-> {}]
+              need |-> {}, seen |-> {}, fresh |-> {}, schema |-> 0]
 
 Has(cmds, c) == \E i \in DOMAIN cmds : cmds[i] = c
 
@@ -121,9 +131,11 @@ Spend(kind) == adv' = [adv EXCEPT ![kind] = @ + 1]
 ----
 \* Messages.
 
-BucketsMsg(r, round, seq, rows) ==
+\* A message that carries rows also says which schema they were read
+\* under, and a BucketHashes which schema its replica has.
+BucketsMsg(r, round, seq, rows, schema) ==
     [type |-> "BucketHashes", to |-> MasterId, from |-> r, round |-> round,
-     seq |-> seq, rows |-> rows]
+     seq |-> seq, rows |-> rows, schema |-> schema]
 NeedMsg(r, round, need) ==
     [type |-> "NeedBuckets", to |-> r, round |-> round, need |-> need]
 RowsMsg(r, round, asked, rows) ==
@@ -131,14 +143,16 @@ RowsMsg(r, round, asked, rows) ==
      asked |-> asked, rows |-> rows]
 DiffMsg(r, round, seq, adds, dels, partial) ==
     [type |-> "DiffReady", to |-> r, round |-> round, seq |-> seq,
-     adds |-> adds, dels |-> dels, partial |-> partial]
+     adds |-> adds, dels |-> dels, partial |-> partial, schema |-> m_schema]
 ChangesetMsg(r, seq, cs) ==
     [type |-> "Changeset", to |-> r, seq |-> seq,
-     adds |-> cs[seq].adds, dels |-> cs[seq].dels]
+     adds |-> cs[seq].adds, dels |-> cs[seq].dels, schema |-> cs[seq].schema]
 ErrorToMaster(r) == [type |-> "Error", to |-> MasterId, from |-> r]
-\* code: "fatal" (a refusal), or "resync" (ErrorCode::ResyncNeeded).
+\* code: "fatal" (a refusal), "resync" (ErrorCode::ResyncNeeded), or
+\* "schema" (SchemaMismatch, carrying the master's schema).
 ErrorToReplica(r, round, code) ==
-    [type |-> "Error", to |-> r, round |-> round, code |-> code]
+    [type |-> "Error", to |-> r, round |-> round, code |-> code,
+     schema |-> IF code = "schema" THEN m_schema ELSE 0]
 
 ----
 \* The master's capture session. It remembers, for each row written
@@ -156,7 +170,8 @@ SeqAfterClose == IF Closing THEN m_seq + 1 ELSE m_seq
 HistAfterClose == IF Closing THEN m_hist @@ ((m_seq + 1) :> m_rows) ELSE m_hist
 CsAfterClose ==
     IF Closing
-    THEN m_cs @@ ((m_seq + 1) :> [adds |-> SessionAdds, dels |-> SessionDels])
+    THEN m_cs @@ ((m_seq + 1) :> [adds |-> SessionAdds, dels |-> SessionDels,
+                                  schema |-> m_schema])
     ELSE m_cs
 WithheldAfterClose == IF Closing THEN m_withheld \cup {m_seq + 1} ELSE m_withheld
 SessionAfterClose == IF Closing THEN {} ELSE m_session
@@ -196,15 +211,18 @@ Init ==
     /\ m_unnoticed = FALSE
     /\ m_escaped = {}
     /\ m_escaped_ever = {}
+    /\ m_schema = 0
+    /\ m_cached = 0
     /\ r_state = [r \in Replicas |-> ReplicaInitialState]
     /\ r_vars = [r \in Replicas |-> ReplicaInitialVars]
     /\ r_rows \in [Replicas -> IF StartEmpty THEN {{}} ELSE SUBSET Rows]
     /\ r_used = [r \in Replicas |-> 0]
     /\ r_held = [r \in Replicas |-> {}]
     /\ r_alarm = [r \in Replicas |-> FALSE]
+    /\ r_schema = [r \in Replicas |-> 0]
     /\ net = {}
     /\ adv = [dups |-> 0, losses |-> 0, faults |-> 0, resets |-> 0,
-              crashes |-> 0, restarts |-> 0, foreign |-> 0, misses |-> 0]
+              crashes |-> 0, restarts |-> 0, foreign |-> 0, misses |-> 0, schema |-> 0]
 
 ----
 \* The master's application.
@@ -227,7 +245,7 @@ Write(x) ==
                             THEN @ ELSE @ \cup {x}]]
     /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_qfloor,
                    m_untrusted, m_unnoticed, m_escaped, m_escaped_ever,
-                   rvars, net, adv>>
+                   m_schema, m_cached, rvars, net, adv>>
 
 \* Another connection commits to the master's database. The capture
 \* session belongs to the master's connection and records nothing; the
@@ -240,7 +258,19 @@ ForeignWrite(x) ==
     /\ m_escaped' = m_escaped \cup {x}
     /\ m_escaped_ever' = m_escaped_ever \cup {x}
     /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
-                   m_rounds, m_writes, m_qfloor, m_untrusted, rvars, net>>
+                   m_rounds, m_writes, m_qfloor, m_untrusted, m_schema,
+                   m_cached, rvars, net>>
+
+\* The master's schema changes (ALTER TABLE, say). Nothing else happens
+\* until the master next looks: at a flush, or when a round's message
+\* arrives.
+SchemaChange ==
+    /\ adv.schema < MaxSchema
+    /\ Spend("schema")
+    /\ m_schema' = m_schema + 1
+    /\ UNCHANGED <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
+                   m_rounds, m_writes, m_qfloor, m_untrusted, m_unnoticed,
+                   m_escaped, m_escaped_ever, m_cached, rvars, net>>
 
 \* Rows have changed with no changeset to carry the change. The master
 \* takes the next sequence number and gives it to no changeset (a mark).
@@ -252,37 +282,51 @@ ForeignWrite(x) ==
 Mark(seq) == seq + 1
 
 \* flush(): close the session and broadcast every changeset not yet sent.
-\* If another connection committed, no changeset carries its rows: the
-\* master makes a mark, drops the rounds it had open (their buckets were
-\* compared before it knew), and tells the connected replicas to converge
-\* (ResyncNeeded), after the changesets. The adversary chooses which
-\* replicas are connected for this broadcast.
+\* Two things a changeset cannot carry a replica across: another
+\* connection's commit, whose rows no changeset holds, and a change of
+\* schema, after which a replica on the old one takes what still fits its
+\* tables and skips the rest. For either the master first makes a mark,
+\* drops the rounds it had open (their buckets were compared before it
+\* knew), and tells the connected replicas, ahead of the changesets. The
+\* adversary chooses which replicas are connected for this broadcast.
+SchemaChanged == m_schema /= m_cached
+
 Flush ==
-    /\ Closing \/ m_withheld /= {} \/ m_unnoticed
+    /\ Closing \/ m_withheld /= {} \/ m_unnoticed \/ SchemaChanged
     /\ \E sent \in SUBSET Replicas :
         LET missed == Cardinality(Replicas \ sent)
-            mark == Mark(SeqAfterClose)
+            marking == m_unnoticed \/ SchemaChanged
+            base == IF marking THEN Mark(m_seq) ELSE m_seq
+            last == IF Closing THEN base + 1 ELSE base
+            marked == IF marking THEN m_hist @@ (base :> m_rows) ELSE m_hist
+            cs == IF Closing
+                  THEN m_cs @@ (last :> [adds |-> SessionAdds, dels |-> SessionDels,
+                                         schema |-> m_schema])
+                  ELSE m_cs
+            sending == IF Closing THEN m_withheld \cup {last} ELSE m_withheld
         IN
         /\ adv.misses + missed <= MaxMisses
         /\ adv' = [adv EXCEPT !.misses = @ + missed]
-        /\ m_seq' = IF m_unnoticed THEN mark ELSE SeqAfterClose
-        /\ m_hist' = IF m_unnoticed THEN HistAfterClose @@ (mark :> m_rows)
-                     ELSE HistAfterClose
-        /\ m_cs' = CsAfterClose
+        /\ m_seq' = last
+        /\ m_hist' = IF Closing THEN marked @@ (last :> m_rows) ELSE marked
+        /\ m_cs' = cs
         /\ m_session' = SessionAfterClose
         /\ m_fresh' = FreshAfterClose
-        /\ m_rounds' = IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]
+        /\ m_rounds' = IF marking THEN [id \in AllRounds |-> IdleRound]
                        ELSE m_rounds
         /\ m_withheld' = {}
         /\ m_unnoticed' = FALSE
-        /\ m_untrusted' = IF m_unnoticed THEN mark ELSE m_untrusted
-        /\ m_qfloor' = IF m_unnoticed THEN mark ELSE m_qfloor
-        /\ m_escaped' = IF m_unnoticed THEN {} ELSE m_escaped
+        /\ m_cached' = m_schema
+        /\ m_untrusted' = IF marking THEN base ELSE m_untrusted
+        /\ m_qfloor' = IF marking THEN base ELSE m_qfloor
+        /\ m_escaped' = IF marking THEN {} ELSE m_escaped
         /\ net' = net
-             \cup {ChangesetMsg(r, s, CsAfterClose) : r \in sent, s \in WithheldAfterClose}
+             \cup {ChangesetMsg(r, q, cs) : r \in sent, q \in sending}
              \cup (IF m_unnoticed
                    THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})
-    /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, rvars>>
+             \cup (IF SchemaChanged
+                   THEN {ErrorToReplica(r, 0, "schema") : r \in sent} ELSE {})
+    /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, m_schema, rvars>>
 
 \* The master process stops and starts again on the same database. What
 \* the capture session had recorded is lost with it: those rows stay as
@@ -305,7 +349,8 @@ MasterRestart ==
     /\ m_qfloor' = Mark(m_seq)
     /\ m_untrusted' = Mark(m_seq)
     /\ m_unnoticed' = FALSE
-    /\ UNCHANGED <<m_rows, m_cs, m_writes, rvars, net>>
+    /\ m_cached' = m_schema
+    /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, rvars, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -317,8 +362,11 @@ MasterBuckets(m, rest, base) ==
         need == (m.rows \ m_rows) \cup (m_rows \ m.rows)
         input == [MasterNoInput EXCEPT !.version = 9, !.version_supported = TRUE,
                                        !.last_seq = m.seq, !.round = id,
-                                       !.trusted = (m.seq > m_untrusted)]
-        fx == [check_schema |-> "match",
+                                       \* Not while the schema has moved since the
+                                       \* last flush: the queue holds changesets
+                                       \* read under the old one.
+                                       !.trusted = (m.seq > m_untrusted /\ ~SchemaChanged)]
+        fx == [check_schema |-> IF m.schema = m_schema THEN "match" ELSE "mismatch",
                compare_buckets |-> IF need = {} THEN "all_match" ELSE "differ",
                build_bounded_diff |-> "complete", build_whole_diff |-> "complete",
                master_seq |-> m_seq,
@@ -330,7 +378,8 @@ MasterBuckets(m, rest, base) ==
             ELSE [state |-> step.next, vars |-> step.vars,
                   need |-> IF Has(step.cmds, "open_round") THEN need ELSE rd.need,
                   seen |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.seen,
-                  fresh |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.fresh]]
+                  fresh |-> IF Has(step.cmds, "open_round") THEN {} ELSE rd.fresh,
+                  schema |-> IF Has(step.cmds, "open_round") THEN m_schema ELSE rd.schema]]
     IN
     /\ IF Has(step.cmds, "restart_session")
        THEN CloseSession(committed) ELSE KeepSession(committed)
@@ -347,6 +396,8 @@ MasterBuckets(m, rest, base) ==
                ELSE {})
          \cup (IF Has(step.cmds, "send_need_buckets")
                THEN {NeedMsg(m.from, id, need)} ELSE {})
+         \cup (IF Has(step.cmds, "reply_schema_mismatch")
+               THEN {ErrorToReplica(m.from, id, "schema")} ELSE {})
     /\ adv' = base
 
 \* The build's outcome: complete; partial when there is enough to split;
@@ -362,7 +413,8 @@ MasterRows(m, rest, base) ==
         dels == {x \in rd.need : x \notin m_rows /\ x \in m.rows}
                     \cup {x \in rd.seen \ rd.fresh : x \notin m_rows}
         input == [MasterNoInput EXCEPT !.round = id,
-                                       !.ranges_match = (m.asked = rd.need)]
+                                       !.ranges_match = (m.asked = rd.need),
+                                       !.schema_moved = (rd.schema /= m_schema)]
     IN
     \E outcome \in {"complete"}
                    \cup (IF Cardinality(adds \cup dels) >= 2 THEN {"partial"} ELSE {})
@@ -391,6 +443,8 @@ MasterRows(m, rest, base) ==
                    ELSE {})
              \cup (IF Has(step.cmds, "reply_error")
                    THEN {ErrorToReplica(m.from, id, "fatal")} ELSE {})
+             \cup (IF Has(step.cmds, "reply_schema_mismatch")
+                   THEN {ErrorToReplica(m.from, id, "schema")} ELSE {})
 
 \* A replica's ErrorMsg: a report that it refused something.
 MasterOther(m, rest, base) ==
@@ -411,15 +465,16 @@ MasterRecv(m, rest, base) ==
          [] m.type = "RowHashes" -> MasterRows(m, rest, base)
          [] OTHER -> MasterOther(m, rest, base)
     /\ UNCHANGED <<m_rows, m_writes, m_qfloor, m_untrusted, m_unnoticed,
-                   m_escaped, m_escaped_ever, rvars>>
+                   m_escaped, m_escaped_ever, m_schema, m_cached, rvars>>
 
 ----
 \* A replica receives a message, or its application calls it.
 
-\* `outcome` is how the step's apply effect ends, if it runs one.
-ReplicaFx(r, outcome) ==
+\* `outcome` is how the step's apply effect ends, if it runs one, and
+\* `resolve` how a schema mismatch is decided.
+ReplicaFx(r, outcome, resolve) ==
     [apply_diff |-> outcome, apply_partial_diff |-> outcome,
-     apply_changeset |-> outcome, resolve_schema |-> "unresolved",
+     apply_changeset |-> outcome, resolve_schema |-> resolve,
      fresh_round |-> RoundId(r, r_used[r] + 1),
      \* What the database holds beside the rows: the machine's `seq` and
      \* `dirty` mirror it, each written in the transaction that moves it.
@@ -435,7 +490,8 @@ ReplicaInput(m) ==
       [] m.type \in {"Changeset", "Held"} -> [ReplicaNoInput EXCEPT !.seq = m.seq]
       [] m.type = "Error" ->
            [ReplicaNoInput EXCEPT !.round = m.round,
-                                  !.resync_needed = (m.code = "resync")]
+                                  !.resync_needed = (m.code = "resync"),
+                                  !.schema_mismatch = (m.code = "schema")]
 
 ReplicaEvent(m) ==
     CASE m.type = "NeedBuckets" -> "recv_need_buckets"
@@ -452,24 +508,35 @@ Applies(step) ==
 \* first, in the same call. The machine says which are stale, which apply
 \* and which stay held; the first that stays ends the pass, since every
 \* later one would stay too. (A held changeset's apply does not fail here.)
+\* One made under another schema is applied in name only: the sequence
+\* moves and no row does, the worst a replica's tables can make of it.
 RECURSIVE Released(_, _, _, _, _)
 Released(r, st, v, rows, held) ==
     IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
     ELSE
       LET h == CHOOSE x \in held : \A y \in held : x.seq <= y.seq
-          step == ReplicaStep(st, v, "recv_held", ReplicaInput(h), ReplicaFx(r, "ok"))
+          step == ReplicaStep(st, v, "recv_held", ReplicaInput(h),
+                              ReplicaFx(r, "ok", "unresolved"))
       IN IF ~Has(step.cmds, "forget_held")
          THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
          ELSE Released(r, step.next, step.vars,
-                       IF Applies(step) THEN (rows \cup h.adds) \ h.dels ELSE rows,
+                       IF Applies(step) /\ h.schema = r_schema[r]
+                       THEN (rows \cup h.adds) \ h.dels ELSE rows,
                        held \ {h})
 
 \* Carry out a step for replica r. The message's row change is taken only
 \* if an apply effect ran and succeeded: one that is refused changes
-\* nothing, and one that fails is rolled back.
-ReplicaCommit(r, step, outcome, m, rest) ==
+\* nothing, and one that fails is rolled back. `got` is what of the
+\* message's rows the replica's tables took (see Takes). `resolve` is how
+\* a schema mismatch was decided, if the step asked.
+ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
     LET applied == Applies(step) /\ outcome = "ok"
-        rows0 == IF applied THEN (r_rows[r] \cup m.adds) \ m.dels ELSE r_rows[r]
+        rows0 == IF applied THEN (r_rows[r] \cup got.adds) \ got.dels ELSE r_rows[r]
+        \* Resolving a mismatch leaves the replica on the master's schema:
+        \* it migrated, or it was there already.
+        schema == IF (\E i \in DOMAIN step.ran : step.ran[i] = "resolve_schema")
+                     /\ resolve = "resolved"
+                  THEN m.schema ELSE r_schema[r]
         held0 == IF Has(step.cmds, "hold_changeset")
                  THEN r_held[r] \cup {[m EXCEPT !.type = "Held"]}
                  ELSE IF Has(step.cmds, "drop_held") THEN {}
@@ -487,6 +554,7 @@ ReplicaCommit(r, step, outcome, m, rest) ==
     /\ r_rows' = [r_rows EXCEPT ![r] = rows]
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
     /\ r_held' = [r_held EXCEPT ![r] = after.held]
+    /\ r_schema' = [r_schema EXCEPT ![r] = schema]
     \* handle_message throws when a changeset skips a sequence number and
     \* when an effect is refused or fails. The application then knows.
     /\ r_alarm' = [r_alarm EXCEPT ![r] =
@@ -494,26 +562,44 @@ ReplicaCommit(r, step, outcome, m, rest) ==
                       ELSE @ \/ Has(step.cmds, "raise_seq_gap") \/ Has(step.cmds, "rethrow")]
     /\ net' = rest
          \cup (IF starts
-               THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars), rows)}
+               THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars),
+                                rows, schema)}
                ELSE {})
          \cup (IF Has(step.cmds, "send_row_hashes")
                THEN {RowsMsg(r, step.vars.round, m.need, rows \cap m.need)} ELSE {})
          \cup (IF Has(step.cmds, "reply_error") \/ Has(step.cmds, "reply_stale_diff")
                THEN {ErrorToMaster(r)} ELSE {})
 
+\* What a replica's tables take of the rows a message carries. Rows read
+\* under the replica's own schema, all of them. Rows read under another
+\* schema: whatever still fits, which may be any part, and the apply
+\* reports success all the same (SQLite skips a table whose columns do
+\* not match).
+Takes(r, m) ==
+    IF m.type \notin {"DiffReady", "Changeset"} THEN {[adds |-> {}, dels |-> {}]}
+    ELSE IF m.schema = r_schema[r] THEN {[adds |-> m.adds, dels |-> m.dels]}
+    ELSE {[adds |-> a, dels |-> d] : a \in SUBSET m.adds, d \in SUBSET m.dels}
+
+\* A schema mismatch is resolved when the master names the schema the
+\* replica already has, or when the replica adopts.
+Resolves(r, m) ==
+    IF m.type = "Error" /\ (m.schema = r_schema[r] \/ Adopt)
+    THEN "resolved" ELSE "unresolved"
+
 \* An apply effect ends ok, or, as a fault, is refused (the message names
 \* a table this replica does not take) or fails (the apply threw).
 ReplicaRecv(m, rest, base) ==
     /\ m.to \in Replicas
     /\ \E outcome \in {"ok"} \cup (IF adv.faults < MaxFaults
-                                   THEN {"refused", "failed"} ELSE {}) :
+                                   THEN {"refused", "failed"} ELSE {}),
+          got \in Takes(m.to, m) :
         LET r == m.to
             step == ReplicaStep(r_state[r], r_vars[r], ReplicaEvent(m),
-                                ReplicaInput(m), ReplicaFx(r, outcome))
+                                ReplicaInput(m), ReplicaFx(r, outcome, Resolves(r, m)))
         IN /\ outcome /= "ok" => Applies(step)
            /\ adv' = IF outcome = "ok" THEN base
                      ELSE [base EXCEPT !.faults = @ + 1]
-           /\ ReplicaCommit(r, step, outcome, m, rest)
+           /\ ReplicaCommit(r, step, outcome, Resolves(r, m), m, got, rest)
     /\ UNCHANGED mvars
 
 \* A replica that holds the master's rows at the master's sequence.
@@ -526,9 +612,10 @@ InSync(r) ==
 Quiet(r) == \A m \in net : m.to /= r /\ (m.to = MasterId => m.from /= r)
 
 \* The master has nothing left to send.
-Flushed == ~Closing /\ m_withheld = {} /\ ~m_unnoticed
+Flushed == ~Closing /\ m_withheld = {} /\ ~m_unnoticed /\ ~SchemaChanged
 
-NoMessage == [adds |-> {}, dels |-> {}, need |-> {}]
+NoMessage == [adds |-> {}, dels |-> {}, need |-> {}, schema |-> 0]
+NoRows == [adds |-> {}, dels |-> {}]
 
 \* The application calls converge(). When it calls is the configuration's:
 \*   "any"          at any moment;
@@ -546,8 +633,8 @@ Converge(r) ==
          [] ConvergeWhen = "aware" ->
                 Quiet(r) /\ Flushed /\ (r_state[r] /= "Live" \/ r_alarm[r])
     /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_converge",
-                               ReplicaNoInput, ReplicaFx(r, "ok"))
-       IN ReplicaCommit(r, step, "ok", NoMessage, net)
+                               ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
+       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net)
     /\ UNCHANGED <<mvars, adv>>
 
 \* The application calls reset(): the link went down. Messages of the old
@@ -556,8 +643,8 @@ Reset(r) ==
     /\ adv.resets < MaxResets
     /\ Spend("resets")
     /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_reset",
-                               ReplicaNoInput, ReplicaFx(r, "ok"))
-       IN ReplicaCommit(r, step, "ok", NoMessage, net)
+                               ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
+       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net)
     /\ UNCHANGED mvars
 
 \* The replica process stops and starts again on the same database. It
@@ -566,12 +653,12 @@ Crash(r) ==
     /\ adv.crashes < MaxCrashes
     /\ Spend("crashes")
     /\ LET step == ReplicaStep(ReplicaInitialState, ReplicaInitialVars, "start",
-                               ReplicaNoInput, ReplicaFx(r, "ok"))
+                               ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
        IN /\ r_state' = [r_state EXCEPT ![r] = step.next]
           /\ r_vars' = [r_vars EXCEPT ![r] = step.vars]
     /\ r_held' = [r_held EXCEPT ![r] = {}]
     /\ r_alarm' = [r_alarm EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<mvars, r_rows, r_used, net>>
+    /\ UNCHANGED <<mvars, r_rows, r_used, r_schema, net>>
 
 ----
 \* The network.
@@ -594,6 +681,7 @@ Lose(m) ==
 Next ==
     \/ \E x \in Rows : Write(x) \/ ForeignWrite(x)
     \/ Flush
+    \/ SchemaChange
     \/ MasterRestart
     \/ \E r \in Replicas : Converge(r) \/ Reset(r) \/ Crash(r)
     \/ \E m \in net : Deliver(m) \/ Duplicate(m) \/ Lose(m)

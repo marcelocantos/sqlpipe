@@ -41,6 +41,7 @@ input:
       replica holds.
   round: {type: round, desc: 'round id the message carries'}
   ranges_match: {type: bool, desc: 'a RowHashes covers exactly the ranges this round asked for'}
+  schema_moved: {type: bool, desc: 'the schema is no longer the one this round''s buckets were compared under'}
 
 externs:
   master_seq: {type: seq, desc: the master's current sequence}
@@ -189,6 +190,20 @@ transitions:
     from: [Idle]
     to: same
     emits: [{reply_error: {code: InvalidState, text: RowHashesMsg without pending ranges}}]
+
+  - name: rows_after_schema_change
+    on: recv_row_hashes
+    from: [AwaitingRowHashes]
+    guard: msg.schema_moved
+    to: Idle
+    emits: [reply_schema_mismatch]
+    desc: >-
+      The replica's schema was checked when the round opened. If this
+      database's schema has changed since, a diff built now would be
+      applied to tables that are not these: the replica would take what
+      still fits and silently skip the rest. The round ends and the
+      replica is told, as it would be at the start of a round (found by
+      TLC, formal/Sync.tla).
 
   - name: rows_for_other_ranges
     on: recv_row_hashes

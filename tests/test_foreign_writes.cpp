@@ -116,8 +116,10 @@ TEST_CASE("foreign writes: a commit by another connection reaches a live replica
         m.exec("INSERT INTO t VALUES (3, 'own')");
         auto out = master.flush();
         REQUIRE(out.size() == 2);
-        CHECK(std::holds_alternative<ChangesetMsg>(out[0].msg));
-        CHECK(is_resync(out[1]));
+        // The notice goes first, so a replica is in a round, holding
+        // what follows, before the changeset reaches it.
+        CHECK(is_resync(out[0]));
+        CHECK(std::holds_alternative<ChangesetMsg>(out[1].msg));
         pump(master, replica, out);
         CHECK(replica.state() == Replica::State::Live);
         CHECK(r.count("t") == 3);
@@ -307,22 +309,22 @@ TEST_CASE("foreign writes: later changesets do not carry a replica past a commit
     DB other(file.path);
     other.exec("INSERT INTO t VALUES (2, 'foreign')");
     m.exec("INSERT INTO t VALUES (3, 'own')");
-    auto first = master.flush();  // a changeset, then the notice
+    auto first = master.flush();  // the notice, then a changeset
     REQUIRE(first.size() == 2);
-    REQUIRE(is_resync(first[1]));
+    REQUIRE(is_resync(first[0]));
     m.exec("INSERT INTO t VALUES (4, 'own')");
     auto second = master.flush();
     REQUIRE(second.size() == 1);
 
-    // The transport delivers both changesets before the notice.
-    replica.handle_message(first[0].msg);
-    // The second does not follow the first: the commit took the sequence
-    // number between them.
+    // The transport delivers both changesets before the notice. Neither
+    // follows the replica's sequence: the commit took the number between.
+    CHECK_THROWS_AS(replica.handle_message(first[1].msg), Error);
     CHECK_THROWS_AS(replica.handle_message(second[0].msg), Error);
+    CHECK(r.count("t", "id = 3") == 0);
     CHECK(r.count("t", "id = 4") == 0);
 
     // The master moves on before the replica's round reaches it.
-    auto round = replica.handle_message(first[1].msg).messages;
+    auto round = replica.handle_message(first[0].msg).messages;
     REQUIRE(round.size() == 1);
     m.exec("INSERT INTO t VALUES (5, 'own')");
     auto third = master.flush();
@@ -354,7 +356,7 @@ TEST_CASE("foreign writes: a notice drops the rounds the master had open") {
     DB other(file.path);
     other.exec("INSERT INTO t VALUES (2, 'foreign')");
     auto notice = master.flush();
-    REQUIRE(is_resync(notice.back()));
+    REQUIRE(is_resync(notice.front()));
 
     // The row hashes answer a round that is gone.
     CHECK(master.handle_message(rows[0].msg).empty());

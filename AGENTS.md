@@ -194,7 +194,8 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   with a network that loses, duplicates and reorders, and tables as row
   sets. Beyond the network, its adversary fails effects, calls
   `reset()`, restarts the replica and the master, commits from another
-  connection and keeps a replica off a broadcast. `scripts/run-tlc.sh`
+  connection, changes the master's schema (under either policy) and
+  keeps a replica off a broadcast. `scripts/run-tlc.sh`
   checks `LiveMatchesHistory` (a Live replica holds exactly the master's
   rows as of the sequence it claims), `SettledAgrees` (a Live replica at
   the master's sequence with nothing in flight holds the master's rows,
@@ -306,6 +307,15 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   announcement, not an answer: under `Adopt` it migrates and starts a
   round at once; under `Refuse` it goes to Error. It is not sent once a
   protocol-7 replica has been seen. A Peer still treats it as a failure.
+  A notice that names the schema the replica already has is resolved
+  whatever the policy. A changeset cannot carry a replica across a change
+  of schema (on the old one it takes what still fits its tables and
+  skips the rest, and SQLite reports success), so the flush that notices
+  one makes a mark first and drops its open rounds; until that flush the
+  master answers no replica from its sequence or its queue
+  (`Master::Impl::trusts`), and row hashes for a round opened under the
+  old schema get a `SchemaMismatch` and no diff
+  (`rows_after_schema_change`, `Round::schema`).
 - **Round ids** (protocol 9): the replica stamps each diff round with a
   `RoundId` in `BucketHashesMsg`; the master echoes it on `NeedBuckets`,
   `DiffReady` and round errors, and keeps per-round state (`Master::Impl::
@@ -360,9 +370,11 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   emptied at a mark. A master makes one every time it starts on a
   database a master has run on before (`<seq_key>_started` in
   `_sqlpipe_meta`), so a master's sequence is not a count of changesets.
-  On a foreign commit the master also drops its open rounds (their
-  buckets were compared before it knew) and sends
-  `ErrorMsg{ResyncNeeded}` after its changesets; a replica that is
+  A change of schema gets a mark too (below). On a foreign commit the
+  master also drops its open rounds (their buckets were compared before
+  it knew) and sends `ErrorMsg{ResyncNeeded}` ahead of its changesets,
+  so a replica is in a round, holding what follows, before a changeset
+  it cannot apply reaches it; a replica that is
   Live or in a round starts a round. It is not a failure, to a Peer either.
   `MasterConfig::resync_on_foreign_commit = false` turns the detection off.
 - **Incremental bucket hashes** (`detail::BucketCache`): a Master and a

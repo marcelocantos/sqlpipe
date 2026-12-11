@@ -23,7 +23,8 @@
 // with what the model builds from those variables.
 //
 // The table has a key and no other column, as the model's rows have no
-// values, and one bucket per row.
+// values, and one bucket per row. The schema never changes here, so every
+// schema in the record is the first.
 //
 //   world_trace <traces> <steps> <first seed> <out.tla>
 #include <sqlpipe.h>
@@ -181,7 +182,7 @@ struct World {
     bool alarm[kReplicas] = {};
     std::map<std::string, int> adv = {
         {"dups", 0}, {"losses", 0}, {"faults", 0}, {"resets", 0},
-        {"crashes", 0}, {"restarts", 0}, {"foreign", 0}, {"misses", 0}};
+        {"crashes", 0}, {"restarts", 0}, {"foreign", 0}, {"misses", 0}, {"schema", 0}};
 
     // The code's round ids, as the model numbers them.
     std::map<std::uint64_t, int> round_alias;
@@ -284,15 +285,18 @@ struct World {
             for (const auto& td : diff->deletes) dels.insert(td.rowids.begin(), td.rowids.end());
             o << "[type |-> \"DiffReady\", to |-> " << replica_name(r) << ", round |-> "
               << alias(diff->round) << ", seq |-> " << diff->seq << ", adds |-> " << tla(adds)
-              << ", dels |-> " << tla(dels) << ", partial |-> " << tla(diff->partial) << "]";
+              << ", dels |-> " << tla(dels) << ", partial |-> " << tla(diff->partial)
+              << ", schema |-> 0]";
         } else if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
             auto [adds, dels] = blob_rows(cs->data);
             o << "[type |-> \"Changeset\", to |-> " << replica_name(r) << ", seq |-> " << cs->seq
-              << ", adds |-> " << tla(adds) << ", dels |-> " << tla(dels) << "]";
+              << ", adds |-> " << tla(adds) << ", dels |-> " << tla(dels) << ", schema |-> 0]";
         } else if (auto* err = std::get_if<ErrorMsg>(&msg)) {
+            if (err->code == ErrorCode::SchemaMismatch) die("a schema mismatch: the schema never changes here");
             o << "[type |-> \"Error\", to |-> " << replica_name(r) << ", round |-> "
               << alias(err->round) << ", code |-> \""
-              << (err->code == ErrorCode::ResyncNeeded ? "resync" : "fatal") << "\"]";
+              << (err->code == ErrorCode::ResyncNeeded ? "resync" : "fatal")
+              << "\", schema |-> 0]";
         } else {
             die("the master sent a message the model has no record for");
         }
@@ -315,7 +319,7 @@ struct World {
                 alarm[r] = false;
                 o << "[type |-> \"BucketHashes\", to |-> \"master\", from |-> " << replica_name(r)
                   << ", round |-> " << alias(b->round) << ", seq |-> " << b->last_seq
-                  << ", rows |-> " << tla(rows_of(rdb[r])) << "]";
+                  << ", rows |-> " << tla(rows_of(rdb[r])) << ", schema |-> 0]";
             } else if (auto* rh = std::get_if<RowHashesMsg>(&om.msg)) {
                 Rows asked, rows;
                 for (const auto& e : rh->entries) {
@@ -344,16 +348,18 @@ struct World {
     // ── What follows a call into the master ─────────────────────────
 
     // The master's sequence may have moved and its session may have been
-    // closed. `before` is the sequence before the call, `sent` what the
-    // session would have sent then.
-    void after_master(Seq before, const Rows& adds, const Rows& dels) {
+    // closed. `before` is the sequence before the call, `adds` and `dels`
+    // what the session would have sent then, and `marked` whether the call
+    // had a mark to make first (which takes the sequence number before the
+    // changeset's).
+    void after_master(Seq before, const Rows& adds, const Rows& dels, bool marked) {
         auto probe = mprobe();
         const Seq now = probe["seq"].get<Seq>();
         const Rows rows = rows_of(mdb);
         const bool had = !adds.empty() || !dels.empty();
         const bool closed = had && probe["session"].empty();
         if (closed) {
-            changesets[before + 1] = {adds, dels};
+            changesets[before + (marked ? 2 : 1)] = {adds, dels};
             session.clear();
             fresh.clear();
         }
@@ -418,9 +424,10 @@ struct World {
             }
             for (const auto& om : out) to_replica(r, om.msg);
         }
+        const bool marked = unnoticed;
         if (unnoticed) escaped.clear();
         unnoticed = false;
-        after_master(before, adds, dels);
+        after_master(before, adds, dels, marked);
         record("flush" + who);
     }
 
@@ -475,7 +482,7 @@ struct World {
             const Rows adds = session_adds(rows), dels = session_dels(rows);
             const Seq before = master->current_seq();
             for (const auto& om : master->handle_message(f.msg)) to_replica(f.from, om.msg);
-            after_master(before, adds, dels);
+            after_master(before, adds, dels, /*marked=*/false);
         } else {
             try {
                 from_replica(f.to, replica[f.to]->handle_message(f.msg).messages);
@@ -507,7 +514,8 @@ struct World {
         if (changesets.empty()) o << "<<>>";
         for (auto it = changesets.begin(); it != changesets.end(); ++it) {
             o << (it == changesets.begin() ? "" : " @@ ") << "(" << it->first << " :> [adds |-> "
-              << tla(it->second.first) << ", dels |-> " << tla(it->second.second) << "])";
+              << tla(it->second.first) << ", dels |-> " << tla(it->second.second)
+              << ", schema |-> 0])";
         }
         Rows withheld;
         for (const auto& s : mp["withheld"]) withheld.insert(s.get<int>());
@@ -522,15 +530,15 @@ struct World {
             o << "(" << alias(id) << " :> [state |-> \"" << round["state"].get<std::string>()
               << "\", vars |-> [version |-> " << round["version"].get<int>() << "], need |-> "
               << tla(need) << ", seen |-> " << tla(ghost.seen) << ", fresh |-> "
-              << tla(ghost.fresh) << "]) @@ ";
+              << tla(ghost.fresh) << ", schema |-> 0]) @@ ";
         }
         o << "[id \\in AllRounds |-> IdleRound]";
         const Seq mark = mp["untrusted"].get<Seq>();
         o << ", m_writes |-> " << writes << ", m_qfloor |-> " << mark << ", m_untrusted |-> " << mark
           << ", m_unnoticed |-> " << tla(unnoticed) << ", m_escaped |-> " << tla(escaped)
-          << ", m_escaped_ever |-> " << tla(escaped_ever);
+          << ", m_escaped_ever |-> " << tla(escaped_ever) << ", m_schema |-> 0, m_cached |-> 0";
 
-        std::string state, vars, rows, usedv, held, alarms;
+        std::string state, vars, rows, usedv, held, alarms, schemas;
         for (int r = 0; r < kReplicas; ++r) {
             auto rp = rprobe(r);
             const std::string name = replica_name(r);
@@ -553,14 +561,15 @@ struct World {
                 if (it == changesets.end()) die("a replica holds a changeset that was never made");
                 h += std::string(h.size() > 1 ? ", " : "") + "[type |-> \"Held\", to |-> " + name +
                      ", seq |-> " + std::to_string(seq) + ", adds |-> " + tla(it->second.first) +
-                     ", dels |-> " + tla(it->second.second) + "]";
+                     ", dels |-> " + tla(it->second.second) + ", schema |-> 0]";
             }
             held += sep + "(" + name + " :> " + h + "})";
             alarms += sep + "(" + name + " :> " + tla(alarm[r]) + ")";
+            schemas += sep + "(" + name + " :> 0)";
         }
         o << ", r_state |-> " << state << ", r_vars |-> " << vars << ", r_rows |-> " << rows
           << ", r_used |-> " << usedv << ", r_held |-> " << held << ", r_alarm |-> " << alarms
-          << ", net |-> {";
+          << ", r_schema |-> " << schemas << ", net |-> {";
         for (auto it = net.begin(); it != net.end(); ++it) {
             o << (it == net.begin() ? "" : ", ") << it->second.record;
         }

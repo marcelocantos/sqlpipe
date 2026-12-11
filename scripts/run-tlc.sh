@@ -171,11 +171,14 @@ check_passes SyncCrash
 check_passes SyncFaults
 check_passes SyncRestart
 check_passes SyncForeign
+check_passes SyncSchema
+check_passes SyncSchemaRefuse
 check_passes SyncLive
 check_passes SyncLive2
 check_passes SyncLiveForeign
 check_passes SyncLiveFaults
 check_passes SyncLiveRestart
+check_passes SyncLiveSchema
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
 # LiveMatchesHistory or SettledAgrees, whichever TLC's workers reach first.
@@ -236,6 +239,27 @@ check_mutant foreign-commit-keeps-rounds SyncForeign "$rows_broken" \
     Sync 'IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]' \
          'IF FALSE THEN [id \in AllRounds |-> IdleRound]'
 
+# A master that makes no mark when its schema changes: a replica on the
+# old schema applies the changesets that follow, takes what still fits its
+# tables, and counts them all.
+check_mutant schema-change-without-mark SyncSchemaRefuse "$rows_broken" \
+    Sync 'marking == m_unnoticed \/ SchemaChanged' 'marking == m_unnoticed'
+
+# A master that builds a diff for a round opened under the old schema.
+check_mutant round-survives-schema-change SyncSchema "$rows_broken" \
+    MasterMachine 'IF state \in {"AwaitingRowHashes"} /\ msg.schema_moved THEN' 'IF FALSE THEN'
+
+# A master that answers from its queue, which holds changesets read under
+# the old schema, a replica that has already taken the new one.
+check_mutant queue-replayed-across-schema SyncSchema "$rows_broken" \
+    Sync '!.trusted = (m.seq > m_untrusted /\ ~SchemaChanged)]' \
+         '!.trusted = (m.seq > m_untrusted)]'
+
+# A master that does not announce its change of schema: a Live replica has
+# no reason to converge.
+check_mutant schema-change-unannounced SyncLiveSchema "$never_converges" \
+    Sync 'THEN {ErrorToReplica(r, 0, "schema") : r \in sent} ELSE {})' 'THEN {} ELSE {})'
+
 # A master that does not tell its replicas of another connection's commit:
 # a Live replica has no reason to converge and never gets the rows.
 check_mutant foreign-commit-unannounced SyncLiveForeign "$never_converges" \
@@ -253,4 +277,4 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 16 configurations passed; 18 mutants failed as they must"
+echo "tlc: 19 configurations passed; 22 mutants failed as they must"

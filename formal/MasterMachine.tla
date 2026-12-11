@@ -13,11 +13,11 @@ MasterInitialVars == [version |-> 7]
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
-MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, trusted |-> FALSE, round |-> 0, ranges_match |-> FALSE]
+MasterNoInput == [version |-> 0, version_supported |-> FALSE, last_seq |-> 0, trusted |-> FALSE, round |-> 0, ranges_match |-> FALSE, schema_moved |-> FALSE]
 
 MasterEvents == {"recv_hello", "recv_bucket_hashes", "recv_row_hashes", "recv_ack", "recv_error", "recv_other", "evict"}
 
-MasterTransitions == {"hello_unsupported_version", "hello", "buckets_duplicate", "buckets_unsupported_version", "buckets", "rows_for_closed_round", "rows_without_round", "rows_for_other_ranges", "rows_bounded", "rows_whole", "ack", "error_report", "unexpected_message", "evicted"}
+MasterTransitions == {"hello_unsupported_version", "hello", "buckets_duplicate", "buckets_unsupported_version", "buckets", "rows_for_closed_round", "rows_without_round", "rows_after_schema_change", "rows_for_other_ranges", "rows_bounded", "rows_whole", "ack", "error_report", "unexpected_message", "evicted"}
 
 MasterCheckSchemaOutcomes == {"match", "mismatch"}
 MasterCompareBucketsOutcomes == {"all_match", "differ"}
@@ -66,6 +66,9 @@ MasterStep(state, v, event, msg, fx) ==
         ELSE
         IF state \in {"Idle"} THEN
           [next |-> state, vars |-> v, cmds |-> <<"reply_error">>, transition |-> "rows_without_round", ran |-> <<>>]
+        ELSE
+        IF state \in {"AwaitingRowHashes"} /\ msg.schema_moved THEN
+          [next |-> "Idle", vars |-> v, cmds |-> <<"reply_schema_mismatch">>, transition |-> "rows_after_schema_change", ran |-> <<>>]
         ELSE
         IF state \in {"AwaitingRowHashes"} /\ ~(msg.ranges_match) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "rows_for_other_ranges", ran |-> <<>>]

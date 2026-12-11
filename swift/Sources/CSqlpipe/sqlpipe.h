@@ -1043,7 +1043,7 @@ struct MasterConfig {
     /// Notice commits made by other connections to this database. Change
     /// capture sees only this connection, so such rows reach replicas only
     /// through a diff. When flush() finds that another connection has
-    /// committed, it sends ErrorMsg{ResyncNeeded} after its changesets and
+    /// committed, it sends ErrorMsg{ResyncNeeded} ahead of its changesets and
     /// a live replica converges; a replica that reconnects later is made
     /// to diff rather than trusted on its sequence. The master also takes
     /// a sequence number that no changeset carries, so a replica that has

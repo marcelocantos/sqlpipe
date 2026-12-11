@@ -671,3 +671,166 @@ TEST_CASE("convergence: lossy seed 20262079") {
     lossy_steps(world);
     check_after_lossy_run(world, seed);
 }
+
+// 🎯T129.4. A change of schema is something a changeset cannot carry a
+// replica across: on the old schema it applies what still fits its tables
+// and silently skips the rest, and its sequence moves all the same. Found
+// by modelling it (formal/Sync.tla, SyncSchema) and confirmed here.
+namespace {
+
+const char* kSchemaT = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)";
+
+std::string cells(sqlite3* db, const char* sql) {
+    std::string out;
+    for (const auto& row : query(db, sql).rows) {
+        for (const auto& v : row) {
+            if (auto* s = std::get_if<std::string>(&v)) out += *s;
+            else if (auto* i = std::get_if<std::int64_t>(&v)) out += std::to_string(*i);
+            else out += "null";
+            out += ",";
+        }
+        out += ";";
+    }
+    return out;
+}
+
+bool is_schema_notice(const OutMessage& m) {
+    auto* e = std::get_if<ErrorMsg>(&m.msg);
+    return e && e->code == ErrorCode::SchemaMismatch;
+}
+
+// Hand the master's messages to the replica and each side's answers to the
+// other, until both are quiet.
+void settle(Master& master, Replica& replica, std::vector<OutMessage> to_replica) {
+    while (!to_replica.empty()) {
+        std::vector<OutMessage> next;
+        for (auto& out : to_replica) {
+            for (auto& back : replica.handle_message(out.msg).messages) {
+                auto replies = master.handle_message(back.msg);
+                next.insert(next.end(), replies.begin(), replies.end());
+            }
+        }
+        to_replica = std::move(next);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("schema change: a changeset under the new schema does not carry a replica past it") {
+    DB m, r;
+    m.exec(kSchemaT);
+    r.exec(kSchemaT);
+    Master master(m.db);
+    ReplicaConfig rc;
+    SUBCASE("a replica that refuses") { rc.schema_policy = SchemaPolicy::Refuse; }
+    SUBCASE("a replica that adopts") { rc.schema_policy = SchemaPolicy::Adopt; }
+    Replica replica(r.db, rc);
+    sync_handshake(master, replica);
+    m.exec("INSERT INTO t VALUES (1, 'a')");
+    settle(master, replica, master.flush());
+    REQUIRE(replica.state() == Replica::State::Live);
+    const Seq before = replica.current_seq();
+
+    m.exec("ALTER TABLE t ADD COLUMN w TEXT");
+    m.exec("INSERT INTO t VALUES (2, 'b', 'W')");
+    auto out = master.flush();
+    REQUIRE(out.size() == 2);
+    REQUIRE(is_schema_notice(out[0]));
+    REQUIRE(std::holds_alternative<ChangesetMsg>(out[1].msg));
+
+    // The transport delivers the changeset first. It used to be "applied":
+    // the sequence moved and row 2 was skipped.
+    CHECK_THROWS_AS(replica.handle_message(out[1].msg), Error);
+    CHECK(replica.current_seq() == before);
+    CHECK(cells(r.db, "SELECT id FROM t ORDER BY id") == "1,;");
+
+    if (rc.schema_policy == SchemaPolicy::Refuse) {
+        replica.handle_message(out[0].msg);
+        CHECK(replica.state() == Replica::State::Error);
+        // Stopped with its data as it was, and at the sequence it had.
+        CHECK(replica.current_seq() == before);
+        CHECK(cells(r.db, "SELECT * FROM t ORDER BY id") == "1,a,;");
+    } else {
+        settle(master, replica, {out[0]});
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(cells(r.db, "SELECT * FROM t ORDER BY id") ==
+              cells(m.db, "SELECT * FROM t ORDER BY id"));
+        CHECK(replica.current_seq() == master.current_seq());
+    }
+}
+
+TEST_CASE("schema change: a notice naming the schema a replica already has is not a refusal") {
+    // The application migrates both sides itself and leaves the policy at
+    // Refuse. The master's announcement then names the replica's own
+    // schema: there is nothing to adopt and nothing to refuse.
+    DB m, r;
+    m.exec(kSchemaT);
+    r.exec(kSchemaT);
+    Master master(m.db);
+    Replica replica(r.db);
+    sync_handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    m.exec("ALTER TABLE t ADD COLUMN w TEXT");
+    r.exec("ALTER TABLE t ADD COLUMN w TEXT");
+    m.exec("INSERT INTO t VALUES (1, 'a', 'W')");
+    auto out = master.flush();
+    REQUIRE(is_schema_notice(out.front()));
+    settle(master, replica, out);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(cells(r.db, "SELECT * FROM t") == "1,a,W,;");
+}
+
+TEST_CASE("schema change: row hashes for a round opened under the old schema get no diff") {
+    // The replica's schema is checked when a round opens. If the master's
+    // schema changes before the diff is built, the diff would be applied to
+    // tables that are not the master's.
+    DB m, r;
+    m.exec(kSchemaT);
+    r.exec(kSchemaT);
+    m.exec("INSERT INTO t VALUES (1, 'a')");
+    Master master(m.db);
+    Replica replica(r.db);
+    auto need = master.handle_message(replica.converge()[0].msg);
+    REQUIRE(need.size() == 1);
+    auto rows = replica.handle_message(need[0].msg).messages;
+    REQUIRE(rows.size() == 1);
+
+    m.exec("ALTER TABLE t ADD COLUMN w TEXT");
+    m.exec("INSERT INTO t VALUES (2, 'b', 'W')");
+    auto answer = master.handle_message(rows[0].msg);
+    REQUIRE(answer.size() == 1);
+    CHECK(is_schema_notice(answer[0]));
+    replica.handle_message(answer[0].msg);
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(cells(r.db, "SELECT count(*) FROM t") == "0,;");
+}
+
+TEST_CASE("schema change: a master with an unflushed schema change does not answer from its queue") {
+    // Found by TLC (SyncSchema). The queue holds changesets read under the
+    // old schema. A replica already on the new one, behind by what the
+    // queue holds, was sent them.
+    DB m, r;
+    m.exec(kSchemaT);
+    r.exec(kSchemaT);
+    Master master(m.db);
+    Replica replica(r.db);
+    sync_handshake(master, replica);
+    m.exec("INSERT INTO t VALUES (1, 'a')");
+    settle(master, replica, master.flush());
+    REQUIRE(replica.state() == Replica::State::Live);
+    m.exec("INSERT INTO t VALUES (2, 'b')");
+    (void)master.flush();  // lost: the replica is one changeset behind
+
+    // The application migrates both sides. The master has not flushed since.
+    m.exec("ALTER TABLE t DROP COLUMN v");
+    r.exec("ALTER TABLE t DROP COLUMN v");
+    auto answer = master.handle_message(replica.converge()[0].msg);
+    REQUIRE(answer.size() == 1);
+    // A bucket comparison, not an empty diff followed by the queue.
+    CHECK(!std::get<NeedBucketsMsg>(answer[0].msg).ranges.empty());
+    settle(master, replica, answer);
+    settle(master, replica, master.flush());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(cells(r.db, "SELECT * FROM t ORDER BY id") == "1,;2,;");
+}

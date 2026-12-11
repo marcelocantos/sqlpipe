@@ -510,8 +510,10 @@ treats a reconnecting replica the same way (it cannot know whether rows
 were committed and never flushed), so the first reconnect after a master
 restart costs a bucket comparison instead of a bare hello.
 
-In both cases the master takes a sequence number that no changeset
-carries, so `Master::current_seq()` is not a count of changesets. A
+In both cases, and when its schema changes, the master takes a sequence
+number that no changeset carries, so `Master::current_seq()` is not a
+count of changesets. The notice (`ResyncNeeded`, or `SchemaMismatch` for a
+schema change) comes first in what `flush()` returns. A
 replica that has not converged since cannot apply the changesets that
 follow: `handle_message` throws `ProtocolError` (a sequence gap) and
 changes nothing. Call `converge()` when that happens, and on every

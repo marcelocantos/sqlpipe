@@ -872,7 +872,7 @@ try {
 | ErrorCode | Meaning | Recommended action |
 |---|---|---|
 | `SqliteError` | An underlying SQLite call failed | Check the message; may indicate corruption or constraint violation |
-| `ProtocolError` | Malformed or unexpected message | Disconnect and reconnect |
+| `ProtocolError` | Malformed or unexpected message, or a changeset that does not follow the replica's sequence. A gap is deliberate after a master restart, another connection's commit or a schema change: the replica must not apply what follows without a diff | Disconnect and reconnect; for a sequence gap, call `converge()` |
 | `SchemaMismatch` | Master and replica schemas differ | Install `on_schema_mismatch`, or migrate offline and reconnect |
 | `InvalidState` | Operation not valid in current state | Bug in calling code |
 | `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false |

@@ -2826,6 +2826,7 @@ enum class MasterTransition : std::uint8_t {
     buckets,
     rows_for_closed_round,
     rows_without_round,
+    rows_after_schema_change,
     rows_for_other_ranges,
     rows_bounded,
     rows_whole,
@@ -2845,6 +2846,7 @@ inline const char* transition_name(MasterTransition t) {
     case MasterTransition::buckets: return "buckets";
     case MasterTransition::rows_for_closed_round: return "rows_for_closed_round";
     case MasterTransition::rows_without_round: return "rows_without_round";
+    case MasterTransition::rows_after_schema_change: return "rows_after_schema_change";
     case MasterTransition::rows_for_other_ranges: return "rows_for_other_ranges";
     case MasterTransition::rows_bounded: return "rows_bounded";
     case MasterTransition::rows_whole: return "rows_whole";
@@ -2870,6 +2872,7 @@ struct MasterInput {
     bool trusted{};  ///< The replica's sequence was given out after the last moment this master's rows may have changed without a changeset: since it started (rows committed and never flushed, T53) and since another connection last committed (T116). Only then does the sequence say what rows the replica holds.
     RoundId round{};  ///< round id the message carries
     bool ranges_match{};  ///< a RowHashes covers exactly the ranges this round asked for
+    bool schema_moved{};  ///< the schema is no longer the one this round's buckets were compared under
 };
 
 /// Compare the replica's schema fingerprint with this database's, asking
@@ -3047,6 +3050,12 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
         if (state == S::Idle) {
             step.transition = MasterTransition::rows_without_round;
             step.cmds.push_back({MasterCmdKind::reply_error, ErrorCode::InvalidState, "RowHashesMsg without pending ranges"});
+            return step;
+        }
+        if ((state == S::AwaitingRowHashes) && msg.schema_moved) {
+            step.transition = MasterTransition::rows_after_schema_change;
+            step.next = S::Idle;
+            step.cmds.push_back({MasterCmdKind::reply_schema_mismatch});
             return step;
         }
         if ((state == S::AwaitingRowHashes) && !(msg.ranges_match)) {
@@ -3293,6 +3302,7 @@ std::string master_trace_record(MasterState state, const MasterVars& v, MasterEv
     r += ", trusted |-> "; detail::trace_bool(r, msg.trusted);
     r += ", round |-> "; detail::trace_round(r, msg.round);
     r += ", ranges_match |-> "; detail::trace_bool(r, msg.ranges_match);
+    r += ", schema_moved |-> "; detail::trace_bool(r, msg.schema_moved);
     r += "], fx |-> [";
     r += "check_schema |-> \""; r += fx.check_schema_seen; r += "\"";
     r += ", compare_buckets |-> \""; r += fx.compare_buckets_seen; r += "\"";
@@ -4862,6 +4872,10 @@ struct Master::Impl {
         /// inserted before the comparison and deleted after nets out to
         /// nothing there (found by TLC, formal/Sync.tla).
         detail::SessionGuard since;
+        /// The schema fingerprint when the buckets were compared. A diff
+        /// built under another would be applied by a replica whose tables
+        /// are not those.
+        SchemaVersion schema;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
         /// The scope the bucket comparison used, when the round came
         /// through a MasterView. The diff is built against the same one,
@@ -4994,42 +5008,36 @@ struct Master::Impl {
         }
         auto sv = detail::compute_schema_fingerprint(db, filter());
         const bool schema_changed = sv != cached_sv;
-        if (schema_changed) note_schema();
-        stash_session();
-
-        std::vector<OutMessage> out;
-        // Tell live replicas before the changesets written under the new
-        // schema reach them (T121). A replica that adopts converges; one
-        // that does not stops. Without this a replica applies what still
-        // fits its old tables and silently skips the rest. A protocol-7
-        // replica would run its old adoption on this message, so it is
-        // sent only when no such replica has been seen.
-        if (schema_changed && !served_base_version) {
-            out.push_back(tagged(Message{ErrorMsg{
-                ErrorCode::SchemaMismatch, "master schema changed", cached_sv,
-                detail::get_adoptable_schema_sql(db, filter())}}));
-        }
-        for (auto& w : withheld) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Debug,
-                        "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
-            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
-        }
-        withheld.clear();
-        if (foreign_commit) {
-            // No changeset carries those rows. Replicas at the mark or
-            // below must diff when they next connect, and the live ones are
-            // told now. After the changesets, so a replica starts its round
-            // from this sequence. A protocol-7 replica would stop on the
-            // unknown code, so it is not sent once one has been seen; it
-            // meets the gap at the next changeset instead. A round already
-            // open compared its buckets before the commit was known, so its
-            // diff would miss those rows: it is dropped, and its replica
-            // starts another.
+        // Two things a changeset cannot carry a replica across: rows that
+        // changed with no changeset (another connection's commit), and a
+        // change of schema, after which a replica on the old schema applies
+        // what still fits its tables and silently skips the rest. For
+        // either the master makes a mark first, so the changesets that
+        // follow leave a gap no such replica can cross, and drops its open
+        // rounds, whose buckets were compared before it knew.
+        if (foreign_commit || schema_changed) {
             mark_untracked_change();
             while (!rounds.empty()) {
                 step_round(rounds.begin()->first, machine::MasterEvent::evict,
                            {}, nullptr);
             }
+        }
+        if (schema_changed) note_schema();
+        stash_session();
+
+        // The notices go ahead of the changesets. A replica that takes one
+        // first starts a round (or stops) and holds what follows; one that
+        // takes a changeset first meets the gap. A protocol-7 replica
+        // would run its old adoption on the first and stop on the second,
+        // so neither is sent once one has been seen: it meets the gap.
+        std::vector<OutMessage> out;
+        if (schema_changed && !served_base_version) {
+            // A replica that adopts converges; one that does not stops (T121).
+            out.push_back(tagged(Message{ErrorMsg{
+                ErrorCode::SchemaMismatch, "master schema changed", cached_sv,
+                detail::get_adoptable_schema_sql(db, filter())}}));
+        }
+        if (foreign_commit) {
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "another connection committed; asking replicas to converge");
             if (!served_base_version) {
@@ -5038,6 +5046,12 @@ struct Master::Impl {
                     "rows changed outside change capture", {}, {}}}));
             }
         }
+        for (auto& w : withheld) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Debug,
+                        "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
+            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
+        }
+        withheld.clear();
         return out;
     }
 
@@ -5626,6 +5640,18 @@ struct Master::Impl {
         }
     };
 
+    /// Whether a replica's sequence says what rows it holds, so that it
+    /// may be answered from that sequence or from the changeset queue. Not
+    /// at or below the last mark. And not while the schema has changed
+    /// since the last flush: the queue then holds changesets read under
+    /// the old schema, and a replica that has already taken the new one
+    /// would apply what still fits and skip the rest (found by TLC,
+    /// formal/Sync.tla, SyncSchema).
+    bool trusts(Seq replica_seq) const {
+        if (replica_seq <= untrusted_through) return false;
+        return pg || detail::compute_schema_fingerprint(db, filter()) == cached_sv;
+    }
+
     /// The event a message is, and the facts about it the guards read.
     std::pair<machine::MasterEvent, machine::MasterInput>
     classify(const Message& msg) const {
@@ -5639,7 +5665,7 @@ struct Master::Impl {
                     ? m.protocol_version == kPostgresProtocolVersion
                     : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
-                in.trusted = m.last_seq > untrusted_through;
+                in.trusted = trusts(m.last_seq);
                 return E::recv_hello;
             } else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
                 in.version = m.protocol_version;
@@ -5647,11 +5673,15 @@ struct Master::Impl {
                     ? m.protocol_version == kPostgresProtocolVersion
                     : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
-                in.trusted = m.last_seq > untrusted_through;
+                in.trusted = trusts(m.last_seq);
                 in.round = m.round;
                 return E::recv_bucket_hashes;
             } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
                 in.round = m.round;
+                if (auto slot = rounds.find(m.round); slot != rounds.end() && !pg) {
+                    in.schema_moved = slot->second.schema !=
+                        detail::compute_schema_fingerprint(db, filter());
+                }
                 // The replica sends one entry per range it was asked for.
                 using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
                 std::set<Range> asked, answered;
@@ -5720,9 +5750,19 @@ struct Master::Impl {
                           std::to_string(kProtocolVersion)) + ")"});
                 break;
             case K::reply_schema_mismatch: {
-                const auto& theirs = std::holds_alternative<HelloMsg>(*msg)
-                    ? std::get<HelloMsg>(*msg).schema_version
-                    : std::get<BucketHashesMsg>(*msg).schema_version;
+                // The replica's schema: in the message, or, for row hashes
+                // that answer a round opened before the schema changed, the
+                // one that round's buckets were compared under.
+                const auto* hello = std::get_if<HelloMsg>(msg);
+                const auto* buckets = std::get_if<BucketHashesMsg>(msg);
+                const SchemaVersion& theirs = hello ? hello->schema_version
+                    : buckets ? buckets->schema_version
+                    : slot->second.schema;
+                const auto version = hello || buckets ? in.version
+                                                      : slot->second.vars.version;
+                if (!hello && !buckets) {
+                    fx.my_sv = detail::compute_schema_fingerprint(db, filter());
+                }
                 // A protocol-7 replica expects table definitions only; the
                 // fuller schema would make it try to create indexes it
                 // already has.
@@ -5731,7 +5771,7 @@ struct Master::Impl {
                     " master=" + detail::fingerprint_hex(fx.my_sv),
                     fx.my_sv,
                     pg ? std::string()
-                    : in.version >= kProtocolVersion
+                    : version >= kProtocolVersion
                         ? detail::get_adoptable_schema_sql(db, filter())
                         : detail::get_schema_sql(db, filter())});
                 break;
@@ -5783,7 +5823,10 @@ struct Master::Impl {
             case K::open_round:
                 opened = Round{};
                 // Postgres needs none: rows written since sit in its outbox.
-                if (!pg) opened->since = new_session();
+                if (!pg) {
+                    opened->since = new_session();
+                    opened->schema = detail::compute_schema_fingerprint(db, filter());
+                }
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
                 if (active_scope) opened->scope = *active_scope;
@@ -10665,6 +10708,13 @@ struct Replica::Impl {
             if (self.pg) {
                 // This engine neither asks the application nor adopts: a
                 // schema mismatch stops the replica.
+            } else if (!m.remote_schema_version.empty() &&
+                       m.remote_schema_version ==
+                           detail::compute_schema_fingerprint(self.db, self.filter())) {
+                // The master names the schema this replica already has: the
+                // application changed both, or the notice is late. There is
+                // nothing to adopt and nothing to refuse.
+                resolved = true;
             } else if (self.config.on_schema_mismatch) {
                 auto my_sv = detail::compute_schema_fingerprint(self.db, self.filter());
                 resolved = self.config.on_schema_mismatch(
