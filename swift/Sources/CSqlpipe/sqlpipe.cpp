@@ -3575,6 +3575,7 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
 // Replica session machine. Generated from machines/replica.yaml.
 
 enum class ReplicaEvent : std::uint8_t {
+    start,  ///< the Replica object is created on its database
     call_hello,  ///< Replica::hello()
     call_converge,  ///< Replica::converge()
     call_reset,  ///< Replica::reset()
@@ -3591,6 +3592,7 @@ enum class ReplicaEvent : std::uint8_t {
 /// transition and was dropped.
 enum class ReplicaTransition : std::uint8_t {
     none,
+    started,
     hello_called,
     converge_called,
     reset_called,
@@ -3632,6 +3634,7 @@ enum class ReplicaTransition : std::uint8_t {
 inline const char* transition_name(ReplicaTransition t) {
     switch (t) {
     case ReplicaTransition::none: return "none";
+    case ReplicaTransition::started: return "started";
     case ReplicaTransition::hello_called: return "hello_called";
     case ReplicaTransition::converge_called: return "converge_called";
     case ReplicaTransition::reset_called: return "reset_called";
@@ -3692,7 +3695,10 @@ struct ReplicaVars {
     /// applied. Until a complete diff lands, `seq` no longer says what this
     /// replica holds, so it must not be offered to the master as a place to
     /// resume from (found by TLC, formal/Sync.tla: the master replayed
-    /// queued changesets onto rows that were already past them).
+    /// queued changesets onto rows that were already past them). Mirrors a
+    /// value stored in the database with the rows, since the rows outlive
+    /// the process (also found by TLC: a replica restarted after a partial
+    /// diff offered its sequence again).
     bool dirty = false;
     /// Complete diffs applied before their paired empty NeedBuckets
     /// arrived, in a session without round ids. Each such NeedBuckets is
@@ -3721,12 +3727,14 @@ struct ReplicaInput {
     bool version_refusal{};  ///< ErrorMsg is a master refusing the offered protocol version
 };
 
-/// Apply a complete diff and store its sequence, in one transaction.
-/// refused: it names a table this replica does not take from the sender;
-/// nothing changed. failed: the apply itself failed and was rolled back.
+/// Apply a complete diff, store its sequence and clear the record of a
+/// partial diff, in one transaction. refused: it names a table this replica
+/// does not take from the sender; nothing changed. failed: the apply itself
+/// failed and was rolled back.
 enum class ReplicaApplyDiffOutcome : std::uint8_t { ok, refused, failed };
 
-/// Apply part of a diff. The stored sequence does not move.
+/// Apply part of a diff and record, in the same transaction, that the rows
+/// have moved. The stored sequence does not move.
 enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, failed };
 
 /// Apply a live changeset and store its sequence, in one transaction.
@@ -3784,6 +3792,15 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
     step.vars = v;
     (void)msg; (void)fx;
     switch (event) {
+    case ReplicaEvent::start:
+        {
+            step.transition = ReplicaTransition::started;
+            step.next = S::Init;
+            step.vars.seq = fx.stored_seq();
+            step.vars.dirty = fx.stored_dirty();
+            return step;
+        }
+        break;
     case ReplicaEvent::call_hello:
         {
             step.transition = ReplicaTransition::hello_called;
@@ -4243,7 +4260,9 @@ struct Master::Impl {
     /// A replica at or below this sequence is not trusted on it: this
     /// master's rows may have changed since without a changeset, by a
     /// commit that was never flushed before a restart (T53) or one made by
-    /// another connection (T116). Such a replica diffs.
+    /// another connection (T116). Such a replica diffs. It is always a
+    /// mark (see mark_untracked_change), so a replica above it got there
+    /// by a diff made after the rows changed.
     Seq                      untrusted_through = 0;
 
     // Changeset queue for replay on reconnect.
@@ -4303,6 +4322,9 @@ struct Master::Impl {
     const std::set<std::string>* filter() const {
         return config.table_filter ? &*config.table_filter : nullptr;
     }
+
+    /// Where the database records that a master has run on it.
+    std::string started_key() const { return config.seq_key + "_started"; }
 
     void report(DiffPhase phase, const std::string& table,
                 std::int64_t done, std::int64_t total) {
@@ -4378,6 +4400,22 @@ struct Master::Impl {
         recreate_session();
     }
 
+    /// Rows may have changed with no changeset to carry the change. Take
+    /// the next sequence number and give it to no changeset. A replica
+    /// below it cannot pass it by applying changesets, because the one it
+    /// would need does not exist: it sees a gap, and only a diff takes it
+    /// past. Without the mark, a replica that kept applying changesets
+    /// passed `untrusted_through` on rows that never had the change, and
+    /// was answered from its sequence ever after (found by TLC,
+    /// formal/Sync.tla, SyncForeign and SyncRestart).
+    void mark_untracked_change() {
+        seq++;
+        detail::write_seq(db, seq, config.seq_key);
+        untrusted_through = seq;
+        // Nothing at or below the mark can be replayed across it.
+        changeset_queue.clear();
+    }
+
     std::int64_t data_version() {
         auto stmt = detail::prepare(db, "PRAGMA data_version");
         if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
@@ -4418,12 +4456,20 @@ struct Master::Impl {
         }
         withheld.clear();
         if (foreign_commit) {
-            // No changeset carries those rows. Replicas at this sequence or
+            // No changeset carries those rows. Replicas at the mark or
             // below must diff when they next connect, and the live ones are
             // told now. After the changesets, so a replica starts its round
             // from this sequence. A protocol-7 replica would stop on the
-            // unknown code, so it is not sent once one has been seen.
-            untrusted_through = seq;
+            // unknown code, so it is not sent once one has been seen; it
+            // meets the gap at the next changeset instead. A round already
+            // open compared its buckets before the commit was known, so its
+            // diff would miss those rows: it is dropped, and its replica
+            // starts another.
+            mark_untracked_change();
+            while (!rounds.empty()) {
+                step_round(rounds.begin()->first, machine::MasterEvent::evict,
+                           {}, nullptr);
+            }
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "another connection committed; asking replicas to converge");
             if (!served_base_version) {
@@ -4459,7 +4505,16 @@ struct Master::Impl {
         scan_tables();
         recreate_session();
         seen_data_version = data_version();
-        untrusted_through = seq;
+        // A master that ran on this database before may have stopped with
+        // rows committed and never flushed (T53): this process cannot know.
+        // The first master on a database has no such past, and a replica at
+        // sequence 0 is never answered from its sequence.
+        if (detail::read_seq(db, started_key()) != 0) {
+            mark_untracked_change();
+        } else {
+            detail::write_seq(db, 1, started_key());
+            untrusted_through = seq;
+        }
 
         if (config.on_flush) {
             sqlite3_commit_hook(db, &Impl::commit_hook_cb, this);
@@ -9604,7 +9659,7 @@ struct Replica::Impl {
         // The one version this engine speaks. Being below
         // kProtocolVersion, it also means no round ids and no fallback.
         vars.wire_version = kPostgresProtocolVersion;
-        vars.seq = pg->read_seq();
+        dispatch(machine::ReplicaEvent::start, {}, nullptr);
     }
 #endif
 #endif
@@ -9612,6 +9667,10 @@ struct Replica::Impl {
     const std::set<std::string>* filter() const {
         return config.table_filter ? &*config.table_filter : nullptr;
     }
+
+    /// Where the database records that a partial diff moved the rows
+    /// without the sequence (machines/replica.yaml, `dirty`).
+    std::string dirty_key() const { return config.seq_key + "_dirty"; }
 
     void report(DiffPhase phase, const std::string& table,
                 std::int64_t done, std::int64_t total) {
@@ -9622,7 +9681,7 @@ struct Replica::Impl {
 
     void init() {
         detail::ensure_meta_table(db);
-        vars.seq = detail::read_seq(db, config.seq_key);
+        dispatch(machine::ReplicaEvent::start, {}, nullptr);
         // Validate tracked tables up front so an unsupported table (WITHOUT
         // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
         // handle safely) is rejected at construction rather than mid-handshake
@@ -9855,10 +9914,11 @@ struct Replica::Impl {
             }
         }
 
-        if (!m.partial) {
-            // The sequence moves in the same transaction as the patch.
-            detail::write_seq(db, m.seq, config.seq_key);
-        }
+        // With the rows, so both survive the process or neither does: a
+        // complete diff moves the sequence, and a partial one records
+        // that the rows no longer correspond to it.
+        if (!m.partial) detail::write_seq(db, m.seq, config.seq_key);
+        detail::write_seq(db, m.partial ? 1 : 0, dirty_key());
         detail::exec(db, "COMMIT");
         committed = true;
         if (fk_was_on) {
@@ -9885,6 +9945,12 @@ struct Replica::Impl {
         Seq stored_seq() {
             if (self.pg) return self.pg->read_seq();
             return detail::read_seq(self.db, self.config.seq_key);
+        }
+
+        /// The Postgres engine speaks no version with partial diffs.
+        bool stored_dirty() {
+            if (self.pg) return false;
+            return detail::read_seq(self.db, self.dirty_key()) != 0;
         }
 
         // The check runs first and changes nothing, so a refused message

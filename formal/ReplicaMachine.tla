@@ -17,7 +17,7 @@ ReplicaNoInput == [version |-> 0, last_seq |-> 0, seq |-> 0, round |-> 0, partia
 
 ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
-ReplicaEvents == {"call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
+ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
 
 ReplicaApplyDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "failed"}
@@ -29,7 +29,9 @@ ReplicaResolveSchemaOutcomes == {"resolved", "unresolved"}
 \* emits in order (cmds), which transition was taken, and which effects
 \* were consulted (ran).
 ReplicaStep(state, v, event, msg, fx) ==
-  CASE event = "call_hello" ->
+  CASE event = "start" ->
+        [next |-> "Init", vars |-> [v EXCEPT !.seq = fx.stored_seq, !.dirty = fx.stored_dirty], cmds |-> <<>>, transition |-> "started", ran |-> <<>>]
+    [] event = "call_hello" ->
         [next |-> "Handshake", vars |-> v, cmds |-> <<"send_hello">>, transition |-> "hello_called", ran |-> <<>>]
     [] event = "call_converge" ->
         [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "converge_called", ran |-> <<>>]

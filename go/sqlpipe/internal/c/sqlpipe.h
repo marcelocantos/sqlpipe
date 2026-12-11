@@ -1045,7 +1045,10 @@ struct MasterConfig {
     /// through a diff. When flush() finds that another connection has
     /// committed, it sends ErrorMsg{ResyncNeeded} after its changesets and
     /// a live replica converges; a replica that reconnects later is made
-    /// to diff rather than trusted on its sequence. Any foreign commit
+    /// to diff rather than trusted on its sequence. The master also takes
+    /// a sequence number that no changeset carries, so a replica that has
+    /// not converged since meets a sequence gap at the next changeset
+    /// rather than applying it over rows it never got. Any foreign commit
     /// counts, including one to a table that is not replicated. false
     /// leaves such rows to the application's own converge() calls.
     bool resync_on_foreign_commit = true;

@@ -139,10 +139,18 @@ check_mutant peer-error-promoted Peer \
 check_passes SyncSafety
 check_passes SyncRounds
 check_passes SyncFanout
+check_passes SyncCrash
+check_passes SyncFaults
+check_passes SyncRestart
+check_passes SyncForeign
 check_passes SyncLive
 check_passes SyncLive2
+check_passes SyncLiveForeign
+check_passes SyncLiveFaults
+check_passes SyncLiveRestart
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
+never_converges="Error: Temporal properties were violated."
 
 # A master that restarts an open round on a duplicate BucketHashes and
 # reads a RowHashes against ranges it did not answer: the replica goes Live
@@ -159,18 +167,52 @@ check_mutant partial-keeps-sequence SyncRounds "$live_broken" \
     ReplicaMachine 'ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)' \
                    'ReplicaClaimedSeq(v) == v.seq'
 
+# The same claim made by a replica that restarted after the partial diff,
+# because what it knew about its rows was only in memory.
+check_mutant partial-forgotten-at-restart SyncCrash "$live_broken" \
+    Sync 'stored_dirty |-> r_vars[r].dirty' 'stored_dirty |-> FALSE'
+
+# A replica that takes the sequence of a changeset it refused.
+check_mutant refused-changeset-counted SyncFaults "$live_broken" \
+    ReplicaMachine '[next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "changeset_apply"' \
+                   '[next |-> state, vars |-> [v EXCEPT !.seq = msg.seq], cmds |-> <<"rethrow">>, transition |-> "changeset_apply"'
+
+# A replica that has stopped and still applies changesets.
+check_mutant stopped-replica-applies SyncFaults \
+    "Error: Action property ErrorKeepsRows is violated." \
+    ReplicaMachine 'IF state \in {"Live"} THEN' 'IF state \in {"Live", "Error"} THEN'
+
+# A master that takes no sequence number for rows that changed with no
+# changeset. A replica applies the changesets that follow and reaches the
+# master's sequence without those rows: after a restart,
+check_mutant restart-without-mark SyncRestart "$live_broken" \
+    Sync 'Mark(seq) == seq + 1' 'Mark(seq) == seq'
+
+# and after another connection's commit.
+check_mutant foreign-commit-without-mark SyncForeign "$live_broken" \
+    Sync 'Mark(seq) == seq + 1' 'Mark(seq) == seq'
+
+# A master that keeps its open rounds across another connection's commit:
+# their buckets were compared before it, and the diff leaves the rows out.
+check_mutant foreign-commit-keeps-rounds SyncForeign "$live_broken" \
+    Sync 'IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]' \
+         'IF FALSE THEN [id \in AllRounds |-> IdleRound]'
+
+# A master that does not tell its replicas of another connection's commit:
+# a Live replica has no reason to converge and never gets the rows.
+check_mutant foreign-commit-unannounced SyncLiveForeign "$never_converges" \
+    Sync 'THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})' 'THEN {} ELSE {})'
+
 # A replica that drops a changeset arriving before it is Live: a transport
 # that keeps delivering the replayed changeset first keeps it behind.
-check_mutant early-changeset-dropped SyncLive \
-    "Error: Temporal properties were violated." \
+check_mutant early-changeset-dropped SyncLive "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
 # The same fault with two replicas, where one replica's finished round is
 # what puts the changeset on the wire for the other.
-check_mutant early-changeset-dropped-two-replicas SyncLive2 \
-    "Error: Temporal properties were violated." \
+check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 6 configurations passed; 6 mutants failed as they must"
+echo "tlc: 13 configurations passed; 14 mutants failed as they must"

@@ -1,7 +1,8 @@
 ---- MODULE Sync ----
 (*****************************************************************************
  One master and several replicas converging over a network that loses,
- duplicates and reorders messages.
+ duplicates and reorders messages, while effects fail, processes restart
+ and another connection writes to the master's database.
 
  The session logic is not written here. ReplicaStep and MasterStep come
  from ReplicaMachine.tla and MasterMachine.tla, which tools/machgen
@@ -25,12 +26,26 @@
               closes the capture session as the next changeset.
    Network    A set of messages. Delivering removes a message or, as the
               adversary, leaves a copy behind; the adversary may also drop
-              one. Reordering is free.
+              one. Reordering is free, between any two messages: more than
+              a transport that keeps Delivery::Reliable messages in order
+              would do.
 
- Not modelled: the hello handshake (converge() is the documented path),
- protocol 7, schema mismatch, reset(), failed effects, AckMsg, the
- Postgres engine, a master restart, and a commit by another connection
- (every sequence is `trusted`, and no ResyncNeeded is sent).
+ What the adversary may do besides, each bounded by a constant:
+
+   Faults     An apply on the replica is refused or fails; a diff build on
+              the master throws.
+   Reset      reset() at any moment.
+   Crash      The replica process restarts on its database.
+   Restart    The master process restarts on its database, losing what the
+              capture session had recorded, the replay queue and its rounds.
+   Foreign    Another connection commits to the master's database.
+   Miss       A replica is not connected when the master broadcasts.
+
+ Not modelled: the hello handshake (converge() is the documented path, and
+ hello assumes an ordered channel, which this network is not), protocol 7,
+ schema mismatch and schema change, a failure while applying a held
+ changeset, an untracked table in a diff build, AckMsg, exclusive_replica,
+ scopes, and the Postgres engine.
  *****************************************************************************)
 
 EXTENDS ReplicaMachine, MasterMachine, FiniteSets, TLC
@@ -42,27 +57,43 @@ CONSTANTS
     MaxRounds,     \* diff rounds each replica may start
     MaxDups,       \* duplicate deliveries the adversary may make
     MaxLosses,     \* messages the adversary may drop
+    MaxFaults,     \* effects the adversary may make fail or be refused
+    MaxResets,     \* reset() calls, over all replicas
+    MaxCrashes,    \* replica process restarts, over all replicas
+    MaxRestarts,   \* master process restarts
+    MaxMisses,     \* broadcasts a replica is not sent (it was not connected)
+    MaxForeign,    \* commits by another connection to the master's database
     QueueLen,      \* changesets the master's replay queue retains
-    FreeConverge,  \* TRUE: converge() at any moment. FALSE: only on timeout.
+    ConvergeWhen,  \* when the application calls converge(): see Converge
     StartEmpty     \* TRUE: replicas start with no rows. FALSE: with any rows.
 
 VARIABLES
     m_rows,        \* the master's table
-    m_seq,         \* the master's sequence
+    m_seq,         \* the master's sequence (stored in the database)
     m_session,     \* rows touched since the capture session last restarted
-    m_hist,        \* m_hist[s]: the master's table as of sequence s
+    m_hist,        \* m_hist[s]: the master's table when sequence s was closed
+    m_cs,          \* m_cs[s]: the changeset that is sequence s
     m_withheld,    \* sequences closed at a diff and not yet broadcast
     m_rounds,      \* per round id: the Master machine's state and its data
     m_writes,      \* writes done
+    m_qfloor,      \* the replay queue holds nothing at or below this sequence
+    m_untrusted,   \* a replica at or below this sequence is made to diff
+    m_unnoticed,   \* another connection has committed since the last flush
+    m_escaped,     \* rows that changed with no changeset, since the last mark
+    m_escaped_ever, \* rows that ever did
     r_state, r_vars,   \* per replica: the Replica machine's state and vars
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
     r_held,        \* per replica: changesets held until it is Live
+    r_alarm,       \* per replica: a call threw since its last converge()
     net,           \* messages in flight
-    dups, losses   \* what the adversary has spent
+    adv            \* what the adversary has spent, by kind
 
-vars == <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds, m_writes,
-          r_state, r_vars, r_rows, r_used, r_held, net, dups, losses>>
+mvars == <<m_rows, m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds,
+           m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
+           m_escaped_ever>>
+rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm>>
+vars == <<mvars, rvars, net, adv>>
 
 MasterId == "master"
 
@@ -79,6 +110,8 @@ Has(cmds, c) == \E i \in DOMAIN cmds : cmds[i] = c
 
 Max(a, b) == IF a > b THEN a ELSE b
 
+Spend(kind) == adv' = [adv EXCEPT ![kind] = @ + 1]
+
 ----
 \* Messages.
 
@@ -93,20 +126,29 @@ RowsMsg(r, round, asked, rows) ==
 DiffMsg(r, round, seq, adds, dels, partial) ==
     [type |-> "DiffReady", to |-> r, round |-> round, seq |-> seq,
      adds |-> adds, dels |-> dels, partial |-> partial]
-ChangesetMsg(r, seq, hist) ==
+ChangesetMsg(r, seq, cs) ==
     [type |-> "Changeset", to |-> r, seq |-> seq,
-     adds |-> hist[seq] \ hist[seq - 1], dels |-> hist[seq - 1] \ hist[seq]]
+     adds |-> cs[seq].adds, dels |-> cs[seq].dels]
 ErrorToMaster(r) == [type |-> "Error", to |-> MasterId, from |-> r]
-ErrorToReplica(r, round) == [type |-> "Error", to |-> r, round |-> round]
+\* code: "fatal" (a refusal), or "resync" (ErrorCode::ResyncNeeded).
+ErrorToReplica(r, round, code) ==
+    [type |-> "Error", to |-> r, round |-> round, code |-> code]
 
 ----
 \* The master's capture session. Closing it (stash_session in the C++)
 \* turns the rows recorded since the last close into the next changeset,
-\* and adds them to every open round so its diff carries them.
+\* and adds them to every open round so its diff carries them. The
+\* changeset is built from the table as it stands: a recorded row that is
+\* there is written, one that is not is deleted.
 
 Closing == m_session /= {}
 SeqAfterClose == IF Closing THEN m_seq + 1 ELSE m_seq
 HistAfterClose == IF Closing THEN m_hist @@ ((m_seq + 1) :> m_rows) ELSE m_hist
+CsAfterClose ==
+    IF Closing
+    THEN m_cs @@ ((m_seq + 1) :> [adds |-> m_session \cap m_rows,
+                                  dels |-> m_session \ m_rows])
+    ELSE m_cs
 WithheldAfterClose == IF Closing THEN m_withheld \cup {m_seq + 1} ELSE m_withheld
 RoundsAfterClose(rounds) ==
     [id \in AllRounds |->
@@ -117,13 +159,19 @@ RoundsAfterClose(rounds) ==
 CloseSession(rounds) ==
     /\ m_seq' = SeqAfterClose
     /\ m_hist' = HistAfterClose
+    /\ m_cs' = CsAfterClose
     /\ m_withheld' = WithheldAfterClose
     /\ m_session' = {}
     /\ m_rounds' = RoundsAfterClose(rounds)
 
 KeepSession(rounds) ==
     /\ m_rounds' = rounds
-    /\ UNCHANGED <<m_seq, m_hist, m_withheld, m_session>>
+    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_session>>
+
+\* The replay queue: the last QueueLen changesets made since this master
+\* process started.
+QueueLow == Max(m_qfloor + 1, m_seq - QueueLen + 1)
+Replayable(last) == m_seq >= QueueLow /\ last >= QueueLow - 1 /\ m_seq > last
 
 ----
 Init ==
@@ -131,60 +179,132 @@ Init ==
     /\ m_seq = 0
     /\ m_session = {}
     /\ m_hist = (0 :> {})
+    /\ m_cs = <<>>
     /\ m_withheld = {}
     /\ m_rounds = [id \in AllRounds |-> IdleRound]
     /\ m_writes = 0
+    /\ m_qfloor = 0
+    /\ m_untrusted = 0
+    /\ m_unnoticed = FALSE
+    /\ m_escaped = {}
+    /\ m_escaped_ever = {}
     /\ r_state = [r \in Replicas |-> ReplicaInitialState]
     /\ r_vars = [r \in Replicas |-> ReplicaInitialVars]
     /\ r_rows \in [Replicas -> IF StartEmpty THEN {{}} ELSE SUBSET Rows]
     /\ r_used = [r \in Replicas |-> 0]
     /\ r_held = [r \in Replicas |-> {}]
+    /\ r_alarm = [r \in Replicas |-> FALSE]
     /\ net = {}
-    /\ dups = 0
-    /\ losses = 0
+    /\ adv = [dups |-> 0, losses |-> 0, faults |-> 0, resets |-> 0,
+              crashes |-> 0, restarts |-> 0, foreign |-> 0, misses |-> 0]
 
 ----
 \* The master's application.
+
+Toggled(x) == IF x \in m_rows THEN m_rows \ {x} ELSE m_rows \cup {x}
 
 \* A write inserts the row if absent and deletes it if present.
 Write(x) ==
     /\ m_writes < MaxWrites
     /\ m_writes' = m_writes + 1
-    /\ m_rows' = IF x \in m_rows THEN m_rows \ {x} ELSE m_rows \cup {x}
+    /\ m_rows' = Toggled(x)
     /\ m_session' = m_session \cup {x}
-    /\ UNCHANGED <<m_seq, m_hist, m_withheld, m_rounds,
-                   r_state, r_vars, r_rows, r_used, r_held, net, dups, losses>>
+    /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_rounds, m_qfloor,
+                   m_untrusted, m_unnoticed, m_escaped, m_escaped_ever,
+                   rvars, net, adv>>
+
+\* Another connection commits to the master's database. The capture
+\* session belongs to the master's connection and records nothing; the
+\* master learns of it at its next flush (PRAGMA data_version).
+ForeignWrite(x) ==
+    /\ adv.foreign < MaxForeign
+    /\ Spend("foreign")
+    /\ m_rows' = Toggled(x)
+    /\ m_unnoticed' = TRUE
+    /\ m_escaped' = m_escaped \cup {x}
+    /\ m_escaped_ever' = m_escaped_ever \cup {x}
+    /\ UNCHANGED <<m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds,
+                   m_writes, m_qfloor, m_untrusted, rvars, net>>
+
+\* Rows have changed with no changeset to carry the change. The master
+\* takes the next sequence number and gives it to no changeset (a mark).
+\* A replica below the mark cannot pass it by applying changesets, since
+\* the one it would need does not exist: only a diff takes it past. So a
+\* replica that reports a sequence above the mark holds rows from a diff
+\* made after the mark, and may be answered from its sequence. `seq` is
+\* the sequence the mark follows.
+Mark(seq) == seq + 1
 
 \* flush(): close the session and broadcast every changeset not yet sent.
+\* If another connection committed, no changeset carries its rows: the
+\* master makes a mark, drops the rounds it had open (their buckets were
+\* compared before it knew), and tells the connected replicas to converge
+\* (ResyncNeeded), after the changesets. The adversary chooses which
+\* replicas are connected for this broadcast.
 Flush ==
-    /\ Closing \/ m_withheld /= {}
-    /\ m_seq' = SeqAfterClose
-    /\ m_hist' = HistAfterClose
+    /\ Closing \/ m_withheld /= {} \/ m_unnoticed
+    /\ \E sent \in SUBSET Replicas :
+        LET missed == Cardinality(Replicas \ sent)
+            mark == Mark(SeqAfterClose)
+        IN
+        /\ adv.misses + missed <= MaxMisses
+        /\ adv' = [adv EXCEPT !.misses = @ + missed]
+        /\ m_seq' = IF m_unnoticed THEN mark ELSE SeqAfterClose
+        /\ m_hist' = IF m_unnoticed THEN HistAfterClose @@ (mark :> m_rows)
+                     ELSE HistAfterClose
+        /\ m_cs' = CsAfterClose
+        /\ m_session' = {}
+        /\ m_rounds' = IF m_unnoticed THEN [id \in AllRounds |-> IdleRound]
+                       ELSE RoundsAfterClose(m_rounds)
+        /\ m_withheld' = {}
+        /\ m_unnoticed' = FALSE
+        /\ m_untrusted' = IF m_unnoticed THEN mark ELSE m_untrusted
+        /\ m_qfloor' = IF m_unnoticed THEN mark ELSE m_qfloor
+        /\ m_escaped' = IF m_unnoticed THEN {} ELSE m_escaped
+        /\ net' = net
+             \cup {ChangesetMsg(r, s, CsAfterClose) : r \in sent, s \in WithheldAfterClose}
+             \cup (IF m_unnoticed
+                   THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})
+    /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, rvars>>
+
+\* The master process stops and starts again on the same database. What
+\* the capture session had recorded is lost with it: those rows stay as
+\* they are and no changeset will carry them, so the new process makes a
+\* mark. The replay queue, the changesets given a sequence and not yet
+\* sent, and every open round are lost too. Nothing is assumed of the
+\* replicas or of the messages in flight: a transport may reconnect by
+\* itself and deliver either side's old messages.
+MasterRestart ==
+    /\ adv.restarts < MaxRestarts
+    /\ Spend("restarts")
+    /\ m_seq' = Mark(m_seq)
+    /\ m_hist' = m_hist @@ (Mark(m_seq) :> m_rows)
     /\ m_session' = {}
-    /\ m_rounds' = RoundsAfterClose(m_rounds)
+    /\ m_escaped' = {}
+    /\ m_escaped_ever' = m_escaped_ever \cup m_session \cup m_escaped
     /\ m_withheld' = {}
-    /\ net' = net \cup {ChangesetMsg(r, s, HistAfterClose) :
-                           r \in Replicas, s \in WithheldAfterClose}
-    /\ UNCHANGED <<m_rows, m_writes, r_state, r_vars, r_rows, r_used, r_held,
-                   dups, losses>>
+    /\ m_rounds' = [id \in AllRounds |-> IdleRound]
+    /\ m_qfloor' = Mark(m_seq)
+    /\ m_untrusted' = Mark(m_seq)
+    /\ m_unnoticed' = FALSE
+    /\ UNCHANGED <<m_rows, m_cs, m_writes, rvars, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
 \* with it, when the adversary duplicates).
 
-MasterBuckets(m, rest) ==
+MasterBuckets(m, rest, base) ==
     LET id == m.round
         rd == m_rounds[id]
         need == (m.rows \ m_rows) \cup (m_rows \ m.rows)
-        qlo == Max(1, m_seq - QueueLen + 1)
         input == [MasterNoInput EXCEPT !.version = 9, !.version_supported = TRUE,
                                        !.last_seq = m.seq, !.round = id,
-                                       !.trusted = TRUE]
+                                       !.trusted = (m.seq > m_untrusted)]
         fx == [check_schema |-> "match",
                compare_buckets |-> IF need = {} THEN "all_match" ELSE "differ",
                build_bounded_diff |-> "complete", build_whole_diff |-> "complete",
                master_seq |-> m_seq,
-               replayable |-> m_seq >= 1 /\ m.seq >= qlo - 1 /\ m_seq > m.seq,
+               replayable |-> Replayable(m.seq),
                chunking |-> TRUE]
         step == MasterStep(rd.state, rd.vars, "recv_bucket_hashes", input, fx)
         committed == [m_rounds EXCEPT ![id] =
@@ -198,7 +318,9 @@ MasterBuckets(m, rest) ==
     /\ net' = rest \cup
          (IF Has(step.cmds, "send_replay")
           THEN {NeedMsg(m.from, id, {}), DiffMsg(m.from, id, m.seq, {}, {}, FALSE)}
-               \cup {ChangesetMsg(m.from, s, m_hist) : s \in (m.seq + 1)..m_seq}
+               \* A mark is a sequence with no changeset: there is none to send.
+               \cup {ChangesetMsg(m.from, s, m_cs) :
+                        s \in ((m.seq + 1)..m_seq) \cap DOMAIN m_cs}
           ELSE {})
          \cup (IF Has(step.cmds, "send_all_match")
                THEN {NeedMsg(m.from, id, {}),
@@ -206,9 +328,12 @@ MasterBuckets(m, rest) ==
                ELSE {})
          \cup (IF Has(step.cmds, "send_need_buckets")
                THEN {NeedMsg(m.from, id, need)} ELSE {})
-    /\ UNCHANGED <<m_rows, m_writes>>
+    /\ adv' = base
 
-MasterRows(m, rest) ==
+\* The build's outcome: complete; partial when there is enough to split;
+\* or, as a fault, failed (the build threw: the round stays open and
+\* nothing is sent).
+MasterRows(m, rest, base) ==
     LET id == m.round
         rd == m_rounds[id]
         touched == m_session \cup rd.closed
@@ -219,9 +344,9 @@ MasterRows(m, rest) ==
         input == [MasterNoInput EXCEPT !.round = id,
                                        !.ranges_match = (m.asked = rd.need)]
     IN
-    \* The build's outcome: complete, or partial when there is enough to split.
-    \E outcome \in IF Cardinality(adds \cup dels) >= 2
-                   THEN {"complete", "partial"} ELSE {"complete"} :
+    \E outcome \in {"complete"}
+                   \cup (IF Cardinality(adds \cup dels) >= 2 THEN {"partial"} ELSE {})
+                   \cup (IF adv.faults < MaxFaults THEN {"failed"} ELSE {}) :
     \E part \in IF outcome = "partial"
                 THEN (SUBSET (adds \cup dels)) \ {{}, adds \cup dels}
                 ELSE {adds \cup dels} :
@@ -229,10 +354,13 @@ MasterRows(m, rest) ==
                    build_bounded_diff |-> outcome, build_whole_diff |-> "complete",
                    master_seq |-> m_seq, replayable |-> FALSE, chunking |-> TRUE]
             step == MasterStep(rd.state, rd.vars, "recv_row_hashes", input, fx)
+            built == \E i \in DOMAIN step.ran : step.ran[i] = "build_bounded_diff"
             committed == [m_rounds EXCEPT ![id] =
                 IF step.next = "Idle" THEN IdleRound
                 ELSE [rd EXCEPT !.state = step.next, !.vars = step.vars]]
         IN
+        /\ outcome = "failed" => built
+        /\ adv' = IF outcome = "failed" THEN [base EXCEPT !.faults = @ + 1] ELSE base
         /\ IF Has(step.cmds, "restart_session")
            THEN CloseSession(committed) ELSE KeepSession(committed)
         /\ net' = rest \cup
@@ -242,11 +370,10 @@ MasterRows(m, rest) ==
                    THEN {DiffMsg(m.from, id, m_seq, adds \cap part, dels \cap part, TRUE)}
                    ELSE {})
              \cup (IF Has(step.cmds, "reply_error")
-                   THEN {ErrorToReplica(m.from, id)} ELSE {})
-        /\ UNCHANGED <<m_rows, m_writes>>
+                   THEN {ErrorToReplica(m.from, id, "fatal")} ELSE {})
 
 \* A replica's ErrorMsg: a report that it refused something.
-MasterOther(m, rest) ==
+MasterOther(m, rest, base) ==
     LET rd == IdleRound
         fx == [check_schema |-> "match", compare_buckets |-> "differ",
                build_bounded_diff |-> "complete", build_whole_diff |-> "complete",
@@ -254,24 +381,29 @@ MasterOther(m, rest) ==
         step == MasterStep(rd.state, rd.vars, "recv_error", MasterNoInput, fx)
     IN
     /\ net' = rest \cup (IF Has(step.cmds, "reply_error")
-                         THEN {ErrorToReplica(m.from, 0)} ELSE {})
-    /\ UNCHANGED <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds, m_writes>>
+                         THEN {ErrorToReplica(m.from, 0, "fatal")} ELSE {})
+    /\ adv' = base
+    /\ UNCHANGED <<m_seq, m_session, m_hist, m_cs, m_withheld, m_rounds>>
 
-MasterRecv(m, rest) ==
+MasterRecv(m, rest, base) ==
     /\ m.to = MasterId
-    /\ CASE m.type = "BucketHashes" -> MasterBuckets(m, rest)
-         [] m.type = "RowHashes" -> MasterRows(m, rest)
-         [] OTHER -> MasterOther(m, rest)
-    /\ UNCHANGED <<r_state, r_vars, r_rows, r_used, r_held>>
+    /\ CASE m.type = "BucketHashes" -> MasterBuckets(m, rest, base)
+         [] m.type = "RowHashes" -> MasterRows(m, rest, base)
+         [] OTHER -> MasterOther(m, rest, base)
+    /\ UNCHANGED <<m_rows, m_writes, m_qfloor, m_untrusted, m_unnoticed,
+                   m_escaped, m_escaped_ever, rvars>>
 
 ----
-\* A replica receives a message, or its application calls converge().
+\* A replica receives a message, or its application calls it.
 
-\* Effects that cannot fail in this model; the round id a new round takes.
-ReplicaFx(r) ==
-    [apply_diff |-> "ok", apply_partial_diff |-> "ok", apply_changeset |-> "ok",
-     resolve_schema |-> "unresolved",
-     fresh_round |-> RoundId(r, r_used[r] + 1), stored_seq |-> r_vars[r].seq]
+\* `outcome` is how the step's apply effect ends, if it runs one.
+ReplicaFx(r, outcome) ==
+    [apply_diff |-> outcome, apply_partial_diff |-> outcome,
+     apply_changeset |-> outcome, resolve_schema |-> "unresolved",
+     fresh_round |-> RoundId(r, r_used[r] + 1),
+     \* What the database holds beside the rows: the machine's `seq` and
+     \* `dirty` mirror it, each written in the transaction that moves it.
+     stored_seq |-> r_vars[r].seq, stored_dirty |-> r_vars[r].dirty]
 
 ReplicaInput(m) ==
     CASE m.type = "NeedBuckets" ->
@@ -281,7 +413,9 @@ ReplicaInput(m) ==
            [ReplicaNoInput EXCEPT !.round = m.round, !.seq = m.seq,
                                   !.partial = m.partial]
       [] m.type \in {"Changeset", "Held"} -> [ReplicaNoInput EXCEPT !.seq = m.seq]
-      [] m.type = "Error" -> [ReplicaNoInput EXCEPT !.round = m.round]
+      [] m.type = "Error" ->
+           [ReplicaNoInput EXCEPT !.round = m.round,
+                                  !.resync_needed = (m.code = "resync")]
 
 ReplicaEvent(m) ==
     CASE m.type = "NeedBuckets" -> "recv_need_buckets"
@@ -290,30 +424,32 @@ ReplicaEvent(m) ==
       [] m.type = "Held" -> "recv_held"
       [] m.type = "Error" -> "recv_error"
 
+Applies(step) ==
+    \E i \in DOMAIN step.ran :
+        step.ran[i] \in {"apply_diff", "apply_partial_diff", "apply_changeset"}
+
 \* release_held: the executor steps each held changeset, lowest sequence
 \* first, in the same call. The machine says which are stale, which apply
 \* and which stay held; the first that stays ends the pass, since every
-\* later one would stay too.
+\* later one would stay too. (A held changeset's apply does not fail here.)
 RECURSIVE Released(_, _, _, _, _)
 Released(r, st, v, rows, held) ==
     IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
     ELSE
       LET h == CHOOSE x \in held : \A y \in held : x.seq <= y.seq
-          step == ReplicaStep(st, v, "recv_held", ReplicaInput(h), ReplicaFx(r))
-          applies == \E i \in DOMAIN step.ran : step.ran[i] = "apply_changeset"
+          step == ReplicaStep(st, v, "recv_held", ReplicaInput(h), ReplicaFx(r, "ok"))
       IN IF ~Has(step.cmds, "forget_held")
          THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
          ELSE Released(r, step.next, step.vars,
-                       IF applies THEN (rows \cup h.adds) \ h.dels ELSE rows,
+                       IF Applies(step) THEN (rows \cup h.adds) \ h.dels ELSE rows,
                        held \ {h})
 
 \* Carry out a step for replica r. The message's row change is taken only
-\* if an apply effect ran.
-ReplicaCommit(r, step, m, rest) ==
-    LET applies == \E i \in DOMAIN step.ran :
-                       step.ran[i] \in {"apply_diff", "apply_partial_diff",
-                                        "apply_changeset"}
-        rows0 == IF applies THEN (r_rows[r] \cup m.adds) \ m.dels ELSE r_rows[r]
+\* if an apply effect ran and succeeded: one that is refused changes
+\* nothing, and one that fails is rolled back.
+ReplicaCommit(r, step, outcome, m, rest) ==
+    LET applied == Applies(step) /\ outcome = "ok"
+        rows0 == IF applied THEN (r_rows[r] \cup m.adds) \ m.dels ELSE r_rows[r]
         held0 == IF Has(step.cmds, "hold_changeset")
                  THEN r_held[r] \cup {[m EXCEPT !.type = "Held"]}
                  ELSE IF Has(step.cmds, "drop_held") THEN {}
@@ -331,6 +467,11 @@ ReplicaCommit(r, step, m, rest) ==
     /\ r_rows' = [r_rows EXCEPT ![r] = rows]
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
     /\ r_held' = [r_held EXCEPT ![r] = after.held]
+    \* handle_message throws when a changeset skips a sequence number and
+    \* when an effect is refused or fails. The application then knows.
+    /\ r_alarm' = [r_alarm EXCEPT ![r] =
+                      IF starts THEN FALSE
+                      ELSE @ \/ Has(step.cmds, "raise_seq_gap") \/ Has(step.cmds, "rethrow")]
     /\ net' = rest
          \cup (IF starts
                THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars), rows)}
@@ -340,14 +481,22 @@ ReplicaCommit(r, step, m, rest) ==
          \cup (IF Has(step.cmds, "reply_error") \/ Has(step.cmds, "reply_stale_diff")
                THEN {ErrorToMaster(r)} ELSE {})
 
-ReplicaRecv(m, rest) ==
+\* An apply effect ends ok, or, as a fault, is refused (the message names
+\* a table this replica does not take) or fails (the apply threw).
+ReplicaRecv(m, rest, base) ==
     /\ m.to \in Replicas
-    /\ LET r == m.to
-           step == ReplicaStep(r_state[r], r_vars[r], ReplicaEvent(m),
-                               ReplicaInput(m), ReplicaFx(r))
-       IN ReplicaCommit(r, step, m, rest)
-    /\ UNCHANGED <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds, m_writes>>
+    /\ \E outcome \in {"ok"} \cup (IF adv.faults < MaxFaults
+                                   THEN {"refused", "failed"} ELSE {}) :
+        LET r == m.to
+            step == ReplicaStep(r_state[r], r_vars[r], ReplicaEvent(m),
+                                ReplicaInput(m), ReplicaFx(r, outcome))
+        IN /\ outcome /= "ok" => Applies(step)
+           /\ adv' = IF outcome = "ok" THEN base
+                     ELSE [base EXCEPT !.faults = @ + 1]
+           /\ ReplicaCommit(r, step, outcome, m, rest)
+    /\ UNCHANGED mvars
 
+\* A replica that holds the master's rows at the master's sequence.
 InSync(r) ==
     /\ r_state[r] = "Live"
     /\ r_rows[r] = m_rows
@@ -356,43 +505,77 @@ InSync(r) ==
 \* Nothing addressed to or sent by r is in flight.
 Quiet(r) == \A m \in net : m.to /= r /\ (m.to = MasterId => m.from /= r)
 
-\* The application calls converge(): whenever it likes, or, in timeout
-\* mode, when the replica is not in sync and nothing of its is in flight.
+\* The master has nothing left to send.
+Flushed == m_session = {} /\ m_withheld = {} /\ ~m_unnoticed
+
+NoMessage == [adds |-> {}, dels |-> {}, need |-> {}]
+
+\* The application calls converge(). When it calls is the configuration's:
+\*   "any"          at any moment;
+\*   "idle"         whenever nothing of the replica's is in flight;
+\*   "out_of_sync"  on a timeout, by an application that somehow knows the
+\*                  replica is behind: nothing of the replica's is in
+\*                  flight, the master has flushed, and they differ;
+\*   "aware"        on a timeout, by an application that sees only what
+\*                  the replica tells it: it is not Live, or a call threw.
 Converge(r) ==
     /\ r_used[r] < MaxRounds
-    /\ FreeConverge \/ (Quiet(r) /\ ~InSync(r) /\ m_session = {} /\ m_withheld = {})
+    /\ CASE ConvergeWhen = "any" -> TRUE
+         [] ConvergeWhen = "idle" -> Quiet(r)
+         [] ConvergeWhen = "out_of_sync" -> Quiet(r) /\ Flushed /\ ~InSync(r)
+         [] ConvergeWhen = "aware" ->
+                Quiet(r) /\ Flushed /\ (r_state[r] /= "Live" \/ r_alarm[r])
     /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_converge",
-                               ReplicaNoInput, ReplicaFx(r))
-           none == [adds |-> {}, dels |-> {}, need |-> {}]
-       IN ReplicaCommit(r, step, none, net)
-    /\ UNCHANGED <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds,
-                   m_writes, dups, losses>>
+                               ReplicaNoInput, ReplicaFx(r, "ok"))
+       IN ReplicaCommit(r, step, "ok", NoMessage, net)
+    /\ UNCHANGED <<mvars, adv>>
+
+\* The application calls reset(): the link went down. Messages of the old
+\* link may still arrive.
+Reset(r) ==
+    /\ adv.resets < MaxResets
+    /\ Spend("resets")
+    /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_reset",
+                               ReplicaNoInput, ReplicaFx(r, "ok"))
+       IN ReplicaCommit(r, step, "ok", NoMessage, net)
+    /\ UNCHANGED mvars
+
+\* The replica process stops and starts again on the same database. It
+\* keeps its rows and what is stored with them, and nothing else.
+Crash(r) ==
+    /\ adv.crashes < MaxCrashes
+    /\ Spend("crashes")
+    /\ LET step == ReplicaStep(ReplicaInitialState, ReplicaInitialVars, "start",
+                               ReplicaNoInput, ReplicaFx(r, "ok"))
+       IN /\ r_state' = [r_state EXCEPT ![r] = step.next]
+          /\ r_vars' = [r_vars EXCEPT ![r] = step.vars]
+    /\ r_held' = [r_held EXCEPT ![r] = {}]
+    /\ r_alarm' = [r_alarm EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<mvars, r_rows, r_used, net>>
 
 ----
 \* The network.
 
-Deliver(m) ==
-    /\ MasterRecv(m, net \ {m}) \/ ReplicaRecv(m, net \ {m})
-    /\ UNCHANGED <<dups, losses>>
+\* `base` is the adversary's account before any fault the step itself adds.
+Deliver(m) == MasterRecv(m, net \ {m}, adv) \/ ReplicaRecv(m, net \ {m}, adv)
 
 \* The adversary: deliver and leave a copy behind, or drop.
 Duplicate(m) ==
-    /\ dups < MaxDups
-    /\ dups' = dups + 1
-    /\ MasterRecv(m, net) \/ ReplicaRecv(m, net)
-    /\ UNCHANGED losses
+    /\ adv.dups < MaxDups
+    /\ LET spent == [adv EXCEPT !.dups = @ + 1]
+       IN MasterRecv(m, net, spent) \/ ReplicaRecv(m, net, spent)
 
 Lose(m) ==
-    /\ losses < MaxLosses
-    /\ losses' = losses + 1
+    /\ adv.losses < MaxLosses
+    /\ Spend("losses")
     /\ net' = net \ {m}
-    /\ UNCHANGED <<m_rows, m_seq, m_session, m_hist, m_withheld, m_rounds,
-                   m_writes, r_state, r_vars, r_rows, r_used, r_held, dups>>
+    /\ UNCHANGED <<mvars, rvars>>
 
 Next ==
-    \/ \E x \in Rows : Write(x)
+    \/ \E x \in Rows : Write(x) \/ ForeignWrite(x)
     \/ Flush
-    \/ \E r \in Replicas : Converge(r)
+    \/ MasterRestart
+    \/ \E r \in Replicas : Converge(r) \/ Reset(r) \/ Crash(r)
     \/ \E m \in net : Deliver(m) \/ Duplicate(m) \/ Lose(m)
 
 \* Fairness for the liveness check: what can be delivered eventually is,
@@ -410,18 +593,43 @@ FairSpec == Spec /\ Fairness
 \* Properties.
 
 \* A Live replica holds exactly the master's table as of the sequence it
-\* claims. This is what lets live changesets apply on top.
+\* claims. This is what lets live changesets apply on top. A row that
+\* changed with no changeset has no place in the history until the next
+\* mark gives it one: until then nothing is claimed of it, and of a
+\* replica that is still below the mark nothing is claimed of any row
+\* that ever changed that way.
 LiveMatchesHistory ==
     \A r \in Replicas :
-        r_state[r] = "Live" => r_rows[r] = m_hist[r_vars[r].seq]
+        r_state[r] = "Live" =>
+            LET out == IF r_vars[r].seq >= m_untrusted
+                       THEN m_escaped ELSE m_escaped_ever
+            IN r_rows[r] \ out = m_hist[r_vars[r].seq] \ out
+
+\* A Live replica at the master's sequence, with nothing in flight either
+\* way and nothing left for the master to send, holds the master's rows:
+\* all of them, however they came to change.
+SettledAgrees ==
+    \A r \in Replicas :
+        (r_state[r] = "Live" /\ r_vars[r].seq = m_seq /\ Quiet(r) /\ Flushed)
+            => r_rows[r] = m_rows
 
 \* No replica claims a sequence the master has not reached.
 SeqWithinMaster ==
     \A r \in Replicas : r_vars[r].seq <= m_seq
 
+\* A Live replica is not sitting on a held changeset it could apply.
+NoHeldReady ==
+    \A r \in Replicas :
+        r_state[r] = "Live" => \A h \in r_held[r] : h.seq > r_vars[r].seq + 1
+
 \* A replica's sequence never goes backwards.
 SeqNeverBackwards ==
     [][\A r \in Replicas : r_vars'[r].seq >= r_vars[r].seq]_vars
+
+\* A replica that has stopped keeps its rows as they were.
+ErrorKeepsRows ==
+    [][\A r \in Replicas :
+          (r_state[r] = "Error" /\ r_state'[r] = "Error") => r_rows'[r] = r_rows[r]]_vars
 
 \* Once the master stops writing and the adversary has spent its budget,
 \* every replica ends up in sync and stays there.

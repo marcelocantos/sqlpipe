@@ -192,11 +192,15 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **The model.** `formal/Sync.tla` is the TLA+ counterpart of the
   executor: it wraps the generated `ReplicaStep`/`MasterStep` operators
   with a network that loses, duplicates and reorders, and tables as row
-  sets. `scripts/run-tlc.sh` checks `LiveMatchesHistory` (a Live replica
-  holds exactly the master's rows as of the sequence it claims) with one
-  and with two replicas, and `EventuallyConverged` (under fair delivery
-  and a bounded number of drops and duplicates, every replica ends in
-  sync), also with one and with two replicas, and pairs them with mutants that must fail. When you change
+  sets. Beyond the network, its adversary fails effects, calls
+  `reset()`, restarts the replica and the master, commits from another
+  connection and keeps a replica off a broadcast. `scripts/run-tlc.sh`
+  checks `LiveMatchesHistory` (a Live replica holds exactly the master's
+  rows as of the sequence it claims), `SettledAgrees` (a Live replica at
+  the master's sequence with nothing in flight holds the master's rows,
+  however they changed), `ErrorKeepsRows`, `NoHeldReady` and
+  `EventuallyConverged` (every replica ends in sync once the adversary
+  has spent its budget), and pairs them with mutants that must fail. When you change
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
@@ -247,7 +251,10 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   `ErrorMsg` from a replica.
 - **Claimed sequence.** After a partial diff a replica's rows have moved
   without its sequence, so its Hello and BucketHashes report -1 until a
-  complete diff lands (`dirty` in machines/replica.yaml).
+  complete diff lands (`dirty` in machines/replica.yaml). The flag is
+  stored beside the rows (`<seq_key>_dirty` in `_sqlpipe_meta`), in the
+  transaction that applies the partial diff, and a new Replica reads it
+  back through the machine's `start` event.
 - **Schema policy.** A replica refuses a schema mismatch by default
   (`SchemaPolicy::Refuse`). Under `Adopt` it migrates to the master's
   schema, but only the tables in its `table_filter`, with their indexes
@@ -299,11 +306,21 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   replica holds only if every row change became a changeset. Two things
   break that: a commit that was never flushed before the process stopped
   (🎯T53), and a commit by another connection (🎯T116), which `flush()`
-  notices by `PRAGMA data_version`. `Master::Impl::untrusted_through` is
-  the sequence at or below which a replica is made to diff instead of
-  being answered from its sequence or the queue (`trusted` in
-  machines/master.yaml). On a foreign commit the master also sends
-  `ErrorMsg{ResyncNeeded}` after its changesets, and a replica that is
+  notices by `PRAGMA data_version`. For either, the master makes a
+  **mark** (`Master::Impl::mark_untracked_change`): it takes the next
+  sequence number and gives it to no changeset. A replica below a mark
+  cannot pass it by applying changesets (it sees a sequence gap, which
+  `handle_message` throws); only a diff takes it past. So a replica that
+  reports a sequence above the mark got there by a diff made after the
+  rows changed. `untrusted_through` is the last mark: a replica at or
+  below it is made to diff instead of being answered from its sequence
+  or the queue (`trusted` in machines/master.yaml), and the queue is
+  emptied at a mark. A master makes one every time it starts on a
+  database a master has run on before (`<seq_key>_started` in
+  `_sqlpipe_meta`), so a master's sequence is not a count of changesets.
+  On a foreign commit the master also drops its open rounds (their
+  buckets were compared before it knew) and sends
+  `ErrorMsg{ResyncNeeded}` after its changesets; a replica that is
   Live or in a round starts a round. It is not a failure, to a Peer either.
   `MasterConfig::resync_on_foreign_commit = false` turns the detection off.
 - **Incremental bucket hashes** (`detail::BucketCache`): a Master and a

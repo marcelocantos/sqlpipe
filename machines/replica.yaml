@@ -64,7 +64,10 @@ vars:
       Until a complete diff lands, `seq` no longer says what this replica
       holds, so it must not be offered to the master as a place to resume
       from (found by TLC, formal/Sync.tla: the master replayed queued
-      changesets onto rows that were already past them).
+      changesets onto rows that were already past them). Mirrors a value
+      stored in the database with the rows, since the rows outlive the
+      process (also found by TLC: a replica restarted after a partial diff
+      offered its sequence again).
   unpaired:
     type: int
     initial: '0'
@@ -113,18 +116,22 @@ derived:
 externs:
   fresh_round: {type: round, desc: a round id this replica has not used before}
   stored_seq: {type: seq, desc: the sequence stored in the database}
+  stored_dirty: {type: bool, desc: 'the database records a partial diff with no complete diff after it'}
 
 # Database operations whose outcome picks the branch.
 effects:
   apply_diff:
     outcomes: [ok, refused, failed]
     desc: >-
-      Apply a complete diff and store its sequence, in one transaction.
+      Apply a complete diff, store its sequence and clear the record of a
+      partial diff, in one transaction.
       refused: it names a table this replica does not take from the sender;
       nothing changed. failed: the apply itself failed and was rolled back.
   apply_partial_diff:
     outcomes: [ok, refused, failed]
-    desc: Apply part of a diff. The stored sequence does not move.
+    desc: >-
+      Apply part of a diff and record, in the same transaction, that the
+      rows have moved. The stored sequence does not move.
   apply_changeset:
     outcomes: [ok, refused, failed]
     desc: Apply a live changeset and store its sequence, in one transaction.
@@ -153,6 +160,7 @@ commands:
   rethrow: {desc: rethrow the error the effect reported}
 
 events:
+  start: {desc: 'the Replica object is created on its database'}
   call_hello: {desc: 'Replica::hello()'}
   call_converge: {desc: 'Replica::converge()'}
   call_reset: {desc: 'Replica::reset()'}
@@ -165,6 +173,16 @@ events:
   recv_other: {desc: a message a master never sends}
 
 transitions:
+  # ── Start ───────────────────────────────────────────────────────────
+  - name: started
+    on: start
+    from: '*'
+    to: Init
+    updates: {seq: stored_seq(), dirty: stored_dirty()}
+    desc: >-
+      What the database says about its own rows is all a new process knows
+      of them.
+
   # ── API calls ───────────────────────────────────────────────────────
   - name: hello_called
     on: call_hello

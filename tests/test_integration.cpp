@@ -2218,5 +2218,7 @@ TEST_CASE("relay keeps the upstream sequence across reopen") {
     CHECK(cell(raw, "SELECT v FROM t WHERE id = 1") == "4");
     CHECK(cell(src.db, "SELECT v FROM t WHERE id = 1") == "4");
     CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_up_seq'") == "4");
-    CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_down_seq'") == "2");
+    // 1 from the handshake, one more taken when the relay's master
+    // restarted on the reopened database, and this change.
+    CHECK(cell(raw, "SELECT value FROM _sqlpipe_meta WHERE key = 'relay_down_seq'") == "3");
 }

@@ -140,9 +140,9 @@ TEST_CASE("foreign writes: a commit by another connection reaches a live replica
         other.exec("INSERT INTO t VALUES (2, 'foreign')");
         auto lost = master.flush();
         REQUIRE(lost.size() == 1);
-        // The link was down; the replica comes back with the same
-        // sequence the master has.
-        REQUIRE(replica.current_seq() == master.current_seq());
+        // The link was down. The master has taken a sequence number for
+        // the commit that no changeset fills, so the replica is behind it.
+        REQUIRE(replica.current_seq() + 1 == master.current_seq());
         Replica again(r.db);
         auto answer = master.handle_message(again.hello().msg);
         REQUIRE(answer.size() == 1);
@@ -261,8 +261,9 @@ TEST_CASE("foreign writes: a row committed and never flushed survives a restart"
     DB m(mfile.path), r(rfile.path);
     Master master(m.db);
     Replica replica(r.db);
-    // The persisted sequences match, and the queue is empty.
-    REQUIRE(master.current_seq() == replica.current_seq());
+    // The new process cannot know whether the last one stopped with rows
+    // unflushed, so it takes a sequence number that no changeset fills.
+    REQUIRE(master.current_seq() == replica.current_seq() + 1);
     REQUIRE(r.count("t") == 1);
 
     SUBCASE("hello") {
@@ -283,6 +284,126 @@ TEST_CASE("foreign writes: a row committed and never flushed survives a restart"
     auto answer = master.handle_message(again.hello().msg);
     REQUIRE(answer.size() == 1);
     CHECK(std::get<HelloMsg>(answer[0].msg).last_seq == master.current_seq());
+}
+
+TEST_CASE("foreign writes: later changesets do not carry a replica past a commit it never got") {
+    // Found by TLC (formal/Sync.tla, SyncForeign). The master used to
+    // remember only the sequence at which it noticed the commit. A replica
+    // whose notice was slow applied the changesets that followed, passed
+    // that sequence on rows that never had the commit, and was then served
+    // from the changeset queue: the foreign row never reached it.
+    TempFile file("foreign_late");
+    DB m(file.path), r;
+    m.exec("PRAGMA journal_mode=WAL");
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Replica replica(r.db);
+    sync_handshake(master, replica);
+    m.exec("INSERT INTO t VALUES (1, 'own')");
+    pump(master, replica, master.flush());
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    DB other(file.path);
+    other.exec("INSERT INTO t VALUES (2, 'foreign')");
+    m.exec("INSERT INTO t VALUES (3, 'own')");
+    auto first = master.flush();  // a changeset, then the notice
+    REQUIRE(first.size() == 2);
+    REQUIRE(is_resync(first[1]));
+    m.exec("INSERT INTO t VALUES (4, 'own')");
+    auto second = master.flush();
+    REQUIRE(second.size() == 1);
+
+    // The transport delivers both changesets before the notice.
+    replica.handle_message(first[0].msg);
+    // The second does not follow the first: the commit took the sequence
+    // number between them.
+    CHECK_THROWS_AS(replica.handle_message(second[0].msg), Error);
+    CHECK(r.count("t", "id = 4") == 0);
+
+    // The master moves on before the replica's round reaches it.
+    auto round = replica.handle_message(first[1].msg).messages;
+    REQUIRE(round.size() == 1);
+    m.exec("INSERT INTO t VALUES (5, 'own')");
+    auto third = master.flush();
+    pump(master, replica, master.handle_message(round[0].msg));
+    pump(master, replica, third);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.count("t") == 5);
+    CHECK(r.count("t", "v = 'foreign'") == 1);
+    CHECK(replica.current_seq() == master.current_seq());
+}
+
+TEST_CASE("foreign writes: a notice drops the rounds the master had open") {
+    // Found by TLC. A round that compared its buckets before the commit was
+    // noticed would answer with a diff that leaves the foreign row out, at
+    // a sequence above the mark.
+    TempFile file("foreign_round");
+    DB m(file.path), r;
+    m.exec("PRAGMA journal_mode=WAL");
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Replica replica(r.db);
+    m.exec("INSERT INTO t VALUES (1, 'own')");
+    auto need = master.handle_message(replica.converge()[0].msg);
+    REQUIRE(need.size() == 1);
+    auto rows = replica.handle_message(need[0].msg).messages;
+    REQUIRE(rows.size() == 1);
+
+    DB other(file.path);
+    other.exec("INSERT INTO t VALUES (2, 'foreign')");
+    auto notice = master.flush();
+    REQUIRE(is_resync(notice.back()));
+
+    // The row hashes answer a round that is gone.
+    CHECK(master.handle_message(rows[0].msg).empty());
+    pump(master, replica, notice);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.count("t") == 2);
+}
+
+TEST_CASE("foreign writes: a replica that streams on after a master restart sees a gap") {
+    // Found by TLC (SyncRestart). A master that restarts with rows committed
+    // and never flushed has no changeset for them. A replica that went on
+    // applying the new process's changesets, without converging first,
+    // used to end up at the master's sequence without those rows.
+    TempFile mfile("restart_stream");
+    DB r;
+    r.exec(kSchema);
+    Replica replica(r.db);
+    {
+        DB m(mfile.path);
+        m.exec(kSchema);
+        Master master(m.db);
+        sync_handshake(master, replica);
+        m.exec("INSERT INTO t VALUES (1, 'flushed')");
+        pump(master, replica, master.flush());
+        m.exec("INSERT INTO t VALUES (2, 'committed, never flushed')");
+    }
+    DB m(mfile.path);
+    Master master(m.db);
+    m.exec("INSERT INTO t VALUES (3, 'after the restart')");
+    auto out = master.flush();
+    REQUIRE(out.size() == 1);
+    CHECK_THROWS_AS(replica.handle_message(out[0].msg), Error);
+    CHECK(r.count("t") == 1);
+
+    pump(master, replica, master.handle_message(replica.converge()[0].msg));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.count("t") == 3);
+    CHECK(replica.current_seq() == master.current_seq());
+}
+
+TEST_CASE("foreign writes: the first master on a database takes no sequence number") {
+    DB m;
+    m.exec(kSchema);
+    {
+        Master master(m.db);
+        CHECK(master.current_seq() == 0);
+    }
+    Master master(m.db);
+    CHECK(master.current_seq() == 1);
 }
 
 TEST_CASE("foreign writes: a peer's partner gets rows another connection wrote") {

@@ -309,3 +309,48 @@ TEST_CASE("chunked diff: after a partial diff the replica stops claiming its seq
     CHECK(std::get<BucketHashesMsg>(replica.converge().at(0).msg).last_seq ==
           master.current_seq());
 }
+
+TEST_CASE("chunked diff: a replica restarted after a partial diff does not claim its sequence") {
+    // Found by TLC (formal/Sync.tla, SyncCrash). The same hazard as the
+    // case above, reached through a process restart: the rows a partial
+    // diff committed survive it, and what the replica knew about them
+    // must too.
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    MasterConfig mc;
+    mc.diff_chunk_bytes = 32 * 1024;
+    Master master(m.db, mc);
+    Seq synced = 0;
+    {
+        Replica replica(r.db);
+        m.exec("INSERT INTO small VALUES (1, 'one')");
+        pump(master, replica, replica.converge());
+        REQUIRE(replica.state() == Replica::State::Live);
+        synced = replica.current_seq();
+        REQUIRE(synced > 0);
+
+        fill(m, 100, 4096);
+        m.exec("UPDATE small SET v = 'two' WHERE id = 1");
+        auto t = pump(master, replica, replica.converge(), /*stop_after_partials=*/1);
+        REQUIRE(t.partial_diffs == 1);
+        REQUIRE(replica.current_seq() == synced);
+    }
+    for (const auto& out : master.flush()) (void)out;  // the link is down
+
+    // A new process on the same database.
+    Replica replica(r.db);
+    CHECK(replica.current_seq() == synced);
+    auto probe = replica.converge();
+    CHECK(std::get<BucketHashesMsg>(probe.at(0).msg).last_seq == -1);
+    pump(master, replica, probe);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(digest(r) == digest(m));
+    CHECK(r.one("SELECT v FROM small WHERE id = 1") == "two");
+    CHECK(replica.current_seq() == master.current_seq());
+
+    // A complete diff restores the claim, and that survives a restart too.
+    Replica again(r.db);
+    CHECK(std::get<BucketHashesMsg>(again.converge().at(0).msg).last_seq ==
+          master.current_seq());
+}
