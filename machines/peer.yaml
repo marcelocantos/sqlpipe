@@ -10,10 +10,29 @@
 # when the pair counts as Live. Each inner session is its own machine
 # (master.yaml, replica.yaml); the Peer forwards messages to them through
 # effects and reads only how the forward ended.
+#
+# Handshake completion is the phase, not a second pair of booleans. The
+# twelve states are the (public phase, master-handshake, replica-handshake)
+# triples the transitions reach. Peer::state() projects them back onto
+# Peer::State in dist/sqlpipe.h: Negotiating* → Negotiating, Diffing* →
+# Diffing, Error* → Error, and Init and Live unchanged. A triple the
+# writers do not reach (Live with a handshake still open, Diffing with
+# both already done) is not a state.
 
 name: Peer
-state_type: 'Peer::State'
-states: [Init, Negotiating, Diffing, Live, Error]
+states:
+  - Init
+  - Negotiating
+  - NegotiatingMaster
+  - NegotiatingReplica
+  - Diffing
+  - DiffingMaster
+  - DiffingReplica
+  - Live
+  - Error
+  - ErrorMaster
+  - ErrorReplica
+  - ErrorBoth
 initial: Init
 
 vars:
@@ -21,16 +40,6 @@ vars:
     type: bool
     initial: 'false'
     desc: The inner Master and Replica exist (ownership is settled).
-  master_done:
-    type: bool
-    initial: 'false'
-    desc: >-
-      Our Master has sent its handshake diff, so the remote replica is, or
-      is about to be, live.
-  replica_done:
-    type: bool
-    initial: 'false'
-    desc: Our Replica has reached Live.
 
 input:
   is_hello: {type: bool, desc: the message is a HelloMsg}
@@ -43,6 +52,15 @@ operators:
       The first hello from the other side's replica settles ownership: on a
       server that has not started, or on one whose earlier attempt failed
       before the inner sessions were made.
+  in_error:
+    expr: 'state == Error || state == ErrorMaster || state == ErrorReplica || state == ErrorBoth'
+    desc: The public phase is Error. Nothing promotes one of these to Live.
+  master_done:
+    expr: 'state == NegotiatingMaster || state == DiffingMaster || state == Live || state == ErrorMaster || state == ErrorBoth'
+    desc: Our Master has sent its handshake diff.
+  replica_done:
+    expr: 'state == NegotiatingReplica || state == DiffingReplica || state == Live || state == ErrorReplica || state == ErrorBoth'
+    desc: Our Replica has reached Live.
 
 effects:
   choose_ownership:
@@ -100,7 +118,18 @@ transitions:
   # ── start() ─────────────────────────────────────────────────────────
   - name: start_again
     on: call_start
-    from: [Negotiating, Diffing, Live, Error]
+    from:
+      - Negotiating
+      - NegotiatingMaster
+      - NegotiatingReplica
+      - Diffing
+      - DiffingMaster
+      - DiffingReplica
+      - Live
+      - Error
+      - ErrorMaster
+      - ErrorReplica
+      - ErrorBoth
     to: same
     emits: [{raise: {code: InvalidState, text: 'start() already called'}}]
 
@@ -127,8 +156,8 @@ transitions:
   # ── flush() ─────────────────────────────────────────────────────────
   - name: flush
     on: call_flush
-    from: [Diffing, Live]
-    guard: 'has_roles && master_done'
+    from: [DiffingMaster, Live]
+    guard: has_roles
     to: same
     emits: [flush_master]
 
@@ -137,16 +166,17 @@ transitions:
     from: '*'
     to: same
     desc: >-
-      Until our Master has sent its handshake diff, the remote replica is
-      not live. The capture session keeps the writes; the diff carries
-      them.
+      Until our Master has sent its handshake diff, and until the public
+      phase is Diffing or Live, the remote replica is not live. The capture
+      session keeps the writes; the diff carries them. NegotiatingMaster
+      has sent the diff but is still negotiating, so flush stays held.
 
   # ── reset() ─────────────────────────────────────────────────────────
   - name: reset
     on: call_reset
     from: '*'
     to: Init
-    updates: {has_roles: 'false', master_done: 'false', replica_done: 'false'}
+    updates: {has_roles: 'false'}
     emits: [destroy_roles]
 
   # ── From the other side's Replica, for our Master ───────────────────
@@ -173,8 +203,8 @@ transitions:
             updates: {has_roles: 'true'}
             emits: [send_forwarded]
           diff_sent:
-            to: Diffing
-            updates: {has_roles: 'true', master_done: 'true'}
+            to: DiffingMaster
+            updates: {has_roles: 'true'}
             emits: [send_forwarded]
           failed:
             to: Error
@@ -205,27 +235,55 @@ transitions:
     effect: forward_to_master
     outcomes:
       ok:
-        - guard: 'state != Error && master_done && replica_done'
+        - guard: '!in_error() && master_done() && replica_done()'
           to: Live
           emits: [send_forwarded]
         - to: same
           emits: [send_forwarded]
       diff_sent:
-        - guard: 'state != Error && replica_done'
+        - guard: '!in_error() && replica_done()'
           to: Live
-          updates: {master_done: 'true'}
           emits: [send_forwarded]
-        - to: same
-          updates: {master_done: 'true'}
+        - guard: replica_done()
+          to: ErrorBoth
+          emits: [send_forwarded]
+        - guard: in_error()
+          to: ErrorMaster
+          emits: [send_forwarded]
+        - guard: 'state == Negotiating || state == NegotiatingMaster || state == NegotiatingReplica'
+          to: NegotiatingMaster
+          emits: [send_forwarded]
+        - to: DiffingMaster
           emits: [send_forwarded]
       failed:
-        to: Error
-        emits: [send_forwarded]
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [send_forwarded]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [send_forwarded]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [send_forwarded]
+        - to: Error
+          emits: [send_forwarded]
       threw: {to: same, emits: [rethrow]}
-      threw_fatal: {to: Error, emits: [rethrow]}
+      threw_fatal:
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [rethrow]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [rethrow]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [rethrow]
+        - to: Error
+          emits: [rethrow]
     desc: >-
       An ErrorMsg, or an inner Replica in Error, is the Peer's failure, and
-      nothing promotes a failed Peer to Live.
+      nothing promotes a failed Peer to Live. Which error phase we enter
+      keeps the handshakes already finished.
 
   # ── From the other side's Master, for our Replica ───────────────────
   - name: for_replica_without_roles
@@ -237,22 +295,58 @@ transitions:
 
   - name: hello_for_replica
     on: recv_as_master
-    from: [Negotiating]
+    from: [Negotiating, NegotiatingMaster, NegotiatingReplica]
     guard: msg.is_hello
     effect: forward_to_replica
     outcomes:
-      ok: {to: Diffing, emits: [send_forwarded]}
-      live:
-        - guard: master_done
-          to: Live
-          updates: {replica_done: 'true'}
+      ok:
+        - guard: master_done()
+          to: DiffingMaster
+          emits: [send_forwarded]
+        - guard: replica_done()
+          to: DiffingReplica
           emits: [send_forwarded]
         - to: Diffing
-          updates: {replica_done: 'true'}
           emits: [send_forwarded]
-      failed: {to: Error, emits: [send_forwarded]}
-      threw: {to: Diffing, emits: [rethrow]}
-      threw_fatal: {to: Error, emits: [rethrow]}
+      live:
+        - guard: master_done()
+          to: Live
+          emits: [send_forwarded]
+        - to: DiffingReplica
+          emits: [send_forwarded]
+      failed:
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [send_forwarded]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [send_forwarded]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [send_forwarded]
+        - to: Error
+          emits: [send_forwarded]
+      threw:
+        - guard: master_done()
+          to: DiffingMaster
+          emits: [rethrow]
+        - guard: replica_done()
+          to: DiffingReplica
+          emits: [rethrow]
+        - to: Diffing
+          emits: [rethrow]
+      threw_fatal:
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [rethrow]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [rethrow]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [rethrow]
+        - to: Error
+          emits: [rethrow]
     desc: The other side's answer to our hello means ownership is agreed.
 
   - name: for_replica
@@ -261,42 +355,81 @@ transitions:
     effect: forward_to_replica
     outcomes:
       ok:
-        - guard: 'state != Error && master_done && replica_done'
+        - guard: '!in_error() && master_done() && replica_done()'
           to: Live
           emits: [send_forwarded]
         - to: same
           emits: [send_forwarded]
       live:
-        - guard: 'state != Error && master_done'
+        - guard: '!in_error() && master_done()'
           to: Live
-          updates: {replica_done: 'true'}
           emits: [send_forwarded]
-        - to: same
-          updates: {replica_done: 'true'}
+        - guard: master_done()
+          to: ErrorBoth
           emits: [send_forwarded]
-      failed: {to: Error, emits: [send_forwarded]}
+        - guard: in_error()
+          to: ErrorReplica
+          emits: [send_forwarded]
+        - guard: 'state == Negotiating || state == NegotiatingMaster || state == NegotiatingReplica'
+          to: NegotiatingReplica
+          emits: [send_forwarded]
+        - to: DiffingReplica
+          emits: [send_forwarded]
+      failed:
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [send_forwarded]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [send_forwarded]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [send_forwarded]
+        - to: Error
+          emits: [send_forwarded]
       threw: {to: same, emits: [rethrow]}
-      threw_fatal: {to: Error, emits: [rethrow]}
+      threw_fatal:
+        - guard: 'master_done() && replica_done()'
+          to: ErrorBoth
+          emits: [rethrow]
+        - guard: master_done()
+          to: ErrorMaster
+          emits: [rethrow]
+        - guard: replica_done()
+          to: ErrorReplica
+          emits: [rethrow]
+        - to: Error
+          emits: [rethrow]
 
 # Checked against an environment that picks every event, every fact and
 # every outcome (formal/PeerAny.tla, generated). formal/Peer.tla checks,
-# besides, that these variables say what the inner sessions really did.
+# besides, that these phases say what the inner sessions really did.
 properties:
   - name: live_needs_both
     kind: invariant
-    expr: 'state != Live || (has_roles && master_done && replica_done)'
+    expr: 'state != Live || has_roles'
     desc: >-
-      The pair counts as Live only when both inner sessions have finished
-      their handshake.
+      Live is the phase in which both handshakes are done, and the inner
+      sessions exist. A Live with either handshake still open is not a state.
 
   - name: handshakes_need_roles
     kind: invariant
-    expr: 'has_roles || (!master_done && !replica_done)'
+    expr: 'has_roles || state == Init || state == Negotiating || state == Diffing || state == Error'
     desc: >-
-      An inner session that does not exist has not finished anything.
+      An inner session that does not exist has not finished a handshake.
+      The other eight phases each record one.
 
   - name: only_reset_leaves_error
     kind: step
-    expr: 'state != Error || next.state == Error || event == call_reset'
+    expr: '(!in_error() || (next.state == Error || next.state == ErrorMaster || next.state == ErrorReplica || next.state == ErrorBoth) || event == call_reset)'
     desc: >-
-      A Peer that has failed says so until reset().
+      A Peer that has failed says so until reset(). Moving between the
+      error phases, as a later handshake completes, is still failing.
+
+  - name: live_from_a_handshake
+    kind: step
+    expr: 'next.state != Live || state == Live || master_done() || replica_done()'
+    desc: >-
+      Entering Live is a step out of a phase that already records one
+      handshake, or a step that stays in Live. The other handshake
+      completes on this same step.

@@ -928,3 +928,102 @@ TEST_CASE("peer: a message before ownership is settled is answered with an error
     }
     CHECK(server.state() == Peer::State::Init);
 }
+
+// The two handshake completions are phases. Either one may finish first,
+// and the public state stays off Live until both have. Holding one
+// direction of the client's mail forces each order.
+TEST_CASE("peer: either handshake may finish first without going Live") {
+    const char* schema =
+        "CREATE TABLE c_rows (id INTEGER PRIMARY KEY, val TEXT);"
+        "CREATE TABLE s_rows (id INTEGER PRIMARY KEY, val TEXT)";
+
+    auto run = [&](bool replica_first) {
+        DB client_db, server_db;
+        client_db.exec(schema);
+        server_db.exec(schema);
+        client_db.exec("INSERT INTO c_rows VALUES (1, 'c')");
+        server_db.exec("INSERT INTO s_rows VALUES (1, 's')");
+
+        PeerConfig cc;
+        cc.owned_tables = {"c_rows"};
+        Peer client(client_db.db, cc);
+        PeerConfig sc;
+        sc.role = PeerRole::Server;
+        sc.approve_ownership = [](const std::set<std::string>& t) {
+            return t == std::set<std::string>{"c_rows"};
+        };
+        Peer server(server_db.db, sc);
+
+        struct Flight {
+            bool to_server;
+            PeerMessage msg;
+        };
+        std::vector<Flight> ready;
+        std::vector<Flight> held;
+        auto enqueue = [&](bool to_server, const std::vector<PeerOutMessage>& out) {
+            for (const auto& m : out) {
+                Flight f{to_server, m.msg};
+                // Only the client's inbound mail is held, and only the
+                // direction this order is saving for second.
+                bool hold = !to_server &&
+                    (replica_first
+                         ? m.msg.sender_role == SenderRole::AsReplica
+                         : m.msg.sender_role == SenderRole::AsMaster);
+                (hold ? held : ready).push_back(std::move(f));
+            }
+        };
+
+        enqueue(true, client.start());
+        bool saw_one_sided = false;
+        bool client_sent_diff = false;
+        bool client_got_diff = false;
+        for (int step = 0; step < 80; ++step) {
+            if (ready.empty()) {
+                if (held.empty()) break;
+                ready.swap(held);
+            }
+            Flight f = std::move(ready.front());
+            ready.erase(ready.begin());
+            PeerHandleResult hr = f.to_server ? server.handle_message(f.msg)
+                                              : client.handle_message(f.msg);
+            if (!f.to_server) {
+                if (std::holds_alternative<DiffReadyMsg>(f.msg.payload) &&
+                    f.msg.sender_role == SenderRole::AsMaster) {
+                    client_got_diff = true;
+                }
+                for (const auto& m : hr.messages) {
+                    if (m.msg.sender_role == SenderRole::AsMaster &&
+                        std::holds_alternative<DiffReadyMsg>(m.msg.payload)) {
+                        client_sent_diff = true;
+                    }
+                }
+                const bool one_sided =
+                    client_got_diff != client_sent_diff;
+                if (one_sided) {
+                    saw_one_sided = true;
+                    CHECK(client.state() != Peer::State::Live);
+                    // The master's diff has not gone out, so a flush must
+                    // not publish a changeset ahead of it. Once it has,
+                    // flush is allowed and the public state is still not Live.
+                    if (!client_sent_diff) {
+                        CHECK(client.flush().empty());
+                    }
+                }
+                if (client.state() == Peer::State::Live) {
+                    CHECK(client_sent_diff);
+                    CHECK(client_got_diff);
+                }
+            }
+            enqueue(!f.to_server, hr.messages);
+        }
+        CAPTURE(replica_first);
+        CHECK(saw_one_sided);
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        CHECK(client_db.query_val("SELECT val FROM s_rows WHERE id = 1") == "s");
+        CHECK(server_db.query_val("SELECT val FROM c_rows WHERE id = 1") == "c");
+    };
+
+    run(true);
+    run(false);
+}

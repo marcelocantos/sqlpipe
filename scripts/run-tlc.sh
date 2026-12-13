@@ -127,16 +127,19 @@ fi
 check_passes Peer
 
 # A Peer that goes Live on its Replica's word alone, before its Master has
-# sent its handshake diff.
+# sent its handshake diff. The phase that records only the replica handshake
+# is sent to Live.
 check_mutant peer-live-without-master Peer \
     "Error: Invariant LiveNeedsBoth is violated." \
-    PeerMachine 'IF v.master_done THEN' 'IF TRUE THEN'
+    PeerMachine '[next |-> "DiffingReplica", vars |-> v, cmds |-> <<"send_forwarded">>, transition |-> "hello_for_replica", ran |-> <<"forward_to_replica">>]' \
+                '[next |-> "Live", vars |-> v, cmds |-> <<"send_forwarded">>, transition |-> "hello_for_replica", ran |-> <<"forward_to_replica">>]'
 
-# A Peer that an ordinary message takes from Error back to Live.
+# A Peer that an ordinary message takes from an error phase back to Live,
+# because the "not in error" conjunct was dropped.
 check_mutant peer-error-promoted Peer \
     "Error: Invariant FailedStaysFailed is violated." \
-    PeerMachine 'IF (((state /= "Error") /\ v.master_done) /\ v.replica_done) THEN' \
-                'IF (v.master_done /\ v.replica_done) THEN'
+    PeerMachine '~((((((state = "Error") \/ (state = "ErrorMaster")) \/ (state = "ErrorReplica")) \/ (state = "ErrorBoth")))) /\ ' \
+                ''
 
 # Each machine alone, against an environment that picks every event, fact
 # and outcome: its own properties (machines/*.yaml, `properties:`), in the
@@ -159,10 +162,11 @@ check_mutant row-hashes-open-a-round MasterAny \
                   '[next |-> "AwaitingRowHashes", vars |-> v, cmds |-> <<>>, transition |-> "rows_for_closed_round"'
 
 # The Peer that goes Live on its Replica's word alone, caught by the
-# machine's own property as well as by Peer.tla's record of the truth.
+# machine's own step property as well as by Peer.tla's record of the truth.
 check_mutant peer-live-without-master-any PeerAny \
-    "Error: Invariant Inv_live_needs_both is violated." \
-    PeerMachine 'IF v.master_done THEN' 'IF TRUE THEN'
+    "step property live_from_a_handshake fails" \
+    PeerMachine '[next |-> "DiffingReplica", vars |-> v, cmds |-> <<"send_forwarded">>, transition |-> "hello_for_replica", ran |-> <<"forward_to_replica">>]' \
+                '[next |-> "Live", vars |-> v, cmds |-> <<"send_forwarded">>, transition |-> "hello_for_replica", ran |-> <<"forward_to_replica">>]'
 
 check_passes SyncSafety
 check_passes SyncRounds

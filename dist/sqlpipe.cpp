@@ -3362,6 +3362,8 @@ MasterStep master_step_traced(MasterState state, const MasterVars& v, MasterEven
 
 // Peer session machine. Generated from machines/peer.yaml.
 
+enum class PeerState : std::uint8_t { Init, Negotiating, NegotiatingMaster, NegotiatingReplica, Diffing, DiffingMaster, DiffingReplica, Live, Error, ErrorMaster, ErrorReplica, ErrorBoth };
+
 enum class PeerEvent : std::uint8_t {
     call_start,  ///< Peer::start()
     call_flush,  ///< Peer::flush()
@@ -3411,11 +3413,6 @@ inline const char* transition_name(PeerTransition t) {
 struct PeerVars {
     /// The inner Master and Replica exist (ownership is settled).
     bool has_roles = false;
-    /// Our Master has sent its handshake diff, so the remote replica is, or
-    /// is about to be, live.
-    bool master_done = false;
-    /// Our Replica has reached Live.
-    bool replica_done = false;
 };
 
 /// Facts about an event that the Peer machine's guards read.
@@ -3473,7 +3470,7 @@ struct PeerCmd {
 /// The result of one step: where the machine goes and what the executor
 /// must do. Nothing is committed until the executor has run `cmds`.
 struct PeerStep {
-    Peer::State next{};
+    PeerState next{};
     PeerVars vars;
     PeerTransition transition = PeerTransition::none;
     std::vector<PeerCmd> cmds;
@@ -3484,16 +3481,16 @@ struct PeerStep {
 /// One step of the Peer machine. `fx` supplies the effects and externs the
 /// definition names; everything else is decided here.
 template <class Fx>
-PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
+PeerStep peer_step(PeerState state, const PeerVars& v, PeerEvent event,
                    const PeerInput& msg, Fx& fx) {
-    using S = Peer::State;
+    using S = PeerState;
     PeerStep step;
     step.next = state;
     step.vars = v;
     (void)msg; (void)fx;
     switch (event) {
     case PeerEvent::call_start:
-        if (state == S::Negotiating || state == S::Diffing || state == S::Live || state == S::Error) {
+        if (state == S::Negotiating || state == S::NegotiatingMaster || state == S::NegotiatingReplica || state == S::Diffing || state == S::DiffingMaster || state == S::DiffingReplica || state == S::Live || state == S::Error || state == S::ErrorMaster || state == S::ErrorReplica || state == S::ErrorBoth) {
             step.transition = PeerTransition::start_again;
             step.cmds.push_back({PeerCmdKind::raise, ErrorCode::InvalidState, "start() already called"});
             return step;
@@ -3527,7 +3524,7 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
         }
         break;
     case PeerEvent::call_flush:
-        if ((state == S::Diffing || state == S::Live) && (v.has_roles && v.master_done)) {
+        if ((state == S::DiffingMaster || state == S::Live) && v.has_roles) {
             step.transition = PeerTransition::flush;
             step.cmds.push_back({PeerCmdKind::flush_master});
             return step;
@@ -3542,8 +3539,6 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
             step.transition = PeerTransition::reset;
             step.next = S::Init;
             step.vars.has_roles = false;
-            step.vars.master_done = false;
-            step.vars.replica_done = false;
             step.cmds.push_back({PeerCmdKind::destroy_roles});
             return step;
         }
@@ -3590,9 +3585,8 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                     case PeerOpenAndForwardHelloOutcome::diff_sent:
                         {
                             step.transition = PeerTransition::negotiate;
-                            step.next = S::Diffing;
+                            step.next = S::DiffingMaster;
                             step.vars.has_roles = true;
-                            step.vars.master_done = true;
                             step.cmds.push_back({PeerCmdKind::send_forwarded});
                             return step;
                         }
@@ -3645,7 +3639,7 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
         {
             switch (fx.forward_to_master()) {
             case PeerForwardToMasterOutcome::ok:
-                if (((state != S::Error) && v.master_done) && v.replica_done) {
+                if ((!((((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
                     step.transition = PeerTransition::for_master;
                     step.next = S::Live;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
@@ -3658,21 +3652,56 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToMasterOutcome::diff_sent:
-                if ((state != S::Error) && v.replica_done) {
+                if (!((((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
                     step.transition = PeerTransition::for_master;
                     step.next = S::Live;
-                    step.vars.master_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if (((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if (((state == S::Negotiating) || (state == S::NegotiatingMaster)) || (state == S::NegotiatingReplica)) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::NegotiatingMaster;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 {
                     step.transition = PeerTransition::for_master;
-                    step.vars.master_done = true;
+                    step.next = S::DiffingMaster;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 break;
             case PeerForwardToMasterOutcome::failed:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::for_master;
                     step.next = S::Error;
@@ -3688,6 +3717,24 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToMasterOutcome::threw_fatal:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_master;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::for_master;
                     step.next = S::Error;
@@ -3704,9 +3751,21 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
             step.cmds.push_back({PeerCmdKind::reply_error_as_replica, ErrorCode::InvalidState, "replica not initialized"});
             return step;
         }
-        if ((state == S::Negotiating) && msg.is_hello) {
+        if ((state == S::Negotiating || state == S::NegotiatingMaster || state == S::NegotiatingReplica) && msg.is_hello) {
             switch (fx.forward_to_replica()) {
             case PeerForwardToReplicaOutcome::ok:
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::DiffingMaster;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::DiffingReplica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::hello_for_replica;
                     step.next = S::Diffing;
@@ -3715,22 +3774,38 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToReplicaOutcome::live:
-                if (v.master_done) {
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
                     step.transition = PeerTransition::hello_for_replica;
                     step.next = S::Live;
-                    step.vars.replica_done = true;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 {
                     step.transition = PeerTransition::hello_for_replica;
-                    step.next = S::Diffing;
-                    step.vars.replica_done = true;
+                    step.next = S::DiffingReplica;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 break;
             case PeerForwardToReplicaOutcome::failed:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::hello_for_replica;
                     step.next = S::Error;
@@ -3739,6 +3814,18 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToReplicaOutcome::threw:
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::DiffingMaster;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::DiffingReplica;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::hello_for_replica;
                     step.next = S::Diffing;
@@ -3747,6 +3834,24 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToReplicaOutcome::threw_fatal:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::hello_for_replica;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::hello_for_replica;
                     step.next = S::Error;
@@ -3759,7 +3864,7 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
         {
             switch (fx.forward_to_replica()) {
             case PeerForwardToReplicaOutcome::ok:
-                if (((state != S::Error) && v.master_done) && v.replica_done) {
+                if ((!((((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
                     step.transition = PeerTransition::for_replica;
                     step.next = S::Live;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
@@ -3772,21 +3877,56 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToReplicaOutcome::live:
-                if ((state != S::Error) && v.master_done) {
+                if (!((((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) && ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth)))) {
                     step.transition = PeerTransition::for_replica;
                     step.next = S::Live;
-                    step.vars.replica_done = true;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if (((((state == S::Error) || (state == S::ErrorMaster)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if (((state == S::Negotiating) || (state == S::NegotiatingMaster)) || (state == S::NegotiatingReplica)) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::NegotiatingReplica;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 {
                     step.transition = PeerTransition::for_replica;
-                    step.vars.replica_done = true;
+                    step.next = S::DiffingReplica;
                     step.cmds.push_back({PeerCmdKind::send_forwarded});
                     return step;
                 }
                 break;
             case PeerForwardToReplicaOutcome::failed:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::send_forwarded});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::for_replica;
                     step.next = S::Error;
@@ -3802,6 +3942,24 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
                 }
                 break;
             case PeerForwardToReplicaOutcome::threw_fatal:
+                if (((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) && ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth)))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorBoth;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingMaster) || (state == S::DiffingMaster)) || (state == S::Live)) || (state == S::ErrorMaster)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorMaster;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
+                if ((((((state == S::NegotiatingReplica) || (state == S::DiffingReplica)) || (state == S::Live)) || (state == S::ErrorReplica)) || (state == S::ErrorBoth))) {
+                    step.transition = PeerTransition::for_replica;
+                    step.next = S::ErrorReplica;
+                    step.cmds.push_back({PeerCmdKind::rethrow});
+                    return step;
+                }
                 {
                     step.transition = PeerTransition::for_replica;
                     step.next = S::Error;
@@ -3816,13 +3974,20 @@ PeerStep peer_step(Peer::State state, const PeerVars& v, PeerEvent event,
     return step;
 }
 
-inline const char* peer_state_name(Peer::State s) {
+inline const char* peer_state_name(PeerState s) {
     switch (s) {
-    case Peer::State::Init: return "Init";
-    case Peer::State::Negotiating: return "Negotiating";
-    case Peer::State::Diffing: return "Diffing";
-    case Peer::State::Live: return "Live";
-    case Peer::State::Error: return "Error";
+    case PeerState::Init: return "Init";
+    case PeerState::Negotiating: return "Negotiating";
+    case PeerState::NegotiatingMaster: return "NegotiatingMaster";
+    case PeerState::NegotiatingReplica: return "NegotiatingReplica";
+    case PeerState::Diffing: return "Diffing";
+    case PeerState::DiffingMaster: return "DiffingMaster";
+    case PeerState::DiffingReplica: return "DiffingReplica";
+    case PeerState::Live: return "Live";
+    case PeerState::Error: return "Error";
+    case PeerState::ErrorMaster: return "ErrorMaster";
+    case PeerState::ErrorReplica: return "ErrorReplica";
+    case PeerState::ErrorBoth: return "ErrorBoth";
     }
     return "?";
 }
@@ -3946,15 +4111,13 @@ struct PeerTraced {
 inline void peer_trace_vars(std::string& r, const PeerVars& v) {
     r += "[";
     r += "has_roles |-> "; detail::trace_bool(r, v.has_roles);
-    r += ", master_done |-> "; detail::trace_bool(r, v.master_done);
-    r += ", replica_done |-> "; detail::trace_bool(r, v.replica_done);
     r += "]";
 }
 
 /// One step as a TLA+ record: what went in, what the effects and externs
 /// returned, and what came out.
 template <class Fx>
-std::string peer_trace_record(Peer::State state, const PeerVars& v, PeerEvent event,
+std::string peer_trace_record(PeerState state, const PeerVars& v, PeerEvent event,
         const PeerInput& msg, const PeerTraced<Fx>& fx, const PeerStep& step) {
     std::string r = "[state |-> \"";
     r += peer_state_name(state);
@@ -3982,7 +4145,7 @@ std::string peer_trace_record(Peer::State state, const PeerVars& v, PeerEvent ev
 
 /// peer_step, recorded when a trace sink is set (a test seam).
 template <class Fx>
-PeerStep peer_step_traced(Peer::State state, const PeerVars& v, PeerEvent event,
+PeerStep peer_step_traced(PeerState state, const PeerVars& v, PeerEvent event,
         const PeerInput& msg, Fx& fx) {
     if (!detail::machine_trace) return peer_step(state, v, event, msg, fx);
     PeerTraced<Fx> traced{fx};
@@ -11486,8 +11649,35 @@ struct Peer::Impl {
     // machine::peer_step, generated from machines/peer.yaml. The code here
     // performs the effects it names (Fx) and carries out its commands
     // (dispatch). The inner Master and Replica are machines of their own.
-    Peer::State       state = Peer::State::Init;
-    machine::PeerVars vars;
+    //
+    // `state` is the private phase: handshake completion is which phase
+    // we are in. public_state() is the Peer::State callers see.
+    machine::PeerState state = machine::PeerState::Init;
+    machine::PeerVars  vars;
+
+    Peer::State public_state() const {
+        using P = machine::PeerState;
+        switch (state) {
+        case P::Init:
+            return Peer::State::Init;
+        case P::Negotiating:
+        case P::NegotiatingMaster:
+        case P::NegotiatingReplica:
+            return Peer::State::Negotiating;
+        case P::Diffing:
+        case P::DiffingMaster:
+        case P::DiffingReplica:
+            return Peer::State::Diffing;
+        case P::Live:
+            return Peer::State::Live;
+        case P::Error:
+        case P::ErrorMaster:
+        case P::ErrorReplica:
+        case P::ErrorBoth:
+            return Peer::State::Error;
+        }
+        return Peer::State::Error;
+    }
 
     std::set<std::string> my_tables;
     std::set<std::string> their_tables;
@@ -11816,8 +12006,8 @@ struct Peer::Impl {
             }
         }
 
-        const bool went_live = state != Peer::State::Live &&
-                               step.next == Peer::State::Live;
+        const bool went_live = state != machine::PeerState::Live &&
+                               step.next == machine::PeerState::Live;
         state = step.next;
         vars = step.vars;
         if (went_live) {
@@ -11898,10 +12088,10 @@ void Peer::reset() {
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
 }
 
-Peer::State Peer::state() const { return impl_->state; }
+Peer::State Peer::state() const { return impl_->public_state(); }
 
 SyncStatus Peer::sync_status() const {
-    switch (impl_->state) {
+    switch (impl_->public_state()) {
     case State::Init: return SyncStatus::Unsynchronized;
     case State::Negotiating:
     case State::Diffing: return SyncStatus::Synchronizing;

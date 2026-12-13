@@ -92,9 +92,12 @@ Step ==
 Spec == Init /\ [][Step]_vars
 
 ----
+\* The four phases whose public projection is Error.
+ErrorPhase(s) == s \in {"Error", "ErrorMaster", "ErrorReplica", "ErrorBoth"}
+
 TypeOK ==
     /\ state \in PeerStates
-    /\ v \in [has_roles : BOOLEAN, master_done : BOOLEAN, replica_done : BOOLEAN]
+    /\ v \in [has_roles : BOOLEAN]
 
 \* The machine's idea of whether the inner sessions exist is the truth.
 RolesAgree == v.has_roles = roles
@@ -105,10 +108,11 @@ RolesAgree == v.has_roles = roles
 \* Live means both inner sessions said their handshake was done.
 LiveNeedsBoth == state = "Live" => roles /\ master_diff /\ replica_live
 
-\* After a failure the Peer says so until reset().
-FailedStaysFailed == failed => state = "Error"
+\* After a failure the Peer says so until reset(). Completing the other
+\* handshake afterwards stays in an error phase.
+FailedStaysFailed == failed => ErrorPhase(state)
 
-\* And nothing takes it from Error to Live.
-ErrorNeverPromoted == [][~(state = "Error" /\ state' = "Live")]_vars
+\* And nothing takes it from an error phase to Live.
+ErrorNeverPromoted == [][~(ErrorPhase(state) /\ state' = "Live")]_vars
 
 ====

@@ -45,9 +45,31 @@ if [ -z "$CV_VERSION" ]; then
 fi
 CV_VER=${CV_VERSION#v}
 
+# Only what git tracks, submodules included: the tree a clone has.
+# Listed on the host. A linked worktree's gitdir lives outside the
+# checkout, so git inside the container cannot see it, and a submodule's
+# relative gitdir only resolves at this checkout's path depth. A copy of
+# the whole directory also takes build output and anything else left
+# lying in it (TLC state dumps ran to 19 GB).
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+git ls-files -z --recurse-submodules | python3 -c '
+import os, sys, shutil
+stage, root = sys.argv[1], os.getcwd()
+for rel in sys.stdin.buffer.read().split(b"\0"):
+    if not rel:
+        continue
+    rel = rel.decode()
+    src = os.path.join(root, rel)
+    dst = os.path.join(stage, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(src):
+        shutil.copy2(src, dst, follow_symlinks=False)
+' "$stage"
+
 echo "→ Linux $PLATFORM ($IMAGE, cv $CV_VERSION)"
 docker run --rm --platform "$PLATFORM" \
-    -v "$PWD:/src:ro" \
+    -v "$stage:/src:ro" \
     -e DEBIAN_FRONTEND=noninteractive \
     -e CV_VERSION="$CV_VERSION" \
     -e CV_VER="$CV_VER" \
@@ -60,12 +82,8 @@ docker run --rm --platform "$PLATFORM" \
             libpq-dev git golang-go >/dev/null
         curl -fsSL "https://github.com/marcelocantos/cv/releases/download/${CV_VERSION}/cv-${CV_VER}-${CV_ARCH}.tar.gz" \
             | tar xz -C /usr/local/bin cv
-        # Only what git tracks, submodules included: the tree a clone
-        # has. A copy of the whole directory also takes build output and
-        # anything else left lying in it (TLC state dumps ran to 19 GB).
         mkdir /work
-        git -c safe.directory="*" -C /src ls-files -z --recurse-submodules \
-            | tar -C /src --null -T - -cf - | tar -C /work -xf -
+        cp -a /src/. /work/
         cd /work
         cv test
         (cd go/sqlpipe && GOWORK=off go test -count=1 ./...)

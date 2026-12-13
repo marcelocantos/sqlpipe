@@ -27,6 +27,8 @@ Take(event, msg, fx) ==
     LET step == PeerStep(state, v, event, msg, fx) IN
     /\ Assert(PeerStepProp_only_reset_leaves_error(state, v, event, msg, step.next, step.vars),
               <<"step property only_reset_leaves_error fails", state, v, event, msg, fx, step>>)
+    /\ Assert(PeerStepProp_live_from_a_handshake(state, v, event, msg, step.next, step.vars),
+              <<"step property live_from_a_handshake fails", state, v, event, msg, fx, step>>)
     /\ state' = step.next
     /\ v' = step.vars
 
