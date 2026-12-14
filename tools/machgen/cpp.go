@@ -129,6 +129,26 @@ func cmdArgValue(arg, value string) string {
 	return fmt.Sprintf("%q", value)
 }
 
+// Each step reaches at most one leaf. Its commands determine the storage
+// required even when an effect's outcome consults another effect.
+func inlineCommandCapacity(transitions []Transition) int {
+	var branchCapacity func(Branch) int
+	branchCapacity = func(branch Branch) int {
+		capacity := len(branch.Emits)
+		for _, outcomes := range branch.Outcomes.Values {
+			for _, sub := range outcomes {
+				capacity = max(capacity, branchCapacity(sub))
+			}
+		}
+		return capacity
+	}
+	capacity := 0
+	for _, transition := range transitions {
+		capacity = max(capacity, branchCapacity(transition.Branch))
+	}
+	return capacity
+}
+
 // emitCpp writes one machine: its enums, variable and input structs, and
 // the step function.
 func emitCpp(m *Machine) (string, error) {
@@ -142,6 +162,7 @@ func emitCpp(m *Machine) (string, error) {
 	if m.OwnStateType {
 		fmt.Fprintf(&b, "enum class %s : std::uint8_t { %s };\n\n", m.StateType, strings.Join(m.States, ", "))
 	}
+	fmt.Fprintf(&b, "inline constexpr auto %s_initial_state = %s::%s;\n\n", lower, m.StateType, m.Initial)
 
 	fmt.Fprintf(&b, "enum class %sEvent : std::uint8_t {\n", n)
 	for _, e := range m.Events.Keys {
@@ -233,7 +254,12 @@ func emitCpp(m *Machine) (string, error) {
 	fmt.Fprintf(&b, "struct %sStep {\n", n)
 	fmt.Fprintf(&b, "    %s next{};\n    %sVars vars;\n", m.StateType, n)
 	fmt.Fprintf(&b, "    %sTransition transition = %sTransition::none;\n", n, n)
-	fmt.Fprintf(&b, "    std::vector<%sCmd> cmds;\n", n)
+	if m.InlineCommands {
+		fmt.Fprintf(&b, "    std::array<%sCmd, %d> cmds{};\n    std::size_t cmd_count = 0;\n",
+			n, inlineCommandCapacity(m.Transitions))
+	} else {
+		fmt.Fprintf(&b, "    std::vector<%sCmd> cmds;\n", n)
+	}
 	b.WriteString("    LogLevel log_level = LogLevel::Debug;\n    const char* log = nullptr;\n};\n\n")
 
 	fmt.Fprintf(&b, "/// One step of the %s machine. `fx` supplies the effects and externs the\n"+
@@ -262,7 +288,11 @@ func emitCpp(m *Machine) (string, error) {
 			fmt.Fprintf(&b, "%sstep.vars.%s = %s;\n", indent, name, text)
 		}
 		for _, e := range br.Emits {
-			fmt.Fprintf(&b, "%sstep.cmds.push_back({%sCmdKind::%s", indent, n, e.Command)
+			if m.InlineCommands {
+				fmt.Fprintf(&b, "%sstep.cmds[step.cmd_count++] = {%sCmdKind::%s", indent, n, e.Command)
+			} else {
+				fmt.Fprintf(&b, "%sstep.cmds.push_back({%sCmdKind::%s", indent, n, e.Command)
+			}
 			// Arguments in struct order; unset ones stay value-initialised.
 			last := -1
 			for i, a := range argNames {
@@ -277,7 +307,11 @@ func emitCpp(m *Machine) (string, error) {
 					b.WriteString(", {}")
 				}
 			}
-			b.WriteString("});\n")
+			if m.InlineCommands {
+				b.WriteString("};\n")
+			} else {
+				b.WriteString("});\n")
+			}
 		}
 		if br.Log != nil {
 			fmt.Fprintf(&b, "%sstep.log_level = LogLevel::%s;\n", indent, br.Log.Level)
@@ -439,7 +473,7 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Vars.Values[name].Type, "v."+name))
 	}
 	if len(m.Vars.Keys) == 0 {
-		b.WriteString("    (void)v;\n")
+		b.WriteString("    (void)v;\n    r += \"key \\\\in {} |-> key\";\n")
 	}
 	b.WriteString("    r += \"]\";\n}\n\n")
 
@@ -458,7 +492,7 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Input.Values[name].Type, "msg."+name))
 	}
 	if len(m.Input.Keys) == 0 {
-		b.WriteString("    (void)msg;\n")
+		b.WriteString("    (void)msg;\n    r += \"key \\\\in {} |-> key\";\n")
 	}
 	b.WriteString("    r += \"], fx |-> [\";\n")
 	first := true
@@ -478,10 +512,17 @@ func emitCppTrace(b *strings.Builder, m *Machine) {
 		first = false
 		fmt.Fprintf(b, "    r += \"%s%s |-> \"; %s\n", sep, name, traceValue(m.Externs.Values[name].Type, "fx."+name+"_seen"))
 	}
+	if first {
+		b.WriteString("    (void)fx;\n    r += \"key \\\\in {} |-> key\";\n")
+	}
 	fmt.Fprintf(b, "    r += \"], next |-> \\\"\"; r += %s_state_name(step.next);\n", lower)
 	fmt.Fprintf(b, "    r += \"\\\", vars |-> \"; %s_trace_vars(r, step.vars);\n", lower)
 	b.WriteString("    r += \", cmds |-> <<\";\n")
-	b.WriteString("    for (std::size_t i = 0; i < step.cmds.size(); ++i) {\n")
+	count := "step.cmds.size()"
+	if m.InlineCommands {
+		count = "step.cmd_count"
+	}
+	fmt.Fprintf(b, "    for (std::size_t i = 0; i < %s; ++i) {\n", count)
 	b.WriteString("        r += i ? \", \\\"\" : \"\\\"\"; r += cmd_name(step.cmds[i].kind); r += \"\\\"\";\n    }\n")
 	b.WriteString("    r += \">>, transition |-> \\\"\"; r += transition_name(step.transition);\n")
 	b.WriteString("    r += \"\\\"]\";\n    return r;\n}\n\n")

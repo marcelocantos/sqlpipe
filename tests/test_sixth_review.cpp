@@ -40,6 +40,9 @@ using namespace sqlpipe;
 namespace sqlpipe {
 const char* query_watch_state(const QueryWatch&) noexcept;
 }
+namespace sqlpipe::detail {
+extern void (*machine_trace)(const char*, const std::string&);
+}
 
 namespace {
 
@@ -69,6 +72,15 @@ struct Uninstrumented {
     AllocationProbe* previous = allocation_probe;
     Uninstrumented() { allocation_probe = nullptr; }
     ~Uninstrumented() { allocation_probe = previous; }
+};
+
+// Measure the shipped path under allocation faults. The trace harness
+// formats strings and stores records, which would otherwise introduce
+// allocation sites and change failure handling during this test.
+struct ProductionNotify {
+    decltype(detail::machine_trace) trace = detail::machine_trace;
+    ProductionNotify() { detail::machine_trace = nullptr; }
+    ~ProductionNotify() { detail::machine_trace = trace; }
 };
 
 sqlite3_mem_methods sqlite_allocator{};
@@ -353,6 +365,7 @@ TEST_CASE("seventh review: registration dispatches the whole watch and unwinds o
 }
 
 TEST_CASE("seventh review: allocation failure neither leaves a busy statement nor loses delivery") {
+    ProductionNotify production;
     for (bool sustained : {false, true}) {
         CAPTURE(sustained);
         TempDir dir;
@@ -911,6 +924,7 @@ enum class Step {
 };
 
 struct World {
+    ProductionNotify production;
     struct Options {
         bool files = false;     // on disk, with a second connection to each file
         bool wal = false;

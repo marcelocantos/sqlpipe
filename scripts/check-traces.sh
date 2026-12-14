@@ -50,7 +50,8 @@ record_steps() {
     local dir="$1"
     mkdir -p "$dir"
     cp "$formal"/StepTrace.tla "$formal"/StepTrace.cfg "$formal"/StepUncovered.tla \
-        "$formal"/MasterMachine.tla "$formal"/PeerMachine.tla "$formal"/ReplicaMachine.tla "$dir/"
+        "$formal"/MasterMachine.tla "$formal"/NotifyMachine.tla "$formal"/PeerMachine.tla \
+        "$formal"/ReplicaMachine.tla "$dir/"
     if [[ -n "${SQLPIPE_STEP_RECORDS:-}" ]]; then
         cp "$SQLPIPE_STEP_RECORDS" "$dir/StepRecords.tla"
     elif ! SQLPIPE_STEP_TRACE="$dir/StepRecords.tla" "$root/build/sqlpipe_tests" \

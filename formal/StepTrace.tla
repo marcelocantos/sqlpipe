@@ -4,7 +4,7 @@
 \* operator, and the transitions the suite never took. Run by
 \* scripts/check-traces.sh.
 
-EXTENDS MasterMachine, PeerMachine, ReplicaMachine, StepRecords, StepUncovered, TLC
+EXTENDS MasterMachine, NotifyMachine, PeerMachine, ReplicaMachine, StepRecords, StepUncovered, TLC
 
 VARIABLE done
 
@@ -28,6 +28,11 @@ ASSUME \A i \in DOMAIN MasterRecords :
     LET r == MasterRecords[i]
     IN Check("Master", MasterStep(r.state, r.v, r.event, r.msg, r.fx), r)
 ASSUME Covered("Master", MasterTransitions, MasterRecords, MasterUncovered)
+
+ASSUME \A i \in DOMAIN NotifyRecords :
+    LET r == NotifyRecords[i]
+    IN Check("Notify", NotifyStep(r.state, r.v, r.event, r.msg, r.fx), r)
+ASSUME Covered("Notify", NotifyTransitions, NotifyRecords, NotifyUncovered)
 
 ASSUME \A i \in DOMAIN PeerRecords :
     LET r == PeerRecords[i]

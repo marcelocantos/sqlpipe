@@ -241,9 +241,9 @@ ordered reliable channels and in-process tests.
    keeps its sequence, and starts another round. Each round is stateless
    on the master, so an interrupted run resumes from whatever landed.
 
-### Session state machines
+### State machines
 
-The session logic is not hand-written. Each session machine is defined
+The session and notification lifecycles are generated. Each machine is defined
 once in `machines/<name>.yaml` (states, events, guards, variable updates,
 effects with outcomes, emitted commands), and `tools/machgen` generates
 from it the C++ step function in `dist/sqlpipe.cpp` (between the
@@ -680,8 +680,10 @@ skipped. Security scans are declared in `hygiene.yaml`.
   a name something else also uses, a function whose reads are unknown
   (`detail::functions_are_pure`): each gives the wider answer (the
   table whole, every table, every notify), never an empty one.
-- `QueryWatch::Impl::transition` owns the lifecycle shared by the watch
-  and `Database` dispatch. Registration and evaluation exclude reentry.
+- `machines/notify.yaml` defines the lifecycle shared by the watch and
+  `Database` dispatch. Machgen uses inline commands so even failure and
+  publication steps can run without allocation. The executor rejects
+  events with no transition. Registration and evaluation exclude reentry.
   `stage()` and its helpers stay const and write only to `Staged`. After
   staging, `ReadTransaction::end()` checks the release of the watch's
   outermost savepoint, which commits it. Only then does the noexcept

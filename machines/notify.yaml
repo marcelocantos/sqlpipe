@@ -1,0 +1,95 @@
+# Copyright 2026 The sqlpipe Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# QueryWatch and Database share this lifecycle. The executor uses a named
+# outermost SQLite savepoint as the transaction's identity, stages into a
+# private value, and serializes callback dispatch.
+name: Notify
+initial: Idle
+states: [Idle, Registering, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded]
+reject_unhandled: true
+inline_commands: true
+
+vars:
+  owe_all: {type: bool, initial: 'false', desc: every subscription is owed an evaluation}
+  deferred: {type: bool, initial: 'false', desc: a callback asked for another evaluation}
+
+input:
+  acquire: {type: bool, desc: SQLite is in autocommit and a read transaction is needed}
+  autocommit: {type: bool, desc: SQLite is in autocommit after explicit recovery}
+
+commands:
+  acquire_read: {desc: start the watch's own named read transaction}
+  commit_read: {desc: release the watch's outermost savepoint}
+  abort_read: {desc: attempt cleanup using the watch's savepoint name}
+  defer_notify: {desc: combine these invalidations with the follow-up reading after dispatch}
+  evaluate_deferred: {desc: evaluate the combined invalidations now that dispatch has finished}
+
+events:
+  register_query: {desc: register a query before evaluation}
+  registered: {desc: registration succeeded}
+  remove_query: {desc: remove a query while the watch is quiescent}
+  write: {desc: an application write through Database}
+  request_notify: {desc: Database was asked to notify}
+  evaluate: {desc: start a watch evaluation}
+  acquired: {desc: opening the named read transaction succeeded}
+  staged: {desc: the new analysis and results are staged}
+  ended: {desc: the watch's read transaction committed}
+  published: {desc: publication installed all staged state}
+  dispatch: {desc: start the Database callback batch}
+  dispatched: {desc: the callback batch was attempted in order}
+  fault: {desc: fallible work failed}
+  recovered: {desc: no watch read transaction remains to be cleaned up}
+  cleanup_failed: {desc: SQLite refused cleanup of the watch's read transaction}
+  restore: {desc: check for autocommit after failed cleanup}
+
+transitions:
+  - {name: start_registration, on: register_query, from: [Idle], to: Registering}
+  - {name: finish_registration, on: registered, from: [Registering], to: Idle}
+  - {name: remove, on: remove_query, from: [Idle, Stranded], to: same}
+  - {name: accept_write, on: write, from: [Idle, Dispatching, Stranded], to: same}
+  - {name: accept_notify, on: request_notify, from: [Idle, Stranded], to: same}
+  - name: defer
+    on: request_notify
+    from: [Dispatching]
+    to: same
+    updates: {deferred: 'true'}
+    emits: [defer_notify]
+
+  - name: start_read
+    on: evaluate
+    from: [Idle]
+    guard: msg.acquire
+    to: Acquiring
+    emits: [acquire_read]
+  - {name: start_staging, on: evaluate, from: [Idle], to: Staging}
+  - {name: stage_owned, on: acquired, from: [Acquiring], to: StagingOwned}
+  - {name: finish_staging, on: staged, from: [Staging], to: Publishing}
+  - {name: end_read, on: staged, from: [StagingOwned], to: Ending, emits: [commit_read]}
+  - {name: finish_read, on: ended, from: [Ending], to: Publishing}
+  - {name: finish_publication, on: published, from: [Publishing], to: Idle, updates: {owe_all: 'false'}}
+  - {name: start_dispatch, on: dispatch, from: [Idle], to: Dispatching}
+  - name: dispatch_deferred
+    on: dispatched
+    from: [Dispatching]
+    guard: deferred
+    to: Idle
+    updates: {deferred: 'false'}
+    emits: [evaluate_deferred]
+  - {name: finish_dispatch, on: dispatched, from: [Dispatching], to: Idle}
+
+  - name: fail_read
+    on: fault
+    from: [Acquiring, StagingOwned, Ending]
+    to: Recovering
+    updates: {owe_all: 'true'}
+    emits: [abort_read]
+  - name: fail_without_read
+    on: fault
+    from: [Registering, Staging]
+    to: Recovering
+    updates: {owe_all: 'true'}
+  - {name: fail_dispatch, on: fault, from: [Dispatching], to: same, updates: {owe_all: 'true'}}
+  - {name: finish_recovery, on: recovered, from: [Recovering], to: Idle}
+  - {name: strand, on: cleanup_failed, from: [Recovering], to: Stranded}
+  - {name: restore, on: restore, from: [Stranded], guard: msg.autocommit, to: Idle}

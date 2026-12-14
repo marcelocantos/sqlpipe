@@ -49,20 +49,26 @@ type Machine struct {
 	StateType string `yaml:"state_type"`
 	// OwnStateType is set when the definition names no existing C++ enum
 	// and the generator emits one.
-	OwnStateType bool               `yaml:"-"`
-	States       []string           `yaml:"states"`
-	Initial      string             `yaml:"initial"`
-	Constants    Ordered[Constant]  `yaml:"constants"`
-	Vars         Ordered[Var]       `yaml:"vars"`
-	Input        Ordered[Field]     `yaml:"input"`
-	Operators    Ordered[Operator]  `yaml:"operators"`
-	Derived      Ordered[Derived]   `yaml:"derived"`
-	Externs      Ordered[Field]     `yaml:"externs"`
-	Effects      Ordered[Effect]    `yaml:"effects"`
-	Commands     Ordered[Command]   `yaml:"commands"`
-	Events       Ordered[Described] `yaml:"events"`
-	Transitions  []Transition       `yaml:"transitions"`
-	Properties   []Property         `yaml:"properties"`
+	OwnStateType bool `yaml:"-"`
+	// RejectUnhandled leaves unmatched events at transition none. The
+	// executor must report the refusal instead of treating it as a step.
+	RejectUnhandled bool `yaml:"reject_unhandled"`
+	// InlineCommands derives a fixed capacity from the longest leaf's
+	// command list, for executors that cannot allocate during a step.
+	InlineCommands bool               `yaml:"inline_commands"`
+	States         []string           `yaml:"states"`
+	Initial        string             `yaml:"initial"`
+	Constants      Ordered[Constant]  `yaml:"constants"`
+	Vars           Ordered[Var]       `yaml:"vars"`
+	Input          Ordered[Field]     `yaml:"input"`
+	Operators      Ordered[Operator]  `yaml:"operators"`
+	Derived        Ordered[Derived]   `yaml:"derived"`
+	Externs        Ordered[Field]     `yaml:"externs"`
+	Effects        Ordered[Effect]    `yaml:"effects"`
+	Commands       Ordered[Command]   `yaml:"commands"`
+	Events         Ordered[Described] `yaml:"events"`
+	Transitions    []Transition       `yaml:"transitions"`
+	Properties     []Property         `yaml:"properties"`
 }
 
 // Property is something the machine must do whatever its environment
@@ -367,6 +373,9 @@ func (m *Machine) validate() error {
 		}
 	}
 
+	if m.RejectUnhandled {
+		return nil
+	}
 	for _, event := range m.Events.Keys {
 		for _, state := range m.States {
 			total := false

@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
             << g_unreadable << " left out:\n"
             << "\\* they carry a number TLC cannot read.\n"
             << "EXTENDS Integers\n";
-        for (const char* machine : {"Master", "Peer", "Replica"}) {
+        for (const char* machine : {"Master", "Notify", "Peer", "Replica"}) {
             out << machine << "Records == <<\n";
             const auto& records = g_records[machine];
             for (auto it = records.begin(); it != records.end(); ++it) {

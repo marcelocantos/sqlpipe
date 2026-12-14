@@ -4,6 +4,7 @@
 \* named here, and for one that is named here and taken.
 
 MasterUncovered == {}
+NotifyUncovered == {}
 PeerUncovered == {}
 
 \* held_later: a released changeset finds the replica no longer Live.

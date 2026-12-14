@@ -3,6 +3,7 @@
 #include "sqlpipe.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -3166,6 +3167,8 @@ namespace sqlpipe::machine {
 
 enum class MasterState : std::uint8_t { Idle, AwaitingRowHashes };
 
+inline constexpr auto master_initial_state = MasterState::Idle;
+
 enum class MasterEvent : std::uint8_t {
     recv_hello,  ///< HelloMsg from a replica
     recv_bucket_hashes,  ///< BucketHashesMsg
@@ -3694,9 +3697,395 @@ MasterStep master_step_traced(MasterState state, const MasterVars& v, MasterEven
     return step;
 }
 
+// Notify session machine. Generated from machines/notify.yaml.
+
+enum class NotifyState : std::uint8_t { Idle, Registering, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded };
+
+inline constexpr auto notify_initial_state = NotifyState::Idle;
+
+enum class NotifyEvent : std::uint8_t {
+    register_query,  ///< register a query before evaluation
+    registered,  ///< registration succeeded
+    remove_query,  ///< remove a query while the watch is quiescent
+    write,  ///< an application write through Database
+    request_notify,  ///< Database was asked to notify
+    evaluate,  ///< start a watch evaluation
+    acquired,  ///< opening the named read transaction succeeded
+    staged,  ///< the new analysis and results are staged
+    ended,  ///< the watch's read transaction committed
+    published,  ///< publication installed all staged state
+    dispatch,  ///< start the Database callback batch
+    dispatched,  ///< the callback batch was attempted in order
+    fault,  ///< fallible work failed
+    recovered,  ///< no watch read transaction remains to be cleaned up
+    cleanup_failed,  ///< SQLite refused cleanup of the watch's read transaction
+    restore,  ///< check for autocommit after failed cleanup
+};
+
+/// Which transition a step took. `none` means the event had no
+/// transition and was dropped.
+enum class NotifyTransition : std::uint8_t {
+    none,
+    start_registration,
+    finish_registration,
+    remove,
+    accept_write,
+    accept_notify,
+    defer,
+    start_read,
+    start_staging,
+    stage_owned,
+    finish_staging,
+    end_read,
+    finish_read,
+    finish_publication,
+    start_dispatch,
+    dispatch_deferred,
+    finish_dispatch,
+    fail_read,
+    fail_without_read,
+    fail_dispatch,
+    finish_recovery,
+    strand,
+    restore,
+};
+
+inline const char* transition_name(NotifyTransition t) {
+    switch (t) {
+    case NotifyTransition::none: return "none";
+    case NotifyTransition::start_registration: return "start_registration";
+    case NotifyTransition::finish_registration: return "finish_registration";
+    case NotifyTransition::remove: return "remove";
+    case NotifyTransition::accept_write: return "accept_write";
+    case NotifyTransition::accept_notify: return "accept_notify";
+    case NotifyTransition::defer: return "defer";
+    case NotifyTransition::start_read: return "start_read";
+    case NotifyTransition::start_staging: return "start_staging";
+    case NotifyTransition::stage_owned: return "stage_owned";
+    case NotifyTransition::finish_staging: return "finish_staging";
+    case NotifyTransition::end_read: return "end_read";
+    case NotifyTransition::finish_read: return "finish_read";
+    case NotifyTransition::finish_publication: return "finish_publication";
+    case NotifyTransition::start_dispatch: return "start_dispatch";
+    case NotifyTransition::dispatch_deferred: return "dispatch_deferred";
+    case NotifyTransition::finish_dispatch: return "finish_dispatch";
+    case NotifyTransition::fail_read: return "fail_read";
+    case NotifyTransition::fail_without_read: return "fail_without_read";
+    case NotifyTransition::fail_dispatch: return "fail_dispatch";
+    case NotifyTransition::finish_recovery: return "finish_recovery";
+    case NotifyTransition::strand: return "strand";
+    case NotifyTransition::restore: return "restore";
+    }
+    return "?";
+}
+
+/// The Notify machine's variables.
+struct NotifyVars {
+    /// every subscription is owed an evaluation
+    bool owe_all = false;
+    /// a callback asked for another evaluation
+    bool deferred = false;
+};
+
+/// Facts about an event that the Notify machine's guards read.
+struct NotifyInput {
+    bool acquire{};  ///< SQLite is in autocommit and a read transaction is needed
+    bool autocommit{};  ///< SQLite is in autocommit after explicit recovery
+};
+
+enum class NotifyCmdKind : std::uint8_t {
+    acquire_read,  ///< start the watch's own named read transaction
+    commit_read,  ///< release the watch's outermost savepoint
+    abort_read,  ///< attempt cleanup using the watch's savepoint name
+    defer_notify,  ///< combine these invalidations with the follow-up reading after dispatch
+    evaluate_deferred,  ///< evaluate the combined invalidations now that dispatch has finished
+};
+
+/// A command the executor must carry out after a step.
+struct NotifyCmd {
+    NotifyCmdKind kind;
+};
+
+/// The result of one step: where the machine goes and what the executor
+/// must do. Nothing is committed until the executor has run `cmds`.
+struct NotifyStep {
+    NotifyState next{};
+    NotifyVars vars;
+    NotifyTransition transition = NotifyTransition::none;
+    std::array<NotifyCmd, 1> cmds{};
+    std::size_t cmd_count = 0;
+    LogLevel log_level = LogLevel::Debug;
+    const char* log = nullptr;
+};
+
+/// One step of the Notify machine. `fx` supplies the effects and externs the
+/// definition names; everything else is decided here.
+template <class Fx>
+NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event,
+                       const NotifyInput& msg, Fx& fx) {
+    using S = NotifyState;
+    NotifyStep step;
+    step.next = state;
+    step.vars = v;
+    (void)msg; (void)fx;
+    switch (event) {
+    case NotifyEvent::register_query:
+        if (state == S::Idle) {
+            step.transition = NotifyTransition::start_registration;
+            step.next = S::Registering;
+            return step;
+        }
+        break;
+    case NotifyEvent::registered:
+        if (state == S::Registering) {
+            step.transition = NotifyTransition::finish_registration;
+            step.next = S::Idle;
+            return step;
+        }
+        break;
+    case NotifyEvent::remove_query:
+        if (state == S::Idle || state == S::Stranded) {
+            step.transition = NotifyTransition::remove;
+            return step;
+        }
+        break;
+    case NotifyEvent::write:
+        if (state == S::Idle || state == S::Dispatching || state == S::Stranded) {
+            step.transition = NotifyTransition::accept_write;
+            return step;
+        }
+        break;
+    case NotifyEvent::request_notify:
+        if (state == S::Idle || state == S::Stranded) {
+            step.transition = NotifyTransition::accept_notify;
+            return step;
+        }
+        if (state == S::Dispatching) {
+            step.transition = NotifyTransition::defer;
+            step.vars.deferred = true;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::defer_notify};
+            return step;
+        }
+        break;
+    case NotifyEvent::evaluate:
+        if ((state == S::Idle) && msg.acquire) {
+            step.transition = NotifyTransition::start_read;
+            step.next = S::Acquiring;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::acquire_read};
+            return step;
+        }
+        if (state == S::Idle) {
+            step.transition = NotifyTransition::start_staging;
+            step.next = S::Staging;
+            return step;
+        }
+        break;
+    case NotifyEvent::acquired:
+        if (state == S::Acquiring) {
+            step.transition = NotifyTransition::stage_owned;
+            step.next = S::StagingOwned;
+            return step;
+        }
+        break;
+    case NotifyEvent::staged:
+        if (state == S::Staging) {
+            step.transition = NotifyTransition::finish_staging;
+            step.next = S::Publishing;
+            return step;
+        }
+        if (state == S::StagingOwned) {
+            step.transition = NotifyTransition::end_read;
+            step.next = S::Ending;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::commit_read};
+            return step;
+        }
+        break;
+    case NotifyEvent::ended:
+        if (state == S::Ending) {
+            step.transition = NotifyTransition::finish_read;
+            step.next = S::Publishing;
+            return step;
+        }
+        break;
+    case NotifyEvent::published:
+        if (state == S::Publishing) {
+            step.transition = NotifyTransition::finish_publication;
+            step.next = S::Idle;
+            step.vars.owe_all = false;
+            return step;
+        }
+        break;
+    case NotifyEvent::dispatch:
+        if (state == S::Idle) {
+            step.transition = NotifyTransition::start_dispatch;
+            step.next = S::Dispatching;
+            return step;
+        }
+        break;
+    case NotifyEvent::dispatched:
+        if ((state == S::Dispatching) && v.deferred) {
+            step.transition = NotifyTransition::dispatch_deferred;
+            step.next = S::Idle;
+            step.vars.deferred = false;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::evaluate_deferred};
+            return step;
+        }
+        if (state == S::Dispatching) {
+            step.transition = NotifyTransition::finish_dispatch;
+            step.next = S::Idle;
+            return step;
+        }
+        break;
+    case NotifyEvent::fault:
+        if (state == S::Acquiring || state == S::StagingOwned || state == S::Ending) {
+            step.transition = NotifyTransition::fail_read;
+            step.next = S::Recovering;
+            step.vars.owe_all = true;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::abort_read};
+            return step;
+        }
+        if (state == S::Registering || state == S::Staging) {
+            step.transition = NotifyTransition::fail_without_read;
+            step.next = S::Recovering;
+            step.vars.owe_all = true;
+            return step;
+        }
+        if (state == S::Dispatching) {
+            step.transition = NotifyTransition::fail_dispatch;
+            step.vars.owe_all = true;
+            return step;
+        }
+        break;
+    case NotifyEvent::recovered:
+        if (state == S::Recovering) {
+            step.transition = NotifyTransition::finish_recovery;
+            step.next = S::Idle;
+            return step;
+        }
+        break;
+    case NotifyEvent::cleanup_failed:
+        if (state == S::Recovering) {
+            step.transition = NotifyTransition::strand;
+            step.next = S::Stranded;
+            return step;
+        }
+        break;
+    case NotifyEvent::restore:
+        if ((state == S::Stranded) && msg.autocommit) {
+            step.transition = NotifyTransition::restore;
+            step.next = S::Idle;
+            return step;
+        }
+        break;
+    }
+    return step;
+}
+
+inline const char* notify_state_name(NotifyState s) {
+    switch (s) {
+    case NotifyState::Idle: return "Idle";
+    case NotifyState::Registering: return "Registering";
+    case NotifyState::Acquiring: return "Acquiring";
+    case NotifyState::Staging: return "Staging";
+    case NotifyState::StagingOwned: return "StagingOwned";
+    case NotifyState::Ending: return "Ending";
+    case NotifyState::Publishing: return "Publishing";
+    case NotifyState::Dispatching: return "Dispatching";
+    case NotifyState::Recovering: return "Recovering";
+    case NotifyState::Stranded: return "Stranded";
+    }
+    return "?";
+}
+
+inline const char* event_name(NotifyEvent e) {
+    switch (e) {
+    case NotifyEvent::register_query: return "register_query";
+    case NotifyEvent::registered: return "registered";
+    case NotifyEvent::remove_query: return "remove_query";
+    case NotifyEvent::write: return "write";
+    case NotifyEvent::request_notify: return "request_notify";
+    case NotifyEvent::evaluate: return "evaluate";
+    case NotifyEvent::acquired: return "acquired";
+    case NotifyEvent::staged: return "staged";
+    case NotifyEvent::ended: return "ended";
+    case NotifyEvent::published: return "published";
+    case NotifyEvent::dispatch: return "dispatch";
+    case NotifyEvent::dispatched: return "dispatched";
+    case NotifyEvent::fault: return "fault";
+    case NotifyEvent::recovered: return "recovered";
+    case NotifyEvent::cleanup_failed: return "cleanup_failed";
+    case NotifyEvent::restore: return "restore";
+    }
+    return "?";
+}
+
+inline const char* cmd_name(NotifyCmdKind k) {
+    switch (k) {
+    case NotifyCmdKind::acquire_read: return "acquire_read";
+    case NotifyCmdKind::commit_read: return "commit_read";
+    case NotifyCmdKind::abort_read: return "abort_read";
+    case NotifyCmdKind::defer_notify: return "defer_notify";
+    case NotifyCmdKind::evaluate_deferred: return "evaluate_deferred";
+    }
+    return "?";
+}
+
+/// `fx` for a recorded step: passes every call through and keeps what it
+/// returned. An effect the step did not consult stays "-", an extern 0.
+template <class Fx>
+struct NotifyTraced {
+    Fx& fx;
+};
+
+inline void notify_trace_vars(std::string& r, const NotifyVars& v) {
+    r += "[";
+    r += "owe_all |-> "; detail::trace_bool(r, v.owe_all);
+    r += ", deferred |-> "; detail::trace_bool(r, v.deferred);
+    r += "]";
+}
+
+/// One step as a TLA+ record: what went in, what the effects and externs
+/// returned, and what came out.
+template <class Fx>
+std::string notify_trace_record(NotifyState state, const NotifyVars& v, NotifyEvent event,
+        const NotifyInput& msg, const NotifyTraced<Fx>& fx, const NotifyStep& step) {
+    std::string r = "[state |-> \"";
+    r += notify_state_name(state);
+    r += "\", v |-> "; notify_trace_vars(r, v);
+    r += ", event |-> \""; r += event_name(event);
+    r += "\", msg |-> [";
+    r += "acquire |-> "; detail::trace_bool(r, msg.acquire);
+    r += ", autocommit |-> "; detail::trace_bool(r, msg.autocommit);
+    r += "], fx |-> [";
+    (void)fx;
+    r += "key \\in {} |-> key";
+    r += "], next |-> \""; r += notify_state_name(step.next);
+    r += "\", vars |-> "; notify_trace_vars(r, step.vars);
+    r += ", cmds |-> <<";
+    for (std::size_t i = 0; i < step.cmd_count; ++i) {
+        r += i ? ", \"" : "\""; r += cmd_name(step.cmds[i].kind); r += "\"";
+    }
+    r += ">>, transition |-> \""; r += transition_name(step.transition);
+    r += "\"]";
+    return r;
+}
+
+/// notify_step, recorded when a trace sink is set (a test seam).
+template <class Fx>
+NotifyStep notify_step_traced(NotifyState state, const NotifyVars& v, NotifyEvent event,
+        const NotifyInput& msg, Fx& fx) {
+    if (!detail::machine_trace) return notify_step(state, v, event, msg, fx);
+    NotifyTraced<Fx> traced{fx};
+    auto step = notify_step(state, v, event, msg, traced);
+    detail::machine_trace("Notify", notify_trace_record(state, v, event, msg, traced, step));
+    return step;
+}
+
 // Peer session machine. Generated from machines/peer.yaml.
 
 enum class PeerState : std::uint8_t { Init, Negotiating, NegotiatingMaster, NegotiatingReplica, Diffing, DiffingMaster, DiffingReplica, Live, Error, ErrorMaster, ErrorReplica, ErrorBoth };
+
+inline constexpr auto peer_initial_state = PeerState::Init;
 
 enum class PeerEvent : std::uint8_t {
     call_start,  ///< Peer::start()
@@ -4489,6 +4878,8 @@ PeerStep peer_step_traced(PeerState state, const PeerVars& v, PeerEvent event,
 }
 
 // Replica session machine. Generated from machines/replica.yaml.
+
+inline constexpr auto replica_initial_state = Replica::State::Init;
 
 enum class ReplicaEvent : std::uint8_t {
     start,  ///< the Replica object is created on its database
@@ -10029,72 +10420,45 @@ struct QueryWatch::Impl {
     // New registrations wait here until a whole evaluation succeeds.
     // A failed notify owes all subscriptions, even when allocation fails.
     std::set<SubscriptionId> pending;
-    bool owe_all = false;
     SubscriptionId next_sub_id = 1;
 
-    enum class State {
-        Idle, Registering, Acquiring, Staging, StagingOwned, Ending,
-        Publishing, Dispatching, Recovering, Stranded,
-    };
-    State state = State::Idle;
+    using State = machine::NotifyState;
+    using Event = machine::NotifyEvent;
+    using Command = machine::NotifyCmdKind;
+    State state = machine::notify_initial_state;
+    machine::NotifyVars lifecycle;
 
-    static const char* name(State state) noexcept {
-        switch (state) {
-            case State::Idle: return "Idle";
-            case State::Registering: return "Registering";
-            case State::Acquiring: return "Acquiring";
-            case State::Staging: return "Staging";
-            case State::StagingOwned: return "StagingOwned";
-            case State::Ending: return "Ending";
-            case State::Publishing: return "Publishing";
-            case State::Dispatching: return "Dispatching";
-            case State::Recovering: return "Recovering";
-            case State::Stranded: return "Stranded";
-        }
-        return "unknown";
-    }
-
-    // The sole writer of the phase. A rejected edge leaves the phase and
-    // its obligations alone. Application SQL can reenter while SQLite
-    // prepares or steps, so const staging also needs this runtime boundary.
-    void transition(State next) {
-        using enum State;
-        const bool allowed = [&] {
-            switch (state) {
-                case Idle: return next == Registering || next == Acquiring ||
-                                  next == Staging || next == Dispatching;
-                case Registering: return next == Idle || next == Recovering;
-                case Acquiring: return next == StagingOwned || next == Recovering;
-                case Staging: return next == Publishing || next == Recovering;
-                case StagingOwned: return next == Ending || next == Recovering;
-                case Ending: return next == Publishing || next == Recovering;
-                case Publishing: return next == Idle;
-                case Dispatching: return next == Idle || next == Dispatching;
-                case Recovering: return next == Idle || next == Stranded;
-                case Stranded: return next == Idle && sqlite3_get_autocommit(db) != 0;
-            }
-            return false;
-        }();
-        if (!allowed) {
-            throw Error(ErrorCode::InvalidState,
-                        std::string("query watch cannot transition from ") + name(state) +
-                        " to " + name(next));
-        }
-        // Dispatching -> Dispatching records a callback or deferral failure
-        // without interrupting delivery of the already published batch.
-        if (next == Recovering || (state == Dispatching && next == Dispatching)) owe_all = true;
-        state = next;
-    }
-
-    bool quiescent() const noexcept { return state == State::Idle || state == State::Stranded; }
-
-    void resume() {
-        if (state != State::Stranded) return;
-        if (sqlite3_get_autocommit(db) == 0) {
+    [[noreturn]] void refuse(Event event) const {
+        if (event == Event::restore) {
             throw Error(ErrorCode::QueryFailed,
                         "subscriptions: read transaction cleanup failed; restore autocommit before notifying");
         }
-        transition(State::Idle);
+        throw Error(ErrorCode::InvalidState,
+                    std::string("query watch cannot ") + machine::event_name(event) +
+                    " while " + machine::notify_state_name(state));
+    }
+
+    bool permits(Event event) const noexcept {
+        return machine::notify_step(state, lifecycle, event, {}, *this).transition !=
+               machine::NotifyTransition::none;
+    }
+
+    // Install only a step accepted by machines/notify.yaml. Its inline
+    // commands and variables require no allocation, including on faults.
+    std::optional<Command> transition(Event event, const machine::NotifyInput& facts = {}) {
+        const auto step = machine::notify_step_traced(state, lifecycle, event, facts, *this);
+        static_assert(decltype(step.cmds){}.size() == 1, "notify executes one command per step");
+        if (step.transition == machine::NotifyTransition::none) refuse(event);
+        state = step.next;
+        lifecycle = step.vars;
+        if (step.cmd_count == 0) return std::nullopt;
+        return step.cmds.front().kind;
+    }
+
+    void resume() {
+        if (state == State::Stranded) {
+            transition(Event::restore, {.autocommit = sqlite3_get_autocommit(db) != 0});
+        }
     }
 
     struct Registration {
@@ -10102,11 +10466,15 @@ struct QueryWatch::Impl {
         int exceptions = std::uncaught_exceptions();
         explicit Registration(Impl& watch) : watch(watch) {
             watch.resume();
-            watch.transition(State::Registering);
+            watch.transition(Event::register_query);
         }
         ~Registration() {
-            if (std::uncaught_exceptions() > exceptions) watch.transition(State::Recovering);
-            watch.transition(State::Idle);
+            if (std::uncaught_exceptions() > exceptions) {
+                watch.transition(Event::fault);
+                watch.transition(Event::recovered);
+            } else {
+                watch.transition(Event::registered);
+            }
         }
     };
 
@@ -10560,44 +10928,42 @@ struct QueryWatch::Impl {
     std::vector<QueryResult> evaluate_invalidated(
             const std::set<std::string>& affected,
             const Changeset* changeset = nullptr, bool all = false) {
-        using enum State;
         resume();
         const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
         const bool acquire = versioned && sqlite3_get_autocommit(db) != 0;
-        transition(acquire ? Acquiring : Staging);
+        const auto start = transition(Event::evaluate, {.acquire = acquire});
         Staged staged;
         try {
-            if (state == Acquiring) {
+            if (start == Command::acquire_read) {
                 reading.begin(db);
-                transition(StagingOwned);
+                transition(Event::acquired);
             }
-            staged = stage(affected, changeset, versioned, state == StagingOwned, all);
-            if (state == StagingOwned) {
-                transition(Ending);
+            const bool owned = state == State::StagingOwned;
+            staged = stage(affected, changeset, versioned, owned, all);
+            if (!owned && versioned && sqlite3_get_autocommit(db) != 0) {
+                // SQLite can abort a caller's transaction on its own.
+                throw Error(ErrorCode::QueryFailed,
+                            "subscriptions: the application's transaction ended during evaluation");
+            }
+            if (transition(Event::staged) == Command::commit_read) {
                 reading.end(db);
                 if (sqlite3_get_autocommit(db) == 0) {
                     throw Error(ErrorCode::QueryFailed,
                                 "subscriptions: releasing the read savepoint did not end its transaction");
                 }
-            } else if (versioned && sqlite3_get_autocommit(db) != 0) {
-                // SQLite can abort a caller's transaction on its own.
-                throw Error(ErrorCode::QueryFailed,
-                            "subscriptions: the application's transaction ended during evaluation");
+                transition(Event::ended);
             }
         } catch (...) {
-            const bool may_own = state == Acquiring || state == StagingOwned || state == Ending;
-            transition(Recovering);
-            if (!may_own || reading.abandon(db)) {
-                transition(Idle);
+            if (transition(Event::fault) != Command::abort_read || reading.abandon(db)) {
+                transition(Event::recovered);
                 throw;
             }
-            transition(Stranded);
+            transition(Event::cleanup_failed);
             throw Error(ErrorCode::QueryFailed,
                         "subscriptions: read transaction could not be ended; restore autocommit before notifying");
         }
-        transition(Publishing);
         auto results = publish(std::move(staged));
-        transition(Idle);
+        transition(Event::published);
         return results;
     }
 
@@ -10701,7 +11067,6 @@ struct QueryWatch::Impl {
             unsettled = staged.unsettled;
         }
         pending.clear();
-        owe_all = false;
         return std::move(staged.results);
     }
 
@@ -10709,7 +11074,7 @@ struct QueryWatch::Impl {
     /// and those it invalidates.
     std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
                                       const Changeset* changeset, bool all) const {
-        if (all || owe_all) {
+        if (all || lifecycle.owe_all) {
             std::set<SubscriptionId> owed;
             for (const auto& [id, _] : subscriptions) owed.insert(id);
             return owed;
@@ -10960,17 +11325,13 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
 }
 
 void QueryWatch::unsubscribe(SubscriptionId id) {
-    if (!impl_->quiescent()) {
-        throw Error(ErrorCode::InvalidState,
-                    std::string("cannot remove a subscription while the query watch is ") +
-                    Impl::name(impl_->state));
-    }
+    impl_->transition(Impl::Event::remove_query);
     impl_->erase_subscription(id);
 }
 
 // Test seam, kept out of the public API.
 const char* query_watch_state(const QueryWatch& watch) noexcept {
-    return QueryWatch::Impl::name(watch.impl_->state);
+    return machine::notify_state_name(watch.impl_->state);
 }
 
 std::vector<QueryResult> QueryWatch::notify(
@@ -11598,10 +11959,10 @@ struct Database::Impl {
     std::map<SubscriptionId, std::shared_ptr<SubscriptionCallback>> callbacks;
     std::set<std::string>       dirty_tables;
     bool                        cancellations = false;
-    bool                        deferred = false;
     bool                        deferred_all = false;
     std::set<std::string>       deferred_tables;
-    using State = QueryWatch::Impl::State;
+    using Event = QueryWatch::Impl::Event;
+    using Command = QueryWatch::Impl::Command;
 
     Impl(sqlite3* db_) : db(db_), watch(db_) {}
 #ifdef SQLPIPE_HAVE_POSTGRES
@@ -11621,16 +11982,9 @@ struct Database::Impl {
 #endif
     }
 
-    void require_outside_evaluation() const {
-        if (!watch.impl_->quiescent() && watch.impl_->state != State::Dispatching) {
-            throw Error(ErrorCode::InvalidState,
-                        "cannot write, register or notify a database while its query watch is evaluating");
-        }
-    }
-
     void unsubscribe(SubscriptionId id) noexcept {
         const auto it = callbacks.find(id);
-        if (!watch.impl_->quiescent()) {
+        if (!watch.impl_->permits(Event::remove_query)) {
             // A handle can die while staging or dispatching. Suppress its
             // callback immediately and remove the watch entry on exit.
             if (it != callbacks.end()) {
@@ -11670,15 +12024,13 @@ struct Database::Impl {
     }
 
     void notify(const std::set<std::string>& tables, bool all = false) {
-        require_outside_evaluation();
-        if (watch.impl_->state == State::Dispatching) {
-            deferred = true;
+        if (watch.impl_->transition(Event::request_notify) == Command::defer_notify) {
             deferred_all = deferred_all || all;
             if (deferred_all) return;
             try {
                 deferred_tables.insert(tables.begin(), tables.end());
             } catch (...) {
-                watch.impl_->transition(State::Dispatching);
+                watch.impl_->transition(Event::fault);
                 throw;
             }
             return;
@@ -11687,7 +12039,7 @@ struct Database::Impl {
         auto results = evaluate(tables, all);
         std::exception_ptr failed;
         for (;;) {
-            watch.impl_->transition(State::Dispatching);
+            watch.impl_->transition(Event::dispatch);
             for (const auto& r : results) {
                 const auto it = callbacks.find(r.id);
                 if (it == callbacks.end() || !it->second) continue;
@@ -11697,17 +12049,16 @@ struct Database::Impl {
                     (*callback)(r);
                 } catch (...) {
                     if (!failed) failed = std::current_exception();
-                    watch.impl_->transition(State::Dispatching);
+                    watch.impl_->transition(Event::fault);
                 }
             }
-            watch.impl_->transition(State::Idle);
+            const auto followup = watch.impl_->transition(Event::dispatched);
             clear_cancellations();
-            if (!deferred) break;
+            if (followup != Command::evaluate_deferred) break;
 
             // A later delta is made only after every recipient has had
             // the earlier batch. Combine writes from the current dispatch
             // into one follow-up reading.
-            deferred = false;
             const bool next_all = std::exchange(deferred_all, false);
             std::set<std::string> next;
             next.swap(deferred_tables);
@@ -12173,7 +12524,7 @@ Database::Database(Database&&) noexcept = default;
 Database& Database::operator=(Database&&) noexcept = default;
 
 void Database::exec(const std::string& sql) {
-    impl_->require_outside_evaluation();
+    impl_->watch.impl_->transition(Impl::Event::write);
     auto tsql = impl_->transpile(sql);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -12214,7 +12565,7 @@ void Database::exec(const std::string& sql) {
 }
 
 void Database::exec(const std::string& sql, const std::vector<Value>& params) {
-    impl_->require_outside_evaluation();
+    impl_->watch.impl_->transition(Impl::Event::write);
     if (impl_->engine != Engine::Sqlite) {
         throw Error(ErrorCode::InvalidState,
                     "bound parameters are not supported on the Postgres engine");
@@ -12291,9 +12642,9 @@ Subscription Database::subscribe(const std::string& sql,
 Subscription Database::subscribe(const std::string& sql,
                                   SubscribeOptions options,
                                   SubscriptionCallback cb) {
-    impl_->require_outside_evaluation();
-    if (impl_->watch.impl_->state == Impl::State::Dispatching) {
-        throw Error(ErrorCode::InvalidState, "cannot register a subscription during callback dispatch");
+    impl_->watch.impl_->resume();
+    if (!impl_->watch.impl_->permits(Impl::Event::register_query)) {
+        impl_->watch.impl_->refuse(Impl::Event::register_query);
     }
     auto sub = std::make_unique<Subscription::Impl>();
     auto callback = std::make_shared<SubscriptionCallback>(std::move(cb));
