@@ -377,6 +377,27 @@ TEST_CASE("postgres diff sync after disconnect (T34.3)") {
     CHECK(replica_db.scalar("SELECT name FROM items WHERE id = 2") == "b");
 }
 
+// A key near 2^52 once meant 2^42 bucket queries: buckets are now found
+// from the rows that exist (tests/test_field_faults.cpp has the SQLite side).
+TEST_CASE("postgres: a sparse key costs what its rows cost") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kItems);
+    replica_db.exec(kItems);
+    master_db.exec("INSERT INTO items (id, name, qty) VALUES "
+                   "(1, 'low', 1), (4503599627370496, 'high', 2), "
+                   "(-4503599627370496, 'negative', 3)");
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.count("items") == 3);
+}
+
 TEST_CASE("postgres already-in-sync reconnect (T34.3)") {
     if (!server_ready()) {
         MESSAGE("no Postgres server — skipped");
