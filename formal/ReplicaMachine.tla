@@ -9,7 +9,7 @@ EXTENDS Integers, Sequences
 ReplicaStates == {"Init", "Handshake", "DiffBuckets", "DiffRows", "Live", "Error"}
 ReplicaInitialState == "Init"
 
-ReplicaInitialVars == [seq |-> 0, round |-> 0, round_open |-> FALSE, wire_version |-> 9, dirty |-> FALSE, unpaired |-> 0]
+ReplicaInitialVars == [seq |-> 0, round |-> 0, round_open |-> FALSE, wire_version |-> 9, dirty |-> FALSE, cleared |-> FALSE, unpaired |-> 0]
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
@@ -19,11 +19,12 @@ ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
 ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
 
-ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
+ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch_in_round", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
 
 ReplicaApplyDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "failed"}
 ReplicaApplyChangesetOutcomes == {"ok", "refused", "failed"}
+ReplicaClearRowsOutcomes == {"ok", "failed"}
 ReplicaResolveSchemaOutcomes == {"resolved", "unresolved"}
 
 \* One step. `fx` gives each effect's outcome and each extern's value.
@@ -92,14 +93,26 @@ ReplicaStep(state, v, event, msg, fx) ==
             [] fx.apply_partial_diff = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>]
             [] fx.apply_partial_diff = "failed" ->
+                 IF ~(v.cleared) THEN
+                   (CASE fx.clear_rows = "ok" ->
+                          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE, !.cleared = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff", "clear_rows">>]
+                     [] fx.clear_rows = "failed" ->
+                          [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff", "clear_rows">>])
+                 ELSE
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>])
         ELSE
         IF state \in {"DiffRows", "DiffBuckets", "Live"} THEN
           (CASE fx.apply_diff = "ok" ->
-                 [next |-> "Live", vars |-> [v EXCEPT !.seq = msg.seq, !.round_open = FALSE, !.dirty = FALSE, !.unpaired = (IF ((state /= "DiffRows") /\ (msg.round = 0)) THEN (v.unpaired + 1) ELSE v.unpaired)], cmds |-> <<"send_ack_msg", "release_held">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
+                 [next |-> "Live", vars |-> [v EXCEPT !.seq = msg.seq, !.round_open = FALSE, !.dirty = FALSE, !.cleared = FALSE, !.unpaired = (IF ((state /= "DiffRows") /\ (msg.round = 0)) THEN (v.unpaired + 1) ELSE v.unpaired)], cmds |-> <<"send_ack_msg", "release_held">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
             [] fx.apply_diff = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
             [] fx.apply_diff = "failed" ->
+                 IF ~(v.cleared) THEN
+                   (CASE fx.clear_rows = "ok" ->
+                          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE, !.cleared = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "diff_complete", ran |-> <<"apply_diff", "clear_rows">>]
+                     [] fx.clear_rows = "failed" ->
+                          [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff", "clear_rows">>])
+                 ELSE
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>])
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
@@ -108,7 +121,7 @@ ReplicaStep(state, v, event, msg, fx) ==
           [next |-> state, vars |-> v, cmds |-> <<"send_ack_msg">>, transition |-> "changeset_duplicate", ran |-> <<>>]
         ELSE
         IF state \in {"Live"} /\ (msg.seq /= (v.seq + 1)) THEN
-          [next |-> state, vars |-> v, cmds |-> <<"raise_seq_gap">>, transition |-> "changeset_gap", ran |-> <<>>]
+          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"hold_changeset", "send_bucket_hashes">>, transition |-> "changeset_gap", ran |-> <<>>]
         ELSE
         IF state \in {"Live"} THEN
           (CASE fx.apply_changeset = "ok" ->
@@ -147,6 +160,12 @@ ReplicaStep(state, v, event, msg, fx) ==
                  [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "error_schema_changed", ran |-> <<"resolve_schema">>]
             [] fx.resolve_schema = "unresolved" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_schema_changed", ran |-> <<"resolve_schema">>])
+        ELSE
+        IF state \in {"DiffBuckets", "DiffRows"} /\ msg.schema_mismatch THEN
+          (CASE fx.resolve_schema = "resolved" ->
+                 [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "error_schema_mismatch_in_round", ran |-> <<"resolve_schema">>]
+            [] fx.resolve_schema = "unresolved" ->
+                 [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_schema_mismatch_in_round", ran |-> <<"resolve_schema">>])
         ELSE
         IF msg.schema_mismatch THEN
           (CASE fx.resolve_schema = "resolved" ->

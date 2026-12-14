@@ -1120,15 +1120,15 @@ TEST_CASE("fan-out: replicas at different seqs receive correct data") {
     CHECK(r2.current_seq() == 1);
 
     // Flush 3 — send to both. r2 is behind (seq 1, expects 2, gets 3).
-    // Should reject with a seq gap error.
+    // It holds the changeset and starts a round, applying nothing yet.
     master_db.exec("INSERT INTO t1 VALUES (3, 'c')");
     msgs = master.flush();
     for (auto& m : msgs) r1.handle_message(m.msg);
     CHECK(r1.current_seq() == 3);
     CHECK(r1_db.count("t1") == 3);
 
-    // r2 rejects the out-of-order changeset.
-    CHECK_THROWS_AS(r2.handle_message(msgs[0].msg), Error);
+    CHECK(r2.handle_message(msgs[0].msg).messages.size() == 1);
+    CHECK(r2.state() == Replica::State::DiffBuckets);
     CHECK(r2.current_seq() == 1);    // unchanged
     CHECK(r2_db.count("t1") == 1);   // unchanged
 

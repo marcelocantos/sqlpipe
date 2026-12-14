@@ -423,14 +423,18 @@ TEST_CASE("fault-suite: best-effort loss is recovered, reliable reorder is not a
     auto second = master.flush();
     auto seq_before = replica.current_seq();
     auto rows_before = dump(replica_db.db, kWatchSql);
-    CHECK_THROWS_AS(replica.handle_message(second[0].msg), Error);
+    // Out of order: held, and a round starts, with nothing applied.
+    auto round = replica.handle_message(second[0].msg).messages;
+    CHECK(round.size() == 1);
     CHECK(replica.current_seq() == seq_before);
     CHECK(persisted_seq(replica_db.db) == seq_before);
     CHECK(dump(replica_db.db, kWatchSql) == rows_before);
-    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.state() == Replica::State::DiffBuckets);
 
     for (const auto& msg : first) replica.handle_message(msg.msg);
     for (const auto& msg : second) replica.handle_message(msg.msg);
+    pump(master, replica, round);
+    CHECK(replica.state() == Replica::State::Live);
     CHECK(dump(replica_db.db, kWatchSql) == dump(shadow.db, kWatchSql));
     CHECK(dump(replica_db.db, kWatchSql) == log.replay(kSchema));
 }

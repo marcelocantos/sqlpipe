@@ -48,7 +48,8 @@
  Not modelled: the hello handshake (converge() is the documented path, and
  hello assumes an ordered channel, which this network is not), protocol 7,
  on_schema_mismatch on either side, a migration that fails, a failure
- while applying a held changeset, an untracked table in a diff build, AckMsg, exclusive_replica,
+ while applying a held changeset, a failure to clear the tables after a
+ failed diff, an untracked table in a diff build, AckMsg, exclusive_replica,
  scopes, and the Postgres engine.
  *****************************************************************************)
 
@@ -475,6 +476,8 @@ MasterRecv(m, rest, base) ==
 ReplicaFx(r, outcome, resolve) ==
     [apply_diff |-> outcome, apply_partial_diff |-> outcome,
      apply_changeset |-> outcome, resolve_schema |-> resolve,
+     \* Clearing the tables after a failed diff succeeds here (see the header).
+     clear_rows |-> "ok",
      fresh_round |-> RoundId(r, r_used[r] + 1),
      \* What the database holds beside the rows: the machine's `seq` and
      \* `dirty` mirror it, each written in the transaction that moves it.
@@ -531,7 +534,11 @@ Released(r, st, v, rows, held) ==
 \* a schema mismatch was decided, if the step asked.
 ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
     LET applied == Applies(step) /\ outcome = "ok"
-        rows0 == IF applied THEN (r_rows[r] \cup got.adds) \ got.dels ELSE r_rows[r]
+        \* A diff that failed was rolled back; clear_rows then empties the
+        \* tables, in a transaction that also stores `dirty`.
+        cleared == \E i \in DOMAIN step.ran : step.ran[i] = "clear_rows"
+        rows0 == IF cleared THEN {}
+                 ELSE IF applied THEN (r_rows[r] \cup got.adds) \ got.dels ELSE r_rows[r]
         \* Resolving a mismatch leaves the replica on the master's schema:
         \* it migrated, or it was there already.
         schema == IF (\E i \in DOMAIN step.ran : step.ran[i] = "resolve_schema")
@@ -555,11 +562,11 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
     /\ r_held' = [r_held EXCEPT ![r] = after.held]
     /\ r_schema' = [r_schema EXCEPT ![r] = schema]
-    \* handle_message throws when a changeset skips a sequence number and
-    \* when an effect is refused or fails. The application then knows.
+    \* handle_message throws when an effect is refused or fails and the
+    \* replica does not recover by itself. The application then knows.
     /\ r_alarm' = [r_alarm EXCEPT ![r] =
                       IF starts THEN FALSE
-                      ELSE @ \/ Has(step.cmds, "raise_seq_gap") \/ Has(step.cmds, "rethrow")]
+                      ELSE @ \/ Has(step.cmds, "rethrow")]
     /\ net' = rest
          \cup (IF starts
                THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars),

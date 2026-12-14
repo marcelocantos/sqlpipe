@@ -374,7 +374,9 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Schema policy.** A replica refuses a schema mismatch by default
   (`SchemaPolicy::Refuse`). Under `Adopt` it migrates to the master's
   schema, but only the tables in its `table_filter`, with their indexes
-  and triggers (views only when there is no filter). A Peer's inner
+  and triggers (views only when there is no filter). Adopted means the
+  fingerprints then match: a filtered replica that leaves out a table the
+  master replicates still differs, and stops with an error saying so. A Peer's inner
   Replica filters to the other side's tables, so adoption can never touch
   what this side owns. A protocol-9 master sends the fuller schema
   (`get_adoptable_schema_sql`); a protocol-7 one sends tables only.
@@ -404,6 +406,13 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   begun when its buckets are compared: the diff carries what that session
   recorded, which is what was written since. The master's own session
   began earlier and cannot say that.
+- **A failed diff.** A diff applies the rows it deletes, then deletes the
+  rows its patchset rewrites, then inserts (`apply_diff_rows`), so a
+  UNIQUE value moving between rows never collides on the way; a row the
+  replica's constraints refuse is reported with its table and key. A diff
+  that still fails clears the replicated tables (`clear_rows`, which also
+  stores `dirty`) and starts a round from empty, once: `cleared` in
+  machines/replica.yaml stops a second clear until a complete diff lands.
 - **Session extension**: `sqlite3session_*` / `sqlite3changeset_apply`.
 - **Pimpl**: `Master`, `Replica`, `Peer`, `Relay`, `Database`,
   `QueryWatch` hide `Impl`. The public header is **not**
@@ -438,8 +447,9 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   notices by `PRAGMA data_version`. For either, the master makes a
   **mark** (`Master::Impl::mark_untracked_change`): it takes the next
   sequence number and gives it to no changeset. A replica below a mark
-  cannot pass it by applying changesets (it sees a sequence gap, which
-  `handle_message` throws); only a diff takes it past. So a replica that
+  cannot pass it by applying changesets: it sees a sequence gap, holds the
+  changeset and starts a round (`changeset_gap` in machines/replica.yaml,
+  not an error); only a diff takes it past. So a replica that
   reports a sequence above the mark got there by a diff made after the
   rows changed. `untrusted_through` is the last mark: a replica at or
   below it is made to diff instead of being answered from its sequence

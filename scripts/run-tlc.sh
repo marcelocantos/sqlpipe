@@ -281,4 +281,9 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
     ReplicaMachine 'cmds |-> <<"hold_changeset">>, transition |-> "changeset_early"' \
                    'cmds |-> <<>>, transition |-> "changeset_early"'
 
-echo "tlc: 19 configurations passed; 21 mutants failed as they must"
+# A replica that clears its tables after a failed diff must run its next
+# round dirty, or it acknowledges the master's history over rows it emptied.
+check_mutant cleared-without-dirty SyncFaults "$live_broken" \
+    ReplicaMachine '!.dirty = TRUE, !.cleared = TRUE' '!.cleared = TRUE'
+
+echo "tlc: 19 configurations passed; 22 mutants failed as they must"

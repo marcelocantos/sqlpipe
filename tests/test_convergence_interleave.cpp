@@ -739,8 +739,10 @@ TEST_CASE("schema change: a changeset under the new schema does not carry a repl
     REQUIRE(std::holds_alternative<ChangesetMsg>(out[1].msg));
 
     // The transport delivers the changeset first. It used to be "applied":
-    // the sequence moved and row 2 was skipped.
-    CHECK_THROWS_AS(replica.handle_message(out[1].msg), Error);
+    // the sequence moved and row 2 was skipped. Now the mark before it is a
+    // gap: the replica holds it and converges, applying nothing.
+    CHECK_NOTHROW(replica.handle_message(out[1].msg));
+    CHECK(replica.state() == Replica::State::DiffBuckets);
     CHECK(replica.current_seq() == before);
     CHECK(cells(r.db, "SELECT id FROM t ORDER BY id") == "1,;");
 

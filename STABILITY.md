@@ -35,10 +35,12 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   adopting the master's schema is opt-in (`SchemaPolicy::Adopt`).
 - A master's sequence is no longer a count of changesets. It takes a number
   that no changeset carries when it restarts on a database a master has run
-  on, when another connection commits, and when its schema changes. A replica
-  that has not converged since gets `ProtocolError` (a sequence gap) from
-  `handle_message` where it used to apply the changeset, and must call
-  `converge()`.
+  on, when another connection commits, and when its schema changes. A Live
+  replica that meets the gap holds the changeset and starts a round by itself
+  (up to v0.38.0 it threw `ProtocolError` and needed `converge()`).
+- A diff that fails to apply clears the replicated tables and starts a round
+  from empty, once, with a warning; it no longer leaves the replica in Error
+  on the first failure.
 - `flush()` can return `ErrorMsg` entries among its messages, ahead of the
   changesets: `SchemaMismatch` when the master's schema changed, and
   `ResyncNeeded` when another connection committed. A Live replica that

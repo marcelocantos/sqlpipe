@@ -145,7 +145,9 @@ HandleResult r = replica.handle_message(incoming);
 replica.current_seq();
 replica.schema_version();
 replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (or Error)
-// A failed changeset or diff apply leaves Error. A sequence gap does not.
+// A failed changeset apply leaves Error. A failed diff clears the replicated
+// tables and starts a round from empty, once; a second failure leaves Error.
+// A sequence gap holds the changeset and starts a round (not an error).
 
 // Preferred reconnect: converge() — no HelloMsg required
 auto buckets = replica.converge();             // vector<OutMessage> (BucketHashesMsg)
@@ -517,9 +519,9 @@ number that no changeset carries, so `Master::current_seq()` is not a
 count of changesets. The notice (`ResyncNeeded`, or `SchemaMismatch` for a
 schema change) comes first in what `flush()` returns. A
 replica that has not converged since cannot apply the changesets that
-follow: `handle_message` throws `ProtocolError` (a sequence gap) and
-changes nothing. Call `converge()` when that happens, and on every
-reconnect.
+follow: it holds the changeset, starts a round (the `BucketHashesMsg` is in
+`HandleResult::messages`) and applies nothing until the diff lands. Call
+`converge()` on every reconnect.
 `MasterConfig::resync_on_foreign_commit = false` turns the detection off.
 
 ### Go wrapper (`go/sqlpipe`)
@@ -563,7 +565,10 @@ schema owns it. Two ways to do otherwise:
   triggers included, dropping what the master no longer has. For scripted
   or hot-deployed applications whose schema follows the server's. Tables
   outside `table_filter` (in a `Peer`: the tables this side owns) are never
-  touched.
+  touched. With no filter the replica follows the master's whole schema,
+  tables and columns added later included. A filtered replica that leaves
+  out a table the master replicates cannot match its fingerprint: it stops
+  in Error and logs why, rather than converging forever.
 
 The policy is in every binding: Go `ReplicaConfig.SchemaPolicy` and
 `PeerConfig.SchemaPolicy` (`SchemaRefuse`, `SchemaAdopt`), Swift
