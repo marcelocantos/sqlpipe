@@ -232,6 +232,56 @@ TEST_CASE("confirming review: a master queue longer than the replica's buffer st
     CHECK(p.rdb.text("SELECT CAST(count(*) AS TEXT) FROM t") == "70");
 }
 
+// Third review, finding 4: what that costs as the replay grows. One
+// changeset is lost and the master writes on through `last` while the
+// round is on its way. A round's answer is a diff and then every queued
+// changeset past the replica's sequence. Whatever is held when the diff
+// lands is past the gap, so a second round starts with the buffer empty
+// while the first replay is still arriving; from there each round takes
+// in the 64 lowest changesets it has not got and asks again:
+//
+//     rounds = 2 + (last - 2) / 64        (whole division)
+//
+// and each round's replay is the whole queue from where the replica then
+// stands, so the changesets sent grow with the square of the replay. With
+// the default queue of 64 the master cannot replay past 64 and answers
+// with a diff: one round, nothing replayed. These are measurements, held
+// in both directions: a change that costs more fails here, and so does
+// one that costs less without saying so. Making it cost less needs the
+// replica to know how far the replay behind a diff reaches (🎯T138).
+TEST_CASE("third review: what a replay longer than the replica's buffer costs") {
+    struct Row { std::size_t queue; int last; int rounds; int changesets; };
+    for (const Row& row : {
+             Row{64, 40, 2, 78},      Row{64, 70, 1, 0},       Row{64, 522, 1, 0},
+             Row{600, 40, 2, 78},     Row{600, 66, 3, 131},    Row{600, 70, 3, 143},
+             Row{600, 130, 4, 324},   Row{600, 131, 4, 328},   Row{600, 196, 5, 591},
+             Row{600, 261, 6, 920},   Row{600, 522, 10, 2906}, Row{600, 600, 11, 3709},
+         }) {
+        CAPTURE(row.queue);
+        CAPTURE(row.last);
+        MasterConfig mc;
+        mc.changeset_queue_size = row.queue;
+        Pair p(mc);
+        p.write(2);  // never delivered
+        std::vector<OutMessage> round;
+        for (int id = 3; id <= row.last; ++id) {
+            for (auto& out : p.write(id)) {
+                auto hr = p.replica.handle_message(wire(out.msg));
+                round.insert(round.end(), hr.messages.begin(), hr.messages.end());
+            }
+        }
+        REQUIRE(round.size() == 1);
+        auto cost = pump(p.master, p.replica, round, 64);
+        CHECK(cost.error.empty());
+        CHECK(cost.rounds == row.rounds);
+        CHECK(cost.changesets == row.changesets);
+        if (row.queue > 64) CHECK(cost.rounds == 2 + (row.last - 2) / 64);
+        CHECK(p.replica.state() == Replica::State::Live);
+        CHECK(p.replica.current_seq() == p.master.current_seq());
+        CHECK(p.rdb.text("SELECT CAST(count(*) AS TEXT) FROM t") == std::to_string(row.last));
+    }
+}
+
 TEST_CASE("confirming review: a full buffer keeps the lowest changesets and says so once") {
     Probes probes;
     Logs logs;

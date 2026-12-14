@@ -360,6 +360,7 @@ Schema schema_from_json(const std::string& json_str);
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <new>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -1008,7 +1009,7 @@ Schema extract(sqlite3* db) {
     Statement master_stmt(db,
         "SELECT type, name, tbl_name, sql FROM sqlite_master "
         "WHERE type IN ('table', 'index', 'view', 'trigger') "
-        "AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
         "AND name != '_sqlift_state' "
         "ORDER BY type, name");
 
@@ -3559,26 +3560,37 @@ int64_t migration_version_exec(const sqlift_exec& ex) {
 
 namespace {
 
-// Duplicate a std::string to a malloc'd C string (caller frees with sqlift_free).
-char* dup_str(const std::string& s) {
-    char* p = static_cast<char*>(std::malloc(s.size() + 1));
-    if (p) std::memcpy(p, s.c_str(), s.size() + 1);
+// Duplicate a string to a malloc'd C string (caller frees with sqlift_free).
+// Nothing here allocates through C++, so it is safe in a handler for
+// std::bad_alloc: a failed malloc gives a null message, never a throw.
+char* dup_str(const char* s) noexcept {
+    if (!s) s = "";
+    const size_t n = std::strlen(s);
+    char* p = static_cast<char*>(std::malloc(n + 1));
+    if (p) std::memcpy(p, s, n + 1);
     return p;
 }
 
+char* dup_str(const std::string& s) noexcept {
+    return dup_str(s.c_str());
+}
+
 // Set error output pointers. msg is malloc'd; caller frees with sqlift_free.
-void set_error(int* err_type, char** err_msg, int type, const std::string& msg) {
+void set_error(int* err_type, char** err_msg, int type, const char* msg) noexcept {
     if (err_type) *err_type = type;
     if (err_msg)  *err_msg = dup_str(msg);
 }
 
-void clear_error(int* err_type, char** err_msg) {
+void clear_error(int* err_type, char** err_msg) noexcept {
     if (err_type) *err_type = SQLIFT_OK;
     if (err_msg)  *err_msg = nullptr;
 }
 
+// What a C caller is told of a throw that is not a std::exception.
+const char* const kUnknownException = "sqlift: unknown exception";
+
 // Map a C++ exception to the error type enum.
-int classify_exception(const std::exception& e) {
+int classify_exception(const std::exception& e) noexcept {
     if (dynamic_cast<const sqlift::ParseError*>(&e))          return SQLIFT_PARSE_ERROR;
     if (dynamic_cast<const sqlift::ExtractError*>(&e))        return SQLIFT_EXTRACT_ERROR;
     if (dynamic_cast<const sqlift::DiffError*>(&e))           return SQLIFT_DIFF_ERROR;
@@ -3640,6 +3652,9 @@ sqlift_db* sqlift_db_open(const char* path, int flags,
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -3653,6 +3668,9 @@ sqlift_db* sqlift_db_wrap_sqlite(sqlite3* handle,
         return h;
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -3669,7 +3687,11 @@ sqlift_db* sqlift_db_wrap_exec(int engine, sqlift_exec exec,
                   "sqlift_exec requires exec and query");
         return nullptr;
     }
-    auto* h = new sqlift_db;
+    auto* h = new (std::nothrow) sqlift_db;
+    if (!h) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, "sqlift: out of memory");
+        return nullptr;
+    }
     h->engine = engine;
     h->exec = exec;
     return h;
@@ -3696,6 +3718,9 @@ int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg) {
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = dup_str(e.what());
         return 1;
+    } catch (...) {
+        if (err_msg) *err_msg = dup_str(kUnknownException);
+        return 1;
     }
 }
 
@@ -3706,6 +3731,9 @@ char* sqlift_parse(const char* ddl, int* err_type, char** err_msg) {
         return dup_str(sqlift::schema_to_json(schema));
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -3719,6 +3747,9 @@ char* sqlift_extract(sqlift_db* db, int* err_type, char** err_msg) {
         return dup_str(sqlift::schema_to_json(schema));
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -3737,6 +3768,9 @@ char* sqlift_parse_on(sqlift_db* db, const char* ddl,
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -3751,6 +3785,9 @@ char* sqlift_diff(const char* current_json, const char* desired_json,
         return dup_str(sqlift::to_json(plan));
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -3775,6 +3812,9 @@ int sqlift_apply(sqlift_db* db, const char* plan_json,
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return 1;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return 1;
     }
 }
 
@@ -3786,6 +3826,9 @@ int64_t sqlift_migration_version(sqlift_db* db, int* err_type, char** err_msg) {
         return sqlift::migration_version_exec(db->exec);
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return -1;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return -1;
     }
 }
@@ -3800,6 +3843,9 @@ char* sqlift_detect_redundant_indexes(const char* schema_json,
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -3811,6 +3857,9 @@ char* sqlift_schema_hash(const char* schema_json,
         return dup_str(schema.hash());
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -3824,6 +3873,9 @@ char* sqlift_schema_hash_v1(const char* schema_json,
     } catch (const std::exception& e) {
         set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -3835,8 +3887,9 @@ int sqlift_db_query_int64(sqlift_db* db, const char* sql,
             char* e = nullptr;
             auto take = [](void* ctx, int ncols, const char* const* cols) {
                 auto* out = static_cast<std::pair<int64_t, bool>*>(ctx);
+                // Called back through the host's C code: nothing leaves.
                 if (ncols > 0 && cols[0] && !out->second) {
-                    out->first = std::stoll(cols[0]);
+                    out->first = std::strtoll(cols[0], nullptr, 10);
                     out->second = true;
                 }
             };
@@ -3872,6 +3925,9 @@ int sqlift_db_query_int64(sqlift_db* db, const char* sql,
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = dup_str(e.what());
         return 1;
+    } catch (...) {
+        if (err_msg) *err_msg = dup_str(kUnknownException);
+        return 1;
     }
 }
 
@@ -3882,9 +3938,13 @@ char* sqlift_db_query_text(sqlift_db* db, const char* sql, char** err_msg) {
             char* e = nullptr;
             std::string text;
             auto take = [](void* ctx, int ncols, const char* const* cols) {
+                // Called back through the host's C code: nothing leaves.
                 auto* out = static_cast<std::string*>(ctx);
-                if (out->empty() && ncols > 0 && cols[0])
-                    *out = cols[0];
+                try {
+                    if (out->empty() && ncols > 0 && cols[0])
+                        *out = cols[0];
+                } catch (...) {
+                }
             };
             if (db->exec.query(db->exec.ctx, sql, take, &text, &e) != 0) {
                 if (err_msg) *err_msg = e;
@@ -3915,6 +3975,9 @@ char* sqlift_db_query_text(sqlift_db* db, const char* sql, char** err_msg) {
         return nullptr;
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = dup_str(e.what());
+        return nullptr;
+    } catch (...) {
+        if (err_msg) *err_msg = dup_str(kUnknownException);
         return nullptr;
     }
 }

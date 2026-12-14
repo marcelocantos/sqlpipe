@@ -48,6 +48,14 @@ The rules:
                   that folds case its own way is a second opinion on what
                   a name is.
 
+  reserved names  Whether a table is SQLite's or sqlpipe's own (sqlite_,
+                  _sqlpipe_, _sqlift_) is decided by detail::reserved_table,
+                  on the literal prefix. Asked of SQL as `name NOT LIKE
+                  'sqlite_%'`, the `_` matched any character: tables named
+                  "SQLite Users" and xsqlpipeData replicated no rows, and
+                  the replica was Live (Astra review, 2026-12-14). So LIKE
+                  appears only where its pattern is escaped and listed.
+
   name patterns   GLOB and LIKE matching of names is in detail::pattern_owns.
                   A pattern folded to match in any case stopped being the
                   GLOB it was documented as: `log[ab]` took a table named
@@ -67,6 +75,16 @@ The rules:
                   as a bare call of reconcile_schema_hash ended a Go
                   process when that function began to throw (Astra review,
                   2026-12-14).
+                  guard(...) licenses the body of the lambda it is given
+                  and no more: a capture such as [copy = std::string(sql)]
+                  runs in the entry point, ahead of the guard. Entry points
+                  are found by walking everything with C linkage, however
+                  it is indented, and the walk is held to the lists the
+                  bindings keep of what they call (sqlpipe_capi.h, and
+                  EMSCRIPTEN_KEEPALIVE): a definition this script cannot
+                  read is reported, not passed. An earlier version looked
+                  at the left margin only and took everything inside
+                  guard(...) as guarded (Astra review, 2026-12-14).
 
 What this cannot see: a name assembled by the preprocessor (sqlite3_##step),
 and code outside the files listed in SOURCES. Tests are not checked: they
@@ -122,7 +140,7 @@ BOUNDARY_WORDS = frozenset("""
     auto const void bool char int long short unsigned signed float double
     size_t uint8_t uint32_t uint64_t int32_t int64_t
     static_cast reinterpret_cast const_cast sizeof struct
-    nullptr NULL true false delete
+    nullptr NULL true false delete this
     std free memcpy
     code msg data len
     SQLPIPE_VERSION
@@ -191,6 +209,18 @@ RULES = [
         },
         remedy="compare names with detail::same_name, or look them up in a "
                "detail::NameSet or detail::NameMap",
+    ),
+    Rule(
+        name="reserved names",
+        token=re.compile(r"\bLIKE\b|[\"'`]_?sql(?:ite|pipe|ift)_[%\"'`]", re.IGNORECASE),
+        allowed={
+            "dist/sqlpipe.cpp": ["reserved_table"],
+            "dist/sqlpipe_pg.cpp": ["pg_discover"],
+            "go/sqlpipe/wrapper.go": ["appSchemaSQL"],
+        },
+        remedy="ask detail::reserved_table whether a table is SQLite's or sqlpipe's own "
+               "(appSchemaSQL in the Go wrapper), and do not match names with LIKE: "
+               "its `_` is any character",
     ),
     Rule(
         name="name patterns",
@@ -320,42 +350,161 @@ def blank_strings(code: str) -> str:
     return "".join(out)
 
 
-# A function defined at the left margin: its declaration up to the
-# parameters. Preprocessor lines are not declarations.
-DEFINITION = re.compile(r"^(?![ \t#])[^\n;{}()]*?\b(\w+)\s*\(", re.MULTILINE)
 # Matched after blank_strings, which leaves the quotes of "C" around a space.
 C_LINKAGE = re.compile(r'\bextern\s+"[C ]"')
-LICENSED = re.compile(r"(?:(?:\bsqlpipe\s*::\s*)?\bdetail\s*::\s*)?\bguard\s*\(|\bSQLPIPE_NOTHROW\s*\(")
+LICENSED = re.compile(r"(?:(?:\bsqlpipe\s*::\s*)?\bdetail\s*::\s*)?\b(guard)\s*\(|\b(SQLPIPE_NOTHROW)\s*\(")
 WORD = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
 ASSIGNED = re.compile(r"\b([A-Za-z_]\w*)\s*=(?!=)")
+# What opens a block of declarations and not a function's body.
+NOT_A_FUNCTION = re.compile(r"\s*(?:typedef\b|struct\b|class\b|union\b|enum\b|namespace\b|using\b)")
+PREPROCESSOR = re.compile(r"[ \t]*#[^\n]*(?:\\\n[^\n]*)*")
+
+
+def declarations(code: str, lo: int, hi: int):
+    """Each declaration in code[lo:hi] as (start, head end, body end or -1).
+
+    A declaration runs to its `;`, or to the `}` that closes its first
+    brace. Where it starts in the line does not matter: an earlier version
+    looked for definitions at the left margin and so never saw an indented
+    one (Astra review, 2026-12-14).
+    """
+    i = lo
+    while i < hi:
+        while i < hi and code[i].isspace():
+            i += 1
+        if i >= hi:
+            break
+        if directive := PREPROCESSOR.match(code, i) if code[i] == "#" else None:
+            i = directive.end()
+            continue
+        start = i
+        depth = 0
+        while i < hi:
+            ch = code[i]
+            if ch in "\"'":
+                # blank_strings left the quotes; skip to the closing one.
+                i = code.index(ch, i + 1) if ch in code[i + 1:hi] else hi
+            elif ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif depth == 0 and ch in ";{}":
+                break
+            i += 1
+        if i >= hi:
+            break
+        if code[i] == "{":
+            end = matching(code, i, "{", "}")
+            if end < 0:
+                break
+            yield start, i, end - 1
+            i = end
+            # `} name;` after a struct or a brace initialiser.
+            tail = re.compile(r"[^;{}()]*;").match(code, i)
+            if tail and NOT_A_FUNCTION.match(code, start):
+                i = tail.end()
+        else:
+            if code[i] == ";":
+                yield start, i, -1
+            i += 1
 
 
 def c_functions(code: str) -> list:
     """(name, declaration, body start, body end) of each function with C linkage."""
-    blocks = []  # the spans of extern "C" { ... }
     found = []
+
+    def definition(start: int, head_end: int, body_end: int) -> None:
+        head = code[start:head_end]
+        if NOT_A_FUNCTION.match(C_LINKAGE.sub("", head, count=1)):
+            return
+        # The name is the word ahead of the first `(` outside any bracket.
+        paren = head.find("(")
+        name = re.search(r"(\w+)\s*$", head[:paren]) if paren > 0 else None
+        if name and matching(head + "{", paren, "(", ")") > 0:
+            found.append((name.group(1), code[start:head_end + 1], head_end + 1, body_end))
+
+    def block(lo: int, hi: int) -> None:
+        for start, head_end, body_end in declarations(code, lo, hi):
+            head = code[start:head_end]
+            if body_end < 0:
+                continue  # a declaration, with or without `extern "C"`
+            linkage = C_LINKAGE.match(code, start)
+            if linkage and not head[linkage.end() - start:].strip():
+                block(head_end + 1, body_end)  # extern "C" { ... } inside another
+            elif re.match(r"\s*namespace\b", head):
+                block(head_end + 1, body_end)
+            else:
+                definition(start, head_end, body_end)
+
     for match in C_LINKAGE.finditer(code):
         brace = re.compile(r"\s*\{").match(code, match.end())
         if brace:
             end = matching(code, brace.end() - 1, "{", "}")
             if end > 0:
-                blocks.append((brace.end(), end - 1))
-    for match in DEFINITION.finditer(code):
-        declaration_start = match.start()
-        in_block = any(lo <= declaration_start < hi for lo, hi in blocks)
-        if not in_block and not C_LINKAGE.match(code, declaration_start):
-            continue
-        params_end = matching(code, match.end() - 1, "(", ")")
-        if params_end < 0:
-            continue
-        brace = re.compile(r"[^;{}]*\{").match(code, params_end)
-        if not brace:
-            continue  # a declaration
-        body_end = matching(code, brace.end() - 1, "{", "}")
-        if body_end > 0:
-            found.append((match.group(1), code[declaration_start:brace.end()],
-                          brace.end(), body_end - 1))
-    return found
+                block(brace.end(), end - 1)
+        else:
+            for start, head_end, body_end in declarations(code, match.start(), len(code)):
+                if body_end >= 0:
+                    definition(start, head_end, body_end)
+                break
+    # A block inside a block is walked twice.
+    return list(dict.fromkeys(found))
+
+
+def unlicensed(body: str) -> str:
+    """`body` with what the two licensed forms enclose blanked.
+
+    SQLPIPE_NOTHROW(...) encloses its whole argument. guard(...) encloses
+    the body of the lambda it is given and nothing else: a capture such as
+    `[copy = std::string(sql)]` is evaluated by the caller, before guard
+    is entered, and what it throws leaves the entry point (Astra review,
+    2026-12-14). So captures and any other argument stay, to be judged as
+    the entry point's own code.
+    """
+    at = 0
+    while licence := LICENSED.search(body, at):
+        end = matching(body, licence.end() - 1, "(", ")")
+        if end < 0:
+            break
+        lo, hi = licence.start(), end
+        if licence.group(1):
+            brace = body.find("{", licence.end(), end)
+            close = matching(body, brace, "{", "}") if brace >= 0 else -1
+            if close < 0:
+                at = licence.end()
+                continue  # not given a lambda: nothing here is licensed
+            lo, hi = brace, close
+            # The call's own name is the licence, not a stranger.
+            body = body[:licence.start()] + " " * (licence.end() - licence.start()) + body[licence.end():]
+        body = body[:lo] + re.sub(r"[^\n]", " ", body[lo:hi]) + body[hi:]
+        at = hi
+    return body
+
+
+# Where each binding lists the entry points it calls, written apart from
+# their definitions: the Go shim's header, and Emscripten's export mark.
+# check_tree holds c_functions to these lists, so a definition this script
+# fails to see is reported and not passed unread.
+EXPORT_MARK = re.compile(r"\bEMSCRIPTEN_KEEPALIVE\b[^;{}()]*?\b(\w+)\s*\(")
+PROTOTYPE = re.compile(r"\b(sqlpipe_\w+)\s*\(")
+INVENTORY_HEADERS = {"go/sqlpipe/sqlpipe_capi.h": ".h"}
+
+
+def inventory(relative: str, text: str) -> set:
+    """The entry points `relative` says exist, by a reading that is not c_functions'."""
+    code = blank_strings(blank_comments(text, Path(relative).suffix))
+    if relative in INVENTORY_HEADERS:
+        return set(PROTOTYPE.findall(code))
+    return set(EXPORT_MARK.findall(code))
+
+
+def check_inventory(listed: dict, defined: set) -> list:
+    """`listed`: file -> the entry points it lists. `defined`: those c_functions read."""
+    return [f"{relative}: lists the entry point {name}, and no definition of it with C linkage "
+            f"was read in {', '.join(BOUNDARY_FILES)}: the foreign boundary rule has not "
+            f"checked it"
+            for relative, names in sorted(listed.items())
+            for name in sorted(names - defined)]
 
 
 def check_boundary(relative: str, code: str) -> list:
@@ -373,13 +522,7 @@ def check_boundary(relative: str, code: str) -> list:
                 problems.append(f"{relative}:{line}: this file's guard does not run its body "
                                 f"in sqlpipe::detail::guard")
     for name, declaration, lo, hi in functions:
-        body = code[lo:hi]
-        # Blank what the two licensed forms enclose.
-        while licence := LICENSED.search(body):
-            end = matching(body, licence.end() - 1, "(", ")")
-            if end < 0:
-                break
-            body = body[:licence.start()] + re.sub(r"[^\n]", " ", body[licence.start():end]) + body[end:]
+        body = unlicensed(code[lo:hi])
         own = set(WORD.findall(declaration)) | set(ASSIGNED.findall(body))
         strangers = [word for word in WORD.finditer(body)
                      if not (word.group(0) in own or word.group(0) in BOUNDARY_WORDS
@@ -436,6 +579,26 @@ def check_tree(root: Path) -> list:
     for relative in BOUNDARY_FILES:
         if relative not in seen:
             problems.append(f"{relative}: missing, and the foreign boundary rule names it")
+    listed, defined = {}, set()
+    for relative in BOUNDARY_FILES:
+        path = root / relative
+        if not path.exists():
+            continue
+        text = path.read_text(errors="replace")
+        if relative == "dist/sqlpipe.cpp":
+            text = text.split(BUNDLE_MARKER)[0]
+        listed[relative] = inventory(relative, text)
+        code = blank_strings(blank_comments(text, path.suffix))
+        defined |= {name for name, *_ in c_functions(code)}
+    for relative in INVENTORY_HEADERS:
+        path = root / relative
+        if not path.exists():
+            problems.append(f"{relative}: missing, and it lists the Go shim's entry points")
+            continue
+        listed[relative] = inventory(relative, path.read_text(errors="replace"))
+        if not listed[relative]:
+            problems.append(f"{relative}: no entry point read from it")
+    problems += check_inventory(listed, defined)
     return problems
 
 
@@ -488,6 +651,10 @@ QueryShape scan_query_shape(const std::string& sql) {
 }
 inline bool pattern_owns(const std::string& pattern, const std::string& table, bool exact) {
     return sqlite3_strglob(pattern.c_str(), table.c_str()) == 0;
+}
+inline bool reserved_table(std::string_view name) {
+    static constexpr std::string_view kReserved[] = {"sqlite_", "_sqlpipe_", "_sqlift_"};
+    return starts_with_any(name, kReserved);
 }
 extern "C" int sqlpipe_reconcile_schema_hash(sqlite3* db, char** err_msg) {
     auto failure = sqlpipe::detail::guard([&] {
@@ -594,6 +761,15 @@ std::string lowered(std::string s) {
 bool owns(const std::string& pattern, const std::string& table) {
     return sqlite3_strglob(pattern.c_str(), table.c_str()) == 0;
 }""",
+    # Astra review, 2026-12-14: `_` is any character to LIKE.
+    "a reserved prefix as a LIKE pattern": """
+std::vector<std::string> get_tracked_tables(sqlite3* db) {
+    auto stmt = prepare(db, "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'");
+    return {};
+}""",
+    "a reserved prefix compared its own way": """
+bool own(const std::string& name) { return name.rfind("_sqlpipe_", 0) == 0; }
+""",
     # The fault itself: an entry point that is a bare call (Astra review).
     "an entry point that calls C++ directly": """
 extern "C" void sqlpipe_reconcile(sqlite3* db) {
@@ -618,6 +794,51 @@ int sqlpipe_flush(sqlpipe_master* m, sqlpipe_buf* out, char** err_msg) {
 extern "C" {
 sqlpipe_query_watch* sqlpipe_query_watch_new(sqlite3* db) {
     return new sqlpipe_query_watch(db);
+}
+}""",
+    # Astra review, 2026-12-14: neither was seen.
+    "an indented entry point": """
+namespace sqlpipe {
+    extern "C" void sqlpipe_reconcile(sqlite3* db) {
+        sqlpipe::detail::reconcile_schema_hash(db);
+    }
+}""",
+    "an indented entry point in a block": """
+extern "C" {
+    void sqlpipe_replica_reset(sqlpipe_replica* r) {
+        r->impl.reset();
+    }
+}""",
+    "an entry point after an attribute and a return type on its own line": """
+extern "C" {
+__attribute__((used))
+int
+sqlpipe_replica_reset(sqlpipe_replica* r) { return r->impl.reset(); }
+}""",
+    "a capture that throws ahead of the guard": """
+extern "C" {
+int sqlpipe_exec(sqlite3* db, const char* sql, char** err_msg) {
+    auto failure = sqlpipe::detail::guard([db, copy = std::string(sql)] {
+        run(db, copy);
+    });
+    *err_msg = failure.msg;
+    return failure.code;
+}
+}""",
+    "a throwing argument beside the guarded lambda": """
+extern "C" {
+int sqlpipe_exec(sqlite3* db, const char* sql, char** err_msg) {
+    auto failure = guard(describe(sql), [&] { run(db, sql); });
+    *err_msg = failure.msg;
+    return failure.code;
+}
+}""",
+    "a guard given no lambda": """
+extern "C" {
+int sqlpipe_exec(sqlite3* db, const char* sql, char** err_msg) {
+    auto failure = sqlpipe::detail::guard(make_runner(db, sql));
+    *err_msg = failure.msg;
+    return failure.code;
 }
 }""",
     "a C++ type built outside the guard": """
@@ -667,6 +888,17 @@ void sqlpipe_free_strings(char** arr, size_t count) {
 void sqlpipe_master_free(sqlpipe_master* m) { delete m; }
 void sqlpipe_declared_only(sqlpipe_master* m);
 }""",
+    "indented, and captured by name": """
+extern "C" {
+    int sqlpipe_exec(sqlite3* db, const char* sql, char** err_msg) {
+        auto failure = sqlpipe::detail::guard([db, sql] { run(db, sql); });
+        *err_msg = failure.msg;
+        return failure.code;
+    }
+    typedef struct { int code; char* msg; } sqlpipe_error;
+    struct sqlpipe_peer { sqlpipe::Peer impl; };
+    static const int kTable[] = {1, 2, 3};
+}""",
     "a name in a string, outside the guard": """
 extern "C" const char* sqlpipe_hint(void) {
     return "call reconcile_schema_hash() first";
@@ -706,6 +938,7 @@ sqlpipe_error sqlpipe_peer_reset(sqlpipe_peer* p) {
 
 GO_REFUSED = """\
 package sqlpipe
+func appSchemaSQL() string { return `name NOT LIKE 'sqlite\\_%' ESCAPE '\\'` }
 func stepRow(db *C.sqlite3, stmt *C.sqlite3_stmt) (bool, error) {
 	return C.sqlite3_step(stmt) == C.SQLITE_ROW, nil
 }
@@ -747,10 +980,26 @@ def self_test() -> list:
         failures.append(f"self-test: refused a binding's guard that is the library's: {problems}")
     if not check_text("web/sqlpipe_wapi.cpp", "int helper() { return 1; }\n"):
         failures.append("self-test: a boundary file with no entry point")
+    # The inventory: an export this script's walk does not reach.
+    unseen = "EMSCRIPTEN_KEEPALIVE\nint sqlpipe_unseen(void) { return helper(); }\n"
+    if not check_inventory({"web/sqlpipe_wapi.cpp": inventory("web/sqlpipe_wapi.cpp", unseen)},
+                           {name for name, *_ in c_functions(unseen)}):
+        failures.append("self-test: an exported function with no C linkage read")
+    header = "int sqlpipe_declared(sqlpipe_master* m);\n// sqlpipe_in_a_comment(x)\n"
+    if inventory("go/sqlpipe/sqlpipe_capi.h", header) != {"sqlpipe_declared"}:
+        failures.append("self-test: the Go shim header's prototypes")
+    seen = 'extern "C" {\nEMSCRIPTEN_KEEPALIVE\nint sqlpipe_seen(void) { return 1; }\n}\n'
+    if check_inventory({"web/sqlpipe_wapi.cpp": inventory("web/sqlpipe_wapi.cpp", seen)},
+                       {name for name, *_ in c_functions(seen)}):
+        failures.append("self-test: refused an exported function that was read")
     if not check_text("go/sqlpipe/wrapper.go",
                       'package sqlpipe\nfunc same(a, b string) bool { return strings.EqualFold(a, b) }\n'
-                      'func stepRow() {}\n'):
+                      'func stepRow() {}\nfunc appSchemaSQL() {}\n'):
         failures.append("self-test: case folded in the Go wrapper")
+    if not check_text("go/sqlpipe/wrapper.go",
+                      'package sqlpipe\nfunc stepRow() {}\nfunc appSchemaSQL() {}\n'
+                      "func tables() string { return `name NOT LIKE '_sqlpipe_%'` }\n"):
+        failures.append("self-test: a reserved prefix as a LIKE pattern in the Go wrapper")
     return failures
 
 

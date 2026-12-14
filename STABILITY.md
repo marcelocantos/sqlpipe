@@ -43,8 +43,16 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   waiting for the next live changeset. Every round starts with nothing
   held, and a replica holding 64 changesets sheds the highest when another
   arrives. It remembers the highest it shed, and starts a round if it goes
-  Live below that. With `changeset_queue_size` above 64, a replay longer
-  than the buffer therefore takes one more round than it did.
+  Live below that. A changeset lost while later ones arrive therefore costs
+  two rounds, each answered with the same replay. With
+  `changeset_queue_size` above 64, a replay that reaches past sequence 65
+  takes one more round for every 64 changesets (`2 + (n - 2) / 64` rounds
+  for a replay through sequence n), and each round replays the queue from
+  where the replica then stands: with a queue of 600, a replay of 521
+  changesets takes 10 rounds and sends 2,906 (v0.39.0: 2 rounds, 1,042).
+  With the default queue of 64 the master answers a longer gap with a
+  diff, in one round. Every case converges; the table is pinned in
+  `tests/test_confirming_review.cpp` and the cost is 🎯T138.
 - A diff whose rows the replica's tables refuse (a constraint, or a foreign
   key left without its row) clears the replicated tables and starts a round
   from empty, once, with a warning. Any other failure (I/O, an interrupt, a
@@ -61,17 +69,54 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   a table differently are merged by `scope_union` as one table, and a
   query that reads one table under two spellings is narrowed (as a
   subscription and by `scope_of_query`) as the self-join it is.
+- A subscription and a derived scope are narrowed only where sqlpipe's
+  own comparison is SQLite's (`detail::Narrowing`, held by the randomized
+  comparison with SQLite in `tests/test_sqlite_semantics.cpp`); anywhere
+  else the subscription is re-evaluated on any change to a table it
+  reads, and the scope takes the wider set of rows. What that changes: a
+  subscription whose `WHERE` compares a `COLLATE NOCASE` or `RTRIM`
+  column, a text literal with a numeric column or a number with a text
+  column, or a column with `IS NOT`, is now told of every change it
+  should be (it missed some), and so is one that reads a generated
+  column when a column that one is computed from changes. A comparison is
+  carried across a join into a scope only when both columns have the same
+  affinity and collation; `scope_of_query` on a join of a NOCASE column
+  to a binary one used to leave out rows the query returns. A scoped
+  replica's subscriptions are re-evaluated for each share of a table they
+  read. A subscription that names a table of another attached database
+  is re-evaluated on every change. The cost is evaluations, never a
+  missed one.
+- A table is SQLite's or sqlpipe's own, and so not replicated or
+  migrated, when its name starts with `sqlite_`, `_sqlpipe_` or
+  `_sqlift_` in any case, and only then. Tables such as `"SQLite Users"`
+  and `xsqlpipeData`, which the old `LIKE` patterns also took, used to
+  replicate no rows while the replica reported Live, and were never
+  created by a migration; they are ordinary tables now. A database that
+  holds one will see it join the schema fingerprint and replication.
+- Postgres: a subscription is told of the table it names as Postgres
+  reads the name. `"Users"` and `users` are two tables, and a bare
+  `Users` is `users`; a query whose spelling cannot be decided from its
+  text is told of both.
 - A complete diff is refused for a foreign key violation only when a
   replicated table is involved; rows of two of the application's own
   tables that already disagreed no longer clear the replicated ones.
 - Go: `Database.Query` with arguments, and `Database.Migrate`, return the
   error of a step that fails; `Query` used to return the rows read so far.
   Swift: `query` returns nil for it.
-- No failure inside the library ends a Go or Swift process any more. Go:
-  `Migrate` returns the error of a hash reconciliation that fails, and
-  `Reset`, `SchemaVersion` and `QueryWatch.Unsubscribe`, which have no
-  error to return, panic with the `*Error`. Swift: `SyncPeer.reset()`
-  logs it. TypeScript: `reset()`, `schemaVersion`, `new QueryWatch` and
+- No exception inside the library ends a Go or Swift process any more,
+  with one exception, memory exhaustion in a schema operation: the
+  bundled JSON library does not survive a failed allocation (it asserts,
+  or throws from a `noexcept` function), so `Migrate`, `sqlift_extract`,
+  `sqlift_diff`, `sqlift_schema_hash` and a `sqlift_parse` that succeeds
+  can still end the process when memory runs out. The other sqlift entry
+  points return an error then, built without a C++ allocation, and none
+  lets an exception of any type out. Go: `Migrate` returns the error of a
+  hash reconciliation that fails. `Replica.Reset`, `Peer.Reset` and
+  `QueryWatch.Unsubscribe` now return `error`, and `Master.SchemaVersion`
+  and `Replica.SchemaVersion` return `(SchemaVersion, error)`: a locked
+  database is an error to handle, where v0.39.0 ended the process. A
+  caller of `SchemaVersion` has to take the second value. Swift:
+  `SyncPeer.reset()` logs it. TypeScript: `reset()`, `schemaVersion`, `new QueryWatch` and
   `unsubscribe` throw `SqlpipeError`. C++: `current_seq()`, `state()`,
   `scoped()`, `empty()`, `owned_tables()`, `remote_tables()`,
   `prediction_queue_size()` and `queues_while_predicting()` are

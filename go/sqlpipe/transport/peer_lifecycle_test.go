@@ -454,7 +454,9 @@ func TestRunPeerSubscriptionBootstrapAndReconnect(t *testing.T) {
 		}()
 		for _, f := range []*filePeer{c, s} {
 			f.mu.Lock()
-			f.peer.Reset()
+			if err := f.peer.Reset(); err != nil {
+				t.Error(err)
+			}
 			f.mu.Unlock()
 		}
 	}

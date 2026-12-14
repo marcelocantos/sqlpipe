@@ -1,0 +1,244 @@
+--- a/vendor/src/sqlift.cpp
++++ b/vendor/src/sqlift.cpp
+@@ -360,6 +360,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <iomanip>
++#include <new>
+ #include <set>
+ #include <sstream>
+ #include <utility>
+@@ -1008,7 +1009,7 @@
+     Statement master_stmt(db,
+         "SELECT type, name, tbl_name, sql FROM sqlite_master "
+         "WHERE type IN ('table', 'index', 'view', 'trigger') "
+-        "AND name NOT LIKE 'sqlite_%' "
++        "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
+         "AND name != '_sqlift_state' "
+         "ORDER BY type, name");
+ 
+@@ -3559,26 +3560,37 @@
+ 
+ namespace {
+ 
+-// Duplicate a std::string to a malloc'd C string (caller frees with sqlift_free).
+-char* dup_str(const std::string& s) {
+-    char* p = static_cast<char*>(std::malloc(s.size() + 1));
+-    if (p) std::memcpy(p, s.c_str(), s.size() + 1);
++// Duplicate a string to a malloc'd C string (caller frees with sqlift_free).
++// Nothing here allocates through C++, so it is safe in a handler for
++// std::bad_alloc: a failed malloc gives a null message, never a throw.
++char* dup_str(const char* s) noexcept {
++    if (!s) s = "";
++    const size_t n = std::strlen(s);
++    char* p = static_cast<char*>(std::malloc(n + 1));
++    if (p) std::memcpy(p, s, n + 1);
+     return p;
+ }
+ 
++char* dup_str(const std::string& s) noexcept {
++    return dup_str(s.c_str());
++}
++
+ // Set error output pointers. msg is malloc'd; caller frees with sqlift_free.
+-void set_error(int* err_type, char** err_msg, int type, const std::string& msg) {
++void set_error(int* err_type, char** err_msg, int type, const char* msg) noexcept {
+     if (err_type) *err_type = type;
+     if (err_msg)  *err_msg = dup_str(msg);
+ }
+ 
+-void clear_error(int* err_type, char** err_msg) {
++void clear_error(int* err_type, char** err_msg) noexcept {
+     if (err_type) *err_type = SQLIFT_OK;
+     if (err_msg)  *err_msg = nullptr;
+ }
+ 
++// What a C caller is told of a throw that is not a std::exception.
++const char* const kUnknownException = "sqlift: unknown exception";
++
+ // Map a C++ exception to the error type enum.
+-int classify_exception(const std::exception& e) {
++int classify_exception(const std::exception& e) noexcept {
+     if (dynamic_cast<const sqlift::ParseError*>(&e))          return SQLIFT_PARSE_ERROR;
+     if (dynamic_cast<const sqlift::ExtractError*>(&e))        return SQLIFT_EXTRACT_ERROR;
+     if (dynamic_cast<const sqlift::DiffError*>(&e))           return SQLIFT_DIFF_ERROR;
+@@ -3640,6 +3652,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3654,6 +3669,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3669,7 +3687,11 @@
+                   "sqlift_exec requires exec and query");
+         return nullptr;
+     }
+-    auto* h = new sqlift_db;
++    auto* h = new (std::nothrow) sqlift_db;
++    if (!h) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, "sqlift: out of memory");
++        return nullptr;
++    }
+     h->engine = engine;
+     h->exec = exec;
+     return h;
+@@ -3696,6 +3718,9 @@
+     } catch (const std::exception& e) {
+         if (err_msg) *err_msg = dup_str(e.what());
+         return 1;
++    } catch (...) {
++        if (err_msg) *err_msg = dup_str(kUnknownException);
++        return 1;
+     }
+ }
+ 
+@@ -3707,6 +3732,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3720,6 +3748,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3737,6 +3768,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3752,6 +3786,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3775,6 +3812,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return 1;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return 1;
+     }
+ }
+ 
+@@ -3787,6 +3827,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return -1;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return -1;
+     }
+ }
+ 
+@@ -3800,6 +3843,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3812,6 +3858,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3824,6 +3873,9 @@
+     } catch (const std::exception& e) {
+         set_error(err_type, err_msg, classify_exception(e), e.what());
+         return nullptr;
++    } catch (...) {
++        set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
++        return nullptr;
+     }
+ }
+ 
+@@ -3835,8 +3887,9 @@
+             char* e = nullptr;
+             auto take = [](void* ctx, int ncols, const char* const* cols) {
+                 auto* out = static_cast<std::pair<int64_t, bool>*>(ctx);
++                // Called back through the host's C code: nothing leaves.
+                 if (ncols > 0 && cols[0] && !out->second) {
+-                    out->first = std::stoll(cols[0]);
++                    out->first = std::strtoll(cols[0], nullptr, 10);
+                     out->second = true;
+                 }
+             };
+@@ -3872,6 +3925,9 @@
+     } catch (const std::exception& e) {
+         if (err_msg) *err_msg = dup_str(e.what());
+         return 1;
++    } catch (...) {
++        if (err_msg) *err_msg = dup_str(kUnknownException);
++        return 1;
+     }
+ }
+ 
+@@ -3882,9 +3938,13 @@
+             char* e = nullptr;
+             std::string text;
+             auto take = [](void* ctx, int ncols, const char* const* cols) {
++                // Called back through the host's C code: nothing leaves.
+                 auto* out = static_cast<std::string*>(ctx);
+-                if (out->empty() && ncols > 0 && cols[0])
+-                    *out = cols[0];
++                try {
++                    if (out->empty() && ncols > 0 && cols[0])
++                        *out = cols[0];
++                } catch (...) {
++                }
+             };
+             if (db->exec.query(db->exec.ctx, sql, take, &text, &e) != 0) {
+                 if (err_msg) *err_msg = e;
+@@ -3916,6 +3976,9 @@
+     } catch (const std::exception& e) {
+         if (err_msg) *err_msg = dup_str(e.what());
+         return nullptr;
++    } catch (...) {
++        if (err_msg) *err_msg = dup_str(kUnknownException);
++        return nullptr;
+     }
+ }
+ 

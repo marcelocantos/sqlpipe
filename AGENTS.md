@@ -607,6 +607,8 @@ Add new tests to the file matching the component:
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
+- `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
+- `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names), queries and writes; a subscriber is told whenever SQLite's answer changes, and a replica scoped by a query answers it as the master does. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
@@ -643,6 +645,19 @@ skipped. Security scans are declared in `hygiene.yaml`.
   Nothing else folds case, and an ownership pattern is matched by
   `detail::pattern_owns` alone (a GLOB if it has `*`, `?` or `[`,
   otherwise a name).
+- sqlpipe never decides by itself what SQLite would answer. A
+  subscription's predicates and column narrowing, and a scope's carried
+  comparisons and follows, are made by `detail::Narrowing` and nowhere
+  else (`ResolvedPredicate` cannot be built outside it): it answers only
+  where the comparison is provably SQLite's (affinity, collation,
+  literal type, generated columns) and otherwise says nothing, which
+  costs a re-evaluation or a wider scope. A new optimisation goes
+  through it and into `tests/test_sqlite_semantics.cpp`, whose mutants
+  (each rule of the gate removed in turn) must fail.
+- Whether a table is SQLite's or sqlpipe's own is `detail::reserved_table`
+  (a literal prefix, any case); never a `LIKE` pattern, whose `_` is any
+  character. The one SQL form is `appSchemaSQL` in the Go wrapper, with
+  each `_` escaped.
 - A table's columns are read with `detail::table_columns` (generated
   columns included, with each column's place in a changeset), and its
   foreign keys with `detail::foreign_keys` and
@@ -659,10 +674,15 @@ skipped. Security scans are declared in `hygiene.yaml`.
 - `scripts/check-code.py` holds these as allowlists: the names
   `sqlite3_step`, `table_info`, `table_xinfo`, `foreign_key_list`,
   `foreign_key_check` and `tbl_name` (in any case), the parser's name
-  fields, the case-folding functions and `sqlite3_strglob` may appear only
-  in the bodies of the helpers named there, and the body of an entry
-  point may use, outside `guard` and `SQLPIPE_NOTHROW`, only its own
-  names and a short list of C ones. It tests itself on every run. It
+  fields, the case-folding functions, `sqlite3_strglob`, `LIKE` and the
+  reserved prefixes may appear only in the bodies of the helpers named
+  there, and the body of an entry point may use, outside the lambda given
+  to `guard` and outside `SQLPIPE_NOTHROW`, only its own names and a
+  short list of C ones (a capture is the entry point's own code). It
+  finds entry points by walking what has C linkage, wherever it is
+  indented, and holds that walk to the lists the bindings keep
+  (`go/sqlpipe/sqlpipe_capi.h`, `EMSCRIPTEN_KEEPALIVE`). It tests itself
+  on every run. It
   cannot see two names compared with `==`; that part of the rule is
   still yours to keep.
 - Apache 2.0 with SPDX headers on source files.

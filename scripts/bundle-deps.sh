@@ -58,6 +58,12 @@ git apply vendor/patches/sqldeep-explain.patch
 # Postgres extract/parse-on/diff/apply ships in sqlift itself
 # (sqlift_db_wrap_exec). Do not re-apply a local patch on top.
 
+# The C entry points as sqlpipe promises them (STABILITY.md, "No failure
+# inside the library ends a Go or Swift process"): nothing thrown leaves
+# one, an error is built without a C++ allocation, and SQLite's own tables
+# are left out by their literal prefix. See vendor/patches/README.md.
+git apply vendor/patches/sqlift-boundary.patch
+
 # ── 1b. Sync sqlift C API block into dist/sqlpipe.h ─────────────
 # Mirrors version macros, error enum, allow flags, apply_options, and
 # function prototypes from vendor/include/sqlift.h so a submodule bump

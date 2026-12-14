@@ -204,14 +204,17 @@ func (d *Database) Migrate(schemaDDL string) error {
 	return nil
 }
 
-// appSchemaSQL returns CREATE statements for app tables only, matching C++
-// detail::get_schema_sql filters: not _sqlpipe_%, _sqlift_%, or sqlite_%.
+// appSchemaSQL returns CREATE statements for app tables only: the tables
+// C++ detail::reserved_table does not take, which are those whose names
+// start with _sqlpipe_, _sqlift_ or sqlite_ in any case. Each `_` is
+// escaped: bare, it is LIKE's any-character, and a table named
+// "SQLite Users" or xsqlpipeData was left out of every migration.
 func appSchemaSQL(db *C.sqlite3) (string, error) {
 	const q = `SELECT sql FROM sqlite_master
 WHERE type='table'
-  AND name NOT LIKE '_sqlpipe_%'
-  AND name NOT LIKE '_sqlift_%'
-  AND name NOT LIKE 'sqlite_%'
+  AND name NOT LIKE '\_sqlpipe\_%' ESCAPE '\'
+  AND name NOT LIKE '\_sqlift\_%' ESCAPE '\'
+  AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
   AND sql IS NOT NULL
 ORDER BY name`
 	cq := C.CString(q)
@@ -731,18 +734,6 @@ func convertError(e C.sqlpipe_error) error {
 	err := &Error{Code: ErrorCode(e.code), Msg: C.GoString(e.msg)}
 	C.sqlpipe_free_error(e)
 	return err
-}
-
-// mustOK is for a method whose signature has no error to return (Reset,
-// SchemaVersion, QueryWatch.Unsubscribe). The C++ behind each can fail:
-// a query on the database, a log callback, an allocation. A failure there
-// used to leave the C++ as an exception with no Go frame to land in, and
-// ended the process. It now panics with the *Error, which says what
-// failed and which a caller can recover.
-func mustOK(e C.sqlpipe_error) {
-	if err := convertError(e); err != nil {
-		panic(err)
-	}
 }
 
 // ── Message buffer decoding ─────────────────────────────────────
@@ -1289,12 +1280,16 @@ func (m *Master) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_master_current_seq(m.ptr))
 }
 
-// SchemaVersion returns the current schema fingerprint (opaque bytes).
-func (m *Master) SchemaVersion() SchemaVersion {
+// SchemaVersion returns the current schema fingerprint (opaque bytes). It
+// reads the database, so it fails when the database does: locked by
+// another connection, say.
+func (m *Master) SchemaVersion() (SchemaVersion, error) {
 	var buf C.sqlpipe_buf
-	mustOK(C.sqlpipe_master_schema_version(m.ptr, &buf))
+	if err := convertError(C.sqlpipe_master_schema_version(m.ptr, &buf)); err != nil {
+		return nil, err
+	}
 	defer C.sqlpipe_free_buf(buf)
-	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)))
+	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))), nil
 }
 
 // Close releases the Master.
@@ -1469,8 +1464,9 @@ func (r *Replica) Unsubscribe(id SubscriptionID) error {
 	return convertError(C.sqlpipe_replica_unsubscribe(r.ptr, C.uint64_t(id)))
 }
 
-// Reset returns to Init state for reconnection.
-func (r *Replica) Reset() { mustOK(C.sqlpipe_replica_reset(r.ptr)) }
+// Reset returns to Init state for reconnection. It rolls back a
+// prediction in progress, which is a write and can fail.
+func (r *Replica) Reset() error { return convertError(C.sqlpipe_replica_reset(r.ptr)) }
 
 // State returns the current replica state.
 func (r *Replica) State() ReplicaState {
@@ -1482,12 +1478,16 @@ func (r *Replica) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_replica_current_seq(r.ptr))
 }
 
-// SchemaVersion returns the current schema fingerprint (opaque bytes).
-func (r *Replica) SchemaVersion() SchemaVersion {
+// SchemaVersion returns the current schema fingerprint (opaque bytes). It
+// reads the database, so it fails when the database does: locked by
+// another connection, say.
+func (r *Replica) SchemaVersion() (SchemaVersion, error) {
 	var buf C.sqlpipe_buf
-	mustOK(C.sqlpipe_replica_schema_version(r.ptr, &buf))
+	if err := convertError(C.sqlpipe_replica_schema_version(r.ptr, &buf)); err != nil {
+		return nil, err
+	}
 	defer C.sqlpipe_free_buf(buf)
-	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)))
+	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))), nil
 }
 
 // BeginPrediction opens a SAVEPOINT sandbox for optimistic local truth.
@@ -1652,8 +1652,9 @@ func (p *Peer) HandleMessage(msg PeerMessage) (PeerHandleResult, error) {
 	return decodePeerHandleResult(buf)
 }
 
-// Reset returns to Init state for reconnection.
-func (p *Peer) Reset() { mustOK(C.sqlpipe_peer_reset(p.ptr)) }
+// Reset returns to Init state for reconnection. It rolls back a
+// prediction in progress, which is a write and can fail.
+func (p *Peer) Reset() error { return convertError(C.sqlpipe_peer_reset(p.ptr)) }
 
 // State returns the current peer state.
 func (p *Peer) State() PeerState {

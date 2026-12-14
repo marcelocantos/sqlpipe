@@ -50,10 +50,13 @@ func (w *QueryWatch) Subscribe(query string) (QueryResult, error) {
 	return decodeQueryResult(&d), nil
 }
 
-func (w *QueryWatch) Unsubscribe(id SubscriptionID) {
-	if w.ptr != nil {
-		mustOK(C.sqlpipe_query_watch_unsubscribe(w.ptr, C.uint64_t(id)))
+// Unsubscribe removes a subscription. The error is a failure in the
+// library (an allocation, say); up to v0.39.0 it had no way out.
+func (w *QueryWatch) Unsubscribe(id SubscriptionID) error {
+	if w.ptr == nil {
+		return nil
 	}
+	return convertError(C.sqlpipe_query_watch_unsubscribe(w.ptr, C.uint64_t(id)))
 }
 
 // Notify evaluates native dependencies against net changes since the previous

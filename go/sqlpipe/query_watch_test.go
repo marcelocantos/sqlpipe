@@ -59,7 +59,9 @@ func TestQueryWatchCommittedDependencies(t *testing.T) {
 	expect(1)
 	exec("INSERT INTO items VALUES(2,'same table conservatively invalidates')")
 	expect(1)
-	w.Unsubscribe(initial.ID)
+	if err := w.Unsubscribe(initial.ID); err != nil {
+		t.Fatal(err)
+	}
 	exec("UPDATE items SET value='third' WHERE id=1")
 	expect(0)
 	if err := w.Close(); err != nil {
@@ -247,7 +249,9 @@ func TestQueryWatchRuntimeErrorsPreserveRetry(t *testing.T) {
 	}
 	// Removing the broken query makes the same captured commit deliverable;
 	// an earlier result in the failed batch must not have advanced its hash.
-	w.Unsubscribe(broken.ID)
+	if err := w.Unsubscribe(broken.ID); err != nil {
+		t.Fatal(err)
+	}
 	results, err := w.Notify()
 	if err != nil {
 		t.Fatal(err)

@@ -664,6 +664,12 @@ A bytecode VM evaluates predicates against changeset rows, so subscriptions
 whose predicates don't match are skipped entirely — no SQL re-evaluation
 needed.
 
+A predicate is used only where sqlpipe's comparison is provably SQLite's:
+the column's affinity and collation, the literal's type and any generated
+column are checked first, and a query that fails the check is re-evaluated
+on every change to a table it reads. That costs evaluations, never a
+missed update.
+
 ### Prediction API
 
 Optimistic local updates for low-latency UI over **server-owned** tables.

@@ -127,7 +127,10 @@ func TestMasterHandleHello(t *testing.T) {
 	}
 	defer m.Close()
 
-	sv := m.SchemaVersion()
+	sv, err := m.SchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
 	msgs, err := m.HandleMessage(HelloMsg{
 		ProtocolVersion: ProtocolVersion,
 		SchemaVersion:   sv,
@@ -403,7 +406,9 @@ func TestReplicaReset(t *testing.T) {
 	}
 
 	// Reset.
-	r.Reset()
+	if err := r.Reset(); err != nil {
+		t.Fatal(err)
+	}
 	if r.State() != ReplicaInit {
 		t.Errorf("state after reset = %d, want Init", r.State())
 	}

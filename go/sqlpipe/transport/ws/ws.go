@@ -414,7 +414,7 @@ func (c *Client) session(parent context.Context) (reachedLive bool, err error) {
 		}
 		return sendAll(ctx, conn, []sqlpipe.OutMessage{probe})
 	}
-	if err := c.locked(func() error { c.Replica.Reset(); return nil }); err != nil {
+	if err := c.locked(func() error { return c.Replica.Reset() }); err != nil {
 		return false, err
 	}
 	if err := converge(); err != nil {

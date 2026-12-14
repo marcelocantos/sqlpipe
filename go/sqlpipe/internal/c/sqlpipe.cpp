@@ -271,6 +271,24 @@ inline bool pattern_owns(const std::string& pattern, const std::string& table, b
     return exact ? pattern == table : same_name(pattern, table);
 }
 
+/// Whether a table is not the application's: one of SQLite's own
+/// (`sqlite_`), sqlpipe's (`_sqlpipe_`) or sqlift's (`_sqlift_`). The
+/// prefix is matched as SQLite matches a name, letter for letter. The one
+/// test of it: SQL's LIKE reads `_` as any character, so `'sqlite_%'`
+/// took a table named "SQLite Users" for SQLite's and left it out of
+/// replication without a word (Astra review, 2026-12-14).
+/// scripts/check-code.py keeps the prefixes here.
+inline bool reserved_table(std::string_view name) {
+    static constexpr std::string_view kReserved[] = {"sqlite_", "_sqlpipe_", "_sqlift_"};
+    for (auto prefix : kReserved) {
+        if (name.size() >= prefix.size() &&
+            same_name(name.substr(0, prefix.size()), prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace sqlpipe::detail
 
 // ── session_guard.h ─────────────────────────────────────────────
@@ -1366,17 +1384,13 @@ std::vector<std::string> get_tracked_tables(
         const LogCallback* on_log) {
     const NameSet wanted = filter ? name_set(*filter) : NameSet{};
     auto stmt = prepare(db,
-        "SELECT name FROM sqlite_master "
-        "WHERE type='table' "
-        "  AND name NOT LIKE '_sqlpipe_%' "
-        "  AND name NOT LIKE '_sqlift_%' "
-        "  AND name NOT LIKE 'sqlite_%' "
-        "ORDER BY name");
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");
 
     std::vector<std::string> tables;
     while (detail::step_row(stmt.get())) {
         std::string name(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
+        if (reserved_table(name)) continue;
 
         // Skip tables not in the filter (if provided).
         if (filter && !wanted.contains(name)) {
@@ -1486,9 +1500,7 @@ std::string get_schema_sql(
 // Remove sqlpipe's own objects (`_sqlpipe_*`) from an extracted sqlift schema
 // so a migration plan never drops or rebuilds them.
 void strip_own_objects(nlohmann::json& schema) {
-    auto own = [](const std::string& name) {
-        return name.rfind("_sqlpipe_", 0) == 0;
-    };
+    auto own = [](const std::string& name) { return reserved_table(name); };
     for (const char* section : {"tables", "indexes", "views", "triggers"}) {
         if (!schema.contains(section) || !schema[section].is_object()) continue;
         auto& entries = schema[section];
@@ -1582,10 +1594,8 @@ std::string get_adoptable_schema_sql(
     // sqlite_master keeps creation order, which is an order the statements
     // can be replayed in.
     auto stmt = prepare(db,
-        "SELECT type, tbl_name, sql FROM sqlite_master "
-        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
-        "AND name NOT LIKE '\\_sqlpipe\\_%' ESCAPE '\\' "
-        "AND name NOT LIKE '\\_sqlift\\_%' ESCAPE '\\' ORDER BY rowid");
+        "SELECT type, tbl_name, sql, name FROM sqlite_master "
+        "WHERE sql IS NOT NULL ORDER BY rowid");
     std::string sql;
     while (detail::step_row(stmt.get())) {
         auto text = [&](int col) {
@@ -1593,6 +1603,7 @@ std::string get_adoptable_schema_sql(
             return std::string(t ? reinterpret_cast<const char*>(t) : "");
         };
         const std::string type = text(0), table = text(1);
+        if (reserved_table(text(3)) || reserved_table(table)) continue;
         // A view belongs to no one table, so it travels only when every
         // table does.
         const bool wanted = type == "view" ? filter == nullptr
@@ -2732,8 +2743,18 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
             auto it = scope.followers.find(parent);
             if (it == scope.followers.end()) continue;
             for (const auto& [table, column] : it->second) {
+                // The comparison the scope's own predicate makes
+                // (ScopeCompiler::where_of compares the column with the
+                // parent's rowid), so the rows found here are the rows it
+                // admits or admitted. `column = ?` is another comparison:
+                // a bound value has no affinity, and a child that names
+                // its parent as '7' in a column with none was in the
+                // scope's diff and missed here. The cast has a rowid's
+                // affinity, and unlike a look at the parent's table it
+                // still finds the children of a parent that is gone.
                 std::string sql = "SELECT rowid FROM " + quote_ident(table) +
-                                  " WHERE " + quote_ident(column) + " = ?";
+                                  " WHERE " + quote_ident(column) +
+                                  " = CAST(? AS INTEGER)";
                 auto stmt = prepare(db, sql.c_str());
                 for (auto parent_row : parent_rows) {
                     sqlite3_reset(stmt.get());
@@ -6824,48 +6845,130 @@ namespace sqlpipe::detail {
 
 // ── Schema map ─────────────────────────────────────────────────
 
+/// How SQLite converts a value it compares with a column: the column's
+/// affinity, in the three classes a comparison tells apart.
+enum class Affinity : std::uint8_t {
+    None,     // BLOB: the other operand is compared as it stands
+    Text,     // a number is compared as its text
+    Numeric,  // INTEGER, REAL and NUMERIC: text that is a number is compared as one
+};
+
 /// Column metadata for RA analysis.
 struct ColumnInfo {
     std::string name;
-    int         index;  // 0-based position in table
+    int         index;  // its place in a changeset; -1 for a generated column
+    Affinity    affinity = Affinity::None;
+    std::string collation;  // as SQLite names it: BINARY unless declared
+    bool        generated = false;
+
+    /// Whether text in this column is compared byte for byte.
+    bool binary() const { return same_name(collation, "BINARY"); }
 };
 
-/// Per-table schema: column name → index.
-using TableSchema = std::vector<ColumnInfo>;
+/// Per-table schema: every column, generated ones included.
+struct TableSchema : std::vector<ColumnInfo> {
+    const ColumnInfo* column(std::string_view name) const {
+        for (const auto& ci : *this) {
+            if (same_name(ci.name, name)) return &ci;
+        }
+        return nullptr;
+    }
+};
 
 /// Database schema: table name → columns. A query spells a table as its
-/// author did, so the lookup takes any spelling.
-using SchemaMap = NameMap<TableSchema>;
+/// author did, so the lookup takes any spelling. Only tables of the main
+/// database that a query cannot mean anything else by: a temporary table
+/// of the same name hides one, and such a table is left out, which makes
+/// every reference to it one the analysis does not understand.
+struct SchemaMap : NameMap<TableSchema> {
+    /// The database the map was read from; null for an empty map.
+    sqlite3* db = nullptr;
+    /// Whether text is stored as UTF-8, the encoding a changeset's text
+    /// is compared in. In a UTF-16 database BINARY order is the order of
+    /// UTF-16 code units, which is not that of the UTF-8 bytes.
+    bool utf8 = false;
+};
+
+/// The affinity SQLite gives a column of this declared type
+/// (https://sqlite.org/datatype3.html, "Determination Of Column
+/// Affinity"), in the order SQLite applies the rules.
+Affinity declared_affinity(std::string_view type, bool strict) {
+    std::string upper(type);
+    for (auto& c : upper) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    }
+    auto has = [&](const char* part) { return upper.find(part) != std::string::npos; };
+    // A STRICT table's ANY column keeps what it is given.
+    if (strict && upper == "ANY") return Affinity::None;
+    if (has("INT")) return Affinity::Numeric;
+    if (has("CHAR") || has("CLOB") || has("TEXT")) return Affinity::Text;
+    if (has("BLOB") || upper.empty()) return Affinity::None;
+    return Affinity::Numeric;  // REAL, FLOA, DOUB, and everything else
+}
 
 /// Build a schema map from the database.
 SchemaMap build_schema_map(sqlite3* db) {
     SchemaMap schema;
+    schema.db = db;
+    {
+        auto encoding = prepare(db, "PRAGMA main.encoding");
+        if (step_row(encoding.get())) {
+            auto* text = sqlite3_column_text(encoding.get(), 0);
+            schema.utf8 = text && same_name(reinterpret_cast<const char*>(text), "UTF-8");
+        }
+    }
+    NameSet hidden;  // tables a temporary table of the same name hides
+    {
+        auto temp = prepare(db, "SELECT name FROM sqlite_temp_master");
+        while (step_row(temp.get())) {
+            if (auto* text = sqlite3_column_text(temp.get(), 0)) {
+                hidden.insert(reinterpret_cast<const char*>(text));
+            }
+        }
+    }
     auto stmt = prepare(db,
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name NOT LIKE '_sqlpipe_%' AND name NOT LIKE 'sqlite_%'");
+        "SELECT m.name, coalesce((SELECT l.strict FROM pragma_table_list l "
+        "  WHERE l.schema = 'main' AND l.name = m.name), 0) "
+        "FROM main.sqlite_master m WHERE m.type = 'table'");
     while (detail::step_row(stmt.get())) {
         std::string table(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
+        const bool strict = sqlite3_column_int(stmt.get(), 1) != 0;
+        if (reserved_table(table) || hidden.contains(table)) continue;
         // The index is the column's place in a changeset, which carries
         // no generated column.
         TableSchema cols;
         for (const auto& column : table_columns(db, table)) {
-            if (!column.generated) cols.push_back({column.name, column.position});
+            ColumnInfo info;
+            info.name = column.name;
+            info.index = column.position;
+            info.generated = column.generated;
+            info.affinity = declared_affinity(column.type, strict);
+            const char* collation = nullptr;
+            if (sqlite3_table_column_metadata(
+                    db, "main", table.c_str(), column.name.c_str(),
+                    nullptr, &collation, nullptr, nullptr, nullptr) != SQLITE_OK ||
+                !collation) {
+                // Unknown: not BINARY, so nothing is taken for byte order.
+                info.collation = "";
+            } else {
+                info.collation = collation;
+            }
+            cols.push_back(std::move(info));
         }
         schema[table] = std::move(cols);
     }
     return schema;
 }
 
-/// Look up a column's index in a table. Returns -1 if not found.
+/// Look up a column's index in a table. Returns -1 if not found, and for
+/// a generated column.
 int column_index(const SchemaMap& schema, const std::string& table,
                  const std::string& column) {
     auto it = schema.find(table);
     if (it == schema.end()) return -1;
-    for (const auto& ci : it->second) {
-        if (same_name(ci.name, column)) return ci.index;
-    }
-    return -1;
+    auto* ci = it->second.column(column);
+    return ci ? ci->index : -1;
 }
 
 // A query spells a table, an alias and a column as its author did. The
@@ -6925,15 +7028,229 @@ enum class CheckOp : std::uint8_t {
     InList,     // column IN (v1, v2, ...)
 };
 
-/// A resolved predicate: table.column <op> literal value(s).
+/// A resolved predicate: table.column <op> literal value(s). Only
+/// Narrowing makes one, so every comparison a subscription or a scope
+/// acts on has passed it.
 struct ResolvedPredicate {
     std::string        table;
     std::string        column;
-    int                column_index;  // position in table schema (-1 if unknown)
+    int                column_index;  // position in a changeset
     CheckOp            op = CheckOp::Eq;
     Value              value;    // for Eq/Ne/Lt/Le/Gt/Ge
     std::vector<Value> values;   // for InList
     bool               negated = false;  // emit Not after the check
+    /// Whether sqlpipe may decide the comparison itself, on a changeset's
+    /// values (the predicate VM). When false only SQLite may, with the
+    /// column in front of it (a scope's SQL on the master).
+    bool               exact = false;
+
+private:
+    ResolvedPredicate() = default;
+    friend struct Narrowing;
+};
+
+// ── What may be narrowed ───────────────────────────────────────
+//
+// Class: an optimisation that works from its own account of what SQLite
+// means and says nothing where the two part. The predicate VM compared
+// text byte for byte, so `name = 'bob'` on a NOCASE column missed BOB; a
+// comparison was carried across a join to a column that compares
+// differently, and a scope left out the row SQLite joined; the columns a
+// query reads were the ones this parser found, which left out what a
+// generated column is computed from (Astra review, 2026-12-14). In each,
+// not narrowing was right.
+//
+// Rule: SQLite is the authority, and a narrowing is applied only where it
+// is shown here to decide as SQLite does. Narrowing is the one maker of a
+// ResolvedPredicate and of a query's column set; what it cannot show it
+// does not make, and the caller takes the wide path (re-run the query,
+// send the row). tests/test_sqlite_semantics.cpp holds it to SQLite on
+// seeded schemas, queries and writes.
+struct Narrowing {
+    /// What the predicate VM can encode: a column index and a list length
+    /// in a byte, a string's length in two.
+    static constexpr int kMaxColumnIndex = 255;
+    static constexpr std::size_t kMaxListLength = 255;
+    static constexpr std::size_t kMaxTextLength = 65535;
+
+    /// The value SQLite reads a literal as, or nullopt when that is not
+    /// known for certain. A number is read by SQLite itself: `0x10`,
+    /// `9223372036854775808` (a REAL) and the rounding of `0.1` are its
+    /// to decide.
+    static std::optional<Value> literal(const SchemaMap& schema, const LpNode* node) {
+        if (!node) return std::nullopt;
+        switch (node->kind) {
+        case LP_EXPR_LITERAL_NULL:
+            return Value{std::monostate{}};
+        case LP_EXPR_LITERAL_STRING:
+            if (!node->u.literal.value) return std::nullopt;
+            return Value{std::string(node->u.literal.value)};
+        case LP_EXPR_LITERAL_BLOB: {
+            const char* hex = node->u.literal.value;
+            if (!hex) return std::nullopt;
+            std::size_t len = std::strlen(hex);
+            if (len % 2 != 0) return std::nullopt;
+            std::vector<std::uint8_t> blob;
+            blob.reserve(len / 2);
+            for (std::size_t i = 0; i < len; i += 2) {
+                if (!std::isxdigit(static_cast<unsigned char>(hex[i])) ||
+                    !std::isxdigit(static_cast<unsigned char>(hex[i + 1]))) {
+                    return std::nullopt;
+                }
+                char buf[3] = {hex[i], hex[i + 1], 0};
+                blob.push_back(static_cast<std::uint8_t>(std::strtoul(buf, nullptr, 16)));
+            }
+            return Value{std::move(blob)};
+        }
+        case LP_EXPR_LITERAL_INT:
+        case LP_EXPR_LITERAL_FLOAT: {
+            const char* text = node->u.literal.value;
+            if (!text || !*text || !schema.db) return std::nullopt;
+            // Nothing but what a numeric literal is made of goes into SQL.
+            for (const char* c = text; *c; ++c) {
+                if (!std::isalnum(static_cast<unsigned char>(*c)) && *c != '.' &&
+                    *c != '+' && *c != '-' && *c != '_') {
+                    return std::nullopt;
+                }
+            }
+            if (!std::isdigit(static_cast<unsigned char>(text[0])) && text[0] != '.') {
+                return std::nullopt;
+            }
+            sqlite3_stmt* raw = nullptr;
+            std::string sql = std::string("SELECT ") + text;
+            if (sqlite3_prepare_v2(schema.db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
+                if (raw) sqlite3_finalize(raw);
+                return std::nullopt;
+            }
+            StmtGuard stmt(raw);
+            std::optional<Value> value;
+            try {
+                if (step_row(raw)) {
+                    if (sqlite3_column_type(raw, 0) == SQLITE_INTEGER) {
+                        value = Value{static_cast<std::int64_t>(sqlite3_column_int64(raw, 0))};
+                    } else if (sqlite3_column_type(raw, 0) == SQLITE_FLOAT) {
+                        value = Value{sqlite3_column_double(raw, 0)};
+                    }
+                }
+            } catch (const Error&) {
+                // Not read: not known.
+            }
+            return value;
+        }
+        default:
+            // TRUE and FALSE among them: a column of that name takes the
+            // word, and then it is no literal.
+            return std::nullopt;
+        }
+    }
+
+    /// `table.column <op> value` (or `IN values`) as a predicate, or
+    /// nullopt when the column is not one a changeset carries.
+    static std::optional<ResolvedPredicate> comparison(
+            const SchemaMap& schema, const std::string& table,
+            const std::string& column, CheckOp op, Value value,
+            std::vector<Value> values = {}, bool negated = false) {
+        const ColumnInfo* info = column_info(schema, table, column);
+        if (!info || info->generated || info->index < 0) return std::nullopt;
+        ResolvedPredicate p;
+        p.table = schema.find(table)->first;
+        p.column = info->name;
+        p.column_index = info->index;
+        p.op = op;
+        p.value = std::move(value);
+        p.values = std::move(values);
+        p.negated = negated;
+        p.exact = schema.utf8 && info->index <= kMaxColumnIndex &&
+                  p.values.size() <= kMaxListLength;
+        if (op != CheckOp::IsNull && op != CheckOp::IsNotNull) {
+            if (op == CheckOp::InList) {
+                for (const auto& v : p.values) p.exact = p.exact && compares_exactly(*info, v);
+            } else {
+                p.exact = p.exact && compares_exactly(*info, p.value);
+            }
+        }
+        return p;
+    }
+
+    /// The comparison `from` makes, on the column an equijoin sets equal
+    /// to its own, or nullopt when equal there does not mean the same
+    /// answer here. With one affinity and one collation on both sides the
+    /// join compares as each side's own comparison does: two values it
+    /// finds equal get the same answer from the literal. With two, it
+    /// need not (`a.name = b.label` under NOCASE joins BOB to bob, and
+    /// `b.label = 'bob'` under BINARY then refuses BOB).
+    static std::optional<ResolvedPredicate> carried(
+            const SchemaMap& schema, const ResolvedPredicate& from,
+            const std::string& to_table, const std::string& to_column) {
+        const ColumnInfo* a = column_info(schema, from.table, from.column);
+        const ColumnInfo* b = column_info(schema, to_table, to_column);
+        if (!a || !b || a->generated || b->generated) return std::nullopt;
+        if (a->affinity != b->affinity || a->collation.empty() ||
+            !same_name(a->collation, b->collation)) {
+            return std::nullopt;
+        }
+        return comparison(schema, to_table, to_column, from.op, from.value,
+                          from.values, from.negated);
+    }
+
+    /// Whether a scope may say `child.column` follows a parent's key
+    /// because a query joins them: the column must be one a changeset
+    /// carries, or a write that moves a row could not be seen (and the
+    /// scope compiler refuses it).
+    static bool follows(const SchemaMap& schema, const std::string& child,
+                        const std::string& column) {
+        const ColumnInfo* info = column_info(schema, child, column);
+        return info && !info->generated && info->index >= 0;
+    }
+
+    /// The columns of `table` (as places in a changeset) that SQLite read
+    /// to run the query, from what its authorizer was told, or nullopt
+    /// when an UPDATE to any column may change the result: the query
+    /// reads a generated column (which reads others the query never
+    /// names), or a column the catalogue does not have under that name.
+    static std::optional<std::set<int>> columns_read(
+            const SchemaMap& schema, const std::string& table,
+            const NameSet& read_by_sqlite) {
+        auto it = schema.find(table);
+        if (it == schema.end()) return std::nullopt;
+        std::set<int> columns;
+        for (const auto& name : read_by_sqlite) {
+            // No column in particular: count(*) reads the table's rows.
+            if (name.empty()) continue;
+            auto* info = it->second.column(name);
+            if (!info || info->index < 0) return std::nullopt;
+            columns.insert(info->index);
+        }
+        return columns;
+    }
+
+private:
+    static const ColumnInfo* column_info(const SchemaMap& schema, const std::string& table,
+                                         const std::string& column) {
+        auto it = schema.find(table);
+        return it == schema.end() ? nullptr : it->second.column(column);
+    }
+
+    /// Whether compare_values on a value of this column and `literal`
+    /// answers as SQLite's comparison of the column with that literal.
+    /// SQLite first applies the column's affinity to the literal: text
+    /// that looks like a number becomes one beside a numeric column, and
+    /// a number becomes text beside a text column. Neither conversion is
+    /// made here, so those pairs are left to SQLite. Text is then
+    /// compared by the column's collation, of which only BINARY is byte
+    /// order. A blob and NULL are compared as they stand.
+    static bool compares_exactly(const ColumnInfo& column, const Value& literal) {
+        if (std::holds_alternative<std::monostate>(literal) ||
+            std::holds_alternative<std::vector<std::uint8_t>>(literal)) {
+            return true;
+        }
+        if (auto* text = std::get_if<std::string>(&literal)) {
+            return column.affinity != Affinity::Numeric && column.binary() &&
+                   text->size() <= kMaxTextLength &&
+                   text->find('\0') == std::string::npos;
+        }
+        return column.affinity != Affinity::Text;
+    }
 };
 
 /// A resolved column reference: (table, column_index).
@@ -7075,41 +7392,6 @@ std::string resolve_unqualified_column(
 }
 
 // ── AST → RA transform ────────────────────────────────────────
-
-/// Convert a liteparser expression literal to a sqlpipe::Value.
-Value lp_literal_to_value(const LpNode* node) {
-    switch (node->kind) {
-        case LP_EXPR_LITERAL_INT:
-            return static_cast<std::int64_t>(
-                std::strtoll(node->u.literal.value, nullptr, 10));
-        case LP_EXPR_LITERAL_FLOAT:
-            return std::strtod(node->u.literal.value, nullptr);
-        case LP_EXPR_LITERAL_STRING:
-            return std::string(node->u.literal.value);
-        case LP_EXPR_LITERAL_NULL:
-            return std::monostate{};
-        case LP_EXPR_LITERAL_BLOB: {
-            // Blob literals: X'hex...'
-            const char* hex = node->u.literal.value;
-            std::vector<std::uint8_t> blob;
-            size_t len = std::strlen(hex);
-            blob.reserve(len / 2);
-            for (size_t i = 0; i + 1 < len; i += 2) {
-                char buf[3] = {hex[i], hex[i+1], 0};
-                blob.push_back(
-                    static_cast<std::uint8_t>(std::strtoul(buf, nullptr, 16)));
-            }
-            return blob;
-        }
-        case LP_EXPR_LITERAL_BOOL:
-            return static_cast<std::int64_t>(
-                node->u.literal.value[0] == '1' ||
-                node->u.literal.value[0] == 't' ||
-                node->u.literal.value[0] == 'T' ? 1 : 0);
-        default:
-            return std::monostate{};
-    }
-}
 
 /// Check if a liteparser node is a literal value.
 bool is_literal(const LpNode* node) {
@@ -7285,12 +7567,30 @@ void extract_predicates(
         return;
     }
 
+    // A comparison of a column with literals, when Narrowing makes one of
+    // it. Anything it does not make is a term this analysis does not
+    // understand.
+    auto column_of = [&](const LpNode* node, std::string& table, std::string& col) {
+        int idx;
+        return resolve_column(node, schema, aliases, table, col, idx);
+    };
+    auto add = [&](std::optional<ResolvedPredicate> p) {
+        if (p) out.push_back(std::move(*p));
+        return p.has_value();
+    };
+    // A literal that is not NULL: `x = NULL` is never true, and IS NULL
+    // has its own form.
+    auto value_of = [&](const LpNode* node) -> std::optional<Value> {
+        if (!is_literal(node) || node->kind == LP_EXPR_LITERAL_NULL) return std::nullopt;
+        return Narrowing::literal(schema, node);
+    };
+
     // OR → try to merge equalities on the same column into InList.
     // e.g., x = 1 OR x = 2 OR x = 3 → InList(x, {1, 2, 3}).
     // Nested ORs are flattened: OR(OR(a=1, a=2), a=3) → {1, 2, 3}.
     if (expr->kind == LP_EXPR_BINARY_OP && expr->u.binary.op == LP_OP_OR) {
         // Collect all equality leaves from the OR tree.
-        struct EqLeaf { std::string table; std::string col; int idx; Value val; };
+        struct EqLeaf { std::string table; std::string col; Value val; };
         std::vector<EqLeaf> leaves;
         bool all_eq = true;
 
@@ -7307,15 +7607,10 @@ void extract_predicates(
                 const LpNode* lhs = n->u.binary.left;
                 const LpNode* rhs = n->u.binary.right;
                 if (is_literal(lhs) && is_column_ref(rhs)) std::swap(lhs, rhs);
-                if (is_column_ref(lhs) && is_literal(rhs) &&
-                    rhs->kind != LP_EXPR_LITERAL_NULL) {
-                    std::string table, col;
-                    int idx;
-                    if (resolve_column(lhs, schema, aliases, table, col, idx)) {
-                        leaves.push_back({table, col, idx,
-                                          lp_literal_to_value(rhs)});
-                        return;
-                    }
+                std::string table, col;
+                if (auto val = value_of(rhs); val && column_of(lhs, table, col)) {
+                    leaves.push_back({table, col, std::move(*val)});
+                    return;
                 }
             }
             all_eq = false;
@@ -7326,8 +7621,8 @@ void extract_predicates(
             // Check all leaves reference the same (table, column).
             bool same_col = true;
             for (size_t i = 1; i < leaves.size(); ++i) {
-                if (leaves[i].table != leaves[0].table ||
-                    leaves[i].col != leaves[0].col) {
+                if (!same_name(leaves[i].table, leaves[0].table) ||
+                    !same_name(leaves[i].col, leaves[0].col)) {
                     same_col = false;
                     break;
                 }
@@ -7336,9 +7631,10 @@ void extract_predicates(
                 std::vector<Value> vals;
                 vals.reserve(leaves.size());
                 for (auto& l : leaves) vals.push_back(std::move(l.val));
-                out.push_back({leaves[0].table, leaves[0].col, leaves[0].idx,
-                               CheckOp::InList, {}, std::move(vals)});
-                return;
+                if (add(Narrowing::comparison(schema, leaves[0].table, leaves[0].col,
+                                              CheckOp::InList, {}, std::move(vals)))) {
+                    return;
+                }
             }
         }
         // OR branches we can't merge → opaque.
@@ -7359,26 +7655,15 @@ void extract_predicates(
             // NULL under three-valued logic).
             if (expr->u.binary.op == LP_OP_IS ||
                 expr->u.binary.op == LP_OP_ISNOT) {
-                // Normalize: column on left.
-                if (rhs && rhs->kind == LP_EXPR_LITERAL_NULL &&
-                    is_column_ref(lhs)) {
+                auto op = (expr->u.binary.op == LP_OP_IS)
+                    ? CheckOp::IsNull : CheckOp::IsNotNull;
+                for (bool swap : {false, true}) {
+                    const LpNode* col_node = swap ? rhs : lhs;
+                    const LpNode* null_node = swap ? lhs : rhs;
                     std::string table, col;
-                    int idx;
-                    if (resolve_column(lhs, schema, aliases, table, col, idx)) {
-                        auto op = (expr->u.binary.op == LP_OP_IS)
-                            ? CheckOp::IsNull : CheckOp::IsNotNull;
-                        out.push_back({table, col, idx, op, {}, {}});
-                        return;
-                    }
-                }
-                if (lhs && lhs->kind == LP_EXPR_LITERAL_NULL &&
-                    is_column_ref(rhs)) {
-                    std::string table, col;
-                    int idx;
-                    if (resolve_column(rhs, schema, aliases, table, col, idx)) {
-                        auto op = (expr->u.binary.op == LP_OP_IS)
-                            ? CheckOp::IsNull : CheckOp::IsNotNull;
-                        out.push_back({table, col, idx, op, {}, {}});
+                    if (null_node && null_node->kind == LP_EXPR_LITERAL_NULL &&
+                        column_of(col_node, table, col) &&
+                        add(Narrowing::comparison(schema, table, col, op, {}))) {
                         return;
                     }
                 }
@@ -7392,15 +7677,13 @@ void extract_predicates(
                 flipped = true;
             }
 
-            if (is_column_ref(lhs) && is_literal(rhs) &&
-                rhs->kind != LP_EXPR_LITERAL_NULL) {
-                // Skip NULL literals here — they're handled above as IS/IS NOT.
-                std::string table, col;
-                int idx;
-                if (resolve_column(lhs, schema, aliases, table, col, idx)) {
-                    auto op = flipped ? flip_checkop(*check_op) : *check_op;
-                    out.push_back({table, col, idx, op,
-                                   lp_literal_to_value(rhs), {}});
+            // `x IS NOT 5` is true of a NULL x, which `x <> 5` is not:
+            // it has no form here.
+            std::string table, col;
+            if (auto val = value_of(rhs);
+                val && expr->u.binary.op != LP_OP_ISNOT && column_of(lhs, table, col)) {
+                auto op = flipped ? flip_checkop(*check_op) : *check_op;
+                if (add(Narrowing::comparison(schema, table, col, op, std::move(*val)))) {
                     return;
                 }
             }
@@ -7411,28 +7694,22 @@ void extract_predicates(
     if (expr->kind == LP_EXPR_IN) {
         const LpNode* col_expr = expr->u.in.expr;
         // Only handle literal value lists (not subqueries).
-        if (is_column_ref(col_expr) && !expr->u.in.select &&
-            expr->u.in.values.count > 0) {
-            std::string table, col;
-            int idx;
-            if (resolve_column(col_expr, schema, aliases, table, col, idx)) {
-                // Check all values are literals.
-                std::vector<Value> vals;
-                bool all_literal = true;
-                for (int i = 0; i < expr->u.in.values.count; ++i) {
-                    if (is_literal(expr->u.in.values.items[i])) {
-                        vals.push_back(
-                            lp_literal_to_value(expr->u.in.values.items[i]));
-                    } else {
-                        all_literal = false;
-                        break;
-                    }
-                }
-                if (all_literal) {
-                    out.push_back({table, col, idx, CheckOp::InList,
-                                   {}, std::move(vals), expr->u.in.is_not != 0});
-                    return;
-                }
+        std::string table, col;
+        if (!expr->u.in.select && expr->u.in.values.count > 0 &&
+            column_of(col_expr, table, col)) {
+            std::vector<Value> vals;
+            bool all_literal = true;
+            for (int i = 0; i < expr->u.in.values.count && all_literal; ++i) {
+                const LpNode* item = expr->u.in.values.items[i];
+                auto val = is_literal(item) ? Narrowing::literal(schema, item)
+                                            : std::nullopt;
+                if (val) vals.push_back(std::move(*val));
+                else all_literal = false;
+            }
+            if (all_literal &&
+                add(Narrowing::comparison(schema, table, col, CheckOp::InList, {},
+                                          std::move(vals), expr->u.in.is_not != 0))) {
+                return;
             }
         }
     }
@@ -7440,26 +7717,19 @@ void extract_predicates(
     // BETWEEN: column BETWEEN low AND high → column >= low AND column <= high.
     // NOT BETWEEN: treated as opaque (requires OR composition in the program).
     if (expr->kind == LP_EXPR_BETWEEN && !expr->u.between.is_not) {
-        const LpNode* col_expr = expr->u.between.expr;
-        if (is_column_ref(col_expr) &&
-            is_literal(expr->u.between.low) &&
-            is_literal(expr->u.between.high)) {
-            std::string table, col;
-            int idx;
-            if (resolve_column(col_expr, schema, aliases, table, col, idx)) {
-                out.push_back({table, col, idx, CheckOp::Ge,
-                               lp_literal_to_value(expr->u.between.low), {}});
-                out.push_back({table, col, idx, CheckOp::Le,
-                               lp_literal_to_value(expr->u.between.high), {}});
+        std::string table, col;
+        auto low = value_of(expr->u.between.low);
+        auto high = value_of(expr->u.between.high);
+        if (low && high && column_of(expr->u.between.expr, table, col)) {
+            auto ge = Narrowing::comparison(schema, table, col, CheckOp::Ge, std::move(*low));
+            auto le = Narrowing::comparison(schema, table, col, CheckOp::Le, std::move(*high));
+            if (ge && le) {
+                out.push_back(std::move(*ge));
+                out.push_back(std::move(*le));
                 return;
             }
         }
     }
-
-    // ISNULL / NOTNULL unary expressions.
-    // These appear as expr kind LP_EXPR_UNARY_OP with various forms.
-    // liteparser may represent `x IS NULL` as a binary IS op (handled above).
-    // For explicit `x ISNULL` / `x NOTNULL`, check unary forms if needed.
 
     // Any term we couldn't extract is opaque.
     has_opaque = true;
@@ -7606,7 +7876,13 @@ RAPtr build_from(const LpNode* from, const SchemaMap& schema,
     if (!from) return nullptr;
 
     if (from->kind == LP_FROM_TABLE) {
-        std::string table = catalogue_table(schema, from->u.from_table.name);
+        // A table of another database (temp, an attached one) is not the
+        // main table of that name: under its qualified name the catalogue
+        // has nothing for it, so nothing is narrowed by it.
+        const char* db_name = from->u.from_table.schema;
+        std::string table = db_name && !same_name(db_name, "main")
+            ? std::string(db_name) + "." + from->u.from_table.name
+            : catalogue_table(schema, from->u.from_table.name);
         std::string alias = from->u.from_table.alias
             ? from->u.from_table.alias : table;
         aliases[alias] = table;
@@ -7951,7 +8227,7 @@ RAPtr inject_propagated_predicates(
 }
 
 // RA-RA transforms for optimization.
-RAPtr optimize_ra(RAPtr ra);
+RAPtr optimize_ra(RAPtr ra, const SchemaMap& schema);
 
 /// Whether the literal comparisons found in `ra` are necessary conditions:
 /// a row of a table that fails one cannot change the query's result. Not
@@ -8082,72 +8358,9 @@ RAPtr sql_to_ra(const std::string& sql, const SchemaMap& schema) {
     arena_destroy(arena);
 
     // Optimize: propagate predicates through equijoins, split, push to leaves.
-    ra = optimize_ra(std::move(ra));
+    ra = optimize_ra(std::move(ra), schema);
 
     return ra;
-}
-
-/// Collect all equality predicates from an RA tree (from all Filter nodes).
-/// Collect all column references from the RA tree.
-void collect_all_columns(const RANode* node, ColumnRefSet& out) {
-    if (!node) return;
-    switch (node->kind) {
-        case RANode::Scan:
-            break;  // Scan itself doesn't read columns; parent nodes do.
-        case RANode::Filter: {
-            auto* f = static_cast<const RAFilter*>(node);
-            out.insert(f->columns_read.begin(), f->columns_read.end());
-            // Also include predicate columns.
-            for (const auto& pred : f->predicates) {
-                if (pred.column_index >= 0)
-                    out.insert({pred.table, pred.column_index});
-            }
-            collect_all_columns(f->child.get(), out);
-            break;
-        }
-        case RANode::Project: {
-            auto* p = static_cast<const RAProject*>(node);
-            out.insert(p->columns_read.begin(), p->columns_read.end());
-            collect_all_columns(p->child.get(), out);
-            break;
-        }
-        case RANode::Join: {
-            auto* j = static_cast<const RAJoin*>(node);
-            out.insert(j->columns_read.begin(), j->columns_read.end());
-            for (const auto& eq : j->equalities) {
-                if (eq.left_index >= 0) out.insert({eq.left_table, eq.left_index});
-                if (eq.right_index >= 0) out.insert({eq.right_table, eq.right_index});
-            }
-            collect_all_columns(j->left.get(), out);
-            collect_all_columns(j->right.get(), out);
-            break;
-        }
-        case RANode::Aggregate: {
-            auto* a = static_cast<const RAAggregate*>(node);
-            out.insert(a->columns_read.begin(), a->columns_read.end());
-            collect_all_columns(a->child.get(), out);
-            break;
-        }
-        case RANode::SetOp: {
-            auto* s = static_cast<const RASetOp*>(node);
-            collect_all_columns(s->left.get(), out);
-            collect_all_columns(s->right.get(), out);
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-/// Get the set of column indices referenced by a query for a specific table.
-std::set<int> columns_for_table(const RANode* ra, const std::string& table) {
-    ColumnRefSet all;
-    collect_all_columns(ra, all);
-    std::set<int> result;
-    for (const auto& cr : all) {
-        if (cr.table == table) result.insert(cr.column_index);
-    }
-    return result;
 }
 
 void collect_predicates(const RANode* node,
@@ -8227,12 +8440,13 @@ void collect_equijoins(const RANode* node,
 /// Repeats until no new predicates are derived (transitive closure).
 /// Check if two predicates are structurally identical.
 bool predicates_match(const ResolvedPredicate& a, const ResolvedPredicate& b) {
-    return a.table == b.table && a.column == b.column &&
+    return same_name(a.table, b.table) && same_name(a.column, b.column) &&
            a.op == b.op && a.value == b.value && a.values == b.values &&
            a.negated == b.negated;
 }
 
 void propagate_predicates(
+        const SchemaMap& schema,
         std::vector<ResolvedPredicate>& predicates,
         const std::vector<JoinEquality>& equijoins) {
     if (equijoins.empty()) return;
@@ -8242,40 +8456,26 @@ void propagate_predicates(
         changed = false;
         for (const auto& eq : equijoins) {
             for (size_t i = 0, n = predicates.size(); i < n; ++i) {
-                const auto& pred = predicates[i];
-
-                // Check if predicate matches the left side of the equijoin.
-                if (pred.table == eq.left_table &&
-                    pred.column == eq.left_column) {
-                    ResolvedPredicate derived{
-                        eq.right_table, eq.right_column,
-                        eq.right_index, pred.op, pred.value, pred.values};
+                for (bool swap : {false, true}) {
+                    const auto& from_table = swap ? eq.right_table : eq.left_table;
+                    const auto& from_column = swap ? eq.right_column : eq.left_column;
+                    const auto& to_table = swap ? eq.left_table : eq.right_table;
+                    const auto& to_column = swap ? eq.left_column : eq.right_column;
+                    if (!same_name(predicates[i].table, from_table) ||
+                        !same_name(predicates[i].column, from_column)) {
+                        continue;
+                    }
+                    auto derived = Narrowing::carried(
+                        schema, predicates[i], to_table, to_column);
+                    if (!derived) continue;
                     bool exists = false;
                     for (const auto& p : predicates) {
-                        if (predicates_match(p, derived)) {
+                        if (predicates_match(p, *derived)) {
                             exists = true; break;
                         }
                     }
                     if (!exists) {
-                        predicates.push_back(std::move(derived));
-                        changed = true;
-                    }
-                }
-
-                // Check the right side.
-                if (pred.table == eq.right_table &&
-                    pred.column == eq.right_column) {
-                    ResolvedPredicate derived{
-                        eq.left_table, eq.left_column,
-                        eq.left_index, pred.op, pred.value, pred.values};
-                    bool exists = false;
-                    for (const auto& p : predicates) {
-                        if (predicates_match(p, derived)) {
-                            exists = true; break;
-                        }
-                    }
-                    if (!exists) {
-                        predicates.push_back(std::move(derived));
+                        predicates.push_back(std::move(*derived));
                         changed = true;
                     }
                 }
@@ -8289,7 +8489,7 @@ void propagate_predicates(
 /// 2. Inject propagated predicates at leaf Scans
 /// 3. Split multi-predicate Filters
 /// 4. Push Filters toward leaves
-RAPtr optimize_ra(RAPtr ra) {
+RAPtr optimize_ra(RAPtr ra, const SchemaMap& schema) {
     if (!ra) return nullptr;
 
     // Collect all predicates and equijoins.
@@ -8300,7 +8500,7 @@ RAPtr optimize_ra(RAPtr ra) {
 
     // Propagate predicates through equijoins to derive new ones.
     auto original_count = predicates.size();
-    propagate_predicates(predicates, equijoins);
+    propagate_predicates(schema, predicates, equijoins);
 
     // Inject any newly derived predicates at the relevant Scans.
     if (predicates.size() > original_count) {
@@ -8460,9 +8660,11 @@ CompileResult compile_predicates(
         const std::vector<ResolvedPredicate>& predicates,
         const std::string& table) {
     // Collect predicates for this table.
+    // Only the comparisons Narrowing showed the VM decides as SQLite
+    // does. Leaving one out of a conjunction only widens it.
     std::vector<const ResolvedPredicate*> mine;
     for (const auto& pred : predicates) {
-        if (pred.table == table && pred.column_index >= 0) {
+        if (same_name(pred.table, table) && pred.column_index >= 0 && pred.exact) {
             mine.push_back(&pred);
         }
     }
@@ -8495,9 +8697,11 @@ Value sqlite3_value_to_value(sqlite3_value* v) {
         case SQLITE_FLOAT:
             return sqlite3_value_double(v);
         case SQLITE_TEXT: {
+            // By length: text may hold a NUL.
             const char* t = reinterpret_cast<const char*>(
                 sqlite3_value_text(v));
-            return t ? std::string(t) : std::string{};
+            int len = sqlite3_value_bytes(v);
+            return t ? std::string(t, static_cast<std::size_t>(len)) : std::string{};
         }
         case SQLITE_BLOB: {
             int len = sqlite3_value_bytes(v);
@@ -8509,7 +8713,25 @@ Value sqlite3_value_to_value(sqlite3_value* v) {
     }
 }
 
-/// Compare two Values. Returns <0, 0, >0 following SQLite affinity rules.
+/// An integer against a real, as SQLite compares them
+/// (sqlite3IntFloatCompare): exactly, not through a conversion that
+/// rounds 9007199254740993 to the real beside it.
+int compare_int_real(std::int64_t i, double r) {
+    static constexpr double kTwoTo63 = 9223372036854775808.0;
+    if (std::isnan(r)) return 1;
+    if (r < -kTwoTo63) return 1;
+    if (r >= kTwoTo63) return -1;
+    auto whole = static_cast<std::int64_t>(r);
+    if (i < whole) return -1;
+    if (i > whole) return 1;
+    double d = static_cast<double>(i);
+    return d < r ? -1 : d > r ? 1 : 0;
+}
+
+/// Compare two Values as SQLite compares two values of no affinity under
+/// BINARY: NULL, then numbers by value, then text and then blobs by
+/// bytes. Narrowing::compares_exactly says when that is the comparison
+/// SQLite makes.
 int compare_values(const Value& a, const Value& b) {
     bool a_null = std::holds_alternative<std::monostate>(a);
     bool b_null = std::holds_alternative<std::monostate>(b);
@@ -8520,16 +8742,12 @@ int compare_values(const Value& a, const Value& b) {
     if (auto* ai = std::get_if<std::int64_t>(&a)) {
         if (auto* bi = std::get_if<std::int64_t>(&b))
             return (*ai < *bi) ? -1 : (*ai > *bi) ? 1 : 0;
-        if (auto* bd = std::get_if<double>(&b))
-            return (static_cast<double>(*ai) < *bd) ? -1 :
-                   (static_cast<double>(*ai) > *bd) ? 1 : 0;
+        if (auto* bd = std::get_if<double>(&b)) return compare_int_real(*ai, *bd);
     }
     if (auto* ad = std::get_if<double>(&a)) {
         if (auto* bd = std::get_if<double>(&b))
             return (*ad < *bd) ? -1 : (*ad > *bd) ? 1 : 0;
-        if (auto* bi = std::get_if<std::int64_t>(&b))
-            return (*ad < static_cast<double>(*bi)) ? -1 :
-                   (*ad > static_cast<double>(*bi)) ? 1 : 0;
+        if (auto* bi = std::get_if<std::int64_t>(&b)) return -compare_int_real(*bi, *ad);
     }
     if (auto* as = std::get_if<std::string>(&a)) {
         if (auto* bs = std::get_if<std::string>(&b))
@@ -8577,8 +8795,10 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     if (!pk_val) return row;
     int64_t rowid = sqlite3_value_int64(pk_val);
 
-    // Read current row from DB (= new state).
-    std::string sql = "SELECT * FROM " + quote_ident(table) + " WHERE rowid = ?";
+    // Read current row from DB (= new state): the columns a changeset
+    // carries, in its order. `SELECT *` has the generated ones among them.
+    std::string sql = "SELECT " + writable_columns(db, table).names + " FROM " +
+                      quote_ident(table) + " WHERE rowid = ?";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         if (stmt) sqlite3_finalize(stmt);
@@ -8586,12 +8806,24 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     }
     sqlite3_bind_int64(stmt, 1, rowid);
 
+    // A row that is not there (or not in this shape) is not loaded: the
+    // caller then reads what the changeset has, which answers "may
+    // match" for a value it lacks.
+    bool found = false;
+    try {
+        found = sqlite3_column_count(stmt) == ncol && detail::step_row(stmt);
+    } catch (...) {
+        sqlite3_finalize(stmt);
+        throw;
+    }
+    if (!found) {
+        sqlite3_finalize(stmt);
+        return row;
+    }
     row.new_values.resize(static_cast<size_t>(ncol));
-    if (detail::step_row(stmt)) {
-        for (int i = 0; i < ncol; ++i) {
-            row.new_values[static_cast<size_t>(i)] =
-                sqlite3_value_to_value(sqlite3_column_value(stmt, i));
-        }
+    for (int i = 0; i < ncol; ++i) {
+        row.new_values[static_cast<size_t>(i)] =
+            sqlite3_value_to_value(sqlite3_column_value(stmt, i));
     }
     sqlite3_finalize(stmt);
 
@@ -8729,8 +8961,8 @@ bool vm_run(const Program& prog, VMContext& ctx) {
                 int cmp = compare_values(a, b);
                 bool result;
                 switch (op) {
-                    case VMOp::Eq: result = (a == b); break;
-                    case VMOp::Ne: result = (a != b); break;
+                    case VMOp::Eq: result = cmp == 0; break;
+                    case VMOp::Ne: result = cmp != 0; break;
                     case VMOp::Lt: result = cmp < 0; break;
                     case VMOp::Le: result = cmp <= 0; break;
                     case VMOp::Gt: result = cmp > 0; break;
@@ -8768,7 +9000,7 @@ bool vm_run(const Program& prog, VMContext& ctx) {
                     for (const auto& item : items) {
                         if (std::holds_alternative<std::monostate>(item)) {
                             has_null_item = true;
-                        } else if (val == item) {
+                        } else if (compare_values(val, item) == 0) {
                             found = true; break;
                         }
                     }
@@ -8853,8 +9085,10 @@ done:
 struct SubProgram {
     SubscriptionId sub_id;
     Program        program;       // empty = no predicates for this table → always affected
-    std::set<int>  columns_used;  // columns the query reads from this table
-                                  // empty = unknown → conservative (all columns relevant)
+    /// The columns SQLite reads from this table to run the query
+    /// (Narrowing::columns_read); nullopt = an UPDATE to any column may
+    /// change the result.
+    std::optional<std::set<int>> columns_used;
     bool needs_preload = false;   // true if program has multi-column predicates
 };
 
@@ -8924,10 +9158,10 @@ std::set<SubscriptionId> evaluate_changeset(
 
             // For UPDATE: if the subscription's relevant columns don't
             // overlap with the changed columns, the result can't change.
-            if (cs_op == SQLITE_UPDATE && !sp.columns_used.empty()) {
+            if (cs_op == SQLITE_UPDATE && sp.columns_used) {
                 bool any_overlap = false;
                 for (int col : changed_cols) {
-                    if (sp.columns_used.count(col)) {
+                    if (sp.columns_used->count(col)) {
                         any_overlap = true;
                         break;
                     }
@@ -9011,6 +9245,8 @@ struct QueryWatch::Impl {
         std::set<std::string>        tables;
         detail::RAPtr                ra;        // relational algebra tree
         std::vector<detail::ResolvedPredicate> predicates;  // extracted filters
+        // Table → the columns SQLite reads from it (reads_of).
+        detail::NameMap<detail::NameSet> columns_read;
         detail::StmtGuard            stmt;     // cached prepared statement
         std::vector<std::string>     columns;  // cached column names
         std::uint64_t                result_hash = 0;  // hash of last delivered result
@@ -9078,9 +9314,10 @@ struct QueryWatch::Impl {
             for (const auto& table : sub.tables) {
                 auto cr = detail::compile_predicates(
                     sub.predicates, table);
-                std::set<int> cols;
-                if (sub.ra) {
-                    cols = detail::columns_for_table(sub.ra.get(), table);
+                std::optional<std::set<int>> cols;
+                if (auto read = sub.columns_read.find(table);
+                    read != sub.columns_read.end()) {
+                    cols = detail::Narrowing::columns_read(schema, table, read->second);
                 }
                 prog_index[table].push_back(
                     {id, std::move(cr.program), std::move(cols),
@@ -9089,11 +9326,42 @@ struct QueryWatch::Impl {
         }
     }
 
+    /// What SQLite reads to run a query, as it tells an authorizer while
+    /// preparing it: every table, whatever the query's shape (a view, a
+    /// subquery, a CTE), and of each table of the main database, every
+    /// column. This, not a parse of the text, is what a query depends on.
+    struct Reads {
+        std::set<std::string> tables;
+        detail::NameMap<detail::NameSet> columns;
+    };
+    Reads reads_of(const std::string& sql) {
+        Reads reads;
+        sqlite3_set_authorizer(db, [](void* ctx, int action,
+                const char* table, const char* column, const char* database,
+                const char*) -> int {
+            if (action == SQLITE_READ && table && !detail::reserved_table(table)) {
+                auto& out = *static_cast<Reads*>(ctx);
+                out.tables.insert(table);
+                // A column read from another database's table of this
+                // name is not this table's.
+                const bool main = database && detail::same_name(database, "main");
+                out.columns[table].insert(main && column ? column : "?");
+            }
+            return SQLITE_OK;
+        }, &reads);
+        sqlite3_stmt* stmt = nullptr;
+        sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+        if (stmt) sqlite3_finalize(stmt);
+        sqlite3_set_authorizer(db, nullptr, nullptr);
+        return reads;
+    }
+
     /// Analyze a subscription query using the RA transform.
     /// Returns table dependencies and extracts predicates.
     std::set<std::string> analyze_query(const std::string& sql,
                                         detail::RAPtr& ra_out,
-                                        std::vector<detail::ResolvedPredicate>& preds_out) {
+                                        std::vector<detail::ResolvedPredicate>& preds_out,
+                                        detail::NameMap<detail::NameSet>& columns_out) {
         // Ensure schema is current.
         schema = detail::build_schema_map(db);
 
@@ -9106,51 +9374,14 @@ struct QueryWatch::Impl {
             // Collect them all for changeset checking.
             detail::collect_predicates(ra_out.get(), preds_out);
         }
-        {
-            // RA can represent the outer SELECT while omitting dependencies
-            // inside scalar subqueries. SQLite's authorizer sees every read;
-            // union those tables even when RA analysis succeeded.
-            sqlite3_set_authorizer(db, [](void* ctx, int action,
-                    const char* a1, const char*, const char*, const char*) -> int {
-                if (action == SQLITE_READ && a1) {
-                    std::string name(a1);
-                    if (name.compare(0, 9, "_sqlpipe_") != 0 &&
-                        name.compare(0, 7, "sqlite_") != 0) {
-                        static_cast<std::set<std::string>*>(ctx)->insert(name);
-                    }
-                }
-                return SQLITE_OK;
-            }, &tables);
-
-            sqlite3_stmt* stmt = nullptr;
-            sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
-            if (stmt) sqlite3_finalize(stmt);
-            sqlite3_set_authorizer(db, nullptr, nullptr);
-        }
-        // SQLPIPE_NESTED_DEP_UNION_BEGIN
-        // Expression and nested subqueries are not always scans in the RA
-        // tree. Union every table SQLite reads while preparing so a write
-        // that touches only the inner table still invalidates.
-        {
-            std::set<std::string> extra;
-            sqlite3_set_authorizer(db, [](void* ctx, int action,
-                    const char* a1, const char*, const char*, const char*) -> int {
-                if (action == SQLITE_READ && a1) {
-                    std::string name(a1);
-                    if (name.compare(0, 9, "_sqlpipe_") != 0 &&
-                        name.compare(0, 7, "sqlite_") != 0) {
-                        static_cast<std::set<std::string>*>(ctx)->insert(name);
-                    }
-                }
-                return SQLITE_OK;
-            }, &extra);
-            sqlite3_stmt* probe = nullptr;
-            sqlite3_prepare_v2(db, sql.c_str(), -1, &probe, nullptr);
-            if (probe) sqlite3_finalize(probe);
-            sqlite3_set_authorizer(db, nullptr, nullptr);
-            tables.insert(extra.begin(), extra.end());
-        }
-        // SQLPIPE_NESTED_DEP_UNION_END
+        // RA can represent the outer SELECT while omitting dependencies
+        // inside scalar subqueries, expressions and nested subqueries.
+        // SQLite's authorizer sees every read; union those tables even
+        // when RA analysis succeeded, so a write that touches only an
+        // inner table still invalidates.
+        auto reads = reads_of(sql);
+        tables.insert(reads.tables.begin(), reads.tables.end());
+        columns_out = std::move(reads.columns);
         return tables;
     }
 
@@ -9305,6 +9536,11 @@ QueryWatch::QueryWatch(PGconn* conn)
     : impl_(std::make_unique<Impl>()) {
 #ifdef SQLPIPE_HAVE_POSTGRES
     impl_->pg = conn;
+    // Postgres names are exact: "Users" and users are two tables. With
+    // SQLite's rule here a notify for one re-ran the other's queries and
+    // left its own alone (Astra review, 2026-12-14).
+    impl_->table_subs = detail::TableSubscriptions(detail::NameLess{.exact = true});
+    impl_->prog_index = detail::ProgramIndex(detail::NameLess{.exact = true});
 #else
     (void)conn;
     throw Error(ErrorCode::PostgresError,
@@ -9320,6 +9556,77 @@ QueryWatch& QueryWatch::operator=(QueryWatch&&) noexcept = default;
 SubscriptionId QueryWatch::subscribe(const std::string& sql) {
     return subscribe(sql, SubscribeOptions{});
 }
+
+namespace {
+
+/// The Postgres tables a query's FROM names may mean. Postgres folds a
+/// name written without quotes to lower case and keeps a quoted one as
+/// written, and the parsed query no longer says which it was. A name with
+/// no upper-case letter is the same either way. Another is looked for in
+/// the text: `"Users"` there means the table Users, the bare word (in any
+/// case) means users, and a text this scan cannot be sure of (a backslash
+/// or dollar quoting, which it does not follow) means both. Too many
+/// names costs a re-evaluation; one too few is a missed update.
+[[maybe_unused]] std::set<std::string> postgres_tables(const std::string& sql,
+                                      const std::set<std::string>& parsed) {
+    auto lower = [](std::string name) {
+        for (char& c : name) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        }
+        return name;
+    };
+    detail::NameSet quoted(detail::NameLess{.exact = true});
+    detail::NameSet bare;
+    bool unsure = sql.find('\\') != std::string::npos ||
+                  sql.find('$') != std::string::npos;
+    auto is_word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+               static_cast<unsigned char>(c) >= 0x80;
+    };
+    for (std::size_t i = 0; !unsure && i < sql.size();) {
+        char c = sql[i];
+        if (c == '\'' || c == '"') {
+            std::string body;
+            bool closed = false;
+            for (++i; i < sql.size(); ++i) {
+                if (sql[i] == c) {
+                    if (i + 1 < sql.size() && sql[i + 1] == c) ++i;
+                    else { closed = true; break; }
+                }
+                body += sql[i];
+            }
+            ++i;
+            if (!closed) unsure = true;
+            if (c == '"') quoted.insert(std::move(body));
+        } else if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+            while (i < sql.size() && sql[i] != '\n') ++i;
+        } else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+            // Postgres nests block comments; this scan does not.
+            unsure = true;
+        } else if (is_word(c)) {
+            std::string word;
+            for (; i < sql.size() && is_word(sql[i]); ++i) word += sql[i];
+            bare.insert(std::move(word));
+        } else {
+            ++i;
+        }
+    }
+    std::set<std::string> tables;
+    for (const auto& name : parsed) {
+        const std::string folded = lower(name);
+        if (folded == name) {
+            tables.insert(name);
+            continue;
+        }
+        const bool as_quoted = unsure || quoted.count(name) != 0;
+        const bool as_bare = unsure || bare.count(name) != 0;
+        if (as_quoted || !as_bare) tables.insert(name);
+        if (as_bare || !as_quoted) tables.insert(folded);
+    }
+    return tables;
+}
+
+} // namespace
 
 SubscriptionId QueryWatch::subscribe(const std::string& sql,
                                      std::vector<Value> params) {
@@ -9363,12 +9670,13 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
         std::set<std::string> tables;
         ra = detail::sql_to_ra(sql, empty);
         if (ra) ra->collect_tables(tables);
+        tables = postgres_tables(sql, tables);
         // empty tables = fail closed (re-evaluate on any notify)
         auto id = impl_->next_sub_id++;
         for (const auto& t : tables)
             impl_->table_subs[t].insert(id);
         impl_->subscriptions[id] = {id, sql, std::move(tables), std::move(ra),
-                                    std::move(predicates), {}, {}, 0};
+                                    std::move(predicates), {}, {}, {}, 0};
         impl_->pending_new.insert(id);
         // The result's columns are not known here until the query runs.
         if (!options.key.empty()) {
@@ -9385,7 +9693,8 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
 #endif
     detail::RAPtr ra;
     std::vector<detail::ResolvedPredicate> predicates;
-    auto tables = impl_->analyze_query(sql, ra, predicates);
+    detail::NameMap<detail::NameSet> columns_read;
+    auto tables = impl_->analyze_query(sql, ra, predicates, columns_read);
     if (!params.empty() ||
         !detail::comparisons_are_necessary(sql, ra.get())) {
         // The predicates were extracted from text whose placeholders have
@@ -9423,8 +9732,8 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     // Register with hash=0 (never evaluated). The next notify() will
     // evaluate and deliver the initial result.
     impl_->subscriptions[id] = {id, sql, std::move(tables), std::move(ra),
-                                std::move(predicates), std::move(stmt),
-                                std::move(columns), 0};
+                                std::move(predicates), std::move(columns_read),
+                                std::move(stmt), std::move(columns), 0};
     impl_->pending_new.insert(id);
     impl_->rebuild_prog_index();
     return finish(id);
@@ -9697,12 +10006,8 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     std::set<std::string> tables;
     sqlite3_set_authorizer(db, [](void* ctx, int action,
             const char* a1, const char*, const char*, const char*) -> int {
-        if (action == SQLITE_READ && a1) {
-            std::string name(a1);
-            if (name.compare(0, 9, "_sqlpipe_") != 0 &&
-                name.compare(0, 7, "sqlite_") != 0) {
-                static_cast<std::set<std::string>*>(ctx)->insert(name);
-            }
+        if (action == SQLITE_READ && a1 && !detail::reserved_table(a1)) {
+            static_cast<std::set<std::string>*>(ctx)->insert(a1);
         }
         return SQLITE_OK;
     }, &tables);
@@ -9724,8 +10029,9 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     ScanPredicates scans;
     std::vector<detail::JoinEquality> joins;
     auto shape = scan_query_shape(sql);
+    const auto schema = detail::build_schema_map(db);
     if (!shape.outer_join && !shape.parameters) {
-        auto ra = detail::sql_to_ra(sql, detail::build_schema_map(db));
+        auto ra = detail::sql_to_ra(sql, schema);
         if (ra && shape.selects == 1 + count_set_ops(ra.get())) {
             scan_predicates(ra.get(), {}, scans);
             detail::collect_equijoins(ra.get(), joins);
@@ -9794,6 +10100,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
                 if (pc.terms.empty() && pc.follows.empty()) continue;
                 auto alias = rowid_alias(parent);
                 if (alias.empty() || !detail::same_name(alias, key)) continue;
+                if (!detail::Narrowing::follows(schema, child, column)) continue;
                 auto& follows = clauses[child].follows;
                 bool have = std::any_of(follows.begin(), follows.end(), [&](const auto& f) {
                     return detail::same_name(f.parent, parent) &&
@@ -10120,11 +10427,11 @@ struct Database::Impl {
         detail::NameMap<detail::NameSet> columns;
         {
             auto tables = detail::prepare(db,
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%'");
+                "SELECT name FROM sqlite_master WHERE type = 'table'");
             while (detail::step_row(tables.get())) {
                 std::string table = reinterpret_cast<const char*>(
                     sqlite3_column_text(tables.get(), 0));
+                if (detail::reserved_table(table)) continue;
                 auto& cols = columns[table];
                 for (const auto& column : detail::table_columns(db, table)) {
                     if (!column.generated) cols.insert(column.name);
@@ -11961,8 +12268,13 @@ struct Replica::Impl {
                                       const Changeset** changeset_for_notify = nullptr) {
         auto [event, in] = classify(msg);
         auto result = dispatch(event, in, &msg);
+        // A scoped share is not a record of what changed: it carries rows
+        // as they now stand and names the ones that left, so nothing in
+        // it says what a row was before. Subscriptions are narrowed only
+        // by a changeset that does.
         if (changeset_for_notify &&
-            last_transition == machine::ReplicaTransition::changeset_apply) {
+            last_transition == machine::ReplicaTransition::changeset_apply &&
+            !std::get<ChangesetMsg>(msg).scoped) {
             *changeset_for_notify = &std::get<ChangesetMsg>(msg).data;
         }
         return result;
@@ -13468,6 +13780,7 @@ Schema schema_from_json(const std::string& json_str);
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <new>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -14116,7 +14429,7 @@ Schema extract(sqlite3* db) {
     Statement master_stmt(db,
         "SELECT type, name, tbl_name, sql FROM sqlite_master "
         "WHERE type IN ('table', 'index', 'view', 'trigger') "
-        "AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
         "AND name != '_sqlift_state' "
         "ORDER BY type, name");
 
@@ -16667,26 +16980,37 @@ int64_t migration_version_exec(const sqlift_exec& ex) {
 
 namespace {
 
-// Duplicate a std::string to a malloc'd C string (caller frees with sqlift_free).
-char* sqlift_dup_str(const std::string& s) {
-    char* p = static_cast<char*>(std::malloc(s.size() + 1));
-    if (p) std::memcpy(p, s.c_str(), s.size() + 1);
+// Duplicate a string to a malloc'd C string (caller frees with sqlift_free).
+// Nothing here allocates through C++, so it is safe in a handler for
+// std::bad_alloc: a failed malloc gives a null message, never a throw.
+char* sqlift_dup_str(const char* s) noexcept {
+    if (!s) s = "";
+    const size_t n = std::strlen(s);
+    char* p = static_cast<char*>(std::malloc(n + 1));
+    if (p) std::memcpy(p, s, n + 1);
     return p;
 }
 
+char* sqlift_dup_str(const std::string& s) noexcept {
+    return sqlift_dup_str(s.c_str());
+}
+
 // Set error output pointers. msg is malloc'd; caller frees with sqlift_free.
-void sqlift_set_error(int* err_type, char** err_msg, int type, const std::string& msg) {
+void sqlift_set_error(int* err_type, char** err_msg, int type, const char* msg) noexcept {
     if (err_type) *err_type = type;
     if (err_msg)  *err_msg = sqlift_dup_str(msg);
 }
 
-void sqlift_clear_error(int* err_type, char** err_msg) {
+void sqlift_clear_error(int* err_type, char** err_msg) noexcept {
     if (err_type) *err_type = SQLIFT_OK;
     if (err_msg)  *err_msg = nullptr;
 }
 
+// What a C caller is told of a throw that is not a std::exception.
+const char* const kUnknownException = "sqlift: unknown exception";
+
 // Map a C++ exception to the error type enum.
-int classify_exception(const std::exception& e) {
+int classify_exception(const std::exception& e) noexcept {
     if (dynamic_cast<const sqlift::ParseError*>(&e))          return SQLIFT_PARSE_ERROR;
     if (dynamic_cast<const sqlift::ExtractError*>(&e))        return SQLIFT_EXTRACT_ERROR;
     if (dynamic_cast<const sqlift::DiffError*>(&e))           return SQLIFT_DIFF_ERROR;
@@ -16748,6 +17072,9 @@ sqlift_db* sqlift_db_open(const char* path, int flags,
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -16761,6 +17088,9 @@ sqlift_db* sqlift_db_wrap_sqlite(sqlite3* handle,
         return h;
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -16777,7 +17107,11 @@ sqlift_db* sqlift_db_wrap_exec(int engine, sqlift_exec exec,
                   "sqlift_exec requires exec and query");
         return nullptr;
     }
-    auto* h = new sqlift_db;
+    auto* h = new (std::nothrow) sqlift_db;
+    if (!h) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, "sqlift: out of memory");
+        return nullptr;
+    }
     h->engine = engine;
     h->exec = exec;
     return h;
@@ -16804,6 +17138,9 @@ int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg) {
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = sqlift_dup_str(e.what());
         return 1;
+    } catch (...) {
+        if (err_msg) *err_msg = sqlift_dup_str(kUnknownException);
+        return 1;
     }
 }
 
@@ -16814,6 +17151,9 @@ char* sqlift_parse(const char* ddl, int* err_type, char** err_msg) {
         return sqlift_dup_str(sqlift::schema_to_json(schema));
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -16827,6 +17167,9 @@ char* sqlift_extract(sqlift_db* db, int* err_type, char** err_msg) {
         return sqlift_dup_str(sqlift::schema_to_json(schema));
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -16845,6 +17188,9 @@ char* sqlift_parse_on(sqlift_db* db, const char* ddl,
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -16859,6 +17205,9 @@ char* sqlift_diff(const char* current_json, const char* desired_json,
         return sqlift_dup_str(sqlift::to_json(plan));
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -16883,6 +17232,9 @@ int sqlift_apply(sqlift_db* db, const char* plan_json,
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
         return 1;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return 1;
     }
 }
 
@@ -16894,6 +17246,9 @@ int64_t sqlift_migration_version(sqlift_db* db, int* err_type, char** err_msg) {
         return sqlift::migration_version_exec(db->exec);
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return -1;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return -1;
     }
 }
@@ -16908,6 +17263,9 @@ char* sqlift_detect_redundant_indexes(const char* schema_json,
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -16919,6 +17277,9 @@ char* sqlift_schema_hash(const char* schema_json,
         return sqlift_dup_str(schema.hash());
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
+        return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
         return nullptr;
     }
 }
@@ -16932,6 +17293,9 @@ char* sqlift_schema_hash_v1(const char* schema_json,
     } catch (const std::exception& e) {
         sqlift_set_error(err_type, err_msg, classify_exception(e), e.what());
         return nullptr;
+    } catch (...) {
+        sqlift_set_error(err_type, err_msg, SQLIFT_ERROR, kUnknownException);
+        return nullptr;
     }
 }
 
@@ -16943,8 +17307,9 @@ int sqlift_db_query_int64(sqlift_db* db, const char* sql,
             char* e = nullptr;
             auto take = [](void* ctx, int ncols, const char* const* cols) {
                 auto* out = static_cast<std::pair<int64_t, bool>*>(ctx);
+                // Called back through the host's C code: nothing leaves.
                 if (ncols > 0 && cols[0] && !out->second) {
-                    out->first = std::stoll(cols[0]);
+                    out->first = std::strtoll(cols[0], nullptr, 10);
                     out->second = true;
                 }
             };
@@ -16980,6 +17345,9 @@ int sqlift_db_query_int64(sqlift_db* db, const char* sql,
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = sqlift_dup_str(e.what());
         return 1;
+    } catch (...) {
+        if (err_msg) *err_msg = sqlift_dup_str(kUnknownException);
+        return 1;
     }
 }
 
@@ -16990,9 +17358,13 @@ char* sqlift_db_query_text(sqlift_db* db, const char* sql, char** err_msg) {
             char* e = nullptr;
             std::string text;
             auto take = [](void* ctx, int ncols, const char* const* cols) {
+                // Called back through the host's C code: nothing leaves.
                 auto* out = static_cast<std::string*>(ctx);
-                if (out->empty() && ncols > 0 && cols[0])
-                    *out = cols[0];
+                try {
+                    if (out->empty() && ncols > 0 && cols[0])
+                        *out = cols[0];
+                } catch (...) {
+                }
             };
             if (db->exec.query(db->exec.ctx, sql, take, &text, &e) != 0) {
                 if (err_msg) *err_msg = e;
@@ -17023,6 +17395,9 @@ char* sqlift_db_query_text(sqlift_db* db, const char* sql, char** err_msg) {
         return nullptr;
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = sqlift_dup_str(e.what());
+        return nullptr;
+    } catch (...) {
+        if (err_msg) *err_msg = sqlift_dup_str(kUnknownException);
         return nullptr;
     }
 }

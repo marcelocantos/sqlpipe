@@ -696,4 +696,84 @@ TEST_CASE("postgres: a changeset on a table outside the replica's set is refused
     CHECK(replica.current_seq() == seq);
 }
 
+// Third review, finding 3. To Postgres "Users" and users are two tables,
+// and a bare Users is the second of them. One index that took them for
+// one name told a watcher of either about a write to the other, told
+// nobody when the other was then named, and ran a query on a dropped
+// table when an unrelated one changed.
+TEST_CASE("postgres: a subscription is told of its own table, by the name Postgres gives it") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg db("sqlpipe_m");
+    db.exec("CREATE TABLE \"Users\" (id BIGINT PRIMARY KEY, name TEXT)");
+    db.exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
+
+    QueryWatch watch(db.conn);
+    auto quoted = watch.subscribe("SELECT id FROM \"Users\" ORDER BY id");
+    auto lower = watch.subscribe("SELECT id FROM users ORDER BY id");
+    auto bare = watch.subscribe("SELECT id FROM Users ORDER BY id");  // users, to Postgres
+    auto ids = [](const std::vector<QueryResult>& results) {
+        std::set<SubscriptionId> out;
+        for (const auto& r : results) out.insert(r.id);
+        return out;
+    };
+    CHECK(ids(watch.notify(std::set<std::string>{})) ==
+          std::set<SubscriptionId>{quoted, lower, bare});
+
+    db.exec("INSERT INTO \"Users\" VALUES (1, 'a')");
+    db.exec("INSERT INTO users VALUES (2, 'b')");
+    CHECK(ids(watch.notify({"users"})) == std::set<SubscriptionId>{lower, bare});
+    auto told = watch.notify({"Users"});
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].id == quoted);
+    CHECK(told[0].rows.size() == 1);
+
+    // A watcher of a table that is gone is not run for another's change.
+    db.exec("DROP TABLE \"Users\"");
+    db.exec("INSERT INTO users VALUES (3, 'c')");
+    std::vector<QueryResult> after;
+    CHECK_NOTHROW(after = watch.notify({"users"}));
+    CHECK(ids(after) == std::set<SubscriptionId>{lower, bare});
+}
+
+// The same through a replica, which names the tables a changeset touched.
+TEST_CASE("postgres: a replica's subscribers are told of the table that changed, not its namesake") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    for (Pg* db : {&master_db, &replica_db}) {
+        db->exec("CREATE TABLE \"Users\" (id BIGINT PRIMARY KEY, name TEXT)");
+        db->exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
+    }
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    auto quoted = replica.subscribe("SELECT id FROM \"Users\" ORDER BY id");
+    auto lower = replica.subscribe("SELECT id FROM users ORDER BY id");
+    auto bare = replica.subscribe("SELECT id FROM USERS ORDER BY id");
+
+    master.exec("INSERT INTO users (id, name) VALUES (1, 'a')");
+    auto first = deliver(master.flush(), replica).subscriptions;
+    std::set<SubscriptionId> got;
+    for (const auto& r : first) got.insert(r.id);
+    // The first notify also gives each new subscription its first result.
+    CHECK(got == std::set<SubscriptionId>{quoted, lower, bare});
+
+    master.exec("INSERT INTO \"Users\" (id, name) VALUES (5, 'q')");
+    auto second = deliver(master.flush(), replica).subscriptions;
+    REQUIRE(second.size() == 1);
+    CHECK(second[0].id == quoted);
+
+    master.exec("INSERT INTO users (id, name) VALUES (2, 'b')");
+    got.clear();
+    for (const auto& r : deliver(master.flush(), replica).subscriptions) got.insert(r.id);
+    CHECK(got == std::set<SubscriptionId>{lower, bare});
+}
+
 #endif
