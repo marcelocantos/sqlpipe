@@ -611,7 +611,8 @@ Add new tests to the file matching the component:
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
-- `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view), queries of 24 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows with their multiplicity, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
+- `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs
+- `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view, now and then a temporary index with a table's name), queries of 30 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order, aggregates, `DISTINCT` and `GROUP BY`, orders with ties, an application's function that reads a table, an alias with the key's name), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows as a multiset, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does, by the same comparison. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
 - `upgrade/peer.cpp` with `scripts/check-upgrade.py` — one master or replica as a process, built against v0.39.0 and against the tree and joined by pipes in all four pairings under `Adopt` and `Refuse`: no pairing loses a table's rows
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
@@ -658,16 +659,31 @@ skipped. Security scans are declared in `hygiene.yaml`.
   costs a re-evaluation or a wider scope. A new optimisation goes
   through it and into `tests/test_sqlite_semantics.cpp`, whose mutants
   (each rule of the gate removed in turn) must fail.
-- Narrowing applies only to a query `detail::AccountedShape` positively
-  recognises (`detail::fully_accounted`: the shape is on its list, and
-  the tables and columns it found in the text are exactly the ones
-  SQLite's authorizer reports, `detail::query_reads`). "Nothing
-  unsupported was detected" is not recognition: a node kind, join type
-  or clause the walker does not name is refused. Everything else is
-  re-evaluated on any change, or scoped whole. Widening the list means
-  adding the shape to the walker, to `kQueryShapes` in
-  `tests/test_sqlite_semantics.cpp`, and to the recognised list in
-  `tests/test_fourth_review.cpp`; never an exception elsewhere.
+- Narrowing applies only to the one small shape `detail::AccountedShape`
+  positively recognises (`detail::fully_accounted`: plain column
+  references from stored main tables, joined on column equality, a
+  `WHERE` of comparisons with literals, a total order if any; the
+  tables and columns it found in the text exactly the ones SQLite's
+  authorizer reports, `detail::query_reads`; no function called). In
+  that shape the answer is a function of the rows that pass the `WHERE`
+  and the columns named, so no index order and no state outside the
+  tables can change it. "Nothing unsupported was detected" is not
+  recognition: a node kind, join type or clause the walker does not
+  name is refused. Everything else is re-evaluated on any change, or
+  scoped whole. Do not widen the shape for a query that would be
+  convenient; widen it only on a measurement that shows the wide path
+  costs too much, and then add the shape to the walker, to
+  `kQueryShapes` in `tests/test_sqlite_semantics.cpp`, and to the
+  narrowed list in `tests/test_fifth_review.cpp`.
+- Absence of evidence never narrows. A table missing from an analysis,
+  a name something else also uses, a function whose reads are unknown
+  (`detail::functions_are_pure`): each gives the wider answer (the
+  table whole, every table, every notify), never an empty one.
+- A notify owes each subscription it invalidates an evaluation until a
+  whole batch succeeds (`QueryWatch::Impl::pending`), reads the schema
+  and the rows in one read transaction (`ReadSnapshot`), and records
+  the schema generation (`detail::schema_generation`, every attached
+  database) only with the deliveries it produced.
 - A subscription's analysis belongs to the schema it was made under.
   `QueryWatch` compares SQLite's schema cookies at every notify and
   rebuilds all subscriptions, all or none, when they move; a replica

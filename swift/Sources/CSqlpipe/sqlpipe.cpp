@@ -6908,11 +6908,13 @@ struct TableSchema : std::vector<ColumnInfo> {
     }
 };
 
-/// Database schema: table name → columns. A query spells a table as its
-/// author did, so the lookup takes any spelling. Only tables of the main
-/// database that a query cannot mean anything else by: a temporary table
-/// of the same name hides one, and such a table is left out, which makes
-/// every reference to it one the analysis does not understand.
+/// Database schema: table name → columns, for every table of the main
+/// database. A query spells a table as its author did, so the lookup
+/// takes any spelling. A table is here because it exists, never because
+/// a query may be narrowed on it: a name another database also uses is
+/// in `shadowed`, and the table is still here (leaving it out made a
+/// derived scope take a table that is there for one with no rows; Astra
+/// review, 2026-12-15).
 struct SchemaMap : NameMap<TableSchema> {
     /// The database the map was read from; null for an empty map.
     sqlite3* db = nullptr;
@@ -6920,7 +6922,35 @@ struct SchemaMap : NameMap<TableSchema> {
     /// is compared in. In a UTF-16 database BINARY order is the order of
     /// UTF-16 code units, which is not that of the UTF-8 bytes.
     bool utf8 = false;
+    /// Every name in the temporary database or an attached one, whatever
+    /// it names there (a table, a view, an index, a trigger). A main
+    /// table of such a name is still in the map: it is there and has
+    /// rows. What the name means in a query is then SQLite's to say, so
+    /// no query that uses it is narrowed (AccountedShape).
+    NameSet shadowed;
 };
+
+/// The databases of a connection and the schema each has now: any DDL,
+/// ATTACH or DETACH changes it. What is analysed or prepared under one
+/// generation is stale under another.
+using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int>>;
+
+SchemaGeneration schema_generation(sqlite3* db) {
+    SchemaGeneration generation;
+    auto databases = prepare(db, "PRAGMA database_list");
+    while (step_row(databases.get())) {
+        auto text = [&](int i) {
+            auto* t = sqlite3_column_text(databases.get(), i);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        generation.emplace_back(text(1), text(2), 0);
+    }
+    for (auto& [name, file, version] : generation) {
+        auto stmt = prepare(db, ("PRAGMA " + quote_ident(name) + ".schema_version").c_str());
+        if (step_row(stmt.get())) version = sqlite3_column_int(stmt.get(), 0);
+    }
+    return generation;
+}
 
 /// The affinity SQLite gives a column of this declared type
 /// (https://sqlite.org/datatype3.html, "Determination Of Column
@@ -6950,12 +6980,13 @@ SchemaMap build_schema_map(sqlite3* db) {
             schema.utf8 = text && same_name(reinterpret_cast<const char*>(text), "UTF-8");
         }
     }
-    NameSet hidden;  // tables a temporary table of the same name hides
-    {
-        auto temp = prepare(db, "SELECT name FROM sqlite_temp_master");
-        while (step_row(temp.get())) {
-            if (auto* text = sqlite3_column_text(temp.get(), 0)) {
-                hidden.insert(reinterpret_cast<const char*>(text));
+    for (const auto& [database, file, version] : schema_generation(db)) {
+        if (same_name(database, "main")) continue;
+        auto names = prepare(db, ("SELECT name FROM " + quote_ident(database) +
+                                  ".sqlite_master").c_str());
+        while (step_row(names.get())) {
+            if (auto* text = sqlite3_column_text(names.get(), 0)) {
+                schema.shadowed.insert(reinterpret_cast<const char*>(text));
             }
         }
     }
@@ -6970,7 +7001,7 @@ SchemaMap build_schema_map(sqlite3* db) {
             sqlite3_column_text(stmt.get(), 0)));
         const bool strict = sqlite3_column_int(stmt.get(), 1) != 0;
         const bool ordinary = sqlite3_column_int(stmt.get(), 2) != 0;
-        if (reserved_table(table) || hidden.contains(table)) continue;
+        if (reserved_table(table)) continue;
         // The index is the column's place in a changeset, which carries
         // no generated column.
         TableSchema cols;
@@ -8305,6 +8336,17 @@ struct QueryReads {
     std::string error;
     std::set<std::string> tables;
     NameMap<NameSet> columns;
+    /// The functions the query calls. What a function reads and whether
+    /// it answers the same twice is not in the query (an application's
+    /// function runs SQL of its own; changes() and random() answer
+    /// differently each time), so a query that calls any is never
+    /// narrowed, and one that calls any but a pure built-in is not even
+    /// known by its tables (functions_are_pure).
+    NameSet functions;
+    /// Whether SQLite placed a column it read in a database other than
+    /// main, and the tables it read without saying where (rows alone).
+    bool other_database = false;
+    NameSet unplaced;
 };
 
 /// The name the authorizer's columns carry for a column of a table of
@@ -8316,6 +8358,10 @@ QueryReads query_reads(sqlite3* db, const std::string& sql) {
     sqlite3_set_authorizer(db, [](void* ctx, int action,
             const char* table, const char* column, const char* database,
             const char*) -> int {
+        if (action == SQLITE_FUNCTION) {
+            // SQLite names the function where it names a column.
+            static_cast<QueryReads*>(ctx)->functions.insert(column ? column : "");
+        }
         if (action == SQLITE_READ && table && !reserved_table(table)) {
             auto& out = *static_cast<QueryReads*>(ctx);
             out.tables.insert(table);
@@ -8323,6 +8369,8 @@ QueryReads query_reads(sqlite3* db, const std::string& sql) {
             // table is read for its rows alone: count(*)).
             const bool rows_alone = column && !*column;
             const bool main = database && same_name(database, "main");
+            if (!database) out.unplaced.insert(table);
+            else if (!main) out.other_database = true;
             out.columns[table].insert(
                 rows_alone ? "" : main && column ? column : kNotMainColumn);
         }
@@ -8336,49 +8384,93 @@ QueryReads query_reads(sqlite3* db, const std::string& sql) {
     return reads;
 }
 
+/// Whether every function the query calls is one of SQLite's own that
+/// answers from its arguments alone: a deterministic scalar, or an
+/// aggregate. Such a query still depends only on the tables it reads.
+/// Any other function (an application's, which may run SQL; changes(),
+/// random(), last_insert_rowid(), the current time) makes the tables
+/// read no account of what the answer depends on: the subscription is
+/// evaluated at every notify, and a derived scope takes every table.
+/// A function SQLite cannot describe is taken for the second kind.
+bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
+    for (const auto& name : reads.functions) {
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db,
+                "SELECT builtin, type, flags FROM pragma_function_list WHERE name = ?1 COLLATE NOCASE",
+                -1, &raw, nullptr) != SQLITE_OK) {
+            if (raw) sqlite3_finalize(raw);
+            return false;
+        }
+        StmtGuard stmt(raw);
+        sqlite3_bind_text(stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        bool described = false;
+        while (step_row(stmt.get())) {
+            described = true;
+            const auto* type = sqlite3_column_text(stmt.get(), 1);
+            const bool aggregate = type && (*type == 'a' || *type == 'w');
+            const bool deterministic =
+                (sqlite3_column_int(stmt.get(), 2) & SQLITE_DETERMINISTIC) != 0;
+            if (sqlite3_column_int(stmt.get(), 0) == 0 || !(aggregate || deterministic)) {
+                return false;
+            }
+        }
+        if (!described) return false;
+    }
+    return true;
+}
+
 // ── The queries narrowing is applied to ─────────────────────────
 //
-// Four reviews each found a query whose result narrowing got wrong, and
+// Five reviews each found a query whose result narrowing got wrong, and
 // each time the cause was a part of the query the analysis had not
 // accounted for and did not know it had not: a subquery, a second scan,
-// an outer join, a collation, then `2 IN t` (a subquery with no SELECT in
-// its text), a view (several scans behind one name), USING and NATURAL
-// (columns read that the authorizer never reports), a compound query's
-// branches (Astra reviews, 2026-12-14 and 2026-12-15). A list of shapes
-// to refuse is never finished: SQL has more of them than a review finds.
+// an outer join, a collation, `2 IN t`, a view, USING and NATURAL, a
+// compound's branches, then an aggregate or a DISTINCT whose answer
+// follows the order of an index, a function that runs SQL of its own,
+// changes() and random(), a temporary index with a table's name (Astra
+// reviews, 2026-12-14 and 2026-12-15). Neither a list of shapes to
+// refuse nor a generous list of shapes to accept is ever finished.
 //
-// Rule: narrowing is for the queries this recognises, and for no other.
-// Recognition is positive. Every node of the syntax tree must be of a
-// kind listed here, every table a stored table of the main database
-// named once, every column reference resolved to one column of one of
-// those tables, and the columns so found must be the columns SQLite's
-// authorizer reports, no more and no fewer. A query that is not
-// recognised is not wrong, only wide: its subscription is re-evaluated
-// on any change to a table it reads, and its scope is those tables
-// whole. What is recognised:
+// Rule: narrowing is for the smallest shape that covers what an
+// application asks all day, and for nothing else. Every node of the
+// syntax tree must be of a kind named below, and the tables and columns
+// so found must be the ones SQLite's authorizer reports, no more and no
+// fewer, with no function called. A query that is not recognised is not
+// wrong, only wide: its subscription is re-evaluated on any change to a
+// table it reads, and its scope is those tables whole. Recognised:
 //
-//   - one SELECT: no compound operator, WITH, subquery, EXISTS or window;
-//   - FROM names stored tables of the main database, each once, joined
-//     by a comma, JOIN, INNER JOIN or CROSS JOIN with ON or with nothing
-//     (no outer join, NATURAL, USING, view, virtual table, table-valued
-//     function or subquery);
-//   - expressions made of literals, parameters, column references,
-//     operators, function calls, CAST, COLLATE, BETWEEN, CASE and IN
-//     over a list of expressions;
-//   - a column reference names one column of one FROM table, or a
-//     result column's alias that no FROM table has a column for;
-//   - LIMIT only over one table with its INTEGER PRIMARY KEY in the
-//     ORDER BY, so that the order has no ties.
+//   - one SELECT: no DISTINCT, GROUP BY, HAVING, compound operator,
+//     WITH, subquery or window;
+//   - FROM: one stored table of the main database, or several distinct
+//     ones joined by a comma, JOIN, INNER JOIN or CROSS JOIN, each ON an
+//     AND of `column = column`; no INDEXED BY or NOT INDEXED; no name
+//     that the temporary database or an attached one also uses;
+//   - result columns: column references (with or without an alias) and
+//     `*` or `t.*`; an alias is not the name of a column of a FROM
+//     table unless it is that column's own, and is not a rowid name;
+//   - WHERE: AND, OR and NOT over comparisons (= == <> != < <= > >= IS
+//     IS NOT), BETWEEN, and IN over a list of literals, whose operands
+//     are column references, literals and parameters;
+//   - no function call, CAST, COLLATE, CASE or arithmetic anywhere;
+//   - ORDER BY: one table only, column references only, the last of
+//     them its INTEGER PRIMARY KEY, so that the order is total; LIMIT
+//     only under such an ORDER BY.
+//
+// In this shape the answer is a function of the rows that pass the
+// WHERE and of the columns named: no order SQLite meets rows in, no
+// index it chooses and no state outside the tables can change it.
 //
 // tests/test_sqlite_semantics.cpp generates queries inside and outside
-// this list and holds both to SQLite.
+// this shape and holds both to SQLite.
 class AccountedShape {
 public:
     /// With no schema (Postgres, whose catalogue this does not read) the
-    /// shape alone is judged: one SELECT over tables named in FROM, with
-    /// no subquery anywhere. What its FROM names is then all it reads,
-    /// provided each is a table (the caller asks Postgres). Columns are
-    /// not resolved, and any join is taken: only the tables are used.
+    /// shape alone is judged, and only the tables are used: one SELECT of
+    /// this shape reads the tables its FROM names and nothing else,
+    /// provided each is a plain table (the caller asks Postgres).
+    /// Columns are not resolved, any join is taken, and an order need
+    /// not be total, since the whole query runs again when a table
+    /// changes.
     explicit AccountedShape(const SchemaMap* schema) : schema_(schema) {}
 
     /// The names FROM gives, as written (no schema).
@@ -8387,60 +8479,56 @@ public:
     bool select(const LpNode* ast) {
         if (!ast || ast->kind != LP_STMT_SELECT) return false;
         const auto& s = ast->u.select;
-        if (s.with || s.sqldeep_recurse || s.sqldeep_singular ||
-            s.sqldeep_from_first || s.window_defs.count != 0) {
+        if (s.distinct || s.with || s.sqldeep_recurse || s.sqldeep_singular ||
+            s.sqldeep_from_first || s.window_defs.count != 0 ||
+            s.group_by.count != 0 || s.having) {
             return false;
         }
         if (!s.from || !from(s.from)) return false;
+        if (s.result_columns.count == 0) return false;
         // A result column is its expression, with or without an alias; a
         // bare `*` comes from the parser as the expression alone.
         std::vector<const LpNode*> results;
         for (int i = 0; i < s.result_columns.count; ++i) {
             const LpNode* rc = s.result_columns.items[i];
             if (!rc) return false;
-            if (rc->kind != LP_RESULT_COLUMN) {
-                results.push_back(rc);
-                continue;
-            }
-            if (!rc->u.result_column.expr) return false;
-            results.push_back(rc->u.result_column.expr);
-            const char* alias = rc->u.result_column.alias;
+            const bool wrapped = rc->kind == LP_RESULT_COLUMN;
+            const LpNode* e = wrapped ? rc->u.result_column.expr : rc;
+            if (!e || (e->kind != LP_EXPR_STAR && e->kind != LP_EXPR_COLUMN_REF)) return false;
+            results.push_back(e);
+            const char* alias = wrapped ? rc->u.result_column.alias : nullptr;
+            if (!alias) continue;
             // Two result columns of one name: which a reference means is
             // SQLite's to say.
-            if (alias && !aliases_.emplace(alias, rc->u.result_column.expr).second) {
-                return false;
-            }
+            if (e->kind == LP_EXPR_STAR || !aliases_.emplace(alias, e).second) return false;
         }
+        if (!aliases_name_nothing_else()) return false;
         for (const LpNode* e : results) {
-            if (!(e->kind == LP_EXPR_STAR ? star(e) : expr(e))) return false;
+            if (!(e->kind == LP_EXPR_STAR ? star(e) : column(e))) return false;
         }
         for (const LpNode* on : on_) {
-            if (!expr(on)) return false;
+            if (!(schema_ ? equalities(on) : condition(on))) return false;
         }
-        if (!expr(s.where) || !list(s.group_by) || !expr(s.having) ||
-            !list(s.order_by)) {
-            return false;
-        }
+        if (!condition(s.where) || !order(s.order_by)) return false;
         if (s.limit) {
-            if (s.limit->kind != LP_LIMIT || !expr(s.limit->u.limit.count) ||
-                !expr(s.limit->u.limit.offset)) {
+            // Which rows a LIMIT keeps is decided by the order, and with
+            // ties, or no ORDER BY, that is the order of whatever index
+            // SQLite reads (found by tests/test_sqlite_semantics.cpp).
+            if (s.limit->kind != LP_LIMIT || !count(s.limit->u.limit.count) ||
+                !count(s.limit->u.limit.offset) || (schema_ && s.order_by.count == 0)) {
                 return false;
             }
-            // Which rows a LIMIT keeps is decided by the order SQLite
-            // meets them in, and with ties, or no ORDER BY, that is the
-            // order of whatever index it reads: an UPDATE of a column the
-            // query never names then changes the answer (found by
-            // tests/test_sqlite_semantics.cpp). Recognised only where the
-            // order has no ties: one table, ordered by its rowid key.
-            if (schema_ && !ordered_by_row_key(s.order_by)) return false;
         }
         return true;
     }
 
     /// Whether SQLite read the tables and columns found in the text, and
-    /// nothing else.
+    /// nothing else, and called no function.
     bool matches(const QueryReads& reads) const {
-        if (reads.rc != SQLITE_OK || reads.tables.size() != tables_.size()) return false;
+        if (reads.rc != SQLITE_OK || !reads.functions.empty() ||
+            reads.tables.size() != tables_.size()) {
+            return false;
+        }
         for (const auto& table : reads.tables) {
             if (!tables_.contains(table)) return false;
         }
@@ -8452,8 +8540,8 @@ public:
             const NameSet& found = mine == read_.end() ? kNone : mine->second;
             std::size_t named = 0;
             for (const auto& column : theirs->second) {
-                // No column in particular (count(*), a table joined for
-                // its rows alone); no table here has a column named "".
+                // No column in particular (a table joined for its rows
+                // alone); no table here has a column named "".
                 if (column.empty()) continue;
                 if (!found.contains(column)) return false;
                 ++named;
@@ -8468,13 +8556,19 @@ private:
         if (!node) return false;
         if (node->kind == LP_FROM_TABLE) {
             const auto& t = node->u.from_table;
-            if (!t.name || t.func_args.count != 0) return false;
+            if (!t.name || t.func_args.count != 0 || t.indexed_by || t.not_indexed) return false;
             if (!schema_) {
                 if (t.schema) return false;
                 named_.push_back(t.name);
                 return true;
             }
             if (t.schema && !same_name(t.schema, "main")) return false;
+            // A name another database uses too: what it means here is
+            // SQLite's to say.
+            if (schema_->shadowed.contains(t.name) ||
+                (t.alias && schema_->shadowed.contains(t.alias))) {
+                return false;
+            }
             auto it = schema_->find(t.name);
             if (it == schema_->end() || !it->second.ordinary) return false;
             for (const auto& column : it->second) {
@@ -8497,32 +8591,46 @@ private:
         return false;
     }
 
-    bool list(const LpNodeList& nodes) {
-        for (int i = 0; i < nodes.count; ++i) {
-            if (!nodes.items[i] || !expr(nodes.items[i])) return false;
+    /// An alias that is also a column's name means one or the other by
+    /// the clause it stands in (ORDER BY takes the alias, WHERE the
+    /// column). Only a column under its own name is the same either way.
+    bool aliases_name_nothing_else() const {
+        if (!schema_) return true;
+        for (const auto& [alias, aliased] : aliases_) {
+            for (const char* hidden : {"rowid", "oid", "_rowid_"}) {
+                if (same_name(alias, hidden)) return false;
+            }
+            const auto own = resolve(aliased);
+            for (const auto& table : tables_) {
+                auto* info = schema_->find(table)->second.column(alias);
+                if (info && own != std::pair{table, info->name}) return false;
+            }
         }
         return true;
     }
 
-    bool ordered_by_row_key(const LpNodeList& order_by) const {
-        if (tables_.size() != 1) return false;
-        for (int i = 0; i < order_by.count; ++i) {
-            const LpNode* term = order_by.items[i];
-            if (!term || term->kind != LP_ORDER_TERM) continue;
-            const LpNode* e = term->u.order_term.expr;
-            if (!e || e->kind != LP_EXPR_COLUMN_REF) continue;
-            auto found = resolve(e);
-            if (!found && !e->u.column_ref.table && e->u.column_ref.column) {
-                auto alias = aliases_.find(e->u.column_ref.column);
-                if (alias != aliases_.end() && alias->second->kind == LP_EXPR_COLUMN_REF) {
-                    found = resolve(alias->second);
-                }
-            }
-            if (!found) continue;
-            auto* info = schema_->find(found->first)->second.column(found->second);
-            if (info && info->rowid_key) return true;
+    /// ORDER BY: column references, and with a schema a total order: one
+    /// table, its rowid key last. Any other order has ties, and SQLite
+    /// breaks a tie by the order of the index it happens to read.
+    bool order(const LpNodeList& terms) {
+        const LpNode* last = nullptr;
+        for (int i = 0; i < terms.count; ++i) {
+            const LpNode* term = terms.items[i];
+            if (!term || term->kind != LP_ORDER_TERM) return false;
+            last = term->u.order_term.expr;
+            if (!last || last->kind != LP_EXPR_COLUMN_REF || !column(last)) return false;
         }
-        return false;
+        if (!schema_ || !last) return true;
+        if (tables_.size() != 1) return false;
+        auto found = resolve(last);
+        if (!found) {
+            auto alias = aliases_.find(last->u.column_ref.column);
+            if (alias == aliases_.end()) return false;
+            found = resolve(alias->second);
+        }
+        if (!found) return false;
+        auto* info = schema_->find(found->first)->second.column(found->second);
+        return info && info->rowid_key;
     }
 
     /// `*` and `t.*`: every column of the tables it stands for.
@@ -8568,26 +8676,22 @@ private:
     bool column(const LpNode* node) {
         if (!schema_) return true;
         const auto& ref = node->u.column_ref;
-        auto found = resolve(node);
-        auto alias = ref.table || !ref.column ? aliases_.end() : aliases_.find(ref.column);
-        if (alias != aliases_.end()) {
-            // The alias of a result column, which is read already. Where
-            // a column has the name too, SQLite picks one by the clause
-            // it is in; only a column under its own name is the same
-            // either way.
-            if (!found) return true;
-            const LpNode* aliased = alias->second;
-            if (aliased->kind != LP_EXPR_COLUMN_REF || resolve(aliased) != found) {
-                return false;
-            }
+        if (auto found = resolve(node)) {
+            read_[found->first].insert(found->second);
+            return true;
         }
-        if (!found) return false;
-        read_[found->first].insert(found->second);
-        return true;
+        // Otherwise the alias of a result column, which is a column
+        // reference read already and names no column (above).
+        return !ref.table && !ref.schema && ref.column && aliases_.contains(ref.column);
     }
 
-    bool expr(const LpNode* node) {
-        if (!node) return true;
+    /// A LIMIT or OFFSET: a number or a parameter.
+    static bool count(const LpNode* node) {
+        return !node || node->kind == LP_EXPR_LITERAL_INT || node->kind == LP_EXPR_VARIABLE;
+    }
+
+    static bool literal(const LpNode* node) {
+        if (!node) return false;
         switch (node->kind) {
         case LP_EXPR_LITERAL_INT:
         case LP_EXPR_LITERAL_FLOAT:
@@ -8596,51 +8700,85 @@ private:
         case LP_EXPR_LITERAL_NULL:
         case LP_EXPR_VARIABLE:
             return true;
-        case LP_EXPR_LITERAL_BOOL:
+        case LP_EXPR_UNARY_OP: {
+            // A signed number.
+            const auto& u = node->u.unary;
+            return (u.op == LP_UOP_MINUS || u.op == LP_UOP_PLUS) && u.operand &&
+                   (u.operand->kind == LP_EXPR_LITERAL_INT ||
+                    u.operand->kind == LP_EXPR_LITERAL_FLOAT);
+        }
+        default:
+            return false;
+        }
+    }
+
+    /// What a comparison compares: a column, a literal or a parameter.
+    bool operand(const LpNode* node) {
+        if (!node) return false;
+        if (node->kind == LP_EXPR_COLUMN_REF) return column(node);
+        if (node->kind == LP_EXPR_LITERAL_BOOL) {
             // TRUE and FALSE are a column's where a table has one.
+            if (!schema_) return true;
             for (const auto& table : tables_) {
                 const auto& columns = schema_->find(table)->second;
                 if (columns.column("true") || columns.column("false")) return false;
             }
             return true;
-        case LP_EXPR_COLUMN_REF:
-            return column(node);
-        case LP_EXPR_BINARY_OP:
-            return expr(node->u.binary.left) && expr(node->u.binary.right) &&
-                   expr(node->u.binary.escape);
-        case LP_EXPR_UNARY_OP:
-            return expr(node->u.unary.operand);
-        case LP_EXPR_FUNCTION: {
-            const auto& f = node->u.function;
-            if (f.over) return false;
-            for (int i = 0; i < f.args.count; ++i) {
-                const LpNode* arg = f.args.items[i];
-                if (!arg) return false;
-                // count(*) reads no column in particular.
-                if (arg->kind == LP_EXPR_STAR && !arg->u.star.table) continue;
-                if (!expr(arg)) return false;
-            }
-            return list(f.order_by) && expr(f.filter);
         }
-        case LP_EXPR_CAST:
-            return expr(node->u.cast.expr);
-        case LP_EXPR_COLLATE:
-            return expr(node->u.collate.expr);
+        return literal(node);
+    }
+
+    /// A WHERE: AND, OR and NOT over comparisons, BETWEEN and IN (list).
+    bool condition(const LpNode* node) {
+        if (!node) return true;
+        switch (node->kind) {
+        case LP_EXPR_BINARY_OP: {
+            const auto& b = node->u.binary;
+            switch (b.op) {
+            case LP_OP_AND:
+            case LP_OP_OR:
+                return b.left && b.right && condition(b.left) && condition(b.right);
+            case LP_OP_EQ:
+            case LP_OP_NE:
+            case LP_OP_LT:
+            case LP_OP_LE:
+            case LP_OP_GT:
+            case LP_OP_GE:
+            case LP_OP_IS:
+            case LP_OP_ISNOT:
+                return !b.escape && operand(b.left) && operand(b.right);
+            default:
+                return false;
+            }
+        }
+        case LP_EXPR_UNARY_OP:
+            return node->u.unary.op == LP_UOP_NOT && node->u.unary.operand &&
+                   condition(node->u.unary.operand);
         case LP_EXPR_BETWEEN:
-            return expr(node->u.between.expr) && expr(node->u.between.low) &&
-                   expr(node->u.between.high);
-        case LP_EXPR_IN:
+            return operand(node->u.between.expr) && operand(node->u.between.low) &&
+                   operand(node->u.between.high);
+        case LP_EXPR_IN: {
             // `x IN t` and `x IN (SELECT ...)` read a table of their own.
-            return !node->u.in.select && node->u.in.values.count > 0 &&
-                   expr(node->u.in.expr) && list(node->u.in.values);
-        case LP_EXPR_CASE:
-            return expr(node->u.case_.operand) && list(node->u.case_.when_exprs) &&
-                   expr(node->u.case_.else_expr);
-        case LP_ORDER_TERM:
-            return expr(node->u.order_term.expr);
+            const auto& in = node->u.in;
+            if (in.select || in.values.count == 0 || !operand(in.expr)) return false;
+            for (int i = 0; i < in.values.count; ++i) {
+                if (!literal(in.values.items[i])) return false;
+            }
+            return true;
+        }
         default:
             return false;
         }
+    }
+
+    /// A join's ON: an AND of `column = column`.
+    bool equalities(const LpNode* node) {
+        if (!node || node->kind != LP_EXPR_BINARY_OP) return false;
+        const auto& b = node->u.binary;
+        if (b.op == LP_OP_AND) return equalities(b.left) && equalities(b.right);
+        return b.op == LP_OP_EQ && b.left && b.right &&
+               b.left->kind == LP_EXPR_COLUMN_REF && b.right->kind == LP_EXPR_COLUMN_REF &&
+               column(b.left) && column(b.right);
     }
 
     const SchemaMap* schema_;
@@ -8648,7 +8786,7 @@ private:
     NameMap<std::string> names_;   // what a column may be qualified by → its table
     NameSet tables_;               // the tables scanned, each once
     NameMap<NameSet> read_;        // table → the columns the text reads
-    NameMap<const LpNode*> aliases_;  // a result column's alias → its expression
+    NameMap<const LpNode*> aliases_;  // a result column's alias → the column reference
     std::vector<const LpNode*> on_;
 };
 
@@ -9737,6 +9875,11 @@ struct QueryWatch::Impl {
         std::vector<std::string>     key_names;
         // The columns of the result last delivered.
         std::vector<std::string>     delivered_columns;
+        // Whether the query reads, or may read, a database other than
+        // main. What is attached under a name can be replaced by another
+        // database with nothing to show for it, so such a query is
+        // analysed and prepared again at every notify.
+        bool                         elsewhere = false;
     };
 
     /// A query analysed and prepared against the schema as it is now.
@@ -9748,6 +9891,7 @@ struct QueryWatch::Impl {
         detail::StmtGuard            stmt;
         std::vector<std::string>     columns;
         std::vector<std::size_t>     key;
+        bool                         elsewhere = false;
     };
 
     using Row = std::vector<Value>;
@@ -9805,8 +9949,12 @@ struct QueryWatch::Impl {
     detail::TableSubscriptions table_subs;
     // Program index: table → compiled VM programs per subscription.
     detail::ProgramIndex prog_index;
-    // Subscriptions registered since last notify — need initial evaluation.
-    std::set<SubscriptionId> pending_new;
+    // Subscriptions owed an evaluation: registered since the last notify,
+    // or invalidated by a notify that did not finish. One stays here
+    // until a whole evaluation succeeds, so a failure in one query never
+    // loses what another was owed (Astra review, 2026-12-15: a schema
+    // rebuild's deliveries were forgotten when one query then failed).
+    std::set<SubscriptionId> pending;
     SubscriptionId next_sub_id = 1;
 
     // ── A schema that changes under its subscriptions ───────────────
@@ -9827,22 +9975,49 @@ struct QueryWatch::Impl {
     // column names changed is delivered though its rows did not. A query
     // the new schema cannot prepare makes notify throw QueryFailed, each
     // time, until it is unsubscribed.
-    using SchemaCookie = std::pair<int, int>;  // main's and temp's
+    //
+    // The schema is every database's: a temporary table hides the main
+    // one of its name, and a query may read an attached database, whose
+    // DDL moved neither main's cookie nor temp's.
+    //
+    // A notify is one reading of the database. The schema asked about,
+    // the statements prepared and the rows read must be of one moment,
+    // or a delivery carries one schema's column names over another's
+    // rows when a second connection commits in between. So the whole
+    // notify runs in one read transaction where it can start one, and
+    // in any case asks for the schema again after evaluating and starts
+    // over if it moved. The generation the subscriptions are held to be
+    // analysed under is recorded only with the deliveries it produced.
+    using SchemaCookie = detail::SchemaGeneration;
     std::optional<SchemaCookie> analysed_under;
 
-    SchemaCookie schema_cookie() {
-        auto read = [&](const char* pragma) {
-            auto stmt = detail::prepare(db, pragma);
-            return detail::step_row(stmt.get()) ? sqlite3_column_int(stmt.get(), 0) : 0;
-        };
-        // A temporary table hides the main one of its name.
-        return {read("PRAGMA main.schema_version"), read("PRAGMA temp.schema_version")};
-    }
+    SchemaCookie schema_cookie() { return detail::schema_generation(db); }
+
+    /// One read transaction for as long as this lives, unless the
+    /// connection is already in a transaction (which then is the one).
+    struct ReadSnapshot {
+        sqlite3* held = nullptr;
+        explicit ReadSnapshot(sqlite3* db) {
+            if (db && sqlite3_get_autocommit(db) != 0 &&
+                sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK) {
+                held = db;
+            }
+        }
+        ~ReadSnapshot() {
+            // Nothing was written, so ending it cannot fail to keep anything.
+            if (held) sqlite3_exec(held, "COMMIT", nullptr, nullptr, nullptr);
+        }
+        ReadSnapshot(const ReadSnapshot&) = delete;
+        ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+    };
+    /// How often a notify starts over because the schema moved while it
+    /// evaluated, before it says so instead.
+    static constexpr int kSchemaRetries = 3;
 
     Analysed analyse(const std::string& sql, const std::vector<Value>& params,
                      const std::vector<std::string>& key_names) {
         Analysed a;
-        a.tables = analyze_query(sql, a.ra, a.predicates, a.columns_read);
+        a.tables = analyze_query(sql, a.ra, a.predicates, a.columns_read, a.elsewhere);
         if (!params.empty() ||
             !detail::comparisons_are_necessary(sql, a.ra.get())) {
             // The predicates were extracted from text whose placeholders have
@@ -9886,6 +10061,7 @@ struct QueryWatch::Impl {
         sub.stmt = std::move(a.stmt);
         sub.columns = std::move(a.columns);
         sub.key = std::move(a.key);
+        sub.elsewhere = a.elsewhere;
     }
 
     /// Analyse and prepare every subscription again, all or none.
@@ -9934,7 +10110,8 @@ struct QueryWatch::Impl {
     std::set<std::string> analyze_query(const std::string& sql,
                                         detail::RAPtr& ra_out,
                                         std::vector<detail::ResolvedPredicate>& preds_out,
-                                        detail::NameMap<detail::NameSet>& columns_out) {
+                                        detail::NameMap<detail::NameSet>& columns_out,
+                                        bool& elsewhere_out) {
         // Ensure schema is current.
         schema = detail::build_schema_map(db);
 
@@ -9954,6 +10131,16 @@ struct QueryWatch::Impl {
         // inner table still invalidates.
         auto reads = detail::query_reads(db, sql);
         tables.insert(reads.tables.begin(), reads.tables.end());
+        elsewhere_out = reads.other_database ||
+            std::any_of(reads.unplaced.begin(), reads.unplaced.end(),
+                        [&](const auto& table) { return schema.shadowed.contains(table); });
+        if (!detail::functions_are_pure(db, reads)) {
+            // What the answer depends on is not known by its tables: no
+            // tables, which means every notify evaluates it.
+            ra_out.reset();
+            preds_out.clear();
+            return {};
+        }
         if (detail::fully_accounted(sql, schema, reads)) {
             columns_out = std::move(reads.columns);
         } else {
@@ -10047,62 +10234,32 @@ struct QueryWatch::Impl {
     std::vector<QueryResult> evaluate_invalidated(
             const std::set<std::string>& affected,
             const Changeset* changeset = nullptr) {
-        // Determine which subscriptions to evaluate.
-        std::set<SubscriptionId> ids;
-
-        bool reanalysed = false;
-        if (db && !sqlite_is_not_the_engine() && !subscriptions.empty()) {
-            const auto now = schema_cookie();
-            if (analysed_under != now) {
-                reanalyse();
-                analysed_under = now;
-                reanalysed = true;
-            }
-        }
-
-        if (reanalysed) {
-            for (const auto& [id, _] : subscriptions) ids.insert(id);
-        } else if (changeset && !changeset->empty() && !prog_index.empty()) {
-            // VM evaluation: iterate changeset once, run compiled
-            // programs for each subscription.
-            ids = detail::evaluate_changeset(
-                db, *changeset, prog_index, table_subs);
-        } else {
-            // No changeset or no predicates — table-level invalidation.
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-            if (pg && affected.empty()) {
-                for (const auto& [id, _] : subscriptions) ids.insert(id);
-            } else
-#endif
-#endif
-            {
-            for (const auto& table : affected) {
-                auto it = table_subs.find(table);
-                if (it != table_subs.end()) {
-                    ids.insert(it->second.begin(), it->second.end());
+        const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
+        ReadSnapshot snapshot(versioned ? db : nullptr);
+        for (int attempt = 0;; ++attempt) {
+            std::optional<SchemaCookie> generation;
+            bool reanalysed = false;
+            if (versioned) {
+                generation = schema_cookie();
+                const bool elsewhere = std::any_of(
+                    subscriptions.begin(), subscriptions.end(),
+                    [](const auto& entry) { return entry.second.elsewhere; });
+                if (analysed_under != generation || elsewhere) {
+                    reanalyse();
+                    reanalysed = true;
                 }
             }
-            // Fail-closed subscriptions (no extractable tables) re-eval always.
-            for (const auto& [id, sub] : subscriptions) {
-                if (sub.tables.empty()) ids.insert(id);
-            }
-            }
-        }
+            owe(affected, reanalysed ? nullptr : changeset, reanalysed);
 
-        // Also include any newly registered subscriptions that haven't
-        // been evaluated yet (their initial result delivery).
-        ids.insert(pending_new.begin(), pending_new.end());
+            std::vector<QueryResult> results;
+            std::vector<std::pair<SubscriptionId, std::uint64_t>> hashes;
+            for (auto id : pending) {
+                auto it = subscriptions.find(id);
+                if (it == subscriptions.end()) continue;
+                auto& sub = it->second;
 
-        std::vector<QueryResult> results;
-        std::vector<std::pair<SubscriptionId, std::uint64_t>> hashes;
-        for (auto id : ids) {
-            auto it = subscriptions.find(id);
-            if (it == subscriptions.end()) continue;
-            auto& sub = it->second;
-
-            auto [result, hash] = evaluate_query(sub);
-            if (hash != sub.result_hash) {
+                auto [result, hash] = evaluate_query(sub);
+                if (hash == sub.result_hash) continue;
                 hashes.emplace_back(id, hash);
                 if (sub.deltas) {
                     if (sub.result_hash != 0 && sub.delivered_columns != result.columns) {
@@ -10118,18 +10275,62 @@ struct QueryWatch::Impl {
                 }
                 results.push_back(std::move(result));
             }
+            if (generation && schema_cookie() != *generation) {
+                // Another connection changed the schema while this read
+                // it. Nothing is published; everything owed stays owed.
+                if (attempt == kSchemaRetries) {
+                    throw Error(ErrorCode::QueryFailed,
+                                "subscriptions: the schema changed during every evaluation");
+                }
+                continue;
+            }
+            // Publish only after the whole batch succeeds, and the schema
+            // generation with it. A step error throws before this, so
+            // every subscription owed a delivery is still owed it and the
+            // next notify repairs it.
+            for (const auto& [id, hash] : hashes) subscriptions.at(id).result_hash = hash;
+            for (const auto& result : results) {
+                auto& sub = subscriptions.at(result.id);
+                if (sub.deltas) sub.last_rows = result.rows;
+                sub.delivered_columns = result.columns;
+            }
+            if (generation) analysed_under = std::move(generation);
+            pending.clear();
+            return results;
         }
-        // Publish hashes only after the whole batch succeeds. A step error
-        // throws before pending_new is cleared, so a failed initial delivery
-        // stays pending and a later notify can repair it.
-        for (const auto& [id, hash] : hashes) subscriptions.at(id).result_hash = hash;
-        for (const auto& result : results) {
-            auto& sub = subscriptions.at(result.id);
-            if (sub.deltas) sub.last_rows = result.rows;
-            sub.delivered_columns = result.columns;
+    }
+
+    /// Add to `pending` the subscriptions this notify invalidates.
+    void owe(const std::set<std::string>& affected, const Changeset* changeset,
+             bool all) {
+        if (all) {
+            for (const auto& [id, _] : subscriptions) pending.insert(id);
+            return;
         }
-        pending_new.clear();
-        return results;
+        // A subscription known by no table is evaluated at every notify.
+        for (const auto& [id, sub] : subscriptions) {
+            if (sub.tables.empty()) pending.insert(id);
+        }
+        if (changeset && !changeset->empty() && !prog_index.empty()) {
+            // VM evaluation: iterate changeset once, run compiled
+            // programs for each subscription.
+            auto ids = detail::evaluate_changeset(db, *changeset, prog_index, table_subs);
+            pending.insert(ids.begin(), ids.end());
+            return;
+        }
+        // No changeset or no predicates — table-level invalidation.
+#ifdef SQLPIPE_HAVE_POSTGRES
+#ifndef EMSCRIPTEN
+        if (pg && affected.empty()) {
+            for (const auto& [id, _] : subscriptions) pending.insert(id);
+            return;
+        }
+#endif
+#endif
+        for (const auto& table : affected) {
+            auto it = table_subs.find(table);
+            if (it != table_subs.end()) pending.insert(it->second.begin(), it->second.end());
+        }
     }
 };
 
@@ -10242,15 +10443,18 @@ namespace {
 /// Whether every name is that of a stored table, and of nothing else, in
 /// whatever schema: a view, a materialised view, a foreign or a
 /// partitioned table of the name means a query that names it may read
-/// rows a notify for that name does not cover.
+/// rows a notify for that name does not cover, and so does a table
+/// others inherit from, whose rows include its children's.
 bool postgres_stored_tables(PGconn* pg, const std::set<std::string>& names) {
     for (const auto& name : names) {
         const char* values[1] = {name.c_str()};
         PGresult* r = PQexecParams(pg,
-            "SELECT count(*) FILTER (WHERE relkind = 'r') > 0 "
-            "   AND count(*) FILTER (WHERE relkind <> 'r') = 0 "
-            "FROM pg_catalog.pg_class "
-            "WHERE relname = $1 AND relkind IN ('r', 'p', 'v', 'm', 'f')",
+            "SELECT count(*) FILTER (WHERE c.relkind = 'r') > 0 "
+            "   AND count(*) FILTER (WHERE c.relkind <> 'r' OR EXISTS ("
+            "         SELECT 1 FROM pg_catalog.pg_inherits i "
+            "         WHERE i.inhparent = c.oid)) = 0 "
+            "FROM pg_catalog.pg_class c "
+            "WHERE c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
             1, nullptr, values, nullptr, nullptr, 0);
         const bool stored = PQresultStatus(r) == PGRES_TUPLES_OK &&
                             PQntuples(r) == 1 && PQgetvalue(r, 0, 0)[0] == 't';
@@ -10300,11 +10504,11 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
             impl_->table_subs[t].insert(id);
         impl_->subscriptions[id] = {id, sql, std::move(tables), std::move(ra),
                                     std::move(predicates), {}, {}, {}, 0};
-        impl_->pending_new.insert(id);
+        impl_->pending.insert(id);
         // The result's columns are not known here until the query runs.
         if (!options.key.empty()) {
             impl_->subscriptions.erase(id);
-            impl_->pending_new.erase(id);
+            impl_->pending.erase(id);
             for (auto& [table, ids] : impl_->table_subs) ids.erase(id);
             throw Error(ErrorCode::InvalidState,
                         "keyed deltas are not supported on the Postgres engine");
@@ -10333,7 +10537,7 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     for (const auto& t : sub.tables) {
         impl_->table_subs[t].insert(id);
     }
-    impl_->pending_new.insert(id);
+    impl_->pending.insert(id);
     impl_->rebuild_prog_index();
     return id;
 }
@@ -10351,7 +10555,7 @@ void QueryWatch::unsubscribe(SubscriptionId id) {
                 }
             }
         }
-        impl_->pending_new.erase(id);
+        impl_->pending.erase(id);
         impl_->subscriptions.erase(it);
         impl_->rebuild_prog_index();
     }
@@ -10606,7 +10810,11 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     if (reads.rc != SQLITE_OK) {
         throw Error(ErrorCode::QueryFailed, "scope_of_query: " + reads.error);
     }
-    const auto& tables = reads.tables;
+    // A function that may read anything: every replicated table, whole.
+    auto tables = reads.tables;
+    if (!detail::functions_are_pure(db, reads)) {
+        for (auto& table : detail::get_tracked_tables(db)) tables.insert(std::move(table));
+    }
 
     // Narrow a table only when the query is one narrowing is for
     // (fully_accounted) and its comparisons are in its text: a bound
@@ -10634,6 +10842,9 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         // database has rows to replicate. A view is read through the
         // tables under it, which SQLite reports too; scoped by its own
         // name, the master refused the scope (Astra review, 2026-12-15).
+        // Every main table is in the map, whatever else has its name: a
+        // table that is there is taken, whole unless the query is
+        // recognised. Absence of evidence never narrows.
         auto stored = schema.find(table);
         if (stored == schema.end() || !stored->second.ordinary) continue;
         auto& clause = clauses[table];
@@ -11831,15 +12042,9 @@ struct Replica::Impl {
     /// names columns, and ALTER TABLE changes what a query reads.
     std::map<SubscriptionId, Scope> subscription_scopes;
     std::map<SubscriptionId, std::string> subscription_queries;
-    std::optional<std::pair<int, int>> scopes_derived_under;
+    std::optional<detail::SchemaGeneration> scopes_derived_under;
 
-    std::pair<int, int> schema_cookie() const {
-        auto read = [&](const char* pragma) {
-            auto stmt = detail::prepare(db, pragma);
-            return detail::step_row(stmt.get()) ? sqlite3_column_int(stmt.get(), 0) : 0;
-        };
-        return {read("PRAGMA main.schema_version"), read("PRAGMA temp.schema_version")};
-    }
+    detail::SchemaGeneration schema_cookie() const { return detail::schema_generation(db); }
 
     void derive_scope(SubscriptionId id, const std::string& sql) {
         if (subscription_scopes.empty()) scopes_derived_under = schema_cookie();

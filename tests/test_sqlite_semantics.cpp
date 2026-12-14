@@ -54,9 +54,21 @@ using namespace sqlpipe;
 
 namespace {
 
+// An application's function, which reads a table by itself: how many
+// rows "One" has. A query that calls it depends on a table it may never
+// name.
+void rows_of_one(sqlite3_context* ctx, int, sqlite3_value**) {
+    const auto answer = query(sqlite3_context_db_handle(ctx), "SELECT count(*) FROM \"One\"");
+    sqlite3_result_int64(ctx, std::get<std::int64_t>(answer.rows.at(0).at(0)));
+}
+
 struct DB {
     sqlite3* db = nullptr;
-    DB() { sqlite3_open(":memory:", &db); }
+    DB() {
+        sqlite3_open(":memory:", &db);
+        sqlite3_create_function(db, "rows_of_one", 0, SQLITE_UTF8, nullptr, rows_of_one,
+                                nullptr, nullptr);
+    }
     ~DB() { if (db) sqlite3_close(db); }
     void exec(const std::string& sql) {
         char* err = nullptr;
@@ -72,9 +84,18 @@ Message wire(const Message& m) { return deserialize(serialize(m)); }
 
 using Rows = std::vector<std::vector<Value>>;
 
-// A result as a bag of rows: the order of a query with no ORDER BY is
-// not part of what it means.
-Rows sorted(Rows rows) {
+// A result as a bag of rows: every row as often as it is returned. The
+// order of a query with no ORDER BY is not part of what it means.
+using Bag = std::multiset<std::vector<Value>>;
+Bag bag(const Rows& rows) { return Bag(rows.begin(), rows.end()); }
+
+// Whether two answers to `sql` are one answer: the same rows as often,
+// and in the same order where the query asks for an order.
+bool same_answer(const std::string& sql, const Rows& a, const Rows& b) {
+    return sql.find("ORDER BY") != std::string::npos ? a == b : bag(a) == bag(b);
+}
+
+Rows sorted(Rows rows) {  // for showing
     std::sort(rows.begin(), rows.end());
     return rows;
 }
@@ -380,7 +401,7 @@ std::string make_conditions(Dice& dice, const std::string& alias, const Table& t
 }
 
 // The shapes make_query draws from. The first ten are the third review's.
-constexpr std::size_t kQueryShapes = 24;
+constexpr std::size_t kQueryShapes = 30;
 
 std::string make_query(Dice& dice, const World& w,
                        std::optional<std::size_t> shape = std::nullopt) {
@@ -493,12 +514,43 @@ std::string make_query(Dice& dice, const World& w,
     case 21:
         return "SELECT x.id, (SELECT count(*) FROM " + from(b, "y") + ") FROM " +
                from(a, "x") + " WHERE " + make_conditions(dice, "x", a);
+    // The fifth review's: answers that follow the order of an index.
+    case 24:
+        return "SELECT group_concat(x.id) FROM " + from(a, "x") +
+               (dice.chance(50) ? " WHERE " + make_conditions(dice, "x", a) : std::string());
+    case 25:
+        return dice.chance(50)
+            ? "SELECT DISTINCT " + col("x", a) + " FROM " + from(a, "x")
+            : "SELECT x.id FROM " + from(a, "x") + " GROUP BY " + col("x", a);
+    // An order with ties and no limit: the ties go as the index goes.
+    case 26:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) + " ORDER BY " + col("x", a);
+    // An application's function, which reads a table the query may not.
+    case 27:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE x.id <= rows_of_one() AND " +
+               make_conditions(dice, "x", a);
+    // An alias with the key's name: ORDER BY takes the alias.
+    case 28:
+        return "SELECT " + col("x", a) + " AS id, x.id AS real_id FROM " + from(a, "x") +
+               " WHERE " + make_conditions(dice, "x", a) + " ORDER BY id LIMIT 1";
+    // The shape narrowing is for, with a total order under a limit.
+    case 29:
+        return "SELECT x.id, " + col("x", a) + " FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) + " ORDER BY " + col("x", a) + ", x.id" +
+               (dice.chance(50) ? " DESC" : "") + " LIMIT 3";
     case 22:
         return "WITH w AS (SELECT y.id AS id FROM " + from(b, "y") + " WHERE " +
                make_conditions(dice, "y", b) + ") SELECT x.id FROM " + from(a, "x") +
                ", w WHERE x.id = w.id AND " + make_conditions(dice, "x", a);
     }
     return {};
+}
+
+// A temporary index that has a table's name (on a table of its own).
+std::string shadow_of(const Table& t) {
+    return "CREATE TEMP TABLE \"aux of shadow\"(id INTEGER PRIMARY KEY, h INTEGER);"
+           "CREATE INDEX temp." + quoted(t.name) + " ON \"aux of shadow\"(h)";
 }
 
 int seeds() {
@@ -529,6 +581,9 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
         Replica replica(rdb.db, config);
         pump(master, replica, replica.converge());
         REQUIRE(replica.state() == Replica::State::Live);
+        // Now and then something temporary has a table's name: it hides
+        // nothing, and nothing may be concluded from it.
+        if (dice.chance(15)) rdb.exec(shadow_of(w.tables[dice.below(2)]));
 
         // One statement on the master, and everything it starts: the
         // changeset, and a round when the replica finds the schema moved.
@@ -593,10 +648,7 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
                 // SQLite reads, and is no part of the answer.
                 const auto now = query(rdb.db, sql);
                 const auto& told = last[id];
-                const bool ordered = sql.find("ORDER BY") != std::string::npos;
-                const bool same = ordered ? now.rows == told.rows
-                                          : sorted(now.rows) == sorted(told.rows);
-                if (!same || now.columns != told.columns) {
+                if (!same_answer(sql, now.rows, told.rows) || now.columns != told.columns) {
                     ++failures;
                     CAPTURE(seed);
                     CAPTURE(schema);
@@ -614,7 +666,7 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
             auto all = "SELECT * FROM " + quoted(t.name);
             CAPTURE(seed);
             CAPTURE(t.name);
-            CHECK(sorted(query(rdb.db, all).rows) == sorted(query(mdb.db, all).rows));
+            CHECK(bag(query(rdb.db, all).rows) == bag(query(mdb.db, all).rows));
         }
     }
 }
@@ -658,6 +710,11 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
         w.create_in(mdb);
         w.create_in(rdb);
         for (int i = 0; i < 10; ++i) mdb.exec(make_write(dice, w));
+        if (dice.chance(15)) {
+            const auto shadow = shadow_of(w.tables[dice.below(2)]);
+            mdb.exec(shadow);
+            rdb.exec(shadow);
+        }
         auto sql = make_query(dice, w);
         std::string schema = w.schema();
 
@@ -724,9 +781,7 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
         auto agrees = [&](const std::string& query_sql, const std::optional<QueryResult>& said) {
             if (!said) return false;
             const auto now = query(rdb.db, query_sql);
-            const bool ordered = query_sql.find("ORDER BY") != std::string::npos;
-            return now.columns == said->columns &&
-                   (ordered ? now.rows == said->rows : sorted(now.rows) == sorted(said->rows));
+            return now.columns == said->columns && same_answer(query_sql, now.rows, said->rows);
         };
 
         std::string history;
@@ -743,8 +798,10 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
                 history += "-- flush\n";
                 exchange(view.filter(master.flush()));
             }
-            auto there = sorted(query(mdb.db, sql).rows);
-            auto here = sorted(query(rdb.db, sql).rows);
+            // The master's answer and the replica's, as they come: every
+            // row as often, and in the order the query asks for.
+            const auto there = query(mdb.db, sql).rows;
+            const auto here = query(rdb.db, sql).rows;
             if (!agrees(sql, told)) {
                 ++failures;
                 CAPTURE(seed);
@@ -768,7 +825,7 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
                 CHECK_MESSAGE(false, "the scoped replica's other subscriber was not told");
                 break;
             }
-            if (there != here) {
+            if (!same_answer(sql, there, here)) {
                 ++failures;
                 CAPTURE(seed);
                 CAPTURE(schema);

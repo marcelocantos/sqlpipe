@@ -71,12 +71,16 @@ join on the parent's `INTEGER PRIMARY KEY`, only when the parent is
 narrowed (following a whole table gains nothing), and never so as to form
 a cycle.
 
-It narrows only a query it positively recognises as fully accounted
-for: one `SELECT` over stored tables of the main database, each read
-once, joined by a comma or `JOIN ... ON`, with explicit column
-references, and with the tables and columns found in its text equal to
-the ones SQLite reports reading. Any other query leaves every table it
-reads whole and derives no follow. That includes:
+It narrows only a query of one small shape, which it must positively
+recognise: one `SELECT` of plain column references (or `*`) from one
+stored table of the main database, or from several distinct ones joined
+on column equality; a `WHERE` of `AND`, `OR` and `NOT` over comparisons,
+`BETWEEN` and `IN (list)` between columns and literals; no function, no
+expression; an `ORDER BY` only over one table and ending on its
+`INTEGER PRIMARY KEY`, and a `LIMIT` only under one; and the tables and
+columns found in its text equal to the ones SQLite reports reading. Any
+other query leaves every table it reads whole and derives no follow.
+That includes:
 
 | Shape | Why |
 |---|---|
@@ -86,9 +90,16 @@ reads whole and derives no follow. That includes:
 | `USING` or `NATURAL` | The join columns are not written in the text |
 | A table scanned twice (a self-join) | The comparison restricts one side only |
 | `UNION`, `INTERSECT`, `EXCEPT` | Each branch restricts its own scan |
-| `LIMIT` unless over one table ordered by its `INTEGER PRIMARY KEY` | With ties in the order, which rows are kept depends on the plan |
+| An aggregate, `GROUP BY`, `DISTINCT`, `INDEXED BY` | The answer follows the order of the index SQLite reads |
+| An `ORDER BY` with ties, or a `LIMIT` without a total order | Ties are broken by that same order |
+| Any function call or expression (`lower(v)`, `id + 1`, `LIKE`, `COLLATE`) | What it depends on is not established |
+| A name the temporary database or an attached one also uses | What the name means is SQLite's to say |
 | A bound parameter | Its value is not in the text |
 | A comparison with a literal that is not finite (`1e999`) | A scope cannot say it |
+
+A query that calls a function other than one of SQLite's pure built-ins
+(an application's function, `changes()`, `random()`) gets every
+replicated table, whole: the function may read any of them.
 
 The list is not the rule: a shape that is not recognised is left whole
 whether or not it appears here. A replica whose scope is derived from

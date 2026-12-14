@@ -935,7 +935,7 @@ TEST_CASE("scoped: scope_of_query narrows only what it can account for") {
     CHECK(follows_of(off_key, "orders") == "");
     // Key to key, both narrowed: one follows the other, never both.
     auto keys = scope_of_query(d.db,
-        "SELECT 1 FROM orders o JOIN customers c ON o.id = c.id "
+        "SELECT o.id FROM orders o JOIN customers c ON o.id = c.id "
         "WHERE c.region = 'EU' AND o.total > 5");
     CHECK((follows_of(keys, "orders") + follows_of(keys, "customers")).size() ==
           std::string("id>customers ").size());

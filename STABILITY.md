@@ -86,34 +86,60 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   read. A subscription that names a table of another attached database
   is re-evaluated on every change. The cost is evaluations, never a
   missed one.
-- Narrowing is an allowlist. A subscription is narrowed (predicates,
-  columns read) and a derived scope is narrowed (comparisons, carried
-  comparisons, follows) only for a query sqlpipe positively recognises
-  as fully accounted for (`detail::AccountedShape`): one `SELECT` with no
-  compound, `WITH`, subquery, `EXISTS` or window; its `FROM` only stored
-  tables of the main database, each once, joined by a comma or
-  `JOIN`/`INNER JOIN`/`CROSS JOIN` with `ON` or nothing; expressions made
-  of literals, variables, column references, operators, plain functions,
-  `CAST`, `COLLATE`, `BETWEEN`, `CASE` and `IN (list)`; every column
-  reference resolving to one column of one of those tables, or to a
-  result alias no table column shares; `LIMIT` only over one table
-  ordered by its `INTEGER PRIMARY KEY`; and the tables and columns found
-  in the text equal to the ones SQLite's authorizer reports for the
-  query. Anything else (a view, `USING`, `NATURAL`, an outer join, a
-  table read twice, `IN t`, `IN (SELECT ...)`, a compound, a CTE, a
-  table function, a table with a column named `""`, a `LIMIT` whose
-  order has ties) takes the wide path: the subscription runs again on
-  every change to a table it reads, and the scope takes those tables
-  whole. What that changes: subscriptions joined by `USING` or
-  `NATURAL`, reading a table a second time through `IN t` or a view, or
-  over a table with an empty-named column are now told of every change
-  (they missed some), and `scope_of_query` on a repeated scan or a
-  `UNION` no longer leaves out rows the query returns; a view no longer
-  appears in a derived scope, its tables do. The cost, measured on 100
-  updates that do not change the answer over 20,000 rows: a `USING`
-  join, a `UNION ALL` and a `LIMIT` without a total order go from 5.5 ms
-  and no runs to about 46 ms and 100 runs unindexed (6.4 ms with an
-  index on the compared column); recognised queries are unchanged.
+- Narrowing is for one small shape and nothing else. A subscription is
+  narrowed (predicates, columns read) and a derived scope is narrowed
+  (comparisons, carried comparisons, follows) only for a query sqlpipe
+  positively recognises (`detail::AccountedShape`):
+  - one `SELECT`, with no `DISTINCT`, `GROUP BY`, `HAVING`, compound,
+    `WITH`, subquery or window;
+  - `FROM` one stored table of the main database, or several distinct
+    ones joined by a comma, `JOIN`, `INNER JOIN` or `CROSS JOIN`, each
+    `ON` an `AND` of `column = column`; no `INDEXED BY` or
+    `NOT INDEXED`; no name the temporary database or an attached one
+    also uses, for anything;
+  - result columns that are column references (with or without an
+    alias), `*` or `t.*`; an alias is not a FROM table's column name
+    unless it is that column's own, and is not `rowid`, `oid` or
+    `_rowid_`;
+  - a `WHERE` of `AND`, `OR` and `NOT` over comparisons (`=`, `==`,
+    `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS`, `IS NOT`), `BETWEEN` and `IN`
+    over a list of literals, whose operands are column references,
+    literals and parameters;
+  - no function call, `CAST`, `COLLATE`, `CASE`, `LIKE` or arithmetic
+    anywhere;
+  - `ORDER BY` only over one table, of column references, the last its
+    `INTEGER PRIMARY KEY`; `LIMIT` only under such an order;
+  - and the tables and columns found in the text equal to the ones
+    SQLite's authorizer reports, with no function called.
+
+  Collation and affinity are proven per comparison as before. Anything
+  else takes the wide path: the subscription runs again on every change
+  to a table it reads, and the scope takes those tables whole. What
+  that changes: aggregates (`count(*)`, `group_concat`), `GROUP BY`,
+  `DISTINCT`, an `ORDER BY` with ties and `INDEXED BY` used to be
+  narrowed by column, and missed a write to a column they do not name
+  that moved a row in the index SQLite read; `USING`, `NATURAL`, `IN t`,
+  views and tables with an empty-named column missed updates too. The
+  cost, measured on 100 updates that do not change the answer over
+  20,000 rows: `count(*) ... WHERE v='bob'`, an `ORDER BY` with ties, a
+  `USING` join, a `UNION ALL` and a `LIMIT` without a total order go
+  from about 6 ms and no runs to about 46 ms and 100 runs unindexed
+  (6.5 ms with an index on the compared column); the narrowed shape is
+  unchanged.
+- A query that calls a function which is not one of SQLite's own pure
+  ones (a deterministic scalar or an aggregate, by
+  `pragma_function_list`) is not known by its tables: an application's
+  function may run SQL of its own, and `changes()`, `random()`,
+  `last_insert_rowid()` and the current time answer by something other
+  than the rows. Such a subscription is evaluated at every notify, and
+  `scope_of_query` gives every replicated table, whole. A subscription
+  that called such a function used to keep an answer the function had
+  since changed, and its scope left out the rows the function read.
+- A table is taken for what it is, whatever else has its name: a
+  temporary table, view, index or trigger, or anything in an attached
+  database, of the same name stops narrowing and nothing more.
+  `scope_of_query` used to give such a table no rows at all (a
+  temporary index named `t` emptied the scope of `main.t`).
 - The order of rows is part of a subscription's answer only where the
   query has an `ORDER BY`. Without one SQLite may return the same rows
   in another order after any write, and a subscriber is not told of
@@ -124,15 +150,30 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   not an integer, used to have the wrong row or none read for an update,
   and a subscription could miss it.
 - A schema change under live subscriptions (a replica adopting the
-  master's schema, or DDL on the connection) rebuilds every subscription
-  against the new schema at the next notification, all or none, and
-  delivers each a fresh result: an added or renamed column in
-  `SELECT *` arrives with its new column names, and its delta is every
-  old row removed and every new row added. A query the new schema cannot
-  run throws `QueryFailed` naming the query at every notification until
-  it is unsubscribed; it is never left silently stale. A replica's
+  master's schema, or DDL on the connection, in main, temp or an
+  attached database) rebuilds every subscription against the new schema
+  at the next notification, all or none, and delivers each a fresh
+  result: an added or renamed column in `SELECT *` arrives with its new
+  column names, and its delta is every old row removed and every new
+  row added. A query the new schema cannot run throws `QueryFailed`
+  naming the query at every notification until it is unsubscribed; it
+  is never left silently stale. A subscription that reads a database
+  other than main is prepared again at every notification, since what
+  is attached under a name can be replaced without a trace. A replica's
   scopes derived from subscriptions are derived again under the new
   schema, and a query that no longer prepares keeps its tables whole.
+- A notification that fails (a query that throws) loses nothing: every
+  subscription it was to evaluate stays owed, the next notification
+  evaluates them again whatever tables it names, and it throws again
+  while the cause remains. A schema rebuild followed by one failing
+  query used to leave the other subscriptions stale for good.
+- A notification is one reading of the database. `QueryWatch::notify`
+  runs in one read transaction when the connection is not already in a
+  transaction, and asks for the schema again after evaluating, starting
+  over if it moved (three times, then `QueryFailed`). A delivery is
+  never one schema's column names over another's rows when a second
+  connection commits DDL in between. A rollback-journal database is
+  read-locked for the length of the notification.
 - A comparison with a literal that is not finite (`1e999`) is not used
   to narrow; the scope takes the table whole. A table that declares a
   collation only the application's connection has (one made with
@@ -170,10 +211,14 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   as C++ (`reservedTable`), whatever `PRAGMA case_sensitive_like` is.
   With the pragma on, `Migrate` used to plan `DROP TABLE` for
   `_SQLPIPE_`-prefixed tables spelt in capitals.
-- Postgres: a subscription is told by table only for a plain `SELECT`
-  over stored tables (`relkind` `r`); one that reads a view, a subquery
-  or anything else is re-evaluated on every notification. A subscription
-  on a view used to miss changes to the view's tables.
+- Postgres: a subscription is told by table only for a `SELECT` of the
+  narrowed shape above (any join) over stored tables (`relkind` `r`)
+  that no table inherits from; one that reads a view, a subquery, an
+  inheritance parent, or calls any function is re-evaluated on every
+  notification. A subscription on a view, or on a parent when its child
+  changed, used to miss the change. A child added to a table after a
+  subscription on it was made is not seen until the subscription is
+  made again.
 - Postgres: a subscription is told of the table it names as Postgres
   reads the name. `"Users"` and `users` are two tables, and a bare
   `Users` is `users`; a query whose spelling cannot be decided from its

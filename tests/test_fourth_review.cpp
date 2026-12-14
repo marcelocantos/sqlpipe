@@ -262,20 +262,23 @@ TEST_CASE("fourth review: a recognised query is narrowed, and one that is not is
     const char* miss = "UPDATE t SET v='nobody' WHERE id=9";
     const char* hit = "UPDATE t SET v='bob' WHERE id=9";
     // Recognised: one SELECT, stored tables, explicit references.
+    // (The shape has since been made smaller, and its edge is pinned in
+    // tests/test_fifth_review.cpp.)
     for (const char* sql : {"SELECT id FROM t WHERE v='bob'",
-                            "SELECT id AS n, count(*) FROM t WHERE v='bob' GROUP BY id ORDER BY n",
                             "SELECT t.id FROM t JOIN u ON u.uid=t.id WHERE t.v='bob'",
                             "SELECT a.id FROM t AS a, u WHERE a.v IN ('bob','al') AND u.uid=a.id",
                             "SELECT * FROM t WHERE v='bob' AND id BETWEEN 1 AND 100",
                             "SELECT * FROM t WHERE v='bob' ORDER BY id LIMIT 5",
                             "SELECT id AS n FROM t WHERE v='bob' ORDER BY n DESC LIMIT 5",
-                            "SELECT id, v AS id2 FROM t WHERE v='bob' AND CASE WHEN id > 0 THEN 1 END"}) {
+                            "SELECT id, v AS id2 FROM t WHERE v='bob' AND id > 0"}) {
         CAPTURE(std::string(sql));
         CHECK(runs_for(schema, sql, miss) == 0);
         CHECK(runs_for(schema, sql, hit) == 1);
     }
     // Not recognised: the same answers, by running the query.
-    for (const char* sql : {"SELECT id FROM t WHERE v='bob' AND id IN (SELECT uid FROM u)",
+    for (const char* sql : {"SELECT id AS n, count(*) FROM t WHERE v='bob' GROUP BY id ORDER BY n",
+                            "SELECT id, v AS id2 FROM t WHERE v='bob' AND CASE WHEN id > 0 THEN 1 END",
+                            "SELECT id FROM t WHERE v='bob' AND id IN (SELECT uid FROM u)",
                             "SELECT t.id FROM t JOIN u USING(v) WHERE t.v='bob'",
                             "SELECT id FROM t WHERE v='bob' UNION SELECT uid FROM u",
                             "SELECT a.id FROM t a JOIN t b ON a.id=b.id WHERE a.v='bob'",

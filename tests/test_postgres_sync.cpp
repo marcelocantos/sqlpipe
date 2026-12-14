@@ -817,4 +817,42 @@ TEST_CASE("postgres: a subscription on a view or a subquery is told when its tab
     CHECK(ids(watch.notify({"users"})) == std::set<SubscriptionId>{view});
 }
 
+// Fifth review. A table others inherit from returns their rows too, and
+// a notify for a child names only the child.
+TEST_CASE("postgres: a subscription on an inheritance parent is told of its children") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg db("sqlpipe_m");
+    db.exec("CREATE TABLE parent (id BIGINT PRIMARY KEY)");
+    db.exec("CREATE TABLE child () INHERITS (parent)");
+    db.exec("CREATE TABLE apart (id BIGINT PRIMARY KEY)");
+
+    QueryWatch watch(db.conn);
+    auto parent = watch.subscribe("SELECT id FROM parent ORDER BY id");
+    auto child = watch.subscribe("SELECT id FROM child ORDER BY id");
+    auto apart = watch.subscribe("SELECT id FROM apart ORDER BY id");
+    // A function may read anything.
+    auto counted = watch.subscribe("SELECT id FROM apart WHERE id <= length('ab') ORDER BY id");
+    auto ids = [](const std::vector<QueryResult>& results) {
+        std::set<SubscriptionId> out;
+        for (const auto& r : results) out.insert(r.id);
+        return out;
+    };
+    CHECK(ids(watch.notify(std::set<std::string>{})) ==
+          std::set<SubscriptionId>{parent, child, apart, counted});
+
+    db.exec("INSERT INTO child VALUES (2)");
+    auto told = watch.notify({"child"});
+    CHECK(ids(told) == std::set<SubscriptionId>{parent, child});
+    for (const auto& r : told) CHECK(r.rows.size() == 1);
+
+    // A plain table is still told by its own name alone.
+    db.exec("INSERT INTO apart VALUES (1)");
+    CHECK(ids(watch.notify({"apart"})) == std::set<SubscriptionId>{apart, counted});
+    db.exec("INSERT INTO child VALUES (3)");
+    CHECK(ids(watch.notify({"child"})) == std::set<SubscriptionId>{parent, child});
+}
+
 #endif

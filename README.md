@@ -670,14 +670,21 @@ column are checked first, and a query that fails the check is re-evaluated
 on every change to a table it reads. That costs evaluations, never a
 missed update.
 
-Predicates are used only for a query sqlpipe recognises in full: one
-`SELECT` over stored tables, each read once, joined by a comma or
-`JOIN ... ON`, with explicit column references. A view, a subquery, a
-compound, `USING`, `NATURAL`, an outer join, a self-join, or a `LIMIT`
-whose order has ties is re-evaluated on every change to a table it
-reads. When the schema changes under a subscription it is rebuilt and
+Predicates are used only for one small shape of query, recognised in
+full: one `SELECT` of plain columns from stored tables, each read once
+and joined on column equality, with a `WHERE` that compares columns
+with literals (`=`, `<`, `IN (...)`, `BETWEEN`, `IS NULL`, joined by
+`AND`, `OR`, `NOT`), ordered, if at all, by one table's
+`INTEGER PRIMARY KEY` last. Everything else (an aggregate, `DISTINCT`,
+`GROUP BY`, any function or expression, a view, a subquery, a compound,
+`USING`, an outer join, a self-join, an order with ties) is
+re-evaluated on every change to a table it reads; an index on the
+compared column keeps that cheap. A query that calls an application's
+function, or one like `random()`, is evaluated at every change to any
+table. When the schema changes under a subscription it is rebuilt and
 delivered again; a query the new schema cannot run throws `QueryFailed`
-rather than going quiet.
+rather than going quiet, and a notification that fails leaves every
+delivery it owed still owed.
 
 ### Prediction API
 
