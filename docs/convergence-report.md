@@ -1,5 +1,7 @@
 # Convergence report
 
+> Design principles: [principles.md](principles.md), principle 3: convergence is the delivery.
+
 Evaluated: 2026-07-11 (ownership pass — reconcile graph with shipped product).
 
 ## Standing invariants

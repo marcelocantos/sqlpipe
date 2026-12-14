@@ -1,5 +1,7 @@
 # sqlpipe — Agent Reference
 
+> Design principles: [docs/principles.md](https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md), shared converging state, not a message queue; read before designing on sqlpipe.
+
 Streaming SQLite replication with bundled query transpilation (sqldeep) and
 schema migration (sqlift). Two files: `sqlpipe.h` (header) + `sqlpipe.cpp`
 (implementation). C++23. Apache 2.0.

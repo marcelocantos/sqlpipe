@@ -1,5 +1,7 @@
 # sqlpipe
 
+> Design principles: [docs/principles.md](docs/principles.md), shared converging state, not a message queue.
+
 Unified SQLite library: replication, schema migration, and query transpilation.
 
 sqlpipe is a C++ library that combines three capabilities in a single
@@ -28,6 +30,31 @@ You decide how messages travel between peers (TCP, WebSocket, QUIC, serial,
 shared memory, datagrams, etc.). The convergence loop makes every message
 regenerable, so the protocol works over pure datagrams — any message can be
 lost and recovered by the next convergence round.
+
+## Design principles
+
+sqlpipe replicates state; it does not carry messages. Design your system
+around the facts the replicas share, not around packets that carry them.
+
+- **State, not messages.** Do not model the flow as a queue. Each side
+  writes its own facts as rows and reacts to the state it sees.
+- **Stable identity.** Key every row by an identity that belongs to the
+  fact itself (a message's own id), never by its position in a list.
+- **Convergence is the delivery.** Once the replicas converge, the fact
+  has arrived. Acks, retries, backoff and "sent" flags usually do not
+  belong on top of sqlpipe.
+- **Model the domain.** Design the schema as what is true and how things
+  relate, independent of any one flow or screen, as the relational model
+  intended.
+- **Queues, when they are real.** An ordered log of commands, where order
+  and exactly-once execution are the point, is a genuine queue. Say so in
+  the schema.
+- **Upgrade any time.** The application's state lives in sqlpipe, so
+  upgrades and restarts need not wait for idle, and nobody has to know
+  whether a message arrived or a call is in flight.
+
+The full statement, with the reasons and a worked example, is in
+[docs/principles.md](docs/principles.md).
 
 ## Features
 

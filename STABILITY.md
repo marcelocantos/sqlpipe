@@ -1,5 +1,7 @@
 # Stability
 
+> Design principles: [docs/principles.md](docs/principles.md).
+
 ## Commitment
 
 Version 1.0 will represent a backwards-compatibility contract. After 1.0,

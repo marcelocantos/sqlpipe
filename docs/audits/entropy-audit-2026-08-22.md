@@ -1,5 +1,7 @@
 # Entropy audit — sqlpipe — 2026-08-22
 
+> Design principles: [../principles.md](../principles.md).
+
 Full-mode audit (architecture, redundancy, SDLC) plus explicit hygiene
 validation. Production code was not modified.
 

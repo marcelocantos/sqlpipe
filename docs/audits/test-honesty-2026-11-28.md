@@ -1,5 +1,7 @@
 # Test honesty, sqlpipe, 2026-11-28
 
+> Design principles: [../principles.md](../principles.md).
+
 By reading. Nothing was compiled, no test binary was run, and TLC was not run.
 
 The question is whether a wrong replication protocol can still leave `cv test` and `make gate` green. The focus asked for was reorder, duplicate, drop, and restart oracles that do not compare the replica with itself; the fuzz and seed tests; and `formal/Convergence.tla` against the code it claims to model.

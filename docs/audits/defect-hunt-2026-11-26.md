@@ -1,5 +1,7 @@
 # Defect hunt — sqlpipe — 2026-11-26
 
+> Design principles: [../principles.md](../principles.md).
+
 The brief requires this path. The hunt ran on 2026-11-26 against local
 `master` `f01a9b20140c2ebff7f6bda76367ba7986af4b7e` on branch
 `filler/defect-hunt-2026-11-26`. Product code and existing tests were not

@@ -1,5 +1,7 @@
 # Scoped replication
 
+> Design principles: [principles.md](principles.md), principle 2 and 4: a scope is a view of the shared facts, not a subscription to a message stream.
+
 A replica normally holds every row of every table it tracks. A **scope**
 lets it hold part of the database: the rows its subscriptions read, the
 rows one user may see, or a set the server fixes. The master sends such a

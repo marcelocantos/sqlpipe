@@ -1,5 +1,7 @@
 # State machines lens
 
+> Design principles: [../principles.md](../principles.md), principle 3: the machines here are the library's own protocol, not an application design.
+
 Date: 2026-12-06. Lens version: 1. Product kind: library (protocol handlers). Mode: analysis, no `--apply`. Measurement: by reading. No build, test run, or server.
 
 Applies. sqlpipe is not a stateless CLI. Replica, Master, and Peer each carry a session lifecycle. Relay does not: it forwards to those two.

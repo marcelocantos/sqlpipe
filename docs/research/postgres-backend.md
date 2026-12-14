@@ -1,5 +1,7 @@
 # Postgres backend support
 
+> Design principles: [../principles.md](../principles.md), principle 3: the outbox here is the library's own capture, not an application design.
+
 **Status:** design (not a commitment to implement)  
 **Captured:** 2026-09-07  
 **Related:** 🎯T34 (umbrella — set this as the goal), 🎯T26 (structural schema),

@@ -1,5 +1,7 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md)
 #pragma once
 
 #define SQLPIPE_VERSION       "0.38.0"
@@ -285,6 +287,7 @@ inline constexpr std::uint32_t kMaxArrayCount = 10'000'000;
 
 // ── Delivery hint ──────────────────────────────────────────────────
 
+// Principle 3, convergence is the delivery (docs/principles.md): this hint serves the wire protocol, not an application ack.
 /// Transport delivery hint for outgoing messages.
 /// Reliable messages should be sent via an ordered, guaranteed channel
 /// (e.g. QUIC stream). BestEffort messages may be sent via an
@@ -435,6 +438,7 @@ class Peer;
 struct ReplicaConfig;
 struct PeerConfig;
 
+// Principles 1 and 4 (docs/principles.md): subscribe to shared state and model the domain's facts; do not use it as a message queue.
 /// Unified database handle with schema migration and query subscriptions.
 ///
 /// Opens a SQLite database, optionally applying schema migrations via
@@ -935,6 +939,7 @@ using Message = std::variant<
 
 // ── OutMessage ──────────────────────────────────────────────────────
 
+// Principle 1, state not messages (docs/principles.md): these are the library's wire messages, not an application queue.
 /// A message paired with a transport delivery hint.
 struct OutMessage {
     Message  msg;
@@ -1090,6 +1095,7 @@ struct MasterConfig {
     bool exclusive_replica = false;
 };
 
+// Principle 3, convergence is the delivery (docs/principles.md): a changeset is how state converges, not a message for the application to confirm.
 /// The sending side of the replication protocol.
 ///
 /// Does NOT own the sqlite3* handle. Caller must keep it open for
@@ -1278,6 +1284,7 @@ struct HandleResult {
     std::vector<QueryResult>  subscriptions;  ///< Invalidated subscription results.
 };
 
+// Principle 3, convergence is the delivery (docs/principles.md): converge() is the delivery; add no application acks, retries or backoff on top.
 /// The receiving side of the replication protocol.
 ///
 /// Does NOT own the sqlite3* handle. Caller must keep it open for
@@ -1529,6 +1536,7 @@ struct PeerHandleResult {
     std::vector<QueryResult>    subscriptions;  ///< Invalidated subscription results.
 };
 
+// Principle 2, stable identity (docs/principles.md): each side owns tables of facts keyed by stable identity, never by list position.
 /// Bidirectional replication peer.
 ///
 /// Wraps a Master (for owned tables) and a Replica (for the remote peer's
@@ -1613,6 +1621,7 @@ PeerMessage deserialize_peer(std::span<const std::uint8_t> buf);
 /// Callback to deliver a tagged message to a downstream sink.
 using SinkCallback = std::function<void(const OutMessage&)>;
 
+// Principle 3, convergence is the delivery (docs/principles.md): a relay chains replicas so state converges downstream.
 /// Configuration for a Relay node.
 struct RelayConfig {
     /// Optional table filter (same semantics as MasterConfig/ReplicaConfig).

@@ -1,5 +1,7 @@
 # Diff sync performance baselines
 
+> Design principles: [principles.md](principles.md), principle 3: diff sync is how replicas converge.
+
 Oracle: `cv test` → `build/sqlpipe_tests --test-case='bench:*'`  
 Hardware: developer workstation (local, not CI). Numbers vary by machine;
 the **thresholds in `tests/test_bench.cpp`** are the regression contract.

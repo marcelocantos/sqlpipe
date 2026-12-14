@@ -1,5 +1,7 @@
 # Independent review of the 2026-11-26 fixes
 
+> Design principles: [../principles.md](../principles.md).
+
 Reviewed branch `filler/fix-hunt-2026-11-26`, maker tip `4ecf45f`, against
 merge base `f01a9b2` with local `master`. The starting worktree was clean;
 there were no uncommitted files to classify or inherit. No maker commits

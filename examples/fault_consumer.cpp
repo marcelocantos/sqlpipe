@@ -1,6 +1,8 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
 //
+// Design principles: docs/principles.md, principle 1: it reads the replicated state, not a message stream.
+//
 // Fresh public-API consumer (not the doctest translation unit). Replicates
 // one owned table, subscribes to a sqldeep projection, drives the handshake,
 // and prints the subscription payload. Exits non-zero when that payload

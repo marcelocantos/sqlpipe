@@ -1,5 +1,7 @@
 # Edge projection for casual multiplayer (and “SQLite edge, hub” data plane)
 
+> Design principles: [../principles.md](../principles.md), principles 1 and 4: replicate the domain's facts, not a stream of moves.
+
 **Status:** research / design notes (not a commitment to implement)  
 **Captured:** 2026-07-11  
 **Related:** `docs/research/subscription-reactivity-and-ivm.md` (UI live queries ≠

@@ -1,5 +1,7 @@
 # Audit Log
 
+> Design principles: [principles.md](principles.md).
+
 Chronological record of audits, releases, documentation passes, and other
 maintenance activities. Append-only — newest entries at the bottom.
 

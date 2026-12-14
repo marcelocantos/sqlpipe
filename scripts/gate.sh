@@ -46,6 +46,7 @@ need() {
 }
 
 python3 scripts/check-docs.py
+python3 scripts/check-principles.py
 
 echo "→ session machines generated from machines/*.yaml"
 (cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)

@@ -1,5 +1,7 @@
 # Query subscriptions, reactivity, and IVM
 
+> Design principles: [../principles.md](../principles.md), principle 1: subscriptions react to state, not to messages.
+
 **Status:** research / design notes (not a commitment to implement)  
 **Captured:** 2026-07-11  
 **Primary sources:**

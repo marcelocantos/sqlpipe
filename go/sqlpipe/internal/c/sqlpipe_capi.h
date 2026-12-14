@@ -1,6 +1,8 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 //
+// Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md)
+//
 // C API shim for sqlpipe. Provides an extern "C" interface with opaque
 // handles so that the C++ library can be called from Go via CGo.
 //

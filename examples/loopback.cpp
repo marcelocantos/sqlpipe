@@ -1,5 +1,7 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
+//
+// Design principles: docs/principles.md, principle 3: the example ends when the replicas converge, with no app-level ack.
 #include <sqlpipe.h>
 
 #include <sqlite3.h>

@@ -3,6 +3,8 @@
 
 // Package sqlpipe provides streaming replication for SQLite databases.
 //
+// Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md).
+//
 // The library is message-in / message-out: callers provide the transport.
 // Two modes of operation:
 //

@@ -1,5 +1,7 @@
 # Integrator 41 audit intake — 2026-11-28
 
+> Design principles: [../principles.md](../principles.md).
+
 This is ledger and file work only. No builds, tests, gates, Pueue tasks, merges, daemon operations or remote Git actions ran. Findings are report-backed readings, not fresh reproductions. Unlabelled operational documentation contradictions were classified medium at intake; cosmetic wording and explicitly low findings were not promoted. No target was achieved.
 
 Owner decisions and live-use holds: T2, T3.4, T26, T27, T28, T35, T50, T51, T53, T54. No policy choice was made. Context-only verdict notes do not choose those contracts.
