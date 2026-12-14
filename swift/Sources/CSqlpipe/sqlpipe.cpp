@@ -233,7 +233,8 @@ SchemaVersion compute_schema_fingerprint_pg(const sqlift_exec& ex);
 
 /// Get all user table names (excludes _sqlpipe_* and sqlite_* tables).
 /// Only includes tables with explicit PRIMARY KEYs.
-/// Rejects WITHOUT ROWID tables.
+/// Rejects WITHOUT ROWID tables, and a key column that may hold NULL
+/// unless the key is an INTEGER PRIMARY KEY rowid alias.
 /// If filter is non-null, only include tables in the filter.
 std::vector<std::string> get_tracked_tables(
     sqlite3* db, const std::set<std::string>* filter = nullptr,
@@ -305,13 +306,71 @@ std::vector<BucketHashEntry> compute_all_buckets(
     sqlite3* db, const std::set<std::string>* filter,
     std::int64_t bucket_size);
 
-/// Build an INSERT patchset for specific rowids in a table.
+/// Build an INSERT patchset for the rows these ids name: rowids, or key
+/// ids for a key-hashed table.
 Changeset build_insert_patchset(
     sqlite3* db, const std::string& table,
     const std::vector<std::int64_t>& rowids);
 
 /// Combine multiple patchsets into one via sqlite3changegroup.
 Changeset combine_patchsets(const std::vector<Changeset>& parts);
+
+// ── Key-hashed tables ───────────────────────────────────────────
+//
+// A row's identity is its primary key. For an INTEGER PRIMARY KEY rowid
+// alias the key is the rowid, and a table's buckets are rowid ranges:
+// SQLite's fastest path, kept exactly as it was. Any other key (text,
+// composite, a descending integer) is placed by a 64-bit hash of its
+// values, the row's key id, which stands in for the rowid everywhere a
+// diff names a row. Such a row's rowid is local to each database and never
+// leaves it. Because ids are spread evenly over the whole 64-bit space, a
+// key-hashed table has a fixed number of buckets, and what its keys look
+// like never changes what a sync costs.
+
+/// A key-hashed table's buckets are 2^kKeyBucketShift ids wide.
+inline constexpr int kKeyBucketShift = 48;
+
+struct KeyShape {
+    /// True when rows are identified by key id, false for a rowid alias.
+    bool hashed = false;
+    /// The key's columns, in table order (the order a changeset uses).
+    std::vector<std::string> columns;
+};
+
+/// How `table` identifies its rows.
+KeyShape key_shape(sqlite3* db, const std::string& table);
+
+/// The key id of a change event's row: the hash of the values its
+/// pk_flags mark, in column order.
+std::int64_t event_key_id(const std::vector<bool>& pk_flags,
+                          const std::vector<Value>& values);
+
+/// Row hashes in [lo, hi] of any tracked table: by rowid or by key id.
+std::vector<RowHashInfo> table_row_hashes(
+    sqlite3* db, const std::string& table, const KeyShape& shape,
+    std::int64_t lo, std::int64_t hi);
+
+/// The local rowids of the rows these ids name, in the same order; an id
+/// with no row here is left out. Ids of a rowid table are rowids already.
+std::vector<std::int64_t> local_rowids(
+    sqlite3* db, const std::string& table, const KeyShape& shape,
+    const std::vector<std::int64_t>& ids);
+
+/// While one is alive on this thread, key shapes and key-hashed rows of
+/// `db` are read once and kept: for work that reads many ranges of a
+/// database it does not write meanwhile (building a diff, answering a
+/// request for row hashes).
+class KeyScanScope {
+public:
+    explicit KeyScanScope(sqlite3* db);
+    ~KeyScanScope();
+    KeyScanScope(const KeyScanScope&) = delete;
+    KeyScanScope& operator=(const KeyScanScope&) = delete;
+    struct Memo;
+private:
+    std::unique_ptr<Memo> memo_;
+    Memo* prev_;
+};
 
 } // namespace sqlpipe::detail
 
@@ -1182,20 +1241,22 @@ std::vector<std::string> get_tracked_tables(
             continue;
         }
 
-        // Inspect the primary key. Diff sync identifies rows by rowid, which
-        // is only stable across databases when the PK is a single INTEGER
-        // PRIMARY KEY (a rowid alias). PRAGMA table_info column 5 is the
-        // 1-based PK position (0 = not part of the PK); column 2 is the
-        // declared type.
+        // Every row needs a primary key: it is the row's identity on every
+        // side. An INTEGER PRIMARY KEY rowid alias is used as it is; any
+        // other key is identified by a hash of its values (key_shape).
+        // PRAGMA table_info column 5 is the 1-based PK position (0 = not
+        // part of the PK); column 3 is NOT NULL.
         auto pk_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
         sqlite3_bind_text(pk_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
         int pk_count = 0;
-        std::string pk_type;
+        std::string nullable;
         while (sqlite3_step(pk_stmt.get()) == SQLITE_ROW) {
             if (sqlite3_column_int(pk_stmt.get(), 5) > 0) {  // pk column
                 ++pk_count;
-                const unsigned char* t = sqlite3_column_text(pk_stmt.get(), 2);
-                pk_type = t ? reinterpret_cast<const char*>(t) : "";
+                if (sqlite3_column_int(pk_stmt.get(), 3) == 0 && nullable.empty()) {
+                    nullable = reinterpret_cast<const char*>(
+                        sqlite3_column_text(pk_stmt.get(), 1));
+                }
             }
         }
 
@@ -1205,52 +1266,19 @@ std::vector<std::string> get_tracked_tables(
             continue;
         }
 
-        // Reject WITHOUT ROWID tables.
+        // A WITHOUT ROWID table has no rowid to read a row back by.
         if (is_without_rowid(db, name)) {
             throw Error(ErrorCode::WithoutRowidTable,
                         "table '" + name + "' uses WITHOUT ROWID (not supported)");
         }
 
-        // Reject tables whose PK is not an INTEGER PRIMARY KEY rowid alias
-        // (a composite PK, or a single PK column not declared exactly
-        // "INTEGER"). For those the rowid is assigned independently per
-        // database, so rowid-keyed diff sync would conflate distinct logical
-        // rows and silently diverge / lose data. Fail closed at construction.
-        for (auto& ch : pk_type) {
-            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
-        }
-        if (pk_count != 1 || pk_type != "INTEGER") {
+        // SQLite lets a key column of a rowid table other than an INTEGER
+        // PRIMARY KEY hold NULL, and change capture skips a row whose key
+        // is NULL: such a row would never be sent. Refuse the table.
+        if (key_shape(db, name).hashed && !nullable.empty()) {
             throw Error(ErrorCode::WithoutRowidTable,
-                        "table '" + name + "' primary key is not an INTEGER "
-                        "PRIMARY KEY rowid alias (not supported)");
-        }
-
-        // INTEGER PRIMARY KEY DESC is not a rowid alias. SQLite keeps the
-        // declared key apart from the physical rowid, while changesets,
-        // deletes, and bucket hashes all use that rowid. Two databases then
-        // store one logical row under different rowids and a diff inserts a
-        // second row. Treating the logical key as the identity would change
-        // which bucket ranges go on the wire, so the table is refused.
-        // A plain INTEGER PRIMARY KEY has no sqlite_autoindex; only a
-        // descending key shows up here with desc set.
-        auto idx_stmt = prepare(db,
-            "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'");
-        sqlite3_bind_text(idx_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(idx_stmt.get()) == SQLITE_ROW) {
-            const auto* idx_name = sqlite3_column_text(idx_stmt.get(), 0);
-            if (!idx_name) continue;
-            auto info = prepare(db,
-                "SELECT desc FROM pragma_index_xinfo(?1) WHERE key != 0");
-            sqlite3_bind_text(info.get(), 1,
-                reinterpret_cast<const char*>(idx_name), -1, SQLITE_TRANSIENT);
-            while (sqlite3_step(info.get()) == SQLITE_ROW) {
-                if (sqlite3_column_int(info.get(), 0) != 0) {
-                    throw Error(ErrorCode::WithoutRowidTable,
-                                "table '" + name + "' primary key is not an "
-                                "INTEGER PRIMARY KEY rowid alias (descending "
-                                "keys are not supported)");
-                }
-            }
+                        "table '" + name + "' primary key column '" + nullable +
+                        "' may hold NULL; declare it NOT NULL");
         }
 
         tables.push_back(std::move(name));
@@ -1639,32 +1667,47 @@ struct WritableColumns {
     std::string definitions;
 };
 
-WritableColumns writable_columns(sqlite3* db, const std::string& table) {
+// `hashed` (see key_shape) shapes the key in `definitions`.
+WritableColumns writable_columns(sqlite3* db, const std::string& table,
+                                 bool hashed = false) {
     auto stmt = prepare(db,
         "SELECT name, pk FROM pragma_table_info(?1, 'main') ORDER BY cid");
     int rc = sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
     if (rc != SQLITE_OK) {
         throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
     }
-    WritableColumns columns;
+    // A single INTEGER key column stays a rowid alias, as before. Any other
+    // key becomes a table constraint over untyped columns, so no value's
+    // storage class changes on the way through.
+    std::vector<std::pair<std::string, int>> cols;  // quoted name, key position
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
-        if (!columns.names.empty()) {
-            columns.names += ", ";
-            columns.definitions += ", ";
-        }
         const auto* column = sqlite3_column_text(stmt.get(), 0);
         if (!column) {
             throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
-        auto name = quote_ident(reinterpret_cast<const char*>(column));
-        columns.names += name;
-        columns.definitions += name;
-        if (sqlite3_column_int(stmt.get(), 1) != 0) {
-            columns.definitions += " INTEGER PRIMARY KEY";
-        }
+        cols.emplace_back(quote_ident(reinterpret_cast<const char*>(column)),
+                          sqlite3_column_int(stmt.get(), 1));
     }
     if (rc != SQLITE_DONE) {
         throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    WritableColumns columns;
+    std::map<int, std::string> key;
+    for (const auto& [name, pk] : cols) {
+        if (!columns.names.empty()) {
+            columns.names += ", ";
+            columns.definitions += ", ";
+        }
+        columns.names += name;
+        columns.definitions += name;
+        if (pk == 0) continue;
+        if (hashed) key[pk] = name;
+        else columns.definitions += " INTEGER PRIMARY KEY";
+    }
+    if (!key.empty()) {
+        std::string list;
+        for (const auto& [_, name] : key) list += (list.empty() ? "" : ", ") + name;
+        columns.definitions += ", PRIMARY KEY (" + list + ")";
     }
     if (columns.names.empty()) {
         throw Error(ErrorCode::SqliteError, "table '" + table + "' has no writable columns");
@@ -1747,6 +1790,269 @@ std::vector<RowHashInfo> compute_row_hashes(
     }
     return result;
 }
+
+// ── Key-hashed tables ───────────────────────────────────────────
+
+namespace {
+
+void fnv64_u64(std::uint64_t& h, std::uint64_t u) {
+    std::uint8_t bytes[8];
+    for (int j = 0; j < 8; ++j) bytes[j] = static_cast<std::uint8_t>(u >> (j * 8));
+    fnv64_bytes(h, bytes, 8);
+}
+
+void fnv64_sized(std::uint64_t& h, std::uint8_t tag, const void* data, std::size_t len) {
+    fnv64_byte(h, tag);
+    auto ulen = static_cast<std::uint32_t>(len);
+    std::uint8_t lenbytes[4];
+    for (int j = 0; j < 4; ++j) lenbytes[j] = static_cast<std::uint8_t>(ulen >> (j * 8));
+    fnv64_bytes(h, lenbytes, 4);
+    if (len) fnv64_bytes(h, data, len);
+}
+
+// The same type-tagged encoding as a row hash (compute_row_hashes), so a
+// value hashes alike whether it is read from a table or from a changeset.
+void fnv64_column(std::uint64_t& h, sqlite3_stmt* stmt, int c) {
+    switch (sqlite3_column_type(stmt, c)) {
+    case SQLITE_INTEGER:
+        fnv64_byte(h, 0x01);
+        fnv64_u64(h, static_cast<std::uint64_t>(sqlite3_column_int64(stmt, c)));
+        break;
+    case SQLITE_FLOAT: {
+        fnv64_byte(h, 0x02);
+        double d = sqlite3_column_double(stmt, c);
+        std::uint64_t u;
+        std::memcpy(&u, &d, 8);
+        fnv64_u64(h, u);
+        break;
+    }
+    case SQLITE_TEXT:
+        fnv64_sized(h, 0x03, sqlite3_column_text(stmt, c),
+                    static_cast<std::size_t>(sqlite3_column_bytes(stmt, c)));
+        break;
+    case SQLITE_BLOB:
+        fnv64_sized(h, 0x04, sqlite3_column_blob(stmt, c),
+                    static_cast<std::size_t>(sqlite3_column_bytes(stmt, c)));
+        break;
+    default:
+        fnv64_byte(h, 0x00);
+        break;
+    }
+}
+
+void fnv64_value(std::uint64_t& h, const Value& v) {
+    if (auto* i = std::get_if<std::int64_t>(&v)) {
+        fnv64_byte(h, 0x01);
+        fnv64_u64(h, static_cast<std::uint64_t>(*i));
+    } else if (auto* d = std::get_if<double>(&v)) {
+        fnv64_byte(h, 0x02);
+        std::uint64_t u;
+        std::memcpy(&u, d, 8);
+        fnv64_u64(h, u);
+    } else if (auto* t = std::get_if<std::string>(&v)) {
+        fnv64_sized(h, 0x03, t->data(), t->size());
+    } else if (auto* b = std::get_if<std::vector<std::uint8_t>>(&v)) {
+        fnv64_sized(h, 0x04, b->data(), b->size());
+    } else {
+        fnv64_byte(h, 0x00);
+    }
+}
+
+// FNV-1a mixes its last bytes poorly into the high bits, and buckets are
+// chosen by the high bits; the splitmix64 finaliser spreads every bit.
+std::int64_t finish_key_id(std::uint64_t h) {
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return static_cast<std::int64_t>(h);
+}
+
+struct KeyedRow {
+    std::int64_t  id;
+    std::int64_t  rowid;
+    std::uint64_t hash;
+};
+
+// Every row of a key-hashed table, by key id, ascending. One read of the
+// table, however many ranges are then asked for.
+std::vector<KeyedRow> scan_keyed_rows(sqlite3* db, const std::string& table,
+                                      const KeyShape& shape) {
+    auto columns = writable_columns(db, table);
+    std::string keys;
+    for (const auto& c : shape.columns) keys += ", " + quote_ident(c);
+    auto stmt = prepare(db, ("SELECT rowid" + keys + ", " + columns.names +
+                             " FROM " + quote_ident(table)).c_str());
+    const int nkeys = static_cast<int>(shape.columns.size());
+    const int ncols = sqlite3_column_count(stmt.get());
+    std::vector<KeyedRow> rows;
+    int rc;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        std::uint64_t key = kFnv64Offset;
+        for (int c = 1; c <= nkeys; ++c) fnv64_column(key, stmt.get(), c);
+        std::uint64_t h = kFnv64Offset;
+        for (int c = nkeys + 1; c < ncols; ++c) fnv64_column(h, stmt.get(), c);
+        rows.push_back({finish_key_id(key), sqlite3_column_int64(stmt.get(), 0), h});
+    }
+    if (rc != SQLITE_DONE) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    std::sort(rows.begin(), rows.end(),
+              [](const KeyedRow& a, const KeyedRow& b) { return a.id < b.id; });
+    for (std::size_t i = 1; i < rows.size(); ++i) {
+        if (rows[i].id == rows[i - 1].id) {
+            // 64-bit ids collide about once in 2^32 rows of one table. Two
+            // rows sharing an id cannot be told apart by a diff, so stop.
+            throw Error(ErrorCode::UnsupportedTable,
+                        "two keys of table '" + table + "' (rowids " +
+                        std::to_string(rows[i - 1].rowid) + " and " +
+                        std::to_string(rows[i].rowid) +
+                        ") hash to the same key id");
+        }
+    }
+    return rows;
+}
+
+bool key_is_descending(sqlite3* db, const std::string& table) {
+    auto idx = prepare(db, "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'");
+    sqlite3_bind_text(idx.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(idx.get()) == SQLITE_ROW) {
+        const auto* name = sqlite3_column_text(idx.get(), 0);
+        if (!name) continue;
+        auto info = prepare(db, "SELECT desc FROM pragma_index_xinfo(?1) WHERE key != 0");
+        sqlite3_bind_text(info.get(), 1, reinterpret_cast<const char*>(name), -1,
+                          SQLITE_TRANSIENT);
+        while (sqlite3_step(info.get()) == SQLITE_ROW) {
+            if (sqlite3_column_int(info.get(), 0) != 0) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+struct KeyScanScope::Memo {
+    sqlite3* db;
+    std::map<std::string, KeyShape> shapes;
+    std::map<std::string, std::vector<KeyedRow>> rows;
+};
+
+namespace {
+thread_local KeyScanScope::Memo* key_scan_memo = nullptr;
+
+KeyScanScope::Memo* memo_for(sqlite3* db) {
+    return key_scan_memo && key_scan_memo->db == db ? key_scan_memo : nullptr;
+}
+
+const std::vector<KeyedRow>& keyed_rows(sqlite3* db, const std::string& table,
+                                        const KeyShape& shape,
+                                        std::vector<KeyedRow>& local) {
+    if (auto* memo = memo_for(db)) {
+        auto it = memo->rows.find(table);
+        if (it == memo->rows.end()) {
+            it = memo->rows.emplace(table, scan_keyed_rows(db, table, shape)).first;
+        }
+        return it->second;
+    }
+    local = scan_keyed_rows(db, table, shape);
+    return local;
+}
+} // namespace
+
+KeyScanScope::KeyScanScope(sqlite3* db)
+    : memo_(std::make_unique<Memo>(Memo{db, {}, {}})), prev_(key_scan_memo) {
+    key_scan_memo = memo_.get();
+}
+
+KeyScanScope::~KeyScanScope() { key_scan_memo = prev_; }
+
+KeyShape key_shape(sqlite3* db, const std::string& table) {
+    auto* memo = memo_for(db);
+    if (memo) {
+        if (auto it = memo->shapes.find(table); it != memo->shapes.end()) return it->second;
+    }
+    KeyShape shape;
+    std::string only_type;
+    {
+        // pk is the column's 1-based position in the key; the key's
+        // columns are kept in table order, the order a changeset uses.
+        auto stmt = prepare(db, "SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid");
+        sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            if (sqlite3_column_int(stmt.get(), 2) == 0) continue;
+            shape.columns.emplace_back(
+                reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)));
+            const auto* t = sqlite3_column_text(stmt.get(), 1);
+            only_type = t ? reinterpret_cast<const char*>(t) : "";
+        }
+    }
+    for (auto& ch : only_type) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
+    }
+    // INTEGER PRIMARY KEY DESC is not a rowid alias: SQLite keeps the key
+    // apart from the rowid, so it is hashed like any other key.
+    shape.hashed = shape.columns.size() != 1 || only_type != "INTEGER" ||
+                   key_is_descending(db, table);
+    if (memo) memo->shapes[table] = shape;
+    return shape;
+}
+
+std::int64_t event_key_id(const std::vector<bool>& pk_flags,
+                          const std::vector<Value>& values) {
+    std::uint64_t key = kFnv64Offset;
+    for (std::size_t i = 0; i < pk_flags.size() && i < values.size(); ++i) {
+        if (pk_flags[i]) fnv64_value(key, values[i]);
+    }
+    return finish_key_id(key);
+}
+
+std::vector<RowHashInfo> table_row_hashes(
+        sqlite3* db, const std::string& table, const KeyShape& shape,
+        std::int64_t lo, std::int64_t hi) {
+    if (!shape.hashed) return compute_row_hashes(db, table, lo, hi);
+    std::vector<KeyedRow> local;
+    const auto& rows = keyed_rows(db, table, shape, local);
+    auto it = std::lower_bound(rows.begin(), rows.end(), lo,
+        [](const KeyedRow& r, std::int64_t v) { return r.id < v; });
+    std::vector<RowHashInfo> out;
+    for (; it != rows.end() && it->id <= hi; ++it) out.push_back({it->id, it->hash});
+    return out;
+}
+
+std::vector<std::int64_t> local_rowids(
+        sqlite3* db, const std::string& table, const KeyShape& shape,
+        const std::vector<std::int64_t>& ids) {
+    if (!shape.hashed) return ids;
+    std::vector<KeyedRow> local;
+    const auto& rows = keyed_rows(db, table, shape, local);
+    std::vector<std::int64_t> out;
+    out.reserve(ids.size());
+    for (auto id : ids) {
+        auto it = std::lower_bound(rows.begin(), rows.end(), id,
+            [](const KeyedRow& r, std::int64_t v) { return r.id < v; });
+        if (it != rows.end() && it->id == id) out.push_back(it->rowid);
+    }
+    return out;
+}
+
+namespace {
+// A key-hashed table's buckets: the ids that share their top 16 bits.
+std::vector<BucketInfo> keyed_table_buckets(sqlite3* db, const std::string& table,
+                                            const KeyShape& shape) {
+    std::vector<KeyedRow> local;
+    const auto& rows = keyed_rows(db, table, shape, local);
+    constexpr std::int64_t span = (std::int64_t{1} << kKeyBucketShift) - 1;
+    std::vector<BucketInfo> buckets;
+    for (const auto& row : rows) {
+        std::int64_t blo = (row.id >> kKeyBucketShift) * (span + 1);
+        if (buckets.empty() || buckets.back().lo != blo) {
+            buckets.push_back({blo, blo + span, 0, 0});
+        }
+        buckets.back().hash ^= hash_bucket_entry(row.id, row.hash);
+        ++buckets.back().count;
+    }
+    return buckets;
+}
+} // namespace
 
 // Disable trigger programs, including DELETE and RAISE bodies, without
 // replacing the caller's authorizer. Since SQLite 3.35 this setting leaves
@@ -1832,6 +2138,9 @@ std::int64_t bucket_hi_inclusive(std::int64_t blo, std::int64_t size) {
 std::vector<BucketInfo> compute_table_buckets(
         sqlite3* db, const std::string& table, std::int64_t bucket_size) {
     require_positive_bucket_size(bucket_size);
+    if (auto shape = key_shape(db, table); shape.hashed) {
+        return keyed_table_buckets(db, table, shape);
+    }
     auto first = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table)).c_str());
     auto next = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table) +
                              " WHERE rowid > ?").c_str());
@@ -1941,7 +2250,14 @@ public:
         sync(db, bucket_size);
         if (!whole_) {
             tables_.clear();
+            keyed_.clear();
             for (const auto& table : get_tracked_tables(db, filter)) {
+                // A key-hashed table is read whole every time (one scan):
+                // its writes are recorded by key, not by rowid.
+                if (key_shape(db, table).hashed) {
+                    keyed_.push_back(table);
+                    continue;
+                }
                 auto& buckets = tables_.emplace_back(table, Buckets{}).second;
                 for (const auto& b : compute_table_buckets(db, table, bucket_size)) {
                     rows_hashed += static_cast<std::uint64_t>(b.count);
@@ -1968,6 +2284,12 @@ public:
                 result.push_back(BucketHashEntry{table, b.lo, b.hi, b.hash, b.count});
             }
         }
+        for (const auto& table : keyed_) {
+            for (const auto& b : compute_table_buckets(db, table, bucket_size)) {
+                rows_hashed += static_cast<std::uint64_t>(b.count);
+                result.push_back(BucketHashEntry{table, b.lo, b.hi, b.hash, b.count});
+            }
+        }
         return result;
     }
 
@@ -1975,6 +2297,7 @@ public:
     void drop() {
         tracker_ = SessionGuard{};
         tables_.clear();
+        keyed_.clear();
         pending_.clear();
         scoped_.clear();
         whole_ = false;
@@ -2158,6 +2481,8 @@ private:
     std::vector<std::pair<std::string, Buckets>> tables_;
     /// Table → buckets of tables_ written since they were last hashed.
     std::map<std::string, std::set<std::int64_t>> pending_;
+    /// Tracked key-hashed tables, hashed whole on every call.
+    std::vector<std::string> keyed_;
     /// (table, predicate) → the buckets of the rows the predicate admits.
     std::map<std::pair<std::string, std::string>, ScopedEntry> scoped_;
     std::uint64_t clock_ = 0;
@@ -2194,6 +2519,17 @@ public:
           limit_(limit), requested_(requested) {}
 
     ScopeSql compile() {
+        // Scopes follow rows by rowid. A key-hashed table has no rowid
+        // that means the same row on both sides, so it cannot be scoped
+        // yet; say so rather than send the wrong rows.
+        if (limit_ || requested_) {
+            for (const auto& table : tracked_) {
+                if (key_shape(db_, table).hashed) {
+                    fail("a scope cannot yet cover table '" + table +
+                         "', whose primary key is not an INTEGER PRIMARY KEY");
+                }
+            }
+        }
         for (const Scope* scope : {limit_, requested_}) {
             if (!scope) continue;
             for (const auto& t : scope->tables) {
@@ -2535,10 +2871,13 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
 
 Changeset build_insert_patchset(
         sqlite3* db, const std::string& table,
-        const std::vector<std::int64_t>& rowids) {
+        const std::vector<std::int64_t>& ids) {
+    // A key-hashed table's rows are named by key id; read them by rowid.
+    const auto shape = key_shape(db, table);
+    const auto rowids = local_rowids(db, table, shape, ids);
     if (rowids.empty()) return {};
 
-    auto columns = writable_columns(db, table);
+    auto columns = writable_columns(db, table, shape.hashed);
     auto name = quote_ident(table);
     auto staged = "_sqlpipe_stage." + name;
 
@@ -5480,9 +5819,24 @@ struct Master::Impl {
 
     /// Rowids a session has recorded since it began, per table: every row
     /// that is not now as it was when the session first saw it written.
+    // The rows a session recorded, by the id a diff names them with: the
+    // rowid, or for a key-hashed table the key id.
     std::map<std::string, std::set<std::int64_t>> session_rowids(sqlite3_session* from) {
         std::map<std::string, std::set<std::int64_t>> out;
+        std::map<std::string, bool> hashed;
         for (const auto& ev : detail::collect_events(extract_changeset(from))) {
+            auto h = hashed.find(ev.table);
+            if (h == hashed.end()) {
+                h = hashed.emplace(ev.table, detail::key_shape(db, ev.table).hashed).first;
+            }
+            if (h->second) {
+                for (const auto* vals : {&ev.old_values, &ev.new_values}) {
+                    if (!vals->empty()) {
+                        out[ev.table].insert(detail::event_key_id(ev.pk_flags, *vals));
+                    }
+                }
+                continue;
+            }
             for (std::size_t i = 0; i < ev.pk_flags.size(); ++i) {
                 if (!ev.pk_flags[i]) continue;
                 for (const auto* vals : {&ev.old_values, &ev.new_values}) {
@@ -5544,6 +5898,9 @@ struct Master::Impl {
     }
 
     bool row_exists(const std::string& table, std::int64_t rowid) {
+        if (auto shape = detail::key_shape(db, table); shape.hashed) {
+            return !detail::local_rowids(db, table, shape, {rowid}).empty();
+        }
         std::string sql = "SELECT 1 FROM " + detail::quote_ident(table) + " WHERE rowid = ?";
         auto stmt = detail::prepare(db, sql.c_str());
         sqlite3_bind_int64(stmt.get(), 1, rowid);
@@ -5754,6 +6111,9 @@ struct Master::Impl {
             }
             const detail::ScopeSql* scope =
                 round->scope ? &*round->scope : nullptr;
+        // A key-hashed table is read once for every range of this diff.
+        // Building writes only to the staging database, never to main.
+        detail::KeyScanScope key_scan(self.db);
         // Build map of replica's rows: table → (rowid → hash).
         std::map<std::string,
                  std::map<std::int64_t, std::uint64_t>> replica_rows;
@@ -5805,7 +6165,8 @@ struct Master::Impl {
                 // missing here and deleted there.
                 std::vector<detail::RowHashInfo> master_rows;
                 if (!scope) {
-                    master_rows = detail::compute_row_hashes(self.db, table, lo, hi);
+                    master_rows = detail::table_row_hashes(
+                        self.db, table, detail::key_shape(self.db, table), lo, hi);
                 } else if (auto w = scope->where.find(table); w != scope->where.end()) {
                     master_rows = detail::compute_row_hashes(
                         self.db, table, lo, hi, &w->second);
@@ -8234,20 +8595,42 @@ struct LoadedRow {
 LoadedRow load_update_row(sqlite3* db, const std::string& table,
                           sqlite3_changeset_iter* iter, int ncol) {
     LoadedRow row;
-    // Get rowid from changeset PK.
-    sqlite3_value* pk_val = nullptr;
-    sqlite3changeset_old(iter, 0, &pk_val);
-    if (!pk_val) return row;
-    int64_t rowid = sqlite3_value_int64(pk_val);
+    // Find the row by its primary key, whatever columns that is: the key
+    // is the row's identity, and the rowid is local to this database.
+    unsigned char* pk_flags = nullptr;
+    int pk_cols = 0;
+    if (sqlite3changeset_pk(iter, &pk_flags, &pk_cols) != SQLITE_OK || !pk_flags) {
+        return row;
+    }
+    std::vector<std::string> names;
+    {
+        auto cols = prepare(db, ("SELECT * FROM " + quote_ident(table) + " LIMIT 0").c_str());
+        for (int i = 0; i < sqlite3_column_count(cols.get()); ++i) {
+            names.emplace_back(sqlite3_column_name(cols.get(), i));
+        }
+    }
+    std::string where;
+    std::vector<sqlite3_value*> keys;
+    for (int i = 0; i < pk_cols && i < static_cast<int>(names.size()); ++i) {
+        if (!pk_flags[i]) continue;
+        sqlite3_value* v = nullptr;
+        sqlite3changeset_old(iter, i, &v);
+        if (!v) return row;
+        where += (where.empty() ? "" : " AND ") + quote_ident(names[static_cast<size_t>(i)]) + " = ?";
+        keys.push_back(v);
+    }
+    if (keys.empty()) return row;
 
     // Read current row from DB (= new state).
-    std::string sql = "SELECT * FROM " + quote_ident(table) + " WHERE rowid = ?";
+    std::string sql = "SELECT * FROM " + quote_ident(table) + " WHERE " + where;
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         if (stmt) sqlite3_finalize(stmt);
         return row;
     }
-    sqlite3_bind_int64(stmt, 1, rowid);
+    for (std::size_t k = 0; k < keys.size(); ++k) {
+        sqlite3_bind_value(stmt, static_cast<int>(k) + 1, keys[k]);
+    }
 
     row.new_values.resize(static_cast<size_t>(ncol));
     if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -10948,13 +11331,15 @@ struct Replica::Impl {
                0, static_cast<std::int64_t>(m.deletes.size()) + 1);
 
         std::vector<ChangeEvent> deleted;
-        // Delete rows by rowid.
+        // Delete rows by rowid (a key-hashed table's ids are key ids: find
+        // the rowids of the rows they name).
         for (const auto& td : m.deletes) {
             if (td.rowids.empty()) continue;
             auto columns = detail::writable_columns(db, td.table);
             std::string sel_sql = "SELECT " + columns.names + " FROM " +
                 detail::quote_ident(td.table) + " WHERE rowid = ?";
-            for (auto rid : td.rowids) {
+            for (auto rid : detail::local_rowids(
+                     db, td.table, detail::key_shape(db, td.table), td.rowids)) {
                 // Query the row before deleting to collect change events.
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
                 sqlite3_bind_int64(sel_stmt.get(), 1, rid);
@@ -11327,13 +11712,16 @@ struct Replica::Impl {
         }
         RowHashesMsg rh;
         rh.round = round;
+        // Every range of a key-hashed table is answered from one read.
+        detail::KeyScanScope key_scan(db);
         std::int64_t ranges_done = 0;
         auto ranges_total = static_cast<std::int64_t>(m.ranges.size());
         for (const auto& range : m.ranges) {
             report(DiffPhase::ComputingRowHashes, range.table,
                    ranges_done, ranges_total);
-            auto rows = detail::compute_row_hashes(
-                db, range.table, range.lo, range.hi);
+            auto rows = detail::table_row_hashes(
+                db, range.table, detail::key_shape(db, range.table),
+                range.lo, range.hi);
 
             RowHashesEntry entry;
             entry.table = range.table;

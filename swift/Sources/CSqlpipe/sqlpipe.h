@@ -645,7 +645,7 @@ enum class ErrorCode : int {
     SchemaMismatch,     ///< Master and replica schemas differ.
     InvalidState,       ///< Operation not valid in the current state.
     OwnershipRejected,  ///< Peer ownership request was rejected by the server.
-    WithoutRowidTable,  ///< Table uses WITHOUT ROWID (not supported).
+    WithoutRowidTable,  ///< Table uses WITHOUT ROWID, or a key column other than an INTEGER PRIMARY KEY may hold NULL.
     PostgresError,      ///< A libpq / Postgres call failed.
     UnsupportedTable,   ///< PK or column type rejected by the engine gate.
     QueryFailed,        ///< Subscription SQL failed to prepare or evaluate.

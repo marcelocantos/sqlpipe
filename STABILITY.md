@@ -464,10 +464,11 @@ The owner gate checks every generated wrapper copy with `scripts/sync-wrappers.p
 - Subscription prepared statement sharing (statement cache keyed by SQL text
   for duplicate queries).
 - Multi-master replication (more than two peers).
-- WITHOUT ROWID tables, and any table whose primary key is not a single
-  ascending `INTEGER PRIMARY KEY` rowid alias (composite, non-`INTEGER`, or
-  `INTEGER PRIMARY KEY DESC`). Diff sync is rowid-keyed and requires a rowid
-  alias; such tables are rejected at construction.
+- WITHOUT ROWID tables, and tables whose key (other than an `INTEGER
+  PRIMARY KEY` rowid alias) has a column that may hold NULL: rejected at
+  construction. Keys other than a rowid alias (`TEXT`, composite,
+  `INTEGER PRIMARY KEY DESC`) are synced by a hash of the key when every key
+  column is `NOT NULL` (unreleased); scopes do not yet cover such tables.
 - Incremental View Maintenance for subscriptions.
 
 

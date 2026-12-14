@@ -416,9 +416,18 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   open transaction. `hash_stats()` counts rows hashed;
   `tests/test_incremental_hashes.cpp` compares every case with a full
   scan and holds the cost ratchet (rows hashed, not milliseconds).
-- **Primary key**: every tracked table must have a single
-  ascending `INTEGER PRIMARY KEY` (rowid alias). Descending, composite,
-  and non-`INTEGER` keys → `ErrorCode::WithoutRowidTable`.
+- **Primary key**: a row's identity is its primary key. An ascending
+  single `INTEGER PRIMARY KEY` (rowid alias) is the fast path: buckets
+  are rowid ranges. Any other key (text, composite, descending) is
+  *key-hashed* (`detail::key_shape`): its key id, a 64-bit hash of the key
+  values in column order, stands in for the rowid in every diff message,
+  buckets are fixed 2^48-wide slices of the id space, and the local rowid
+  never leaves the database. Such a table needs every key column `NOT
+  NULL` (change capture skips NULL keys); a nullable key column or
+  `WITHOUT ROWID` → `ErrorCode::WithoutRowidTable`. Scopes refuse
+  key-hashed tables (ProtocolError). Work that reads many ranges takes a
+  `detail::KeyScanScope` so a key-hashed table is read once, not per
+  range (`tests/test_text_keys.cpp` holds the cost ratchet).
 - **Query subscriptions**: `Replica::subscribe(sql)` returns
   `SubscriptionId` and does **not** evaluate. Results arrive on
   `HandleResult::subscriptions`. `Database::subscribe` is different:
@@ -520,6 +529,7 @@ Add new tests to the file matching the component:
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
+- `test_text_keys.cpp` — key-hashed tables (text, composite, descending keys): convergence, live changes, partial diffs, subscriptions, and the statement-count ratchet
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
@@ -541,7 +551,7 @@ skipped. Security scans are declared in `hygiene.yaml`.
 ## Conventions
 
 - Log with `SQLPIPE_LOG` / `LogCallback`, using the callback configured by the caller.
-- Tracked tables: single `INTEGER PRIMARY KEY` rowid alias.
+- Tracked tables: a primary key, NOT NULL unless it is an `INTEGER PRIMARY KEY` rowid alias; not WITHOUT ROWID.
 - Apache 2.0 with SPDX headers on source files.
 - Agent-facing C++ API: `dist/sqlpipe-agents-guide.md`.
 - Stability catalogue: `STABILITY.md` (must match `dist/sqlpipe.h`).

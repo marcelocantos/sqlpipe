@@ -147,12 +147,17 @@ drops a duplicate changeset, as a SQLite one does.
 - SQLite 3 compiled with `-DSQLITE_ENABLE_SESSION
   -DSQLITE_ENABLE_PREUPDATE_HOOK`
 
-All tables must have a single `INTEGER PRIMARY KEY` (a rowid alias). This is
-required by SQLite's session extension and by rowid-keyed diff sync — the rowid
-must identify the same logical row on every peer. Tables with a composite
-primary key, a non-`INTEGER` primary key (e.g. `TEXT`), or `WITHOUT ROWID` are
-not supported and are rejected at `Master`/`Replica` construction with
-`WithoutRowidTable`.
+Every tracked table needs a primary key: it is the row's identity on every
+peer. A single `INTEGER PRIMARY KEY` (a rowid alias) is the fast path: diff
+sync buckets rows by rowid range. Any other key (`TEXT`, a composite key,
+`INTEGER PRIMARY KEY DESC`) is supported on an ordinary rowid table when every
+key column is `NOT NULL`, for example `id TEXT PRIMARY KEY NOT NULL`: diff sync
+places each row by a 64-bit hash of its key, so what the keys look like never
+changes what a sync costs. A key column that may hold NULL, and `WITHOUT ROWID`
+tables, are rejected at `Master`/`Replica` construction with
+`WithoutRowidTable`. Scopes do not yet cover tables with such keys. Both sides
+of a sync must run a version that hashes keys (after v0.39.0); an older one
+refuses the table.
 
 For tables with generated columns, compile the bundled `vendor/src/sqlite3.c`.
 Its session extension captures writable columns and lets each replica
@@ -903,7 +908,7 @@ try {
 | `SchemaMismatch` | Master and replica schemas differ | Install `on_schema_mismatch`, or migrate offline and reconnect |
 | `InvalidState` | Operation not valid in current state | Bug in calling code |
 | `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false |
-| `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or its PK is not a single `INTEGER PRIMARY KEY` rowid alias | Use a rowid table with a single `INTEGER PRIMARY KEY` |
+| `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or a column of a key other than an `INTEGER PRIMARY KEY` may hold NULL | Use a rowid table and declare every key column `NOT NULL` |
 | `ResyncNeeded` | Not a failure. The master's rows changed outside its change capture (another connection committed) | None: the replica converges by itself. Forward its messages as usual |
 | `QueryFailed` | Subscription SQL failed to prepare or evaluate. Not a wire `ErrorMsg` | Fix the SQL or the rows and notify again. An empty notify is not this error |
 

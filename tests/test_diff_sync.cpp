@@ -1075,10 +1075,11 @@ TEST_CASE("convergence: schema mismatch via converge()") {
     CHECK(!err.remote_schema_sql.empty());
 }
 
-// T15/F1: diff sync identifies rows by rowid, which is only stable across
-// databases when the PK is an INTEGER PRIMARY KEY (rowid alias). A TEXT or
-// composite PK would silently diverge/lose rows, so such tables must be
-// rejected at construction rather than tracked.
+// T15/F1: a row's identity is its primary key. A key other than an INTEGER
+// PRIMARY KEY rowid alias is synced by a hash of its values
+// (tests/test_text_keys.cpp), which needs every key column NOT NULL: change
+// capture skips a row whose key is NULL. These keys may hold NULL, so the
+// tables are rejected at construction rather than tracked.
 TEST_CASE("diff sync: non-integer-PK table is rejected at construction (T15/F1)") {
     {
         DB d;

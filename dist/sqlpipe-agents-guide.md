@@ -17,11 +17,14 @@ sqldeep and sqlift — no separate installs needed. Compile with:
 
 Use the headers in `go/sqlpipe/internal/c/deepparser` and compile its
 `arena.c`, `liteparser.c`, `lp_tokenize.c`, `lp_unparse.c`, and `parse.c` as C.
-Requires SQLite 3 on the include path. All tables must have a single
-`INTEGER PRIMARY KEY` (a rowid alias). Composite primary keys, non-`INTEGER`
-primary keys (e.g. `TEXT`), `INTEGER PRIMARY KEY DESC` (not a rowid alias),
-and `WITHOUT ROWID` tables are not supported and are rejected at
-`Master`/`Replica` construction with `WithoutRowidTable`.
+Requires SQLite 3 on the include path. Every tracked table needs a
+primary key, its rows' identity. A single `INTEGER PRIMARY KEY` (a rowid alias)
+is the fast path. Any other key (`TEXT`, composite, `INTEGER PRIMARY KEY DESC`)
+works on a rowid table when every key column is `NOT NULL`
+(`id TEXT PRIMARY KEY NOT NULL`): diff sync places rows by a hash of the key.
+A nullable key column and `WITHOUT ROWID` tables are rejected at
+`Master`/`Replica` construction with `WithoutRowidTable`; scopes do not yet
+cover tables with hashed keys.
 
 ## API
 

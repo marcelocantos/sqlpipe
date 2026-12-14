@@ -28,8 +28,11 @@ message by its own id, a topic by its id, the id a thing landed as in
 another system. Never key by list position, by arrival order or by an
 index into a collection. Position changes when anything before it
 changes, so two replicas that disagree about position collide on catch-up.
-Every tracked table needs a single `INTEGER PRIMARY KEY`, and that key is
-the identity the rest of the design stands on.
+Every tracked table needs a primary key, and that key is the identity the
+rest of the design stands on. An `INTEGER PRIMARY KEY` is the fast path; a
+text or composite key, declared `NOT NULL`, is synced by a hash of its
+values, so a natural key (a message's own id) never needs a surrogate
+integer.
 
 ## 3. Convergence is the delivery
 
