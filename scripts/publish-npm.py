@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 # Copyright 2026 The sqlpipe Authors
 # SPDX-License-Identifier: Apache-2.0
 """Publish the npm package for one release, or check that it could be.
@@ -14,9 +14,22 @@ working tree and its ignored build output (web/dist, build/, node_modules)
 cannot change what is published, where it goes, or whether it goes. A dirty
 working tree neither blocks a publish nor leaks into one.
 
+npm finds configuration on its own: in the environment, in an .npmrc
+beside the nearest package.json or workspace root above where it runs, in
+the user's and the machine's npmrc, in the one inside its own installation,
+and, for a publish, in the package's publishConfig. The arguments here shut
+out each of those that can be shut out. That is not taken on trust: before
+every npm command that uses the network, confirm_npm() asks the installed
+npm what it resolves these arguments to, in that directory, and refuses
+anything but the configuration written here. A source this script does not
+know about, in this npm or a later one, is refused rather than obeyed.
+
 Trusted, because nothing here could work without them: PATH and the tools
 on it (git, cv, em++, node, npm, security), HOME, this script, and the
-`origin` remote of the checkout it is run from.
+`origin` remote of the checkout it is run from. TMPDIR is not trusted: it
+says only where this run makes its own directory, and the tools are given
+a temporary directory inside that one (npm, for one, keeps compiled code
+in its temporary directory and runs what it finds there).
 
 The token is the macOS keychain item sqlpipe-npm-publish (account
 marcelocantos). It is read after the package has been built and checked,
@@ -26,23 +39,44 @@ an argument or the output.
 Exit status: 0 when the registry has the version (already, or after this
 run published it and read it back), non-zero otherwise.
 """
-import json
 import os
-import re
-import shutil
-import signal
-import subprocess
 import sys
-import tarfile
-import tempfile
-import time
-from pathlib import Path
+
+ALLOWED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SSH_AUTH_SOCK")
+
+# Started without -I (`python3 scripts/publish-npm.py`), the interpreter has
+# already honoured PYTHONPATH and the like. Start again, isolated and with
+# the allowed environment, before importing anything else.
+if not sys.flags.isolated:
+    os.execve(sys.executable,
+              [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:],
+              {name: os.environ[name] for name in ALLOWED_ENV if name in os.environ})
+
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import tarfile  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 NAME = "@marcelocantos/sqlpipe"
 REGISTRY = "https://registry.npmjs.org/"
 KEYCHAIN_SERVICE = "sqlpipe-npm-publish"
 KEYCHAIN_ACCOUNT = "marcelocantos"
-ALLOWED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SSH_AUTH_SOCK")
+# What npm must resolve, wherever a value comes from. The proxy and
+# certificate settings cannot be fixed by an argument, so they are checked.
+# npm does not report the proxy and certificate variables that it and node
+# read straight from the environment (HTTPS_PROXY, NODE_EXTRA_CA_CERTS and
+# the like); ALLOWED_ENV, applied in run(), is what keeps those out.
+NPM_RESOLVES = {"registry": REGISTRY, "@marcelocantos:registry": REGISTRY,
+                "proxy": None, "https-proxy": None, "strict-ssl": True,
+                "ca": None, "cafile": None, "update-notifier": False,
+                "globalconfig": "/dev/null", "workspaces": False}
+PUBLISH_FLAGS = ["--ignore-scripts", "--dry-run=false", "--tag=latest", "--access=public"]
+PUBLISH_RESOLVES = {"ignore-scripts": True, "dry-run": False, "tag": "latest", "access": "public"}
 BUILD_TOOLS = ("git", "cv", "em++", "node", "npm", "security")
 # The registry can take a while to list a version it has just accepted.
 READ_BACK_ATTEMPTS = 24
@@ -57,7 +91,7 @@ class Refused(Exception):
 
 def run(argv, cwd, extra_env=None, capture=False):
     """Run a tool with the allowed environment, and nothing else."""
-    env = dict(os.environ)
+    env = {name: os.environ[name] for name in ALLOWED_ENV if name in os.environ}
     if extra_env:
         env.update(extra_env)
     try:
@@ -74,35 +108,83 @@ def must(argv, cwd, what):
         raise Refused(f"{what} failed")
 
 
-def npm_config(work, with_token=False):
-    """Arguments that make npm read this configuration and no other.
+def npm_settings(work, with_token=False):
+    """Where npm runs and the arguments that fix its configuration.
 
-    The scoped registry is pinned as well as the default one: for a scoped
-    package npm prefers `@scope:registry` wherever it is set. Both are also
-    given as arguments, which outrank every npmrc, a project's included.
+    Returns (directory, arguments). The directory is a project of its own
+    whose .npmrc is the user configuration named in the arguments.
+    --no-workspaces stops npm's search for a project at that directory
+    instead of going on up to a workspace root, and npm does not read a
+    project .npmrc that is also the user configuration. The registry, and
+    the scoped registry npm prefers for a scoped package, are given as
+    arguments too, which outrank every file. --no-update-notifier stops the
+    request any npm command may make to ask whether npm itself is current.
     """
-    npmrc = work / ("publish.npmrc" if with_token else "npmrc")
-    pins = f"registry={REGISTRY}\n@marcelocantos:registry={REGISTRY}\n"
-    if with_token:
-        # Literal text: npm substitutes NPM_TOKEN from its environment,
-        # which only `npm publish` is given.
-        pins += "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n"
-    npmrc.write_text(pins)
-    return ["--userconfig", str(npmrc), "--globalconfig", "/dev/null",
-            f"--registry={REGISTRY}", f"--@marcelocantos:registry={REGISTRY}"]
+    home = work / ("npm-publish" if with_token else "npm")
+    npmrc = home / ".npmrc"
+    if not home.exists():
+        home.mkdir()
+        (home / "package.json").write_text('{"private": true}\n')
+        pins = f"registry={REGISTRY}\n@marcelocantos:registry={REGISTRY}\n"
+        if with_token:
+            # Literal text: npm substitutes NPM_TOKEN from its environment,
+            # which only `npm publish` is given.
+            pins += "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n"
+        npmrc.write_text(pins)
+    return home, ["--userconfig", str(npmrc), "--globalconfig", "/dev/null",
+                  "--no-workspaces", "--no-update-notifier", "--strict-ssl=true",
+                  f"--registry={REGISTRY}", f"--@marcelocantos:registry={REGISTRY}"]
 
 
-def npm_directory(work):
-    """Where npm runs when it is not building: a project of its own.
+confirmed = set()
 
-    npm takes the nearest directory above it that has a package.json or a
-    node_modules as the project, and reads that project's .npmrc. Without
-    this, that could be anything above the temporary directory.
+
+def confirm_npm(options, cwd, resolves):
+    """Refuse unless the installed npm resolves `options`, run in `cwd`, to
+    the configuration written here and to nothing else.
+
+    npm lists each place it took settings from. Only its own built-in file,
+    the user configuration named in `options`, and the arguments may appear;
+    a project, global or environment layer means npm found configuration
+    that was not written here. Then the settings that decide where a request
+    goes are compared, whichever layer set them.
     """
-    project = work / "project"
-    project.mkdir(exist_ok=True)
-    (project / "package.json").write_text('{"private": true}\n')
-    return project
+    key = (tuple(options), str(cwd))
+    if key in confirmed:
+        return
+    # npm masks parts of a path that look like secrets (a UUID, say) when it
+    # prints it, so compare the end of the path, which this script named:
+    # the temporary directory's own random name onwards.
+    userconfig = Path(options[options.index("--userconfig") + 1])
+    ours = "/" + "/".join(userconfig.parts[-3:])
+    listed = run(["npm", "config", "list"] + options, cwd, capture=True)
+    layers = re.findall(r'^; "([^"]+)" config from (.*)$', listed.stdout, re.MULTILINE)
+    if listed.returncode != 0 or ("cli", "command line options") not in layers:
+        sys.stderr.write(listed.stderr)
+        raise Refused(f"npm would not say what configuration it reads in {cwd}")
+    for layer, source in layers:
+        if layer not in ("builtin", "user", "cli") or (layer == "user" and not source.endswith(ours)):
+            raise Refused(f"npm would read {layer} configuration from {source}, "
+                          f"which this script did not write")
+    values = run(["npm", "config", "list", "--json"] + options, cwd, capture=True)
+    try:
+        resolved = json.loads(values.stdout) if values.returncode == 0 else None
+    except ValueError:
+        resolved = None
+    if not isinstance(resolved, dict):
+        sys.stderr.write(values.stderr)
+        raise Refused(f"npm would not say what its settings are in {cwd}")
+    for name, wanted in resolves.items():
+        if resolved.get(name) != wanted:
+            raise Refused(f"npm resolves {name} to {resolved.get(name)!r}, not {wanted!r}")
+    confirmed.add(key)
+
+
+def npm(command, options, cwd, resolves=NPM_RESOLVES, **how):
+    """Run an npm command that uses the network, once npm has confirmed
+    what `options` mean where it will run."""
+    confirm_npm(options, cwd, resolves)
+    return run(["npm"] + command + options, cwd, **how)
 
 
 def registry_has(version, work):
@@ -111,13 +193,13 @@ def registry_has(version, work):
     Anything else (no network, an unexpected answer) is an error: guessing
     either way would skip a release or publish over one.
     """
-    # A cache of its own, so the answer comes from the registry and not
-    # from what an earlier call was told.
-    cache = Path(tempfile.mkdtemp(prefix="view-cache-", dir=work))
-    result = run(["npm", "view", f"{NAME}@{version}", "version",
-                  "--cache", str(cache)] + npm_config(work),
-                 cwd=npm_directory(work), capture=True)
+    home, settings = npm_settings(work)
+    # An empty cache each time, so the answer comes from the registry and
+    # not from what an earlier call was told.
+    cache = work / "view-cache"
     shutil.rmtree(cache, ignore_errors=True)
+    result = npm(["view", f"{NAME}@{version}", "version"],
+                 ["--cache", str(cache)] + settings, home, capture=True)
     reported = result.stdout.strip().strip("\"'")
     if result.returncode == 0 and reported == version:
         return True
@@ -136,7 +218,10 @@ def checkout(ref, work):
     url = remote.stdout.strip()
     if remote.returncode != 0 or not url:
         raise Refused(f"{ROOT} has no origin remote")
-    if (ROOT / url).exists():  # a local path, possibly relative to ROOT
+    # As git reads it: a URL, or host:path with no slash before the colon,
+    # is remote. Anything else is a path, which git takes relative to the
+    # checkout; the fetch below runs somewhere else.
+    if "://" not in url and not re.match(r"[^/]+:", url):
         url = str((ROOT / url).resolve())
     src = work / "src"
     src.mkdir()
@@ -181,8 +266,12 @@ def build(src, version, work):
     """Build and check the package in `src`; returns the tarball to publish."""
     web = src / "web"
     must(["cv", "wasm"], src, "cv wasm")
-    must(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]
-         + npm_config(work), web, "npm ci")
+    # web/ is the project here, so an .npmrc in the tagged web/ would be
+    # read; confirm_npm refuses one.
+    settings = npm_settings(work)[1]
+    if npm(["ci"], ["--ignore-scripts", "--no-audit", "--no-fund"] + settings,
+           web).returncode != 0:
+        raise Refused("npm ci failed")
     must([str(web / "node_modules" / ".bin" / "tsc")], web, "tsc")
     packed = work / "packed"
     packed.mkdir()
@@ -199,33 +288,42 @@ def build(src, version, work):
     if (packed_json.get("name"), packed_json.get("version")) != (NAME, version):
         raise Refused(f"the tarball is {packed_json.get('name')}@"
                       f"{packed_json.get('version')}, not {NAME}@{version}")
+    # npm applies a package's publishConfig to its publish, over everything
+    # but the arguments, and it is not part of what confirm_npm can see.
+    unpinned = set(packed_json.get("publishConfig", {})) - {"access"}
+    if unpinned:
+        raise Refused("package.json's publishConfig sets " + ", ".join(sorted(unpinned))
+                      + "; only access is allowed, and the arguments fix that")
     return tarballs[0]
 
 
 def publish(tarball, version, work):
+    home, settings = npm_settings(work, with_token=True)
+    # Before the token is read: is npm going to do what was written here?
+    confirm_npm(PUBLISH_FLAGS + settings, home, {**NPM_RESOLVES, **PUBLISH_RESOLVES})
     secret = run(["security", "find-generic-password", "-a", KEYCHAIN_ACCOUNT,
                   "-s", KEYCHAIN_SERVICE, "-w"], cwd=ROOT, capture=True)
     token = secret.stdout.strip()
     if secret.returncode != 0 or not token:
         raise Refused(f"could not read keychain item {KEYCHAIN_SERVICE}")
     print(f"npm: publishing {NAME}@{version}")
-    # --dry-run and --tag are stated because a default taken from anywhere
-    # else could turn this into a publish of nothing, or under another tag.
-    result = run(["npm", "publish", str(tarball), "--ignore-scripts",
-                  "--dry-run=false", "--tag=latest", "--access", "public"]
-                 + npm_config(work, with_token=True),
-                 cwd=npm_directory(work), extra_env={"NPM_TOKEN": token})
+    # PUBLISH_FLAGS are stated because a default taken from anywhere else
+    # could turn this into a publish of nothing, or under another tag.
+    result = npm(["publish", str(tarball)], PUBLISH_FLAGS + settings, home,
+                 resolves={**NPM_RESOLVES, **PUBLISH_RESOLVES},
+                 extra_env={"NPM_TOKEN": token})
     if result.returncode != 0:
         raise Refused(f"npm publish exited {result.returncode}")
     # Success is the registry listing the version, not npm's exit status.
     for attempt in range(READ_BACK_ATTEMPTS):
+        if attempt:
+            time.sleep(READ_BACK_INTERVAL_SECONDS)
         if registry_has(version, work):
             print(f"npm: published {NAME}@{version}")
             return
-        time.sleep(READ_BACK_INTERVAL_SECONDS)
     raise Refused(
         f"npm publish exited 0, but after "
-        f"{READ_BACK_ATTEMPTS * READ_BACK_INTERVAL_SECONDS} seconds the "
+        f"{(READ_BACK_ATTEMPTS - 1) * READ_BACK_INTERVAL_SECONDS} seconds the "
         f"registry does not list {NAME}@{version}. Run this again: it exits "
         f"0 once the version is listed and publishes only if it is not")
 
@@ -241,7 +339,11 @@ def main(argv):
     tag = f"refs/tags/v{version}"
 
     with tempfile.TemporaryDirectory(prefix="sqlpipe-npm-") as tmp:
-        work = Path(tmp)
+        work = Path(tmp).resolve()
+        # From here on the tools' temporary directory is one made by this
+        # run, empty and private, whatever TMPDIR named.
+        (work / "tmp").mkdir()
+        os.environ["TMPDIR"] = str(work / "tmp")
         if registry_has(version, work):
             if preflight:
                 raise Refused(f"{NAME}@{version} is already published; "
@@ -265,32 +367,23 @@ def main(argv):
         publish(tarball, version, work)
 
 
-def scrub():
-    """Leave this process with the allowed environment, isolated from PYTHON*.
-
-    Run directly, the interpreter may already have honoured PYTHONPATH and
-    the like, so start again in isolated mode; the Makefile passes -I itself.
-    """
-    allowed = {name: os.environ[name] for name in ALLOWED_ENV if name in os.environ}
-    if not sys.flags.isolated:
-        os.execve(sys.executable,
-                  [sys.executable, "-I", str(Path(__file__).resolve())] + sys.argv[1:],
-                  allowed)
-    os.environ.clear()
-    os.environ.update(allowed)
-    # Keep this script's lines in order with the tools' when output is a file.
-    sys.stdout.reconfigure(line_buffering=True)
-
-
 def on_sigterm(signum, frame):
     raise SystemExit(143)  # unwinds through TemporaryDirectory's cleanup
 
 
-if __name__ == "__main__":
-    scrub()
+def cli(argv):
+    allowed = {name: os.environ[name] for name in ALLOWED_ENV if name in os.environ}
+    os.environ.clear()
+    os.environ.update(allowed)
+    # Keep this script's lines in order with the tools' when output is a file.
+    sys.stdout.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, on_sigterm)
     try:
-        main(sys.argv[1:])
+        main(argv)
     except Refused as refusal:
         print(f"npm publish: {refusal}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli(sys.argv[1:])

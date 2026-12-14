@@ -48,9 +48,13 @@ need() {
 python3 scripts/check-docs.py
 python3 scripts/check-principles.py
 
-echo "→ npm publish path: nothing ambient reaches the registry"
-python3 scripts/tests/test_publish_npm.py
-echo "✓ npm publish path"
+# Needs the real npm: the tests ask it how it resolves each call's settings.
+if need npm-publish node npm; then
+    echo "→ npm publish path: nothing ambient reaches the registry"
+    python3 scripts/tests/test_publish_npm.py
+    echo "✓ npm publish path"
+    ran npm-publish
+fi
 
 echo "→ session machines generated from machines/*.yaml"
 (cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)

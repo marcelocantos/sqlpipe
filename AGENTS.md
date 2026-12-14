@@ -140,7 +140,23 @@ configuration the script writes. The environment (`NPM_CONFIG_*`, `GIT_*`,
 `NODE_OPTIONS`), local tags, and the working tree with its ignored build
 output therefore cannot change what is published or where it goes. A dirty
 working tree neither blocks a publish nor leaks into one. It trusts `PATH`,
-`HOME`, itself, and this checkout's `origin` remote.
+`HOME`, itself, and this checkout's `origin` remote. It does not trust
+`TMPDIR`: the tools get a temporary directory the run made for itself.
+
+npm also finds configuration on its own: an `.npmrc` beside the nearest
+`package.json` or workspace root above where it runs, the user's and the
+machine's npmrc, and the package's `publishConfig`. The script's arguments
+shut those out, and it does not take that on trust. Before each npm
+command that uses the network it asks the installed npm what those
+arguments resolve to (`npm config list`), and refuses unless every setting
+comes from npm's built-in file, the arguments, or the file the script
+wrote, and the registry, proxy and certificate settings are the expected
+ones. A tarball whose `publishConfig` sets anything but `access` is
+refused. When changing an npm argument here, prove it against the real
+npm, not against the tests' stand-in. What that question cannot see is
+what npm and node read straight from the environment (`HTTPS_PROXY`,
+`NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`); the allowed list is the only thing
+that keeps those out, so do not widen it.
 
 The tarball that `scripts/check-npm-package.sh` installed and ran is the
 file that is published. Success is the registry listing the version, read
@@ -155,8 +171,10 @@ has been built and checked, given to `npm publish` alone, and never
 written to a file, an argument or the output.
 
 `scripts/tests/test_publish_npm.py` holds each of these as a test and runs
-in the gate: against stand-in tools always, and against the real build
-(stand-in registry only) in the wasm stage.
+in the gate: against a stand-in build always, and against the real build
+in the wasm stage. Only the registry, the keychain and (in the first case)
+the build are stood in. npm's configuration never is: each npm call is
+resolved by the installed npm's own loader, so the tests need node and npm.
 
 Releases go through the `/release` skill; do not hand-roll.
 
@@ -562,7 +580,7 @@ Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm w
 TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker,
 run on a copy of the tracked files only (a file the build needs must be tracked). A suite whose
 toolchain is missing fails the gate unless `SQLPIPE_GATE_SKIP` names it
-(`swift`, `wasm`, `linux`); the attestation lists what ran and what was
+(`npm-publish`, `swift`, `wasm`, `linux`); the attestation lists what ran and what was
 skipped. Security scans are declared in `hygiene.yaml`.
 
 ## Conventions
