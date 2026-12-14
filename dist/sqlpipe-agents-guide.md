@@ -525,7 +525,7 @@ reconnect.
 ### Go wrapper (`go/sqlpipe`)
 
 ```
-go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.38.0
+go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.39.0
 ```
 
 Self-contained CGo module (vendored SQLite with session/preupdate + FTS5).
