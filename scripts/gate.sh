@@ -119,9 +119,9 @@ if need wasm emcc node; then
     cv wasm
     (
         cd web
-        if [ ! -d node_modules ]; then npm install; fi
+        if [ ! -x node_modules/.bin/tsc ]; then npm ci; fi
         npm audit --audit-level=high
-        npx tsc
+        ./node_modules/.bin/tsc
         node test-ffi.mjs
         node dist/test/smoke.test.js
     )

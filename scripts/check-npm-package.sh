@@ -6,16 +6,21 @@
 # project, and run a program that imports it by name. Catches a package
 # that works in the repository only because of files outside it.
 #
-# Needs `cv wasm` and `npx tsc` to have run (scripts/gate.sh does both).
+# Needs `cv wasm` and web/node_modules/.bin/tsc to have run
+# (scripts/gate.sh does both). Copies LICENSE and NOTICE in first;
+# both names are gitignored under web/.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+cp "$root/LICENSE" "$root/web/LICENSE"
+cp "$root/NOTICE" "$root/web/NOTICE"
 (cd "$root/web" && npm pack --silent --pack-destination "$work" >/dev/null)
 tarball="$(ls "$work"/marcelocantos-sqlpipe-*.tgz)"
 
-for required in package/dist/index.js package/dist/index.d.ts \
+for required in package/LICENSE package/NOTICE \
+                package/dist/index.js package/dist/index.d.ts \
                 package/dist/sqlpipe.mjs package/dist/sqlpipe.wasm; do
     if ! tar -tzf "$tarball" | grep -qx "$required"; then
         echo "error: the npm package lacks ${required#package/}" >&2

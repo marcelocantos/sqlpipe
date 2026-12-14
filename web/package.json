@@ -18,7 +18,9 @@
     "dist/",
     "!dist/test/",
     "!dist/demo.html",
-    "!dist/sqlpipe.js"
+    "!dist/sqlpipe.js",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "build": "tsc",

@@ -47,7 +47,9 @@ security:
 	cd go/sqlpipe && GOWORK=off govulncheck ./...
 	cd web && npm audit --audit-level=high
 
-# /release runs this after the GitHub release and the Go module tag.
-# A non-zero status fails the release. The token stays in the keychain.
+# /release runs this after the GitHub release, the Go module tag, and
+# git fetch --tags, while HEAD is that exact tag. A non-zero status
+# fails the release. The token stays in the keychain.
+# VERSION, when set, must be that tag without the leading v.
 publish-npm:
-	./scripts/publish-npm.sh
+	./scripts/publish-npm.sh $(VERSION)

@@ -121,21 +121,27 @@ git push origin go/sqlpipe/v<VERSION>
 Required for `go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v<VERSION>`
 (subdirectory modules need path-prefixed tags).
 
-After the GitHub release exists, publish the npm package. This is part
-of the release, and a failure here fails the release:
+After the GitHub release exists and `git fetch --tags` has run, publish
+the npm package while HEAD is still that exact tag. This is part of the
+release, and a failure here fails the release:
 
 ```sh
 make publish-npm
-# or, checking the version: ./scripts/publish-npm.sh <VERSION>
+# VERSION must equal the tag; omit it to use the tag.
+make publish-npm VERSION=<VERSION>
 ```
 
-`scripts/publish-npm.sh` rebuilds the Wasm package, then runs
-`npm publish` for `@marcelocantos/sqlpipe`. The token is the macOS
-keychain item `sqlpipe-npm-publish` (account `marcelocantos`), limited
-to that package. The script never writes the token to a file. It exits
-non-zero when the keychain item is missing or `npm publish` fails. A
-version that is already on the registry is success, so a retry after a
-partial release does not fail.
+`scripts/publish-npm.sh` takes the version from
+`git describe --tags --exact-match HEAD` (leading `v` removed). It
+refuses a dirty tree, an untagged HEAD, or a `web/package.json` or
+`dist/sqlpipe.h` `SQLPIPE_VERSION` that disagrees with that tag. It
+then rebuilds `web/dist` from scratch and runs `npm publish` for
+`@marcelocantos/sqlpipe`. The token is the macOS keychain item
+`sqlpipe-npm-publish` (account `marcelocantos`), limited to that
+package. The script never writes the token to a file and never exports
+it. It exits non-zero when the keychain item is missing or `npm publish`
+fails. A registry version string equal to the tag is success, so a
+retry after a partial release does not publish again.
 
 Releases go through the `/release` skill; do not hand-roll.
 
@@ -143,7 +149,7 @@ Releases go through the `/release` skill; do not hand-roll.
 
 ```sh
 cv wasm
-cd web && npx tsc && node dist/test/smoke.test.js
+cd web && ./node_modules/.bin/tsc && node dist/test/smoke.test.js
 ```
 
 **Reduced surface:** no prediction API. All bindings share HandleResult
