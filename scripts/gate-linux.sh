@@ -53,13 +53,35 @@ CV_VER=${CV_VERSION#v}
 # lying in it (TLC state dumps ran to 19 GB).
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-git ls-files -z --recurse-submodules | python3 -c '
-import os, sys, shutil
+#
+# A submodule is found by its entry in the index and listed by its own
+# git, not by `git ls-files --recurse-submodules`: that recurses only into
+# submodules the repository's config calls active, and the config is
+# shared by every worktree. One `git submodule deinit` in another worktree
+# turned each submodule here into a single path that is a directory, and
+# the copy stopped on it (2026-12-15).
+python3 -c '
+import os, shutil, subprocess, sys
 stage, root = sys.argv[1], os.getcwd()
-for rel in sys.stdin.buffer.read().split(b"\0"):
-    if not rel:
-        continue
-    rel = rel.decode()
+
+def tracked(directory, prefix=""):
+    listing = subprocess.run(["git", "ls-files", "-z", "-s"], cwd=directory,
+                             check=True, capture_output=True).stdout
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        meta, path = entry.split(b"\t", 1)
+        rel = path.decode()
+        if meta.split()[0] != b"160000":
+            yield prefix + rel
+            continue
+        sub = os.path.join(directory, rel)
+        if not os.path.exists(os.path.join(sub, ".git")):
+            sys.exit("gate-linux: submodule " + prefix + rel + " is not checked out: "
+                     "git submodule update --init")
+        yield from tracked(sub, prefix + rel + "/")
+
+for rel in tracked(root):
     src = os.path.join(root, rel)
     dst = os.path.join(stage, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
