@@ -390,9 +390,11 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   there (Sync.tla `LiveKnowsItIsBehind`; mutants `shed-forgotten` and
   `shed-behind-waits`). The replica reacts to what it knows; the master
   has no part in it. The cost: on a link that keeps order, a replay longer
-  than the buffer (`changeset_queue_size` above 64) takes one more round,
-  because the replica cannot tell that the replay is about to deliver
-  what it shed. `SyncLiveOrderedEven.cfg` holds the default proportions
+  than the buffer (`changeset_queue_size` above 64) takes one more round
+  for every 64 changesets (`2 + (n - 2) / 64` rounds for a replay
+  through sequence n; the table is pinned in
+  `tests/test_confirming_review.cpp`, the cost is 🎯T138), because the
+  replica cannot tell that the replay is about to deliver what it shed. `SyncLiveOrderedEven.cfg` holds the default proportions
   (queue no longer than the buffer) to the old number of rounds.
 - **Claimed sequence.** After a partial diff a replica's rows have moved
   without its sequence, so its Hello and BucketHashes report -1 until a
@@ -608,7 +610,9 @@ Add new tests to the file matching the component:
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
-- `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names), queries and writes; a subscriber is told whenever SQLite's answer changes, and a replica scoped by a query answers it as the master does. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
+- `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
+- `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view), queries of 24 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows with their multiplicity, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
+- `upgrade/peer.cpp` with `scripts/check-upgrade.py` — one master or replica as a process, built against v0.39.0 and against the tree and joined by pipes in all four pairings under `Adopt` and `Refuse`: no pairing loses a table's rows
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
@@ -654,10 +658,35 @@ skipped. Security scans are declared in `hygiene.yaml`.
   costs a re-evaluation or a wider scope. A new optimisation goes
   through it and into `tests/test_sqlite_semantics.cpp`, whose mutants
   (each rule of the gate removed in turn) must fail.
+- Narrowing applies only to a query `detail::AccountedShape` positively
+  recognises (`detail::fully_accounted`: the shape is on its list, and
+  the tables and columns it found in the text are exactly the ones
+  SQLite's authorizer reports, `detail::query_reads`). "Nothing
+  unsupported was detected" is not recognition: a node kind, join type
+  or clause the walker does not name is refused. Everything else is
+  re-evaluated on any change, or scoped whole. Widening the list means
+  adding the shape to the walker, to `kQueryShapes` in
+  `tests/test_sqlite_semantics.cpp`, and to the recognised list in
+  `tests/test_fourth_review.cpp`; never an exception elsewhere.
+- A subscription's analysis belongs to the schema it was made under.
+  `QueryWatch` compares SQLite's schema cookies at every notify and
+  rebuilds all subscriptions, all or none, when they move; a replica
+  derives its scopes again the same way. Nothing caches a column list, a
+  statement or a predicate across a schema change.
+- A changed row is addressed by `sqlite3changeset_pk`, never by column
+  position or rowid.
+- A replica never drops a table on the word of a peer whose reserved-name
+  rule may differ: `Replica::Impl::hidden_from` and the fingerprint id
+  (`detail::hidden_before_literal_names`). A change to what counts as
+  the schema gets a new fingerprint id and a row in
+  `scripts/check-upgrade.py`, which runs the old release and the tree as
+  separate processes.
 - Whether a table is SQLite's or sqlpipe's own is `detail::reserved_table`
   (a literal prefix, any case); never a `LIKE` pattern, whose `_` is any
-  character. The one SQL form is `appSchemaSQL` in the Go wrapper, with
-  each `_` escaped.
+  character. Go has the same rule as `reservedTable` in the wrapper,
+  applied to names read without a pattern, so no pragma changes it.
+  `detail::hidden_before_literal_names` is the one place the old
+  patterns survive, to say what older releases hid.
 - A table's columns are read with `detail::table_columns` (generated
   columns included, with each column's place in a changeset), and its
   foreign keys with `detail::foreign_keys` and
@@ -677,8 +706,10 @@ skipped. Security scans are declared in `hygiene.yaml`.
   fields, the case-folding functions, `sqlite3_strglob`, `LIKE` and the
   reserved prefixes may appear only in the bodies of the helpers named
   there, and the body of an entry point may use, outside the lambda given
-  to `guard` and outside `SQLPIPE_NOTHROW`, only its own names and a
-  short list of C ones (a capture is the entry point's own code). It
+  to `guard` and outside `SQLPIPE_NOTHROW`, only its own names and an
+  explicit list of C ones, name by name (`BOUNDARY_C`; a prefix such as
+  `sqlite3_` admits nothing, and a capture is the entry point's own
+  code). It
   finds entry points by walking what has C linkage, wherever it is
   indented, and holds that walk to the lists the bindings keep
   (`go/sqlpipe/sqlpipe_capi.h`, `EMSCRIPTEN_KEEPALIVE`). It tests itself

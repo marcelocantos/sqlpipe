@@ -962,12 +962,12 @@ TEST_CASE("scoped: scope_of_query narrows only what it can account for") {
     CHECK(clause_count(scope_of_query(d.db,
         "SELECT name FROM customers WHERE region = 'LEFT OUTER SELECT' -- LEFT JOIN ?"),
         "customers") == 1);
-    // Both branches of a set operation are narrowed, each to its own rows.
+    // A set operation is not a shape narrowing is for: whole tables.
     auto both = scope_of_query(d.db,
         "SELECT id FROM customers WHERE region = 'EU' UNION "
         "SELECT id FROM orders WHERE total > 5");
-    CHECK(clause_count(both, "customers") == 1);
-    CHECK(clause_count(both, "orders") == 1);
+    CHECK(clause_count(both, "customers") == 0);
+    CHECK(clause_count(both, "orders") == 0);
 
     CHECK_THROWS_AS(scope_of_query(d.db, "SELECT * FROM nowhere"), Error);
 }

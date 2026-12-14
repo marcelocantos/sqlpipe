@@ -53,8 +53,12 @@ The rules:
                   on the literal prefix. Asked of SQL as `name NOT LIKE
                   'sqlite_%'`, the `_` matched any character: tables named
                   "SQLite Users" and xsqlpipeData replicated no rows, and
-                  the replica was Live (Astra review, 2026-12-14). So LIKE
-                  appears only where its pattern is escaped and listed.
+                  the replica was Live (Astra review, 2026-12-14). Escaped,
+                  LIKE still answered by PRAGMA case_sensitive_like, and
+                  the Go wrapper took _SQLPIPE_LOCAL for the application's
+                  (Astra review, 2026-12-15). So LIKE is not used on names:
+                  it appears only in hidden_before_literal_names, which
+                  asks what the old rule took, and in Postgres discovery.
 
   name patterns   GLOB and LIKE matching of names is in detail::pattern_owns.
                   A pattern folded to match in any case stopped being the
@@ -69,9 +73,12 @@ The rules:
                   code, or inside SQLPIPE_NOTHROW(...), which the compiler
                   refuses unless the expression cannot throw. Outside
                   those two a body may use its own parameters and locals,
-                  the words in BOUNDARY_WORDS, and the C functions
-                  BOUNDARY_C matches, and nothing else: any other name is
-                  a call or a type that may throw. An entry point written
+                  the words in BOUNDARY_WORDS, and the C names listed in
+                  BOUNDARY_C, and nothing else: any other name is a call
+                  or a type that may throw. BOUNDARY_C is a list, name by
+                  name: as the prefixes sqlite3_, SQLITE_ and sqldeep_ it
+                  passed any helper given such a name (Astra review,
+                  2026-12-15). An entry point written
                   as a bare call of reconcile_schema_hash ended a Go
                   process when that function began to throw (Astra review,
                   2026-12-14).
@@ -145,9 +152,18 @@ BOUNDARY_WORDS = frozenset("""
     code msg data len
     SQLPIPE_VERSION
 """.split())
-# C functions, which cannot throw: SQLite's, and the bundled sqldeep's,
-# whose C functions each catch what their C++ throws.
-BOUNDARY_C = re.compile(r"(?:sqlite3_|SQLITE_|sqldeep_)\w+")
+# C names, which cannot throw: SQLite's functions, types and constants,
+# and the bundled sqldeep's C functions, each of which catches what its
+# C++ throws. Each name an entry point uses is here by name. A new one is
+# added after reading what it is.
+BOUNDARY_C = frozenset("""
+    sqlite3_close sqlite3_deserialize sqlite3_errmsg sqlite3_exec
+    sqlite3_free sqlite3_int64 sqlite3_malloc64 sqlite3_open
+    sqlite3_serialize
+    SQLITE_DESERIALIZE_FREEONCLOSE SQLITE_DESERIALIZE_RESIZEABLE SQLITE_NOMEM
+    sqldeep_free sqldeep_register_sqlite sqldeep_transpile
+    sqldeep_transpile_backend sqldeep_transpile_fk sqldeep_version
+""".split())
 
 
 @dataclass
@@ -192,7 +208,7 @@ RULES = [
             "dist/sqlpipe.cpp": ["collect_expr_columns", "resolve_column",
                                  "extract_join_equalities", "extract_using_equalities",
                                  "extract_natural_equalities", "build_from",
-                                 "extract_implicit_equijoins"],
+                                 "extract_implicit_equijoins", "AccountedShape"],
         },
         remedy="read a query's table and column names where they are turned into the "
                "catalogue's spelling (catalogue_table, catalogue_column, resolve_table), "
@@ -214,19 +230,20 @@ RULES = [
         name="reserved names",
         token=re.compile(r"\bLIKE\b|[\"'`]_?sql(?:ite|pipe|ift)_[%\"'`]", re.IGNORECASE),
         allowed={
-            "dist/sqlpipe.cpp": ["reserved_table"],
+            "dist/sqlpipe.cpp": ["reserved_table", "hidden_before_literal_names"],
             "dist/sqlpipe_pg.cpp": ["pg_discover"],
-            "go/sqlpipe/wrapper.go": ["appSchemaSQL"],
+            "go/sqlpipe/wrapper.go": ["reservedTable"],
         },
         remedy="ask detail::reserved_table whether a table is SQLite's or sqlpipe's own "
-               "(appSchemaSQL in the Go wrapper), and do not match names with LIKE: "
-               "its `_` is any character",
+               "(reservedTable in the Go wrapper), and do not match names with LIKE: "
+               "its `_` is any character, and PRAGMA case_sensitive_like changes what "
+               "it matches",
     ),
     Rule(
         name="name patterns",
         token=re.compile(r"\bsqlite3_str(?:glob|like)\b"),
         allowed={
-            "dist/sqlpipe.cpp": ["pattern_owns"],
+            "dist/sqlpipe.cpp": ["pattern_owns", "hidden_before_literal_names"],
         },
         remedy="match an ownership pattern with detail::pattern_owns",
     ),
@@ -313,9 +330,17 @@ def bodies(code: str, function: str) -> list:
 
     Only a definition that starts in column 0 counts. Code inside another
     function is indented, so a call such as `while (step_row(s)) {` cannot
-    pass for a definition and lend its block the function's licence.
+    pass for a definition and lend its block the function's licence. A
+    class or struct of that name, defined at the left margin, counts with
+    all its members.
     """
     spans = []
+    record = re.compile(r"^(?:class|struct)\s+" + re.escape(function) + r"\b[^;{}()]*\{",
+                        re.MULTILINE)
+    for match in record.finditer(code):
+        body_end = matching(code, match.end() - 1, "{", "}")
+        if body_end > 0:
+            spans.append((match.end() - 1, body_end))
     head = re.compile(r"^(?![ \t])[^\n;{}()]*?\b" + re.escape(function) + r"\s*\(", re.MULTILINE)
     for match in head.finditer(code):
         params_end = matching(code, match.end() - 1, "(", ")")
@@ -526,7 +551,7 @@ def check_boundary(relative: str, code: str) -> list:
         own = set(WORD.findall(declaration)) | set(ASSIGNED.findall(body))
         strangers = [word for word in WORD.finditer(body)
                      if not (word.group(0) in own or word.group(0) in BOUNDARY_WORDS
-                             or BOUNDARY_C.fullmatch(word.group(0)))]
+                             or word.group(0) in BOUNDARY_C)]
         if strangers:
             # One line for the entry point, at the first name it may not use.
             line = code.count("\n", 0, lo + strangers[0].start()) + 1
@@ -632,6 +657,13 @@ std::string get_adoptable_schema_sql(
 }
 void collect_expr_columns(const LpNode* expr, const AliasMap& aliases) {
     auto table = resolve_table(aliases, expr->u.star.table);
+}
+class AccountedShape {
+public:
+    bool star(const LpNode* node) { return names_.contains(node->u.star.table); }
+};
+inline bool hidden_before_literal_names(const std::string& name) {
+    return sqlite3_strlike("sqlite_%", name.c_str(), 0) == 0;
 }
 bool resolve_column(const LpNode* node, const SchemaMap& schema, std::string& col_out) {
     col_out = catalogue_column(schema, "t", node->u.column_ref.column);
@@ -938,7 +970,7 @@ sqlpipe_error sqlpipe_peer_reset(sqlpipe_peer* p) {
 
 GO_REFUSED = """\
 package sqlpipe
-func appSchemaSQL() string { return `name NOT LIKE 'sqlite\\_%' ESCAPE '\\'` }
+func reservedTable(name string) bool { return name[:7] == "sqlite_" }
 func stepRow(db *C.sqlite3, stmt *C.sqlite3_stmt) (bool, error) {
 	return C.sqlite3_step(stmt) == C.SQLITE_ROW, nil
 }
@@ -978,6 +1010,18 @@ def self_test() -> list:
         failures.append("self-test: a binding's guard that catches nothing")
     if problems := check_text("go/sqlpipe/sqlpipe_capi.cpp", SHIM_GUARD_ALLOWED):
         failures.append(f"self-test: refused a binding's guard that is the library's: {problems}")
+    # A helper is not SQLite's for being named like it.
+    for helper in ("sqlite3_helper", "SQLITE_HELPER", "sqldeep_helper"):
+        named = f'extern "C" {{\nint sqlpipe_named(void) {{ return {helper}(); }}\n}}\n'
+        if not check_text("web/sqlpipe_wapi.cpp", named):
+            failures.append(f"self-test: let through {helper}() at the foreign boundary")
+    if check_text("web/sqlpipe_wapi.cpp",
+                  'extern "C" {\nvoid sqlpipe_named(void* p) { sqlite3_free(p); }\n}\n'):
+        failures.append("self-test: refused sqlite3_free at the foreign boundary")
+    if not check_text("go/sqlpipe/wrapper.go",
+                      'package sqlpipe\nfunc stepRow() {}\nfunc reservedTable() {}\n'
+                      "func tables() string { return `name NOT LIKE '\\_sqlpipe\\_%' ESCAPE '\\'` }\n"):
+        failures.append("self-test: an escaped LIKE on names in the Go wrapper")
     if not check_text("web/sqlpipe_wapi.cpp", "int helper() { return 1; }\n"):
         failures.append("self-test: a boundary file with no entry point")
     # The inventory: an export this script's walk does not reach.
@@ -994,10 +1038,10 @@ def self_test() -> list:
         failures.append("self-test: refused an exported function that was read")
     if not check_text("go/sqlpipe/wrapper.go",
                       'package sqlpipe\nfunc same(a, b string) bool { return strings.EqualFold(a, b) }\n'
-                      'func stepRow() {}\nfunc appSchemaSQL() {}\n'):
+                      'func stepRow() {}\nfunc reservedTable() {}\n'):
         failures.append("self-test: case folded in the Go wrapper")
     if not check_text("go/sqlpipe/wrapper.go",
-                      'package sqlpipe\nfunc stepRow() {}\nfunc appSchemaSQL() {}\n'
+                      'package sqlpipe\nfunc stepRow() {}\nfunc reservedTable() {}\n'
                       "func tables() string { return `name NOT LIKE '_sqlpipe_%'` }\n"):
         failures.append("self-test: a reserved prefix as a LIKE pattern in the Go wrapper")
     return failures

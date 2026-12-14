@@ -86,6 +86,60 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   read. A subscription that names a table of another attached database
   is re-evaluated on every change. The cost is evaluations, never a
   missed one.
+- Narrowing is an allowlist. A subscription is narrowed (predicates,
+  columns read) and a derived scope is narrowed (comparisons, carried
+  comparisons, follows) only for a query sqlpipe positively recognises
+  as fully accounted for (`detail::AccountedShape`): one `SELECT` with no
+  compound, `WITH`, subquery, `EXISTS` or window; its `FROM` only stored
+  tables of the main database, each once, joined by a comma or
+  `JOIN`/`INNER JOIN`/`CROSS JOIN` with `ON` or nothing; expressions made
+  of literals, variables, column references, operators, plain functions,
+  `CAST`, `COLLATE`, `BETWEEN`, `CASE` and `IN (list)`; every column
+  reference resolving to one column of one of those tables, or to a
+  result alias no table column shares; `LIMIT` only over one table
+  ordered by its `INTEGER PRIMARY KEY`; and the tables and columns found
+  in the text equal to the ones SQLite's authorizer reports for the
+  query. Anything else (a view, `USING`, `NATURAL`, an outer join, a
+  table read twice, `IN t`, `IN (SELECT ...)`, a compound, a CTE, a
+  table function, a table with a column named `""`, a `LIMIT` whose
+  order has ties) takes the wide path: the subscription runs again on
+  every change to a table it reads, and the scope takes those tables
+  whole. What that changes: subscriptions joined by `USING` or
+  `NATURAL`, reading a table a second time through `IN t` or a view, or
+  over a table with an empty-named column are now told of every change
+  (they missed some), and `scope_of_query` on a repeated scan or a
+  `UNION` no longer leaves out rows the query returns; a view no longer
+  appears in a derived scope, its tables do. The cost, measured on 100
+  updates that do not change the answer over 20,000 rows: a `USING`
+  join, a `UNION ALL` and a `LIMIT` without a total order go from 5.5 ms
+  and no runs to about 46 ms and 100 runs unindexed (6.4 ms with an
+  index on the compared column); recognised queries are unchanged.
+- The order of rows is part of a subscription's answer only where the
+  query has an `ORDER BY`. Without one SQLite may return the same rows
+  in another order after any write, and a subscriber is not told of
+  that.
+- A changed row is found by its primary key as the changeset declares
+  it (`sqlite3changeset_pk`), wherever the key stands among the columns
+  and whatever its type. A table whose key was not its first column, or
+  not an integer, used to have the wrong row or none read for an update,
+  and a subscription could miss it.
+- A schema change under live subscriptions (a replica adopting the
+  master's schema, or DDL on the connection) rebuilds every subscription
+  against the new schema at the next notification, all or none, and
+  delivers each a fresh result: an added or renamed column in
+  `SELECT *` arrives with its new column names, and its delta is every
+  old row removed and every new row added. A query the new schema cannot
+  run throws `QueryFailed` naming the query at every notification until
+  it is unsubscribed; it is never left silently stale. A replica's
+  scopes derived from subscriptions are derived again under the new
+  schema, and a query that no longer prepares keeps its tables whole.
+- A comparison with a literal that is not finite (`1e999`) is not used
+  to narrow; the scope takes the table whole. A table that declares a
+  collation only the application's connection has (one made with
+  `sqlite3_create_collation`) cannot be fingerprinted: a Master over it
+  throws an error that names the collation. Replicating such a table is not supported; a
+  subscription on one, through `QueryWatch` on that connection, is
+  re-evaluated on every change.
 - A table is SQLite's or sqlpipe's own, and so not replicated or
   migrated, when its name starts with `sqlite_`, `_sqlpipe_` or
   `_sqlift_` in any case, and only then. Tables such as `"SQLite Users"`
@@ -93,6 +147,33 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   replicate no rows while the replica reported Live, and were never
   created by a migration; they are ordinary tables now. A database that
   holds one will see it join the schema fingerprint and replication.
+- **Reserved names across versions.** Releases through v0.39.0 hide
+  such a table from the schema they report, so their schema for a
+  database that holds one lacks it. A replica that adopted that schema
+  would drop the table and its rows. A schema that includes a table the
+  old rule hid therefore carries fingerprint id `0x03`
+  (`SchemaFingerprintAlgo::SqliftSha256LiteralNames`) in place of `0x01`,
+  and a replica that holds such a table adopts a schema only from a
+  master whose fingerprint carries `0x03`; from any other it adopts
+  nothing, keeps its rows, logs an error naming the table and stops in
+  Error. A mixed-version pair refuses; it never deletes. Schemas without
+  such a table keep `0x01` and are compatible in both directions. Two
+  limits: a current master with no such table cannot be told from an
+  old one, so a replica holding one refuses it under `Adopt` too (drop
+  the table by hand to adopt; 🎯T141); and a v0.39.0 replica under `Adopt`
+  facing a current master that has such a table retries without end
+  and never goes Live, keeping its rows (that release's own fault; it
+  needs the upgrade). `scripts/check-upgrade.py` runs v0.39.0 and the
+  working tree as separate processes in all four pairings, under both
+  policies, in the gate.
+- Go: whether a table is sqlpipe's own is the same literal-prefix rule
+  as C++ (`reservedTable`), whatever `PRAGMA case_sensitive_like` is.
+  With the pragma on, `Migrate` used to plan `DROP TABLE` for
+  `_SQLPIPE_`-prefixed tables spelt in capitals.
+- Postgres: a subscription is told by table only for a plain `SELECT`
+  over stored tables (`relkind` `r`); one that reads a view, a subquery
+  or anything else is re-evaluated on every notification. A subscription
+  on a view used to miss changes to the view's tables.
 - Postgres: a subscription is told of the table it names as Postgres
   reads the name. `"Users"` and `users` are two tables, and a bare
   `Users` is `users`; a query whose spelling cannot be decided from its
@@ -192,6 +273,7 @@ Snapshot as of v0.39.0. Items annotated with stability assessments.
 | `SenderRole` | `AsMaster=0, AsReplica=1` | **Stable** |
 | `PeerRole` | `Client, Server` | **Stable** |
 | `SchemaPolicy` | `Refuse, Adopt` | **Fluid** (new; `Refuse` is the default, where a replica used to adopt) |
+| `SchemaFingerprintAlgo` | `SqliftSha256=0x01, SqliftSha256LiteralNames=0x03` | **Fluid** (`0x03` is new: the first byte of a fingerprint whose schema has a table releases through v0.39.0 hid) |
 | `Replica::State` | `Init, Handshake, DiffBuckets, DiffRows, Live, Error` | **Stable** |
 | `Peer::State` | `Init, Negotiating, Diffing, Live, Error` | **Stable** |
 

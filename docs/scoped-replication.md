@@ -71,17 +71,28 @@ join on the parent's `INTEGER PRIMARY KEY`, only when the parent is
 narrowed (following a whole table gains nothing), and never so as to form
 a cycle.
 
-It narrows only when it can account for the whole query. Each of these
-leaves every table whole and derives no follow:
+It narrows only a query it positively recognises as fully accounted
+for: one `SELECT` over stored tables of the main database, each read
+once, joined by a comma or `JOIN ... ON`, with explicit column
+references, and with the tables and columns found in its text equal to
+the ones SQLite reports reading. Any other query leaves every table it
+reads whole and derives no follow. That includes:
 
 | Shape | Why |
 |---|---|
 | An outer join | Rows that fail a comparison still decide which rows are padded with NULLs |
-| A subquery, anywhere | It may read the same table without the comparison |
+| A subquery, `EXISTS`, `IN t` or `IN (SELECT ...)` | It may read the same table without the comparison |
+| A view or a CTE | Its tables are read out of sight of the text (the scope lists the tables, not the view) |
+| `USING` or `NATURAL` | The join columns are not written in the text |
+| A table scanned twice (a self-join) | The comparison restricts one side only |
+| `UNION`, `INTERSECT`, `EXCEPT` | Each branch restricts its own scan |
+| `LIMIT` unless over one table ordered by its `INTEGER PRIMARY KEY` | With ties in the order, which rows are kept depends on the plan |
 | A bound parameter | Its value is not in the text |
+| A comparison with a literal that is not finite (`1e999`) | A scope cannot say it |
 
-and a table that the query scans twice (a self-join) is left whole,
-because the comparison restricts one side only.
+The list is not the rule: a shape that is not recognised is left whole
+whether or not it appears here. A replica whose scope is derived from
+its subscriptions derives it again when the schema changes.
 
 The result is always a superset of what the query needs: the query gives
 the same answer on the rows its scope admits as on the whole database

@@ -219,6 +219,14 @@ using SchemaVersion = std::vector<std::uint8_t>;
 enum class SchemaFingerprintAlgo : std::uint8_t {
     SqliftSha256   = 0x01,  ///< sqlift structural hash, SHA-256 digest (32 bytes).
     SqliftPgSha256 = 0x02,  ///< sqlift Postgres IR hash, SHA-256 digest (32 bytes).
+    /// The SqliftSha256 hash of a schema with a table whose name releases
+    /// before 0.40 took for a reserved one ("SQLite Users": they matched
+    /// the prefix `sqlite_` with LIKE, where `_` is any character) and
+    /// left out of replication. Such a release never computes this id, so
+    /// it never matches a schema that has such a table, and a replica that
+    /// has one adopts a master's schema only when the master's fingerprint
+    /// carries this id (STABILITY.md, "Reserved names across versions").
+    SqliftSha256LiteralNames = 0x03,
 };
 
 enum class Engine : std::uint8_t {

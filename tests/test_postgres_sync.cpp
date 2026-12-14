@@ -776,4 +776,45 @@ TEST_CASE("postgres: a replica's subscribers are told of the table that changed,
     CHECK(got == std::set<SubscriptionId>{lower, bare});
 }
 
+// Fourth review. The tables of a Postgres query were taken from its text,
+// so a view, or a table read in a subquery, was a table nobody wrote to:
+// its subscriber was never told. Only a plain SELECT over stored tables
+// is told by table; anything else runs again at every notify.
+TEST_CASE("postgres: a subscription on a view or a subquery is told when its table changes") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg db("sqlpipe_m");
+    db.exec("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
+    db.exec("CREATE TABLE other (id BIGINT PRIMARY KEY)");
+    db.exec("CREATE VIEW seen AS SELECT id, name FROM users");
+
+    QueryWatch watch(db.conn);
+    auto view = watch.subscribe("SELECT id FROM seen ORDER BY id");
+    auto inner = watch.subscribe(
+        "SELECT id FROM other WHERE id IN (SELECT id FROM users) ORDER BY id");
+    auto plain = watch.subscribe("SELECT id FROM other ORDER BY id");
+    auto ids = [](const std::vector<QueryResult>& results) {
+        std::set<SubscriptionId> out;
+        for (const auto& r : results) out.insert(r.id);
+        return out;
+    };
+    CHECK(ids(watch.notify(std::set<std::string>{})) ==
+          std::set<SubscriptionId>{view, inner, plain});
+
+    db.exec("INSERT INTO other VALUES (1)");
+    CHECK(ids(watch.notify({"other"})) == std::set<SubscriptionId>{plain});
+
+    // Only users changed; neither query names it as a table of its own.
+    db.exec("INSERT INTO users VALUES (1, 'a')");
+    auto told = watch.notify({"users"});
+    CHECK(ids(told) == std::set<SubscriptionId>{view, inner});
+    for (const auto& r : told) CHECK(r.rows.size() == 1);
+
+    // The plain one is still told by table: nothing for it here.
+    db.exec("INSERT INTO users VALUES (2, 'b')");
+    CHECK(ids(watch.notify({"users"})) == std::set<SubscriptionId>{view});
+}
+
 #endif

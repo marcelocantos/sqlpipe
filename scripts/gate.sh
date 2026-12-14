@@ -86,6 +86,10 @@ cv test-sanitize
 echo "✓ cv test-sanitize"
 ran cpp-sanitize
 
+echo "→ upgrade: a master and a replica of the last release and of this tree"
+python3 scripts/check-upgrade.py
+echo "✓ upgrade"
+
 echo "→ loopback example"
 cv example
 echo "✓ loopback example"

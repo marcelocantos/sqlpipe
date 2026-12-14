@@ -670,6 +670,15 @@ column are checked first, and a query that fails the check is re-evaluated
 on every change to a table it reads. That costs evaluations, never a
 missed update.
 
+Predicates are used only for a query sqlpipe recognises in full: one
+`SELECT` over stored tables, each read once, joined by a comma or
+`JOIN ... ON`, with explicit column references. A view, a subquery, a
+compound, `USING`, `NATURAL`, an outer join, a self-join, or a `LIMIT`
+whose order has ties is re-evaluated on every change to a table it
+reads. When the schema changes under a subscription it is rebuilt and
+delivered again; a query the new schema cannot run throws `QueryFailed`
+rather than going quiet.
+
 ### Prediction API
 
 Optimistic local updates for low-latency UI over **server-owned** tables.

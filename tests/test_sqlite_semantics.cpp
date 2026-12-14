@@ -26,6 +26,17 @@
 // The oracle is differential: seeded schemas, queries and writes go
 // through SQLite directly and through a subscription and a derived scope,
 // and the two must agree after every write.
+//
+// The fourth review (Astra, at b008dc2, 2026-12-15) found the class again
+// in queries this file could not generate, and the rule became positive:
+// narrowing is for the queries AccountedShape (dist/sqlpipe.cpp)
+// recognises, and every other query is run again. So the generator makes
+// both kinds: queries that read a table out of sight (`x IN table`, a
+// view), scan one twice, join by USING or NATURAL, or are compound; tables
+// whose key is not their first column; and a schema that changes while
+// subscriptions watch it. What a subscriber was told is compared with
+// SQLite's answer row for row in SQLite's order, with the column names,
+// after every write from the first.
 #include <doctest.h>
 #include <sqlpipe.h>
 
@@ -187,13 +198,20 @@ struct Column {
 
 struct Table {
     std::string name;
-    std::vector<Column> columns;  // after id
+    std::vector<Column> columns;  // all but id
     std::set<int> ids;
+    // How many columns are declared ahead of id: a changeset's first
+    // column is then not the key.
+    std::size_t key_at = 0;
 
     std::string create() const {
-        std::string sql = "CREATE TABLE " + quoted(name) + " (id INTEGER PRIMARY KEY";
-        for (const auto& c : columns) {
-            sql += ", " + quoted(c.name) + " " + c.declared + " " + c.generated;
+        std::string sql = "CREATE TABLE " + quoted(name) + " (";
+        for (std::size_t i = 0; i <= columns.size(); ++i) {
+            if (i == key_at) sql += std::string(i ? ", " : "") + "id INTEGER PRIMARY KEY";
+            if (i == columns.size()) break;
+            const auto& c = columns[i];
+            sql += std::string(i || key_at == 0 ? ", " : "") + quoted(c.name) + " " +
+                   c.declared + " " + c.generated;
         }
         return sql + ")";
     }
@@ -229,11 +247,30 @@ Table make_table(Dice& dice, const std::string& name) {
         t.columns.insert(t.columns.begin() + static_cast<std::ptrdiff_t>(
                              dice.below(t.columns.size() + 1)), std::move(gen));
     }
+    if (dice.chance(40)) t.key_at = dice.below(t.columns.size() + 1);
     return t;
 }
 
+std::string make_conditions(Dice& dice, const std::string& alias, const Table& t);
+
+// Two tables with columns, a third that is its key alone (what `x IN
+// "One"` reads), and a view over one of the first two.
 struct World {
     std::vector<Table> tables;
+    std::string view;      // its name
+    std::string view_sql;  // CREATE VIEW
+    int extras = 0;        // columns and indexes added since
+
+    const Table& one() const { return tables[2]; }
+    std::string schema() const {
+        std::string sql;
+        for (const auto& t : tables) sql += t.create() + ";\n";
+        return sql + view_sql;
+    }
+    void create_in(DB& db) const {
+        for (const auto& t : tables) db.exec(t.create());
+        db.exec(view_sql);
+    }
 };
 
 World make_world(Dice& dice) {
@@ -242,7 +279,33 @@ World make_world(Dice& dice) {
     World w;
     w.tables.push_back(make_table(dice, names[0]));
     w.tables.push_back(make_table(dice, names[1]));
+    w.tables.push_back(Table{"One", {}, {}, 0});
+    const Table& under = w.tables[dice.below(2)];
+    w.view = "Seen Rows";
+    w.view_sql = "CREATE VIEW " + quoted(w.view) + " AS SELECT x.id AS id, x." +
+                 quoted(dice.of(under.columns).name) + " AS item FROM " + quoted(under.name) +
+                 " x WHERE " + make_conditions(dice, "x", under);
     return w;
+}
+
+// A change to the schema that leaves every query preparing: a column
+// added (which `SELECT *` and a NATURAL join then read), or an index
+// (which may change the order SQLite answers in).
+std::string make_ddl(Dice& dice, World& w) {
+    auto& t = w.tables[dice.below(2)];
+    const std::string n = std::to_string(++w.extras);
+    if (dice.chance(70)) {
+        Column added{"extra" + std::string(dice.chance(50) ? "" : n),
+                     dice.of(kTypes) + " " + dice.of(kCollations), ""};
+        for (const auto& c : t.columns) {
+            if (c.name == added.name) added.name += "_" + n;
+        }
+        t.columns.push_back(added);
+        return "ALTER TABLE " + quoted(t.name) + " ADD COLUMN " + quoted(added.name) + " " +
+               added.declared;
+    }
+    return "CREATE INDEX " + quoted("ix" + n) + " ON " + quoted(t.name) + " (" +
+           quoted(dice.of(t.stored())->name) + ")";
 }
 
 // One write that changes something: a new row, a changed row or a
@@ -260,7 +323,7 @@ std::string make_write(Dice& dice, World& w) {
         }
         return "INSERT INTO " + respell(dice, t.name) + " (" + cols + ") VALUES (" + vals + ")";
     }
-    if (dice.chance(20)) {
+    if (stored.empty() || dice.chance(20)) {
         t.ids.erase(id);
         return "DELETE FROM " + respell(dice, t.name) + " WHERE id = " + std::to_string(id);
     }
@@ -316,7 +379,11 @@ std::string make_conditions(Dice& dice, const std::string& alias, const Table& t
     return out;
 }
 
-std::string make_query(Dice& dice, const World& w) {
+// The shapes make_query draws from. The first ten are the third review's.
+constexpr std::size_t kQueryShapes = 24;
+
+std::string make_query(Dice& dice, const World& w,
+                       std::optional<std::size_t> shape = std::nullopt) {
     const Table& a = w.tables[dice.below(2)];
     const Table& b = &a == &w.tables[0] ? w.tables[1] : w.tables[0];
     auto col = [&](const std::string& alias, const Table& t) {
@@ -329,7 +396,12 @@ std::string make_query(Dice& dice, const World& w) {
     auto from = [&](const Table& t, const std::string& alias) {
         return respell(dice, t.name) + " " + alias;
     };
-    switch (dice.below(10)) {
+    const std::string one = respell(dice, w.one().name);
+    const std::string view = respell(dice, w.view);
+    static const std::vector<std::string> compound = {
+        "UNION", "UNION ALL", "INTERSECT", "EXCEPT",
+    };
+    switch (shape ? *shape : dice.below(kQueryShapes)) {
     case 0: case 1: case 2: {
         std::string cols = "x.id";
         for (const auto& c : a.columns) {
@@ -359,11 +431,74 @@ std::string make_query(Dice& dice, const World& w) {
     case 8:
         return "SELECT x.id, y.id FROM " + from(a, "x") + ", " + from(b, "y") + " WHERE " +
                key("x", a) + " = " + key("y", b) + " AND " + make_conditions(dice, "x", a);
-    default:
+    case 9:
         return "SELECT x.id FROM " + from(a, "x") + " WHERE " + col("x", a) +
                " IN (SELECT " + col("y", b) + " FROM " + from(b, "y") + " WHERE " +
                make_conditions(dice, "y", b) + ")";
+    // Joined on columns the authorizer does not report.
+    case 10:
+        return "SELECT x.id, " + col("y", b) + " FROM " + from(a, "x") + " JOIN " +
+               from(b, "y") + " USING (id) WHERE " + make_conditions(dice, "x", a);
+    case 11:
+        return "SELECT x.id, y.id FROM " + from(a, "x") + " NATURAL JOIN " + from(b, "y") +
+               (dice.chance(60) ? " WHERE " + make_conditions(dice, "x", a) : "");
+    // A table read with no SELECT to show for it.
+    case 12:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) + " AND " +
+               (dice.chance(50) ? std::string("x.id") : dice.of(kValues)) +
+               (dice.chance(30) ? " NOT" : "") + " IN " + one;
+    // A table scanned twice, with a comparison on one scan.
+    case 13:
+        return "SELECT y.id FROM " + from(a, "x") + " JOIN " + from(b, "y") + " ON " +
+               key("x", a) + " = " + key("y", b) + " CROSS JOIN " + from(a, "z") +
+               " WHERE " + make_conditions(dice, "z", a);
+    case 14:
+        return "SELECT x.id, z.id FROM " + from(a, "x") + " JOIN " + from(a, "z") + " ON " +
+               col("x", a) + " = " + col("z", a) + " WHERE " + make_conditions(dice, "x", a);
+    // Compound: a comparison in one branch says nothing of the other.
+    case 15:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) + " " + dice.of(compound) + " SELECT y.id FROM " +
+               from(b, "y") +
+               (dice.chance(50)
+                    ? " JOIN " + from(a, "z") + " ON " + key("y", b) + " = " + key("z", a)
+                    : " WHERE " + make_conditions(dice, "y", b));
+    // A view: scans behind a name.
+    case 16:
+        return "SELECT v.id, v.item FROM " + view + " v WHERE v.item " +
+               (dice.chance(50) ? "= " : "<> ") + make_literal(dice);
+    case 17:
+        return "SELECT v.id, x.id FROM " + from(a, "x") + " CROSS JOIN " + view +
+               " v WHERE " + make_conditions(dice, "x", a);
+    // An outer join's unmatched rows.
+    case 18:
+        return "SELECT x.id, y.id FROM " + from(a, "x") + " LEFT JOIN " + from(b, "y") +
+               " ON " + key("x", a) + " = " + key("y", b) + " WHERE " +
+               make_conditions(dice, "x", a);
+    // Aliases, an order and a limit: recognised, and the order is the answer.
+    case 19:
+        return "SELECT x.id AS k, " + col("x", a) + " AS c FROM " + from(a, "x") +
+               " WHERE " + make_conditions(dice, "x", a) + " ORDER BY c, k" +
+               (dice.chance(60) ? " LIMIT 3" : "");
+    // A limit with nothing to order by, or ties: not recognised.
+    case 23:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) +
+               (dice.chance(50) ? " ORDER BY " + col("x", a) : std::string()) + " LIMIT 2";
+    case 20:
+        return "SELECT x.id FROM " + from(a, "x") + " WHERE " +
+               make_conditions(dice, "x", a) + " AND EXISTS (SELECT 1 FROM " + from(b, "y") +
+               " WHERE " + key("y", b) + " = " + key("x", a) + ")";
+    case 21:
+        return "SELECT x.id, (SELECT count(*) FROM " + from(b, "y") + ") FROM " +
+               from(a, "x") + " WHERE " + make_conditions(dice, "x", a);
+    case 22:
+        return "WITH w AS (SELECT y.id AS id FROM " + from(b, "y") + " WHERE " +
+               make_conditions(dice, "y", b) + ") SELECT x.id FROM " + from(a, "x") +
+               ", w WHERE x.id = w.id AND " + make_conditions(dice, "x", a);
     }
+    return {};
 }
 
 int seeds() {
@@ -383,58 +518,94 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
         Dice dice(static_cast<std::uint32_t>(seed));
         World w = make_world(dice);
         DB mdb, rdb;
-        for (const auto& t : w.tables) {
-            mdb.exec(t.create());
-            rdb.exec(t.create());
-        }
+        w.create_in(mdb);
+        w.create_in(rdb);
+        const std::string schema = w.schema();
         Master master(mdb.db);
-        Replica replica(rdb.db);
+        // The schema changes under the subscriptions below; the replica
+        // takes the master's.
+        ReplicaConfig config;
+        config.schema_policy = SchemaPolicy::Adopt;
+        Replica replica(rdb.db, config);
         pump(master, replica, replica.converge());
         REQUIRE(replica.state() == Replica::State::Live);
 
-        // A write that changes nothing (a value set to itself) sends
-        // nothing, and a subscription's first result comes with the first
-        // changeset after it.
-        bool sent = false;
+        // One statement on the master, and everything it starts: the
+        // changeset, and a round when the replica finds the schema moved.
         auto deliver = [&](const std::string& statement) {
             mdb.exec(statement);
             std::vector<QueryResult> told;
-            for (auto& out : master.flush()) {
-                sent = true;
-                auto hr = replica.handle_message(wire(out.msg));
-                told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+            auto to_replica = master.flush();
+            for (int guard = 0; !to_replica.empty(); ++guard) {
+                REQUIRE(guard < 200);
+                std::vector<OutMessage> next;
+                for (auto& out : to_replica) {
+                    auto hr = replica.handle_message(wire(out.msg));
+                    told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+                    for (auto& back : hr.messages) {
+                        auto replies = master.handle_message(wire(back.msg));
+                        next.insert(next.end(), replies.begin(), replies.end());
+                    }
+                }
+                to_replica = std::move(next);
             }
             return told;
         };
         for (int i = 0; i < 6; ++i) deliver(make_write(dice, w));
 
         std::map<SubscriptionId, std::string> queries;
-        std::map<SubscriptionId, Rows> last;
-        for (int i = 0; i < 4; ++i) {
+        std::map<SubscriptionId, QueryResult> last;
+        for (int i = 0; i < 5; ++i) {
             auto sql = make_query(dice, w);
             queries[replica.subscribe(sql)] = sql;
         }
         std::string history;
-        sent = false;
+        // A subscription's first result comes with the first changeset
+        // after it. This one is a row no table has, so it is sent, and
+        // from here on every subscriber has been told something.
+        const std::string prime = "INSERT INTO " + quoted(w.one().name) + " (id) VALUES (1000)";
+        int ddl_left = 2;
         for (int step = 0; step < 24 && failures < 5; ++step) {
-            auto write = make_write(dice, w);
+            std::string write = step == 0 ? prime
+                : ddl_left > 0 && dice.chance(8) ? (--ddl_left, make_ddl(dice, w))
+                : make_write(dice, w);
             history += write + ";\n";
-            for (auto& result : deliver(write)) last[result.id] = result.rows;
-            if (!sent) continue;
+            std::string thrown;
+            try {
+                for (auto& result : deliver(write)) last[result.id] = result;
+            } catch (const std::exception& e) {
+                thrown = e.what();
+            }
+            if (!thrown.empty() || replica.state() != Replica::State::Live) {
+                ++failures;
+                CAPTURE(seed);
+                CAPTURE(schema);
+                CAPTURE(history);
+                CAPTURE(thrown);
+                CHECK_MESSAGE(false, "the replica did not take the write and stay Live");
+                break;
+            }
             for (const auto& [id, sql] : queries) {
-                auto now = sorted(query(rdb.db, sql).rows);
-                auto told = sorted(last[id]);
-                if (now != told) {
+                // Every row as often as SQLite returns it, under its
+                // column names; and in SQLite's order where the query
+                // asks for one (every ORDER BY here ends on the key).
+                // Without one the order is that of whichever index
+                // SQLite reads, and is no part of the answer.
+                const auto now = query(rdb.db, sql);
+                const auto& told = last[id];
+                const bool ordered = sql.find("ORDER BY") != std::string::npos;
+                const bool same = ordered ? now.rows == told.rows
+                                          : sorted(now.rows) == sorted(told.rows);
+                if (!same || now.columns != told.columns) {
                     ++failures;
-                    std::string schema = w.tables[0].create() + ";\n" + w.tables[1].create();
                     CAPTURE(seed);
                     CAPTURE(schema);
                     CAPTURE(sql);
                     CAPTURE(history);
-                    CAPTURE(show(now));
-                    CAPTURE(show(told));
+                    CAPTURE(show(now.rows));
+                    CAPTURE(show(told.rows));
                     CHECK_MESSAGE(false, "the subscriber was not told of SQLite's answer");
-                    last[id] = query(rdb.db, sql).rows;  // one report for one miss
+                    last[id] = now;  // one report for one miss
                 }
             }
         }
@@ -448,6 +619,33 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
     }
 }
 
+// Every shape the generator knows is drawn, and both kinds are among
+// them: a list that lost its unrecognised shapes would test nothing new.
+TEST_CASE("semantics: the generator makes queries of every shape") {
+    Dice dice(7);
+    World w = make_world(dice);
+    DB d;
+    w.create_in(d);
+    int narrowed = 0, whole = 0;
+    for (std::size_t shape = 0; shape < kQueryShapes; ++shape) {
+        for (int i = 0; i < 20; ++i) {
+            const auto sql = make_query(dice, w, shape);
+            CAPTURE(sql);
+            Scope scope;
+            REQUIRE_NOTHROW(scope = scope_of_query(d.db, sql));
+            bool terms = false;
+            for (const auto& t : scope.tables) {
+                for (const auto& clause : t.any_of) {
+                    terms = terms || !clause.terms.empty() || !clause.follows.empty();
+                }
+            }
+            ++(terms ? narrowed : whole);
+        }
+    }
+    CHECK(narrowed > 0);
+    CHECK(whole > 0);
+}
+
 // The oracle for derived scopes: a replica scoped by a query's own scope
 // answers that query as the master does, at the start and after every
 // write.
@@ -457,22 +655,58 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
         Dice dice(static_cast<std::uint32_t>(seed) + 100000);
         World w = make_world(dice);
         DB mdb, rdb;
-        for (const auto& t : w.tables) {
-            mdb.exec(t.create());
-            rdb.exec(t.create());
-        }
+        w.create_in(mdb);
+        w.create_in(rdb);
         for (int i = 0; i < 10; ++i) mdb.exec(make_write(dice, w));
         auto sql = make_query(dice, w);
-        std::string schema = w.tables[0].create() + ";\n" + w.tables[1].create();
+        std::string schema = w.schema();
 
         Master master(mdb.db);
         MasterView view(master);
         Replica replica(rdb.db);
         auto scope = scope_of_query(mdb.db, sql);
         replica.set_scope(scope);
+        // The scoped replica's own subscription to the query: a share of
+        // a flush is rows as they now stand, not a record of the change.
+        // And one to a query the scope was not derived from, which the
+        // replica answers from the rows it holds: a row that leaves the
+        // scope leaves that answer too, and the share's rows do not say
+        // so. Both are made before the replica converges, so each is
+        // owed its first result when the replica goes Live and is
+        // checked from then on.
+        auto sub = replica.subscribe(sql);
+        std::optional<QueryResult> told;
+        auto other_sql = make_query(dice, w);
+        auto other = replica.subscribe(other_sql);
+        std::optional<QueryResult> other_told;
+        // What the replica is sent, and whatever that starts (an ack, a
+        // round when too many rows changed scope).
+        auto exchange = [&](std::vector<OutMessage> to_replica) {
+            for (int guard = 0; !to_replica.empty(); ++guard) {
+                REQUIRE(guard < 200);
+                std::vector<OutMessage> next;
+                for (auto& m : to_replica) {
+                    auto hr = replica.handle_message(wire(m.msg));
+                    for (auto& result : hr.subscriptions) {
+                        if (result.id == sub) told = result;
+                        if (result.id == other) other_told = result;
+                    }
+                    for (auto& back : hr.messages) {
+                        auto replies = view.handle_message(wire(back.msg));
+                        next.insert(next.end(), replies.begin(), replies.end());
+                    }
+                }
+                to_replica = std::move(next);
+            }
+        };
         std::string failure;
         try {
-            pump(view, replica, replica.converge());
+            std::vector<OutMessage> opening;
+            for (auto& out : replica.converge()) {
+                auto replies = view.handle_message(wire(out.msg));
+                opening.insert(opening.end(), replies.begin(), replies.end());
+            }
+            exchange(std::move(opening));
         } catch (const std::exception& e) {
             failure = e.what();
         }
@@ -486,16 +720,14 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
             CHECK_MESSAGE(false, "the scoped replica did not go Live");
             continue;
         }
-        // The scoped replica's own subscription to the query: a share of
-        // a flush is rows as they now stand, not a record of the change.
-        auto sub = replica.subscribe(sql);
-        std::optional<Rows> told;
-        // And one to a query the scope was not derived from, which the
-        // replica answers from the rows it holds: a row that leaves the
-        // scope leaves that answer too, and the share's rows do not say so.
-        auto other_sql = make_query(dice, w);
-        auto other = replica.subscribe(other_sql);
-        std::optional<Rows> other_told;
+        // Rows as a bag, unless the query orders them; and the names.
+        auto agrees = [&](const std::string& query_sql, const std::optional<QueryResult>& said) {
+            if (!said) return false;
+            const auto now = query(rdb.db, query_sql);
+            const bool ordered = query_sql.find("ORDER BY") != std::string::npos;
+            return now.columns == said->columns &&
+                   (ordered ? now.rows == said->rows : sorted(now.rows) == sorted(said->rows));
+        };
 
         std::string history;
         for (int step = 0; step <= 12 && failures < 5; ++step) {
@@ -509,49 +741,30 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
                 }
                 mdb.exec("COMMIT");
                 history += "-- flush\n";
-                // The replica's share, and whatever that starts (an ack,
-                // a round when too many rows changed scope).
-                auto to_replica = view.filter(master.flush());
-                for (int guard = 0; !to_replica.empty(); ++guard) {
-                    REQUIRE(guard < 200);
-                    std::vector<OutMessage> next;
-                    for (auto& m : to_replica) {
-                        auto hr = replica.handle_message(wire(m.msg));
-                        for (auto& result : hr.subscriptions) {
-                            if (result.id == sub) told = result.rows;
-                            if (result.id == other) other_told = result.rows;
-                        }
-                        for (auto& back : hr.messages) {
-                            auto replies = view.handle_message(wire(back.msg));
-                            next.insert(next.end(), replies.begin(), replies.end());
-                        }
-                    }
-                    to_replica = std::move(next);
-                }
+                exchange(view.filter(master.flush()));
             }
             auto there = sorted(query(mdb.db, sql).rows);
             auto here = sorted(query(rdb.db, sql).rows);
-            if (told && sorted(*told) != here) {
+            if (!agrees(sql, told)) {
                 ++failures;
                 CAPTURE(seed);
                 CAPTURE(schema);
                 CAPTURE(sql);
                 CAPTURE(history);
                 CAPTURE(show(here));
-                CAPTURE(show(sorted(*told)));
+                CAPTURE(told ? show(sorted(told->rows)) : std::string("nothing"));
                 CHECK_MESSAGE(false, "the scoped replica's subscriber was not told");
                 break;
             }
-            auto other_here = sorted(query(rdb.db, other_sql).rows);
-            if (other_told && sorted(*other_told) != other_here) {
+            if (!agrees(other_sql, other_told)) {
                 ++failures;
                 CAPTURE(seed);
                 CAPTURE(schema);
                 CAPTURE(sql);
                 CAPTURE(other_sql);
                 CAPTURE(history);
-                CAPTURE(show(other_here));
-                CAPTURE(show(sorted(*other_told)));
+                CAPTURE(show(sorted(query(rdb.db, other_sql).rows)));
+                CAPTURE(other_told ? show(sorted(other_told->rows)) : std::string("nothing"));
                 CHECK_MESSAGE(false, "the scoped replica's other subscriber was not told");
                 break;
             }

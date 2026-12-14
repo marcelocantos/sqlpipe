@@ -204,18 +204,40 @@ func (d *Database) Migrate(schemaDDL string) error {
 	return nil
 }
 
+// reservedTable reports whether a table is SQLite's or sqlpipe's own, as
+// C++ detail::reserved_table does: its name starts with sqlite_,
+// _sqlpipe_ or _sqlift_, the letters A-Z in any case. The test is made
+// here, on the name, and not in SQL: LIKE reads `_` as any character
+// ("SQLite Users" was left out of every migration), and with PRAGMA
+// case_sensitive_like on it reads case too, so _SQLPIPE_LOCAL was the
+// application's and a migration planned to drop it.
+func reservedTable(name string) bool {
+	fold := func(c byte) byte {
+		if c >= 'A' && c <= 'Z' {
+			return c + ('a' - 'A')
+		}
+		return c
+	}
+prefixes:
+	for _, prefix := range [...]string{"sqlite_", "_sqlpipe_", "_sqlift_"} {
+		if len(name) < len(prefix) {
+			continue
+		}
+		for i := 0; i < len(prefix); i++ {
+			if fold(name[i]) != prefix[i] {
+				continue prefixes
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // appSchemaSQL returns CREATE statements for app tables only: the tables
-// C++ detail::reserved_table does not take, which are those whose names
-// start with _sqlpipe_, _sqlift_ or sqlite_ in any case. Each `_` is
-// escaped: bare, it is LIKE's any-character, and a table named
-// "SQLite Users" or xsqlpipeData was left out of every migration.
+// reservedTable does not take.
 func appSchemaSQL(db *C.sqlite3) (string, error) {
-	const q = `SELECT sql FROM sqlite_master
-WHERE type='table'
-  AND name NOT LIKE '\_sqlpipe\_%' ESCAPE '\'
-  AND name NOT LIKE '\_sqlift\_%' ESCAPE '\'
-  AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
-  AND sql IS NOT NULL
+	const q = `SELECT name, sql FROM sqlite_master
+WHERE type='table' AND sql IS NOT NULL
 ORDER BY name`
 	cq := C.CString(q)
 	defer C.free(unsafe.Pointer(cq))
@@ -234,8 +256,10 @@ ORDER BY name`
 		if !more {
 			break
 		}
-		p := C.sqlite3_column_text(stmt, 0)
-		if p == nil {
+		name := C.sqlite3_column_text(stmt, 0)
+		p := C.sqlite3_column_text(stmt, 1)
+		if name == nil || p == nil ||
+			reservedTable(C.GoString((*C.char)(unsafe.Pointer(name)))) {
 			continue
 		}
 		if b.Len() > 0 {
