@@ -118,6 +118,32 @@ inline void bind_values(sqlite3* db, sqlite3_stmt* stmt,
     }
 }
 
+/// A value as it would be written in SQL, for error messages: a long text
+/// or blob is cut short.
+inline std::string value_text(const Value& v) {
+    constexpr std::size_t kShown = 64;
+    return std::visit([&](const auto& x) -> std::string {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, std::monostate>) {
+            return "NULL";
+        } else if constexpr (std::is_same_v<T, std::int64_t>) {
+            return std::to_string(x);
+        } else if constexpr (std::is_same_v<T, double>) {
+            return std::to_string(x);
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            return "'" + x.substr(0, kShown) + (x.size() > kShown ? "...'" : "'");
+        } else {
+            static constexpr char hex[] = "0123456789abcdef";
+            std::string out = "x'";
+            for (std::size_t i = 0; i < x.size() && i < kShown; ++i) {
+                out += hex[x[i] >> 4];
+                out += hex[x[i] & 15];
+            }
+            return out + (x.size() > kShown ? "...'" : "'");
+        }
+    }, v);
+}
+
 /// Prepare the single statement in `sql`, or throw if there is more than one.
 inline StmtGuard prepare_single(sqlite3* db, const std::string& sql) {
     sqlite3_stmt* raw = nullptr;
@@ -10673,6 +10699,99 @@ struct Replica::Impl {
         detail::require_tables(m.patchset, known, "diff patchset");
     }
 
+    /// Delete, without reporting them, the rows a diff's patchset is about
+    /// to write: each is identified by its primary key, the way the
+    /// patchset itself names it.
+    void remove_rows_rewritten_by(const Changeset& patchset) {
+        sqlite3_changeset_iter* raw = nullptr;
+        if (sqlite3changeset_start(&raw, static_cast<int>(patchset.size()),
+                const_cast<void*>(static_cast<const void*>(patchset.data()))) != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, "diff patchset: cannot read");
+        }
+        std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
+            iter(raw, sqlite3changeset_finalize);
+        std::string table;
+        detail::StmtGuard del;
+        std::vector<int> key_columns;
+        while (sqlite3changeset_next(raw) == SQLITE_ROW) {
+            const char* name = nullptr;
+            int ncol = 0, op = 0, indirect = 0;
+            sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
+            if (op != SQLITE_INSERT) continue;
+            if (!del.get() || table != name) {
+                table = name;
+                unsigned char* is_pk = nullptr;
+                int npk = 0;
+                sqlite3changeset_pk(raw, &is_pk, &npk);
+                key_columns.clear();
+                std::vector<std::string> names;
+                auto info = detail::prepare(db,
+                    "SELECT name FROM pragma_table_info(?1) ORDER BY cid");
+                sqlite3_bind_text(info.get(), 1, name, -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(info.get()) == SQLITE_ROW) {
+                    names.emplace_back(reinterpret_cast<const char*>(
+                        sqlite3_column_text(info.get(), 0)));
+                }
+                std::string where;
+                for (int c = 0; c < npk && c < static_cast<int>(names.size()); ++c) {
+                    if (!is_pk[c]) continue;
+                    key_columns.push_back(c);
+                    where += (where.empty() ? "" : " AND ") +
+                             detail::quote_ident(names[static_cast<std::size_t>(c)]) + " = ?";
+                }
+                if (key_columns.empty()) {
+                    throw Error(ErrorCode::SqliteError,
+                                "diff patchset: table '" + table + "' has no primary key");
+                }
+                del = detail::prepare(db, ("DELETE FROM " + detail::quote_ident(table) +
+                                           " WHERE " + where).c_str());
+            }
+            sqlite3_reset(del.get());
+            for (std::size_t k = 0; k < key_columns.size(); ++k) {
+                sqlite3_value* v = nullptr;
+                sqlite3changeset_new(raw, key_columns[k], &v);
+                sqlite3_bind_value(del.get(), static_cast<int>(k + 1), v);
+            }
+            detail::step_done(db, del.get());
+        }
+    }
+
+    /// The error for a diff row this replica's tables would not take. The
+    /// row is inserted again, alone, to get SQLite's own reason for it.
+    Error diff_row_refused(const ChangeEvent& row, int conflict_type) {
+        std::string key;
+        for (std::size_t c = 0; c < row.pk_flags.size() && c < row.new_values.size(); ++c) {
+            if (!row.pk_flags[c]) continue;
+            key += (key.empty() ? "" : ", ") + detail::value_text(row.new_values[c]);
+        }
+        std::string reason;
+        if (conflict_type == SQLITE_CHANGESET_CONSTRAINT ||
+            conflict_type == SQLITE_CHANGESET_CONFLICT) {
+            std::string marks;
+            for (std::size_t c = 0; c < row.new_values.size(); ++c) marks += c ? ", ?" : "?";
+            sqlite3_exec(db, "SAVEPOINT sqlpipe_diff_reason", nullptr, nullptr, nullptr);
+            try {
+                auto ins = detail::prepare(db, ("INSERT INTO " + detail::quote_ident(row.table) +
+                                                " VALUES (" + marks + ")").c_str());
+                detail::bind_values(db, ins.get(), row.new_values);
+                if (sqlite3_step(ins.get()) != SQLITE_DONE) reason = sqlite3_errmsg(db);
+            } catch (const Error& e) {
+                reason = e.what();
+            }
+            sqlite3_exec(db, "ROLLBACK TO sqlpipe_diff_reason; RELEASE sqlpipe_diff_reason",
+                         nullptr, nullptr, nullptr);
+        }
+        if (reason.empty()) {
+            reason = conflict_type == SQLITE_CHANGESET_FOREIGN_KEY
+                ? "a foreign key constraint failed" : "a constraint failed";
+        }
+        SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                    "diff row of table '{}' with key {} refused: {}", row.table, key, reason);
+        return Error(ErrorCode::SqliteError,
+                     "diff row of table '" + row.table + "' with key " + key +
+                     " refused: " + reason);
+    }
+
     /// The patchset and deletes of a diff, in one transaction. A complete
     /// diff also stores its sequence and must leave foreign keys valid; a
     /// partial one does neither, since the rows it refers to may arrive in
@@ -10717,29 +10836,7 @@ struct Replica::Impl {
         report(DiffPhase::ApplyingPatchset, {},
                0, static_cast<std::int64_t>(m.deletes.size()) + 1);
 
-        // Apply INSERT patchset (handles both inserts and updates via REPLACE).
-        if (!m.patchset.empty()) {
-            int rc = sqlite3changeset_apply(
-                db,
-                static_cast<int>(m.patchset.size()),
-                const_cast<void*>(
-                    static_cast<const void*>(m.patchset.data())),
-                nullptr,
-                [](void*, int, sqlite3_changeset_iter*) -> int {
-                    return SQLITE_CHANGESET_REPLACE;
-                },
-                nullptr);
-
-            if (rc != SQLITE_OK) {
-                // TxGuard rolls back and restores foreign_keys.
-                throw Error(ErrorCode::SqliteError,
-                            std::string("diff patchset apply: ") +
-                            sqlite3_errmsg(db));
-            }
-
-            events = detail::collect_events(m.patchset);
-        }
-
+        std::vector<ChangeEvent> deleted;
         // Delete rows by rowid.
         for (const auto& td : m.deletes) {
             if (td.rowids.empty()) continue;
@@ -10761,7 +10858,7 @@ struct Replica::Impl {
                             detail::to_value(
                                 sqlite3_column_value(sel_stmt.get(), c));
                     }
-                    events.push_back(std::move(ev));
+                    deleted.push_back(std::move(ev));
                 }
                 sel_stmt = detail::StmtGuard{};
 
@@ -10773,6 +10870,52 @@ struct Replica::Impl {
                 detail::step_done(db, del_stmt.get());
             }
         }
+
+        // The patchset's rows go in only once every row they replace is
+        // out. A diff moves the replica from its rows to the master's, and
+        // an order that inserts before it deletes passes through states the
+        // master never had: a UNIQUE value moving between rows collides
+        // with itself on the way (Jevons, 2026-12-14). With the old rows
+        // gone, an insert can conflict only with a constraint the master's
+        // rows really break, and that is reported with its table and key.
+        if (!m.patchset.empty()) {
+            remove_rows_rewritten_by(m.patchset);
+
+            struct Refusal {
+                bool seen = false;
+                ChangeEvent row;
+                int type = 0;
+            } refusal;
+            int rc = sqlite3changeset_apply(
+                db,
+                static_cast<int>(m.patchset.size()),
+                const_cast<void*>(
+                    static_cast<const void*>(m.patchset.data())),
+                nullptr,
+                [](void* ctx, int type, sqlite3_changeset_iter* iter) -> int {
+                    auto* r = static_cast<Refusal*>(ctx);
+                    if (!r->seen) {
+                        r->seen = true;
+                        r->type = type;
+                        r->row = detail::extract_event(iter);
+                    }
+                    return SQLITE_CHANGESET_ABORT;
+                },
+                &refusal);
+
+            if (rc != SQLITE_OK) {
+                // TxGuard rolls back and restores foreign_keys.
+                if (refusal.seen) throw diff_row_refused(refusal.row, refusal.type);
+                throw Error(ErrorCode::SqliteError,
+                            std::string("diff patchset apply: ") +
+                            sqlite3_errmsg(db));
+            }
+
+            events = detail::collect_events(m.patchset);
+        }
+
+        events.insert(events.end(), std::make_move_iterator(deleted.begin()),
+                      std::make_move_iterator(deleted.end()));
 
         // Upserts and deletes may temporarily break references. Check the
         // final state before committing while FK actions are still disabled.
