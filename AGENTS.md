@@ -16,27 +16,33 @@ acks, retries, backoff and timeouts are artefacts of the message systems
 that came before, and sqlpipe removes the need for them. Each side writes
 its own facts as rows keyed by stable identity (a message's own id, never
 its list position) and reacts to the state it sees; convergence of the
-replicas is the delivery. A design that reaches for an outbox, ack table
-or resend control should first ask whether the flow is genuinely a queue.
-Sometimes it is, such as an ordered log of commands where order and
+replicas is the delivery. Design the schema as a model of the domain's
+facts (what is true, and how things relate), independent of any particular
+flow, screen or exchange that uses it; tables shaped around one flow are
+the queue habit in another form. A design that reaches for an outbox, ack
+table or resend control should first ask whether the flow is genuinely a
+queue. Sometimes it is, such as an ordered log of commands where order and
 exactly-once execution are the point. Otherwise rethink the flow around
-state. This is about applications built on sqlpipe: the library's own
-wire protocol still has acks and a changeset queue (below).
+state. This is about applications built on sqlpipe: the library's own wire
+protocol still has acks and a changeset queue (below).
 
-Origin: 2026-12-14. The owner: "A common tendency is to think of it as
-just a way to implement message queues and not a particularly efficient
-way at that. While sometimes that is genuinely the mental model we want to
-capture, often the use of message queues was simply an artefact of the
-fact that previously we used actual message queuing systems to exchange
+Origin: 2026-12-14. The owner: "A common tendency is to think of it as just
+a way to implement message queues and not a particularly efficient way at
+that. While sometimes that is genuinely the mental model we want to
+capture, often the use of message queues was simply an artefact of the fact
+that previously we used actual message queuing systems to exchange
 information. SQLPipe completely eliminates that underlying requirement to
 have a semantic of delivering a packet, checking that it's arrived,
 handling retries and backoffs, etc. When designing communication systems
 that have sqlpipe as the underlying substrate, we need to completely
-rethink how we envisage the flow of information." Example the same day:
-standalone Jevons sent pad messages by HTTP request/response with a 45 s
-wait. When the replica stalled (topics stored by list position broke a
-UNIQUE(id) on catch-up), delivered messages showed "Not sent" and a resend
-button invited duplicates.
+rethink how we envisage the flow of information." "A core part of my
+thinking behind SQLPipe was to go back to the original ideas in the
+relational model around having the data design as an abstraction that
+exists independently of the intended use." Example the same day: standalone
+Jevons sent pad messages by HTTP request/response with a 45 s wait. When
+the replica stalled (topics stored by list position broke a UNIQUE(id) on
+catch-up), delivered messages showed "Not sent" and a resend button invited
+duplicates.
 
 ## Build
 
