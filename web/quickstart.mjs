@@ -5,7 +5,7 @@
 // scripts/check-docs.py fails if the two differ, and
 // scripts/check-npm-package.sh runs it against the packed tarball.
 // quickstart:begin
-import { createSqlpipe } from 'sqlpipe';
+import { createSqlpipe } from '@marcelocantos/sqlpipe';
 
 const sp = await createSqlpipe();
 const schema = 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)';

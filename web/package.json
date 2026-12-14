@@ -1,7 +1,10 @@
 {
-  "name": "sqlpipe",
+  "name": "@marcelocantos/sqlpipe",
   "version": "0.39.0",
   "description": "Streaming SQLite replication for the browser",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

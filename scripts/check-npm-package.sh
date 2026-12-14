@@ -13,7 +13,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 (cd "$root/web" && npm pack --silent --pack-destination "$work" >/dev/null)
-tarball="$(ls "$work"/sqlpipe-*.tgz)"
+tarball="$(ls "$work"/marcelocantos-sqlpipe-*.tgz)"
 
 for required in package/dist/index.js package/dist/index.d.ts \
                 package/dist/sqlpipe.mjs package/dist/sqlpipe.wasm; do

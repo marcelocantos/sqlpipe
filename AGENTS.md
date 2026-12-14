@@ -119,8 +119,25 @@ git push origin go/sqlpipe/v<VERSION>
 ```
 
 Required for `go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v<VERSION>`
-(subdirectory modules need path-prefixed tags). Releases go through the
-`/release` skill; do not hand-roll.
+(subdirectory modules need path-prefixed tags).
+
+After the GitHub release exists, publish the npm package. This is part
+of the release, and a failure here fails the release:
+
+```sh
+make publish-npm
+# or, checking the version: ./scripts/publish-npm.sh <VERSION>
+```
+
+`scripts/publish-npm.sh` rebuilds the Wasm package, then runs
+`npm publish` for `@marcelocantos/sqlpipe`. The token is the macOS
+keychain item `sqlpipe-npm-publish` (account `marcelocantos`), limited
+to that package. The script never writes the token to a file. It exits
+non-zero when the keychain item is missing or `npm publish` fails. A
+version that is already on the registry is success, so a retry after a
+partial release does not fail.
+
+Releases go through the `/release` skill; do not hand-roll.
 
 ### Wasm (browser)
 

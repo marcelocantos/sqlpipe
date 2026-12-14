@@ -5,7 +5,7 @@
 // installed the packed tarball. It imports the package by name, so it
 // passes only if the tarball carries everything createSqlpipe() loads.
 import assert from 'node:assert/strict';
-import { createSqlpipe, ReplicaState } from 'sqlpipe';
+import { createSqlpipe, ReplicaState } from '@marcelocantos/sqlpipe';
 
 const sp = await createSqlpipe();
 const masterDb = sp.openDatabase(':memory:');

@@ -3,7 +3,7 @@
 # is an optional extra OS check.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
-.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security
+.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm
 
 gate:
 	/bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
@@ -46,3 +46,8 @@ check-dirty:
 security:
 	cd go/sqlpipe && GOWORK=off govulncheck ./...
 	cd web && npm audit --audit-level=high
+
+# /release runs this after the GitHub release and the Go module tag.
+# A non-zero status fails the release. The token stays in the keychain.
+publish-npm:
+	./scripts/publish-npm.sh
