@@ -21,7 +21,7 @@ Init ==
     /\ \E c_wire_version \in {9, 7, (7 + 1)} :
         v = [ReplicaInitialVars EXCEPT !.wire_version = c_wire_version]
 
-Base == [apply_diff |-> "ok", apply_partial_diff |-> "ok", apply_changeset |-> "ok", resolve_schema |-> "resolved", fresh_round |-> 1, stored_seq |-> v.seq, stored_dirty |-> v.dirty]
+Base == [apply_diff |-> "ok", apply_partial_diff |-> "ok", apply_changeset |-> "ok", clear_rows |-> "ok", resolve_schema |-> "resolved", fresh_round |-> 1, stored_seq |-> v.seq, stored_dirty |-> v.dirty]
 
 \* One step, and what every step must satisfy.
 Take(event, msg, fx) ==
@@ -54,12 +54,12 @@ Next ==
     \/ \E m_round \in 0..2, m_ranges_empty \in BOOLEAN, m_tables_known \in BOOLEAN, m_schema_mismatch \in BOOLEAN :
          Take("recv_need_buckets", [ReplicaNoInput EXCEPT !.round = m_round, !.ranges_empty = m_ranges_empty, !.tables_known = m_tables_known, !.schema_mismatch = m_schema_mismatch],
               Base)
-    \/ \E m_seq \in (0 - 1)..2, m_round \in 0..2, m_partial \in BOOLEAN, m_schema_mismatch \in BOOLEAN, o_apply_diff \in ReplicaApplyDiffOutcomes, o_apply_partial_diff \in ReplicaApplyPartialDiffOutcomes, x_fresh_round \in 1..2 :
+    \/ \E m_seq \in (0 - 1)..2, m_round \in 0..2, m_partial \in BOOLEAN, m_schema_mismatch \in BOOLEAN, o_apply_diff \in ReplicaApplyDiffOutcomes, o_apply_partial_diff \in ReplicaApplyPartialDiffOutcomes, o_clear_rows \in ReplicaClearRowsOutcomes, x_fresh_round \in 1..2 :
          Take("recv_diff_ready", [ReplicaNoInput EXCEPT !.seq = m_seq, !.round = m_round, !.partial = m_partial, !.schema_mismatch = m_schema_mismatch],
-              [Base EXCEPT !.apply_diff = o_apply_diff, !.apply_partial_diff = o_apply_partial_diff, !.fresh_round = x_fresh_round])
-    \/ \E m_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, o_apply_changeset \in ReplicaApplyChangesetOutcomes :
+              [Base EXCEPT !.apply_diff = o_apply_diff, !.apply_partial_diff = o_apply_partial_diff, !.clear_rows = o_clear_rows, !.fresh_round = x_fresh_round])
+    \/ \E m_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, o_apply_changeset \in ReplicaApplyChangesetOutcomes, x_fresh_round \in 1..2 :
          Take("recv_changeset", [ReplicaNoInput EXCEPT !.seq = m_seq, !.schema_mismatch = m_schema_mismatch],
-              [Base EXCEPT !.apply_changeset = o_apply_changeset])
+              [Base EXCEPT !.apply_changeset = o_apply_changeset, !.fresh_round = x_fresh_round])
     \/ \E m_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, o_apply_changeset \in ReplicaApplyChangesetOutcomes :
          Take("recv_held", [ReplicaNoInput EXCEPT !.seq = m_seq, !.schema_mismatch = m_schema_mismatch],
               [Base EXCEPT !.apply_changeset = o_apply_changeset])

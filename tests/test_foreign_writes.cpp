@@ -318,8 +318,10 @@ TEST_CASE("foreign writes: later changesets do not carry a replica past a commit
 
     // The transport delivers both changesets before the notice. Neither
     // follows the replica's sequence: the commit took the number between.
-    CHECK_THROWS_AS(replica.handle_message(first[1].msg), Error);
-    CHECK_THROWS_AS(replica.handle_message(second[0].msg), Error);
+    // The first starts a round; both are held, not applied.
+    CHECK_NOTHROW(replica.handle_message(first[1].msg));
+    CHECK_NOTHROW(replica.handle_message(second[0].msg));
+    CHECK(replica.state() == Replica::State::DiffBuckets);
     CHECK(r.count("t", "id = 3") == 0);
     CHECK(r.count("t", "id = 4") == 0);
 
@@ -388,7 +390,9 @@ TEST_CASE("foreign writes: a replica that streams on after a master restart sees
     m.exec("INSERT INTO t VALUES (3, 'after the restart')");
     auto out = master.flush();
     REQUIRE(out.size() == 1);
-    CHECK_THROWS_AS(replica.handle_message(out[0].msg), Error);
+    // The restart's mark took a sequence number: the replica converges.
+    CHECK_NOTHROW(replica.handle_message(out[0].msg));
+    CHECK(replica.state() == Replica::State::DiffBuckets);
     CHECK(r.count("t") == 1);
 
     pump(master, replica, master.handle_message(replica.converge()[0].msg));

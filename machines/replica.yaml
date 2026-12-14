@@ -73,6 +73,16 @@ vars:
       stored in the database with the rows, since the rows outlive the
       process (also found by TLC: a replica restarted after a partial diff
       offered its sequence again).
+  cleared:
+    type: bool
+    initial: 'false'
+    desc: >-
+      A diff failed to apply and the replicated tables were cleared, with
+      no complete diff since. A diff that fails again, on tables that hold
+      nothing but what the master has sent since, stops the replica rather
+      than clear once more: the application's next converge() would bring
+      the same diff and the same failure (Jevons, 2026-12-14: 1,964 refusals
+      in 7 minutes). Not stored: a new process may try once more.
   unpaired:
     type: int
     initial: '0'
@@ -140,6 +150,14 @@ effects:
   apply_changeset:
     outcomes: [ok, refused, failed]
     desc: Apply a live changeset and store its sequence, in one transaction.
+  clear_rows:
+    outcomes: [ok, failed]
+    desc: >-
+      Delete every row of the replicated tables and record, in the same
+      transaction, that the rows no longer correspond to the stored
+      sequence. A replica holds only the master's facts, so a diff from
+      empty brings back everything. failed: the delete failed and was
+      rolled back, or the engine cannot record it (Postgres).
   resolve_schema:
     outcomes: [resolved, unresolved]
     desc: >-
@@ -161,7 +179,6 @@ commands:
   release_held: {desc: 'step each held changeset, in sequence order, as recv_held'}
   forget_held: {desc: 'drop the held changeset this step was about'}
   drop_held: {desc: drop every held changeset}
-  raise_seq_gap: {desc: 'throw ProtocolError: a changeset arrived out of sequence'}
   rethrow: {desc: rethrow the error the effect reported}
 
 events:
@@ -351,7 +368,16 @@ transitions:
         emits: [send_bucket_hashes]
         log: {level: Info, text: 'partial diff applied, starting next round'}
       refused: {to: same, emits: [rethrow]}
-      failed: {to: Error, emits: [rethrow]}
+      failed:
+        - guard: '!cleared'
+          effect: clear_rows
+          outcomes:
+            ok:
+              to: DiffBuckets
+              updates: {round: begin_round(), round_open: 'true', dirty: 'true', cleared: 'true'}
+              emits: [send_bucket_hashes]
+            failed: {to: Error, emits: [rethrow]}
+        - {to: Error, emits: [rethrow]}
     desc: >-
       The rows are committed; the sequence is not adopted, so a replica
       interrupted here is simply behind and the next round continues from
@@ -368,15 +394,27 @@ transitions:
           seq: msg.seq
           round_open: 'false'
           dirty: 'false'
+          cleared: 'false'
           unpaired: 'state != DiffRows && msg.round == 0 ? unpaired + 1 : unpaired'
         emits: [send_ack_msg, release_held]
         log: {level: Info, text: 'diff applied, entering live'}
       refused: {to: same, emits: [rethrow]}
-      failed: {to: Error, emits: [rethrow]}
+      failed:
+        - guard: '!cleared'
+          effect: clear_rows
+          outcomes:
+            ok:
+              to: DiffBuckets
+              updates: {round: begin_round(), round_open: 'true', dirty: 'true', cleared: 'true'}
+              emits: [send_bucket_hashes]
+            failed: {to: Error, emits: [rethrow]}
+        - {to: Error, emits: [rethrow]}
     desc: >-
       DiffRows means this round's NeedBuckets was already consumed. From
       DiffBuckets or Live the diff arrived first; without a round id the
-      NeedBuckets that trails it is counted so it can be ignored.
+      NeedBuckets that trails it is counted so it can be ignored. A diff
+      that fails is applied to no rows: the replicated tables are cleared
+      and a round starts from empty, once (see `cleared`).
 
   # ── ChangesetMsg ────────────────────────────────────────────────────
   - name: changeset_duplicate
@@ -391,11 +429,17 @@ transitions:
     on: recv_changeset
     from: [Live]
     guard: 'msg.seq != seq + 1'
-    to: same
-    emits: [raise_seq_gap]
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [hold_changeset, send_bucket_hashes]
+    log: {level: Info, text: 'a changeset skipped a sequence number (the master restarted, or one was lost); converging'}
     desc: >-
-      A gap is a transport problem and leaves the state alone so the
-      missing changeset can still be applied.
+      This replica cannot continue the master's history by changesets: the
+      one it needs was lost, or never existed (a restarted master's first
+      sequence is a mark, which no changeset carries). Either way a round
+      brings the rows over, and it is not a failure (Jevons, 2026-12-14:
+      every service restart was logged as a refusal). The changeset is
+      held, so if the missing one was only late, nothing is lost.
 
   - name: changeset_apply
     on: recv_changeset
@@ -500,6 +544,26 @@ transitions:
       adopts it starts a round straight away, which also brings over
       whatever the master wrote to a table before its change capture knew
       of it. One that does not stops here, with its data as it was.
+
+  - name: error_schema_mismatch_in_round
+    on: recv_error
+    from: [DiffBuckets, DiffRows]
+    guard: msg.schema_mismatch
+    effect: resolve_schema
+    outcomes:
+      resolved:
+        to: DiffBuckets
+        updates: {round: begin_round(), round_open: 'true'}
+        emits: [send_bucket_hashes]
+        log: {level: Info, text: 'schema mismatch resolved; converging'}
+      unresolved:
+        to: Error
+        log: {level: Error, text: received error from master}
+    desc: >-
+      The master refused this round's buckets for their schema, or announced
+      a change while the round was under way. Once resolved (the schemas now
+      match), the round starts again, as it does for a replica that was
+      Live: one that went back to Init would wait for the application.
 
   - name: error_schema_mismatch
     on: recv_error

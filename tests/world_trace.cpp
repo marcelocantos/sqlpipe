@@ -549,7 +549,8 @@ struct World {
               << alias(std::stoull(rp["round"].get<std::string>())) << ", round_open |-> "
               << tla(rp["round_open"].get<bool>()) << ", wire_version |-> "
               << rp["wire_version"].get<int>() << ", dirty |-> " << tla(rp["dirty"].get<bool>())
-              << ", unpaired |-> " << rp["unpaired"].get<int>() << "]";
+              << ", unpaired |-> " << rp["unpaired"].get<int>()
+              << ", cleared |-> " << tla(rp["cleared"].get<bool>()) << "]";
             vars += sep + "(" + name + " :> " + v.str() + ")";
             rows += sep + "(" + name + " :> " + tla(rows_of(rdb[r])) + ")";
             usedv += sep + "(" + name + " :> " + std::to_string(used[r]) + ")";

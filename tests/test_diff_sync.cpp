@@ -250,9 +250,23 @@ TEST_CASE("convergence: foreign keys are valid after applying the diff") {
     CHECK(target.query_val("PRAGMA foreign_keys") == "1");
 
     // A later diff may be incomplete, for example if the parent is out of
-    // the table filter. With enforcement on, an orphan must roll back.
+    // the table filter. With enforcement on, an orphan must roll back. The
+    // first such diff is taken as a sign the rows cannot be repaired: the
+    // replica clears them and converges from empty. A second, before any
+    // diff has landed, stops it with its rows as they were.
+    const DiffReadyMsg orphaning{replica.current_seq() + 1, {}, {{"parent", {1}}}};
+    auto again = replica.handle_message(orphaning);
+    CHECK(again.messages.size() == 1);
+    CHECK(replica.state() == Replica::State::DiffBuckets);
+    CHECK(target.count("parent") == 0);
+    CHECK(target.count("child") == 0);
+    CHECK(target.query_val("PRAGMA foreign_keys") == "1");
+    deliver(master.handle_message(again.messages.front().msg), replica);
+    REQUIRE(replica.state() == Replica::State::DiffRows);
+    target.exec("INSERT INTO parent VALUES (1, 'parent'); INSERT INTO child VALUES (10, 1, 'child')");
     CHECK_THROWS_AS(replica.handle_message(DiffReadyMsg{
         replica.current_seq() + 1, {}, {{"parent", {1}}}}), Error);
+    CHECK(replica.state() == Replica::State::Error);
     CHECK(target.count("parent") == 1);
     CHECK(target.count("child") == 1);
     CHECK(target.query_val("PRAGMA foreign_keys") == "1");
@@ -1834,8 +1848,9 @@ TEST_CASE("schema adoption: indexes, triggers and views come with the tables") {
     Replica replica(replica_db.db, follow);
 
     auto answer = master.handle_message(replica.converge().front().msg);
+    // Adopted in the middle of a round: the round starts again by itself.
     replica.handle_message(answer.at(0).msg);
-    REQUIRE(replica.state() == Replica::State::Init);
+    REQUIRE(replica.state() == Replica::State::DiffBuckets);
     sync_handshake(master, replica);
     CHECK(replica.state() == Replica::State::Live);
 

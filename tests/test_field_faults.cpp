@@ -7,6 +7,8 @@
 #include <sqlpipe.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <set>
 #include <memory>
 #include <sqlite3.h>
 #include <string>
@@ -172,5 +174,192 @@ TEST_CASE("field faults: a constraint the master's rows break is reported with i
     CHECK(err.find("'t'") != std::string::npos);
     CHECK(err.find("5") != std::string::npos);
     CHECK(err.find("CHECK constraint failed") != std::string::npos);
+    CHECK(replica.state() == Replica::State::Error);
+}
+
+namespace {
+struct Logs {
+    std::vector<std::pair<LogLevel, std::string>> lines;
+    LogCallback callback() {
+        return [this](LogLevel level, std::string_view text) {
+            lines.emplace_back(level, std::string(text));
+        };
+    }
+    int count(LogLevel at_least, const std::string& part) const {
+        int n = 0;
+        for (const auto& [level, text] : lines) {
+            if (level >= at_least && text.find(part) != std::string::npos) ++n;
+        }
+        return n;
+    }
+};
+} // namespace
+
+// Fault 4. Class: a replica that keeps asking for a diff its rows cannot
+// take. The Fold refused 1,964 diffs in 7 minutes: each failed, the
+// application reset and converged, and the same diff came back. Rule: a
+// replica holds only the master's facts, so when a diff will not apply it
+// clears its replicated tables and converges from empty, once. A diff that
+// will not apply even to empty tables stops the replica, saying why.
+TEST_CASE("field faults: a diff that will not apply is retried once from empty") {
+    DB mdb, rdb;
+    const char* schema = "CREATE TABLE topics (pk INTEGER PRIMARY KEY, id TEXT UNIQUE, pad BLOB)";
+    mdb.exec(schema);
+    rdb.exec(schema);
+    // Every id moves one row down, and the rows are large, so the diff
+    // comes in partial chunks: where a chunk ends, it puts an id in its
+    // last row while the next row, not yet sent, still holds that id.
+    const char* fill =
+        "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < 200) "
+        "INSERT INTO topics SELECT k, 'id' || (k + %d), randomblob(4096) FROM n";
+    char sql[256];
+    std::snprintf(sql, sizeof sql, fill, 0);
+    rdb.exec(sql);
+    std::snprintf(sql, sizeof sql, fill, 1);
+    mdb.exec(sql);
+    MasterConfig mc;
+    mc.diff_chunk_bytes = 64 * 1024;
+    Master master(mdb.db, mc);
+    Logs logs;
+    ReplicaConfig rc;
+    rc.on_log = logs.callback();
+    Replica replica(rdb.db, rc);
+
+    CHECK(converge(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    auto rows = "SELECT group_concat(pk || id || hex(substr(pad, 1, 8)), ',') FROM (SELECT * FROM topics ORDER BY pk)";
+    CHECK(rdb.text(rows) == mdb.text(rows));
+    CHECK(logs.count(LogLevel::Warn, "converging from empty") == 1);
+}
+
+TEST_CASE("field faults: a diff that will not apply to empty tables stops the replica once") {
+    DB mdb, rdb;
+    mdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    rdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT CHECK (v != 'bad'))");
+    mdb.exec("INSERT INTO t VALUES (1, 'good'), (5, 'bad')");
+    rdb.exec("INSERT INTO t VALUES (1, 'old')");
+    Master master(mdb.db);
+    Logs logs;
+    ReplicaConfig rc;
+    rc.on_log = logs.callback();
+    Replica replica(rdb.db, rc);
+
+    auto err = converge(master, replica);
+    CHECK(err.find("CHECK constraint failed") != std::string::npos);
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(logs.count(LogLevel::Warn, "converging from empty") == 1);
+    // The application converges again, as Jevons does on every request: the
+    // replica does not clear again, and it fails the same way.
+    err = converge(master, replica);
+    CHECK(err.find("CHECK constraint failed") != std::string::npos);
+    CHECK(logs.count(LogLevel::Warn, "converging from empty") == 1);
+}
+
+// Fault 5. Class: a replica that cannot follow the master's history by
+// changesets, and says so as a refusal. After a Jevons service restart the
+// master's first changeset was 96 (95 is the restart's mark, which no
+// changeset carries) and the replica threw "changeset seq gap: expected
+// 95, got 96". Rule: a Live replica that cannot continue by the next
+// changeset converges, keeping the changeset for afterwards. That covers
+// a restarted master, a lost changeset and a lost resync notice alike,
+// with no change to the wire.
+TEST_CASE("field faults: a replica follows a master that restarted") {
+    DB mdb, rdb;
+    for (auto* d : {&mdb, &rdb}) d->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    Logs logs;
+    ReplicaConfig rc;
+    rc.on_log = logs.callback();
+    Replica replica(rdb.db, rc);
+    {
+        Master master(mdb.db);
+        CHECK(converge(master, replica).empty());
+        mdb.exec("INSERT INTO t VALUES (1, 'before')");
+        CHECK(deliver_flush(master, replica).empty());
+        CHECK(rdb.count("t") == 1);
+    }
+    // A new master process on the same database; the replica stays as it
+    // was, Live, as it does behind Jevons' HTTP pipe.
+    Master master(mdb.db);
+    mdb.exec("INSERT INTO t VALUES (2, 'after')");
+    CHECK(deliver_flush(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(rdb.count("t") == 2);
+    CHECK(logs.count(LogLevel::Warn, "") == 0);
+
+    // And it keeps following.
+    mdb.exec("INSERT INTO t VALUES (3, 'later')");
+    CHECK(deliver_flush(master, replica).empty());
+    CHECK(rdb.count("t") == 3);
+}
+
+// Fault 2. Class: a replica that cannot take the master's schema and says
+// nothing. A replica built with a fixed table list stopped syncing when
+// the master gained a table, silently: it adopted what it had, still
+// differed, and every round was refused. Rule: a replica with no filter
+// follows the master's whole schema, tables and columns added included;
+// one whose filter leaves out a table the master replicates stops with an
+// error that says so.
+TEST_CASE("field faults: a replica with no filter follows a master that gains a table and a column") {
+    DB mdb, rdb;
+    mdb.exec("CREATE TABLE message (pk INTEGER PRIMARY KEY, text TEXT)");
+    mdb.exec("INSERT INTO message VALUES (1, 'hello')");
+    Master master(mdb.db);
+    ReplicaConfig rc;
+    rc.schema_policy = SchemaPolicy::Adopt;
+    Logs logs;
+    rc.on_log = logs.callback();
+    // A fresh install: the replica's database has no tables at all.
+    Replica replica(rdb.db, rc);
+    CHECK(converge(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(rdb.count("message") == 1);
+
+    // The master gains a table while the replica is Live.
+    mdb.exec("CREATE TABLE landing (pk INTEGER PRIMARY KEY, t3_id TEXT)");
+    mdb.exec("INSERT INTO landing VALUES (1, 'item-1')");
+    CHECK(deliver_flush(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(rdb.count("landing") == 1);
+
+    // And a column.
+    mdb.exec("ALTER TABLE message ADD COLUMN spoken INTEGER");
+    mdb.exec("INSERT INTO message VALUES (2, 'again', 1)");
+    CHECK(deliver_flush(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(rdb.count("message", "spoken = 1") == 1);
+
+    // A replica that was away while both happened catches up by converge.
+    DB late;
+    late.exec("CREATE TABLE message (pk INTEGER PRIMARY KEY, text TEXT)");
+    Replica behind(late.db, rc);
+    CHECK(converge(master, behind).empty());
+    CHECK(behind.state() == Replica::State::Live);
+    CHECK(late.count("landing") == 1);
+    CHECK(late.count("message", "spoken = 1") == 1);
+    CHECK(logs.count(LogLevel::Error, "") == 0);
+}
+
+TEST_CASE("field faults: a filtered replica that leaves out a master table says so and stops") {
+    DB mdb, rdb;
+    for (auto* d : {&mdb, &rdb}) d->exec("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT)");
+    mdb.exec("INSERT INTO a VALUES (1, 'one')");
+    Master master(mdb.db);
+    ReplicaConfig rc;
+    rc.schema_policy = SchemaPolicy::Adopt;
+    rc.table_filter = std::set<std::string>{"a"};
+    Logs logs;
+    rc.on_log = logs.callback();
+    Replica replica(rdb.db, rc);
+    CHECK(converge(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+
+    mdb.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT)");
+    mdb.exec("INSERT INTO a VALUES (2, 'two')");
+    deliver_flush(master, replica);
+    // It used to adopt, differ, and converge again and again, in silence.
+    CHECK(replica.state() == Replica::State::Error);
+    CHECK(logs.count(LogLevel::Error, "table_filter") == 1);
+    // The application converging again does not bring it back to life.
+    converge(master, replica);
     CHECK(replica.state() == Replica::State::Error);
 }

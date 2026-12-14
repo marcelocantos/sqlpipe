@@ -429,14 +429,14 @@ const Cell kReplicaCells[] = {
     // end in DiffBuckets; in every other state it still returns to Init.
     {"Init/schema-mismatch-resolves/single", St::Init, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"Handshake/schema-mismatch-resolves/single", St::Handshake, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
-    {"DiffBuckets/schema-mismatch-resolves/single", St::DiffBuckets, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
-    {"DiffRows/schema-mismatch-resolves/single", St::DiffRows, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
+    {"DiffBuckets/schema-mismatch-resolves/single", St::DiffBuckets, Event::SchemaResolve, false, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/schema-mismatch-resolves/single", St::DiffRows, Event::SchemaResolve, false, St::DiffBuckets, kNone, kNone, false},
     {"Live/schema-mismatch-resolves/single", St::Live, Event::SchemaResolve, false, St::DiffBuckets, kNone, kNone, false},
     {"Error/schema-mismatch-resolves/single", St::Error, Event::SchemaResolve, false, St::Init, kNone, kNone, false},
     {"Init/schema-mismatch-resolves/batch", St::Init, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
     {"Handshake/schema-mismatch-resolves/batch", St::Handshake, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
-    {"DiffBuckets/schema-mismatch-resolves/batch", St::DiffBuckets, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
-    {"DiffRows/schema-mismatch-resolves/batch", St::DiffRows, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
+    {"DiffBuckets/schema-mismatch-resolves/batch", St::DiffBuckets, Event::SchemaResolve, true, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/schema-mismatch-resolves/batch", St::DiffRows, Event::SchemaResolve, true, St::DiffBuckets, kNone, kNone, false},
     {"Live/schema-mismatch-resolves/batch", St::Live, Event::SchemaResolve, true, St::DiffBuckets, kNone, kNone, false},
     {"Error/schema-mismatch-resolves/batch", St::Error, Event::SchemaResolve, true, St::Init, kNone, kNone, false},
 
@@ -469,11 +469,14 @@ const Cell kReplicaCells[] = {
     // Apply-failure omitted for Init, Handshake, and Error (both entry
     // points): the handlers reject those phases before apply. See
     // apply_fail_unreachable.
-    {"DiffBuckets/apply-fail/single", St::DiffBuckets, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
-    {"DiffRows/apply-fail/single", St::DiffRows, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
+    // A diff that fails clears the replicated tables and starts a round
+    // from empty, once (machines/replica.yaml, `cleared`); a changeset
+    // that fails still stops the replica.
+    {"DiffBuckets/apply-fail/single", St::DiffBuckets, Event::ApplyFail, false, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/apply-fail/single", St::DiffRows, Event::ApplyFail, false, St::DiffBuckets, kNone, kNone, false},
     {"Live/apply-fail/single", St::Live, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
-    {"DiffBuckets/apply-fail/batch", St::DiffBuckets, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
-    {"DiffRows/apply-fail/batch", St::DiffRows, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
+    {"DiffBuckets/apply-fail/batch", St::DiffBuckets, Event::ApplyFail, true, St::DiffBuckets, kNone, kNone, false},
+    {"DiffRows/apply-fail/batch", St::DiffRows, Event::ApplyFail, true, St::DiffBuckets, kNone, kNone, false},
     {"Live/apply-fail/batch", St::Live, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
 };
 
@@ -685,10 +688,12 @@ TEST_CASE("session ratchet: sqlite replica boundaries") {
         } catch (const Error& err) {
             thrown = err.code();
         }
+        // A gap is not a failure: the replica holds the changeset and
+        // converges (a restarted master's first sequence is a mark).
         check_seen("Live/Changeset/seq-plus-2",
                    Seen{replica.state(), returned, thrown,
                         replica.current_seq() != before},
-                   St::Live, kNone, Ec::ProtocolError, false);
+                   St::DiffBuckets, kNone, kNone, false);
     }
     // DiffReady: m.seq < current is stale. The equal value still applies.
     {
@@ -1664,7 +1669,7 @@ TEST_CASE("session ratchet: postgres replica boundaries") {
         check_seen("pg-Live/Changeset/seq-plus-2",
                    Seen{replica.state(), std::nullopt, thrown,
                         replica.current_seq() != 0},
-                   St::Live, kNone, Ec::ProtocolError, false);
+                   St::DiffBuckets, kNone, kNone, false);
     }
     {
         pg.reset();

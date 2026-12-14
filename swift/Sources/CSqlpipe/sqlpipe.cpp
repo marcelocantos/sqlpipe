@@ -4232,6 +4232,7 @@ enum class ReplicaTransition : std::uint8_t {
     error_resync,
     error_resync_not_syncing,
     error_schema_changed,
+    error_schema_mismatch_in_round,
     error_schema_mismatch,
     error_version_refused_hello,
     error_version_refused_round,
@@ -4274,6 +4275,7 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::error_resync: return "error_resync";
     case ReplicaTransition::error_resync_not_syncing: return "error_resync_not_syncing";
     case ReplicaTransition::error_schema_changed: return "error_schema_changed";
+    case ReplicaTransition::error_schema_mismatch_in_round: return "error_schema_mismatch_in_round";
     case ReplicaTransition::error_schema_mismatch: return "error_schema_mismatch";
     case ReplicaTransition::error_version_refused_hello: return "error_version_refused_hello";
     case ReplicaTransition::error_version_refused_round: return "error_version_refused_round";
@@ -4308,6 +4310,13 @@ struct ReplicaVars {
     /// the process (also found by TLC: a replica restarted after a partial
     /// diff offered its sequence again).
     bool dirty = false;
+    /// A diff failed to apply and the replicated tables were cleared, with
+    /// no complete diff since. A diff that fails again, on tables that hold
+    /// nothing but what the master has sent since, stops the replica rather
+    /// than clear once more: the application's next converge() would bring
+    /// the same diff and the same failure (Jevons, 2026-12-14: 1,964
+    /// refusals in 7 minutes). Not stored: a new process may try once more.
+    bool cleared = false;
     /// Complete diffs applied before their paired empty NeedBuckets
     /// arrived, in a session without round ids. Each such NeedBuckets is
     /// ignored so the replica stays Live. With round ids the trailing
@@ -4348,6 +4357,13 @@ enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, failed }
 /// Apply a live changeset and store its sequence, in one transaction.
 enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
 
+/// Delete every row of the replicated tables and record, in the same
+/// transaction, that the rows no longer correspond to the stored sequence.
+/// A replica holds only the master's facts, so a diff from empty brings
+/// back everything. failed: the delete failed and was rolled back, or the
+/// engine cannot record it (Postgres).
+enum class ReplicaClearRowsOutcome : std::uint8_t { ok, failed };
+
 /// Decide a SchemaMismatch: ask on_schema_mismatch if the application set
 /// it; otherwise, under SchemaPolicy::Adopt, migrate the replicated tables
 /// to the master's schema. unresolved: the callback said no, the policy is
@@ -4367,7 +4383,6 @@ enum class ReplicaCmdKind : std::uint8_t {
     release_held,  ///< step each held changeset, in sequence order, as recv_held
     forget_held,  ///< drop the held changeset this step was about
     drop_held,  ///< drop every held changeset
-    raise_seq_gap,  ///< throw ProtocolError: a changeset arrived out of sequence
     rethrow,  ///< rethrow the error the effect reported
 };
 
@@ -4566,6 +4581,30 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 }
                 break;
             case ReplicaApplyPartialDiffOutcome::failed:
+                if (!(v.cleared)) {
+                    switch (fx.clear_rows()) {
+                    case ReplicaClearRowsOutcome::ok:
+                        {
+                            step.transition = ReplicaTransition::diff_partial;
+                            step.next = S::DiffBuckets;
+                            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                            step.vars.round_open = true;
+                            step.vars.dirty = true;
+                            step.vars.cleared = true;
+                            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                            return step;
+                        }
+                        break;
+                    case ReplicaClearRowsOutcome::failed:
+                        {
+                            step.transition = ReplicaTransition::diff_partial;
+                            step.next = S::Error;
+                            step.cmds.push_back({ReplicaCmdKind::rethrow});
+                            return step;
+                        }
+                        break;
+                    }
+                }
                 {
                     step.transition = ReplicaTransition::diff_partial;
                     step.next = S::Error;
@@ -4584,6 +4623,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.vars.seq = msg.seq;
                     step.vars.round_open = false;
                     step.vars.dirty = false;
+                    step.vars.cleared = false;
                     step.vars.unpaired = (((state != S::DiffRows) && (msg.round == 0)) ? (v.unpaired + 1) : v.unpaired);
                     step.cmds.push_back({ReplicaCmdKind::send_ack_msg});
                     step.cmds.push_back({ReplicaCmdKind::release_held});
@@ -4600,6 +4640,30 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 }
                 break;
             case ReplicaApplyDiffOutcome::failed:
+                if (!(v.cleared)) {
+                    switch (fx.clear_rows()) {
+                    case ReplicaClearRowsOutcome::ok:
+                        {
+                            step.transition = ReplicaTransition::diff_complete;
+                            step.next = S::DiffBuckets;
+                            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                            step.vars.round_open = true;
+                            step.vars.dirty = true;
+                            step.vars.cleared = true;
+                            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                            return step;
+                        }
+                        break;
+                    case ReplicaClearRowsOutcome::failed:
+                        {
+                            step.transition = ReplicaTransition::diff_complete;
+                            step.next = S::Error;
+                            step.cmds.push_back({ReplicaCmdKind::rethrow});
+                            return step;
+                        }
+                        break;
+                    }
+                }
                 {
                     step.transition = ReplicaTransition::diff_complete;
                     step.next = S::Error;
@@ -4618,7 +4682,13 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         }
         if ((state == S::Live) && (msg.seq != (v.seq + 1))) {
             step.transition = ReplicaTransition::changeset_gap;
-            step.cmds.push_back({ReplicaCmdKind::raise_seq_gap});
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::hold_changeset});
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "a changeset skipped a sequence number (the master restarted, or one was lost); converging";
             return step;
         }
         if (state == S::Live) {
@@ -4746,6 +4816,31 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 break;
             }
         }
+        if ((state == S::DiffBuckets || state == S::DiffRows) && msg.schema_mismatch) {
+            switch (fx.resolve_schema()) {
+            case ReplicaResolveSchemaOutcome::resolved:
+                {
+                    step.transition = ReplicaTransition::error_schema_mismatch_in_round;
+                    step.next = S::DiffBuckets;
+                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round_open = true;
+                    step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+                    step.log_level = LogLevel::Info;
+                    step.log = "schema mismatch resolved; converging";
+                    return step;
+                }
+                break;
+            case ReplicaResolveSchemaOutcome::unresolved:
+                {
+                    step.transition = ReplicaTransition::error_schema_mismatch_in_round;
+                    step.next = S::Error;
+                    step.log_level = LogLevel::Error;
+                    step.log = "received error from master";
+                    return step;
+                }
+                break;
+            }
+        }
         if (msg.schema_mismatch) {
             switch (fx.resolve_schema()) {
             case ReplicaResolveSchemaOutcome::resolved:
@@ -4851,7 +4946,6 @@ inline const char* cmd_name(ReplicaCmdKind k) {
     case ReplicaCmdKind::release_held: return "release_held";
     case ReplicaCmdKind::forget_held: return "forget_held";
     case ReplicaCmdKind::drop_held: return "drop_held";
-    case ReplicaCmdKind::raise_seq_gap: return "raise_seq_gap";
     case ReplicaCmdKind::rethrow: return "rethrow";
     }
     return "?";
@@ -4884,6 +4978,14 @@ inline const char* outcome_name(ReplicaApplyChangesetOutcome o) {
     return "?";
 }
 
+inline const char* outcome_name(ReplicaClearRowsOutcome o) {
+    switch (o) {
+    case ReplicaClearRowsOutcome::ok: return "ok";
+    case ReplicaClearRowsOutcome::failed: return "failed";
+    }
+    return "?";
+}
+
 inline const char* outcome_name(ReplicaResolveSchemaOutcome o) {
     switch (o) {
     case ReplicaResolveSchemaOutcome::resolved: return "resolved";
@@ -4900,6 +5002,7 @@ struct ReplicaTraced {
     const char* apply_diff_seen = "-";
     const char* apply_partial_diff_seen = "-";
     const char* apply_changeset_seen = "-";
+    const char* clear_rows_seen = "-";
     const char* resolve_schema_seen = "-";
     RoundId fresh_round_seen{};
     Seq stored_seq_seen{};
@@ -4919,6 +5022,11 @@ struct ReplicaTraced {
         apply_changeset_seen = outcome_name(o);
         return o;
     }
+    ReplicaClearRowsOutcome clear_rows() {
+        auto o = fx.clear_rows();
+        clear_rows_seen = outcome_name(o);
+        return o;
+    }
     ReplicaResolveSchemaOutcome resolve_schema() {
         auto o = fx.resolve_schema();
         resolve_schema_seen = outcome_name(o);
@@ -4936,6 +5044,7 @@ inline void replica_trace_vars(std::string& r, const ReplicaVars& v) {
     r += ", round_open |-> "; detail::trace_bool(r, v.round_open);
     r += ", wire_version |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.wire_version));
     r += ", dirty |-> "; detail::trace_bool(r, v.dirty);
+    r += ", cleared |-> "; detail::trace_bool(r, v.cleared);
     r += ", unpaired |-> "; detail::trace_int(r, static_cast<std::int64_t>(v.unpaired));
     r += "]";
 }
@@ -4964,6 +5073,7 @@ std::string replica_trace_record(Replica::State state, const ReplicaVars& v, Rep
     r += "apply_diff |-> \""; r += fx.apply_diff_seen; r += "\"";
     r += ", apply_partial_diff |-> \""; r += fx.apply_partial_diff_seen; r += "\"";
     r += ", apply_changeset |-> \""; r += fx.apply_changeset_seen; r += "\"";
+    r += ", clear_rows |-> \""; r += fx.clear_rows_seen; r += "\"";
     r += ", resolve_schema |-> \""; r += fx.resolve_schema_seen; r += "\"";
     r += ", fresh_round |-> "; detail::trace_round(r, fx.fresh_round_seen);
     r += ", stored_seq |-> "; detail::trace_int(r, static_cast<std::int64_t>(fx.stored_seq_seen));
@@ -10570,7 +10680,8 @@ struct Replica::Impl {
             (vars.round_open ? "true" : "false") + ",\"wire_version\":" +
             std::to_string(vars.wire_version) + ",\"dirty\":" +
             (vars.dirty ? "true" : "false") + ",\"unpaired\":" +
-            std::to_string(vars.unpaired) + ",\"held\":[";
+            std::to_string(vars.unpaired) + ",\"cleared\":" +
+            (vars.cleared ? "true" : "false") + ",\"held\":[";
         bool first = true;
         for (const auto& [seq, data] : held) {
             out += (first ? "" : ",") + std::to_string(seq);
@@ -10948,6 +11059,54 @@ struct Replica::Impl {
         return events;
     }
 
+    /// Every row of the replicated tables, deleted in one transaction that
+    /// also records the rows no longer match the stored sequence (`dirty`).
+    /// Reported as deletes, as a diff's deletes are.
+    std::vector<ChangeEvent> clear_replicated_rows() {
+        std::vector<ChangeEvent> events;
+        auto fk_stmt = detail::prepare(db, "PRAGMA foreign_keys");
+        bool fk_was_on = sqlite3_step(fk_stmt.get()) == SQLITE_ROW &&
+                         sqlite3_column_int(fk_stmt.get(), 0) != 0;
+        fk_stmt = detail::StmtGuard{};
+        bool committed = false;
+        struct TxGuard {
+            sqlite3* db;
+            bool fk_was_on;
+            bool* committed;
+            ~TxGuard() {
+                if (!*committed) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+                if (fk_was_on) {
+                    sqlite3_exec(db, "PRAGMA foreign_keys = ON", nullptr, nullptr, nullptr);
+                }
+            }
+        } tx_guard{db, fk_was_on, &committed};
+        detail::IgnoreTriggerWrites ignore_triggers(db);
+        if (fk_was_on) detail::exec(db, "PRAGMA foreign_keys = OFF");
+        detail::exec(db, "BEGIN");
+        for (const auto& table : detail::get_tracked_tables(db, filter())) {
+            auto columns = detail::writable_columns(db, table);
+            auto rows = detail::prepare(db, ("SELECT " + columns.names + " FROM " +
+                                             detail::quote_ident(table)).c_str());
+            while (sqlite3_step(rows.get()) == SQLITE_ROW) {
+                ChangeEvent ev;
+                ev.table = table;
+                ev.op = OpType::Delete;
+                int ncol = sqlite3_column_count(rows.get());
+                for (int c = 0; c < ncol; ++c) {
+                    ev.old_values.push_back(
+                        detail::to_value(sqlite3_column_value(rows.get(), c)));
+                }
+                events.push_back(std::move(ev));
+            }
+            rows = detail::StmtGuard{};
+            detail::exec(db, ("DELETE FROM " + detail::quote_ident(table)).c_str());
+        }
+        detail::write_seq(db, 1, dirty_key());
+        detail::exec(db, "COMMIT");
+        committed = true;
+        return events;
+    }
+
     /// What the machine asks of the database and the application while it
     /// decides a step. Each effect reports its outcome; an error it met is
     /// kept for the `rethrow` command.
@@ -11043,6 +11202,35 @@ struct Replica::Impl {
                 [&] { return self.apply_changeset_rows(m.data, m.seq); });
         }
 
+        /// A diff failed (the error is kept for `rethrow`): empty the
+        /// replicated tables so the next round sends everything. Said
+        /// once, as a warning, with the reason.
+        machine::ReplicaClearRowsOutcome clear_rows() {
+            std::string why = "unknown error";
+            try {
+                if (error) std::rethrow_exception(error);
+            } catch (const std::exception& e) {
+                why = e.what();
+            } catch (...) {}
+            if (self.pg) {
+                // The engine has no record of rows moved without the
+                // sequence, so it cannot clear them safely: it stops.
+                return machine::ReplicaClearRowsOutcome::failed;
+            }
+            try {
+                events = self.clear_replicated_rows();
+            } catch (const std::exception& e) {
+                SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
+                            "a diff could not be applied ({}), and clearing the "
+                            "replicated tables failed too ({})", why, e.what());
+                return machine::ReplicaClearRowsOutcome::failed;
+            }
+            SQLPIPE_LOG(self.config.on_log, LogLevel::Warn,
+                        "a diff could not be applied ({}); cleared the replicated "
+                        "tables, converging from empty", why);
+            return machine::ReplicaClearRowsOutcome::ok;
+        }
+
         machine::ReplicaResolveSchemaOutcome resolve_schema() {
             const auto& m = std::get<ErrorMsg>(*msg);
             bool resolved = false;
@@ -11065,6 +11253,26 @@ struct Replica::Impl {
                 resolved = detail::auto_migrate_schema(
                     self.db, m.remote_schema_sql, self.filter(),
                     self.config.on_log);
+                // Adopted means the schemas now match, not that a
+                // migration ran. A replica whose table_filter leaves out a
+                // table the master replicates migrates what it has and
+                // still differs; calling that resolved sent it round after
+                // round, each refused, with nothing said (Jevons,
+                // 2026-12-14). It stops instead, saying why.
+                if (resolved && !m.remote_schema_version.empty() &&
+                    m.remote_schema_version != self.schema_now()) {
+                    resolved = false;
+                    SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
+                                "adopted the master's schema for this replica's "
+                                "tables, but the schemas still differ (replica={}, "
+                                "master={}): the master replicates tables or "
+                                "columns this replica does not take. A replica "
+                                "with a table_filter must list every table the "
+                                "master replicates; one with no filter follows "
+                                "the master's whole schema",
+                                detail::fingerprint_hex(self.schema_now()),
+                                detail::fingerprint_hex(m.remote_schema_version));
+                }
             }
             return resolved ? machine::ReplicaResolveSchemaOutcome::resolved
                             : machine::ReplicaResolveSchemaOutcome::unresolved;
@@ -11279,12 +11487,6 @@ struct Replica::Impl {
                 break;
             case K::drop_held:
                 held.clear();
-                break;
-            case K::raise_seq_gap:
-                raise = std::make_exception_ptr(Error(ErrorCode::ProtocolError,
-                    "changeset seq gap: expected " +
-                    std::to_string(vars.seq + 1) + ", got " +
-                    std::to_string(in.seq)));
                 break;
             case K::rethrow:
                 raise = fx.error;
