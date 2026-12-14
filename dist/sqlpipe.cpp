@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <mutex>
 #include <map>
 #include <optional>
 #include <format>
@@ -5483,7 +5484,161 @@ struct PgReplicaState {
 // ── master.cpp ──────────────────────────────────────────────────
 namespace sqlpipe {
 
+// ── Pipes on one connection ─────────────────────────────────────
+//
+// One database can carry any number of pipes (T135), each a Master or a
+// Replica keyed by its seq_key. Two things are per connection in SQLite
+// and are shared here: the commit hook, which every auto-flushing Master
+// needs. Two things must never be shared and are claimed here: a pipe's
+// seq_key (two pipes on one key would overwrite each other's sequence),
+// and the writing of a table (two replicas writing it fight). Masters
+// only read, so a table may be mastered by several pipes, and a table one
+// pipe replicates in may be mastered out by another: that is a relay. Claims are checked when a
+// pipe is made, against the tables it tracks then.
+namespace detail {
+namespace {
+
+struct Holder {
+    std::string key;
+    std::uint64_t token;
+};
+
+struct KeyHolder {
+    bool master;
+    std::string tables;  // the pipe's table_filter, written out ("*" = all)
+    std::uint64_t token;
+};
+
+struct ConnectionPipes {
+    std::map<std::string, KeyHolder> keys;  // seq_key → the pipe holding it
+    std::map<std::string, Holder> captured;  // table → its master
+    std::map<std::string, Holder> written;   // table → its replica
+    std::vector<std::pair<int (*)(void*), void*>> commit_hooks;
+    bool empty() const {
+        return keys.empty() && captured.empty() && written.empty() &&
+               commit_hooks.empty();
+    }
+};
+
+std::mutex& pipes_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<sqlite3*, ConnectionPipes>& connection_pipes() {
+    static std::map<sqlite3*, ConnectionPipes> pipes;
+    return pipes;
+}
+
+int run_commit_hooks(void* ctx) {
+    auto* db = static_cast<sqlite3*>(ctx);
+    std::vector<std::pair<int (*)(void*), void*>> hooks;
+    {
+        std::lock_guard lock(pipes_mutex());
+        auto it = connection_pipes().find(db);
+        if (it != connection_pipes().end()) hooks = it->second.commit_hooks;
+    }
+    int veto = 0;
+    for (auto& [fn, arg] : hooks) veto |= fn(arg);
+    return veto;
+}
+
+} // namespace
+
+void add_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
+    std::lock_guard lock(pipes_mutex());
+    auto& hooks = connection_pipes()[db].commit_hooks;
+    hooks.emplace_back(fn, arg);
+    if (hooks.size() == 1) sqlite3_commit_hook(db, &run_commit_hooks, db);
+}
+
+void remove_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
+    std::lock_guard lock(pipes_mutex());
+    auto it = connection_pipes().find(db);
+    if (it == connection_pipes().end()) return;
+    auto& hooks = it->second.commit_hooks;
+    std::erase(hooks, std::pair<int (*)(void*), void*>{fn, arg});
+    if (hooks.empty()) sqlite3_commit_hook(db, nullptr, nullptr);
+    if (it->second.empty()) connection_pipes().erase(it);
+}
+
+/// A pipe's hold on its seq_key and its tables, for as long as it lives.
+/// A new pipe in the same role, on the same key and the same table_filter,
+/// takes over from the old one: that is a restart (a replica made again to
+/// reconnect), and the old object is expected to be dropped. The same key
+/// with another role or other tables is a second pipe, and is refused.
+class PipeClaim {
+public:
+    PipeClaim(sqlite3* db, const std::string& key,
+              const std::set<std::string>* filter,
+              const std::vector<std::string>& tables, bool master)
+        : db_(db), key_(key), tables_(tables), master_(master) {
+        static std::uint64_t next_token = 0;
+        std::lock_guard lock(pipes_mutex());
+        auto& pipes = connection_pipes()[db];
+        auto refuse = [&](const std::string& why) {
+            if (pipes.empty()) connection_pipes().erase(db);
+            throw Error(ErrorCode::InvalidState, why);
+        };
+        const char* role = master ? "master" : "replica";
+        std::string signature = "*";
+        if (filter) {
+            signature.clear();
+            for (const auto& t : *filter) signature += t + '\n';
+        }
+        if (auto k = pipes.keys.find(key); k != pipes.keys.end() &&
+                (k->second.master != master || k->second.tables != signature)) {
+            refuse("seq_key '" + key + "' is already used by another pipe on this "
+                   "connection (a " + (k->second.master ? "master" : "replica") +
+                   (k->second.tables == signature ? "" : " of other tables") +
+                   "); give each pipe its own seq_key");
+        }
+        // Masters only read their tables, so any number may master one
+        // table (to different peers, under different scopes). A table
+        // written by two replicas has two writers, and they fight.
+        auto& mine = master ? pipes.captured : pipes.written;
+        for (const auto& t : tables) {
+            if (master) break;
+            if (auto it = mine.find(t); it != mine.end() && it->second.key != key) {
+                refuse("table '" + t + "' is already " +
+                       (master ? "mastered" : "written") + " by the " + role +
+                       " on seq_key '" + it->second.key + "'; a table belongs to one " +
+                       role + " per connection");
+            }
+        }
+        token_ = ++next_token;
+        std::erase_if(mine, [&](const auto& e) { return e.second.key == key; });
+        pipes.keys[key] = KeyHolder{master, signature, token_};
+        for (const auto& t : tables) mine[t] = Holder{key, token_};
+    }
+    ~PipeClaim() {
+        std::lock_guard lock(pipes_mutex());
+        auto it = connection_pipes().find(db_);
+        if (it == connection_pipes().end()) return;
+        auto& pipes = it->second;
+        if (auto k = pipes.keys.find(key_); k != pipes.keys.end() && k->second.token == token_) {
+            pipes.keys.erase(k);
+        }
+        auto& mine = master_ ? pipes.captured : pipes.written;
+        std::erase_if(mine, [&](const auto& e) { return e.second.token == token_; });
+        if (pipes.empty()) connection_pipes().erase(it);
+    }
+    PipeClaim(const PipeClaim&) = delete;
+    PipeClaim& operator=(const PipeClaim&) = delete;
+
+private:
+    sqlite3* db_;
+    std::string key_;
+    std::vector<std::string> tables_;
+    bool master_;
+    std::uint64_t token_ = 0;
+};
+
+} // namespace detail
+
 struct Master::Impl {
+    /// This pipe's seq_key and tables (see PipeClaim). Released last.
+    std::optional<detail::PipeClaim> claim;
     sqlite3*                 db = nullptr;
     /// Set when this master is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgMasterState> pg;
@@ -5742,10 +5897,11 @@ struct Master::Impl {
     }
 
     void init() {
+        scan_tables();
+        claim.emplace(db, config.seq_key, filter(), tracked_tables, true);
         detail::ensure_meta_table(db);
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
-        scan_tables();
         recreate_session();
         seen_data_version = data_version();
         // A master that ran on this database before may have stopped with
@@ -5760,7 +5916,7 @@ struct Master::Impl {
         }
 
         if (config.on_flush) {
-            sqlite3_commit_hook(db, &Impl::commit_hook_cb, this);
+            detail::add_commit_hook(db, &Impl::commit_hook_cb, this);
         }
         if (detail::world_probes) {
             detail::master_probes()[db] = [this] { return probe(); };
@@ -6753,7 +6909,7 @@ Master::Master(sqlite3* db, const MasterConfig& config)
 
 Master::~Master() {
     if (impl_ && impl_->db && impl_->config.on_flush) {
-        sqlite3_commit_hook(impl_->db, nullptr, nullptr);
+        detail::remove_commit_hook(impl_->db, &Impl::commit_hook_cb, impl_.get());
     }
     if (impl_ && impl_->db && detail::world_probes) {
         detail::master_probes().erase(impl_->db);
@@ -10968,6 +11124,8 @@ bool change_already_present(int conflict, sqlite3_changeset_iter* iter) {
 } // namespace
 
 struct Replica::Impl {
+    /// This pipe's seq_key and tables (see PipeClaim). Released last.
+    std::optional<detail::PipeClaim> claim;
     sqlite3*       db = nullptr;
     /// Set when this replica is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgReplicaState> pg;
@@ -11074,17 +11232,18 @@ struct Replica::Impl {
     }
 
     void init() {
+        // Validate tracked tables up front so an unsupported table (WITHOUT
+        // ROWID, or a key that may hold NULL) is rejected at construction
+        // rather than mid-handshake (F1), and claim them before writing.
+        claim.emplace(db, config.seq_key, filter(),
+                      detail::get_tracked_tables(db, filter(),
+                          config.on_log ? &config.on_log : nullptr),
+                      false);
         detail::ensure_meta_table(db);
         if (detail::world_probes) {
             detail::replica_probes()[db] = [this] { return probe(); };
         }
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
-        // Validate tracked tables up front so an unsupported table (WITHOUT
-        // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
-        // handle safely) is rejected at construction rather than mid-handshake
-        // (F1).
-        detail::get_tracked_tables(db, filter(),
-            config.on_log ? &config.on_log : nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
 
