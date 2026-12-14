@@ -68,9 +68,10 @@ KEYCHAIN_SERVICE = "sqlpipe-npm-publish"
 KEYCHAIN_ACCOUNT = "marcelocantos"
 # What npm must resolve, wherever a value comes from. The proxy and
 # certificate settings cannot be fixed by an argument, so they are checked.
-# npm does not report the proxy and certificate variables that it and node
-# read straight from the environment (HTTPS_PROXY, NODE_EXTRA_CA_CERTS and
-# the like); ALLOWED_ENV, applied in run(), is what keeps those out.
+# npm does not count as settings the proxy and certificate variables that
+# it and node read straight from the environment. confirm_npm() catches the
+# proxy ones, which npm lists; for the rest (NODE_EXTRA_CA_CERTS,
+# NODE_OPTIONS and the like) ALLOWED_ENV, applied in run(), is the only bar.
 NPM_RESOLVES = {"registry": REGISTRY, "@marcelocantos:registry": REGISTRY,
                 "proxy": None, "https-proxy": None, "strict-ssl": True,
                 "ca": None, "cafile": None, "update-notifier": False,
@@ -149,7 +150,7 @@ def confirm_npm(options, cwd, resolves):
     that was not written here. Then the settings that decide where a request
     goes are compared, whichever layer set them.
     """
-    key = (tuple(options), str(cwd))
+    key = (tuple(options), str(cwd), json.dumps(resolves, sort_keys=True))
     if key in confirmed:
         return
     # npm masks parts of a path that look like secrets (a UUID, say) when it
@@ -166,6 +167,12 @@ def confirm_npm(options, cwd, resolves):
         if layer not in ("builtin", "user", "cli") or (layer == "user" and not source.endswith(ours)):
             raise Refused(f"npm would read {layer} configuration from {source}, "
                           f"which this script did not write")
+    if "user" not in dict(layers):
+        raise Refused(f"npm did not read the configuration written for it in {cwd}")
+    # npm lists the proxy variables it finds in its environment under this
+    # heading; they are not settings, so the comparison below would miss them.
+    if "; environment-related config" in listed.stdout:
+        raise Refused("npm was started with proxy variables in its environment")
     values = run(["npm", "config", "list", "--json"] + options, cwd, capture=True)
     try:
         resolved = json.loads(values.stdout) if values.returncode == 0 else None
@@ -175,8 +182,12 @@ def confirm_npm(options, cwd, resolves):
         sys.stderr.write(values.stderr)
         raise Refused(f"npm would not say what its settings are in {cwd}")
     for name, wanted in resolves.items():
-        if resolved.get(name) != wanted:
-            raise Refused(f"npm resolves {name} to {resolved.get(name)!r}, not {wanted!r}")
+        # npm leaves a setting out of this answer when its value looks like
+        # a secret (a proxy URL with a password, say). Absent is not unset.
+        if name not in resolved:
+            raise Refused(f"npm did not report {name}, so it cannot be confirmed as {wanted!r}")
+        if resolved[name] != wanted:
+            raise Refused(f"npm resolves {name} to {resolved[name]!r}, not {wanted!r}")
     confirmed.add(key)
 
 
@@ -235,8 +246,25 @@ def checkout(ref, work):
     return src, commit
 
 
+def check_publish_config(package, where):
+    """npm applies a package's publishConfig to its publish, over everything
+    but the arguments, and confirm_npm cannot see it. Only `access` may be
+    set there; the arguments fix that one."""
+    if "publishConfig" not in package:
+        return
+    config = package["publishConfig"]
+    if not isinstance(config, dict):
+        raise Refused(f"publishConfig in {where} is {json.dumps(config)}; "
+                      f"it must be absent or set only access")
+    unpinned = set(config) - {"access"}
+    if unpinned:
+        raise Refused(f"publishConfig in {where} sets " + ", ".join(sorted(unpinned))
+                      + "; only access is allowed, and the arguments fix that")
+
+
 def check_versions(src, version, where):
-    """The checkout's version strings are all `version`."""
+    """The checkout's version strings are all `version`, and its package
+    does not configure its own publish."""
     package = json.loads((src / "web" / "package.json").read_text())
     if package.get("name") != NAME:
         raise Refused(f"web/package.json in {where} is named "
@@ -244,6 +272,7 @@ def check_versions(src, version, where):
     if package.get("version") != version:
         raise Refused(f"web/package.json in {where} is version "
                       f"{package.get('version')}, not {version}")
+    check_publish_config(package, f"web/package.json in {where}")
     header = (src / "dist" / "sqlpipe.h").read_text()
     found = re.search(r'^#define SQLPIPE_VERSION\s+"([^"]*)"', header, re.MULTILINE)
     if not found or found.group(1) != version:
@@ -288,19 +317,19 @@ def build(src, version, work):
     if (packed_json.get("name"), packed_json.get("version")) != (NAME, version):
         raise Refused(f"the tarball is {packed_json.get('name')}@"
                       f"{packed_json.get('version')}, not {NAME}@{version}")
-    # npm applies a package's publishConfig to its publish, over everything
-    # but the arguments, and it is not part of what confirm_npm can see.
-    unpinned = set(packed_json.get("publishConfig", {})) - {"access"}
-    if unpinned:
-        raise Refused("package.json's publishConfig sets " + ", ".join(sorted(unpinned))
-                      + "; only access is allowed, and the arguments fix that")
+    # Checked in the tag already; this is the file npm will be handed.
+    check_publish_config(packed_json, "the tarball's package.json")
     return tarballs[0]
 
 
 def publish(tarball, version, work):
     home, settings = npm_settings(work, with_token=True)
+    # A cache of its own, so the command that holds the token reads and
+    # writes nothing under ~/.npm.
+    options = PUBLISH_FLAGS + ["--cache", str(work / "publish-cache")] + settings
+    resolves = {**NPM_RESOLVES, **PUBLISH_RESOLVES}
     # Before the token is read: is npm going to do what was written here?
-    confirm_npm(PUBLISH_FLAGS + settings, home, {**NPM_RESOLVES, **PUBLISH_RESOLVES})
+    confirm_npm(options, home, resolves)
     secret = run(["security", "find-generic-password", "-a", KEYCHAIN_ACCOUNT,
                   "-s", KEYCHAIN_SERVICE, "-w"], cwd=ROOT, capture=True)
     token = secret.stdout.strip()
@@ -309,8 +338,7 @@ def publish(tarball, version, work):
     print(f"npm: publishing {NAME}@{version}")
     # PUBLISH_FLAGS are stated because a default taken from anywhere else
     # could turn this into a publish of nothing, or under another tag.
-    result = npm(["publish", str(tarball)], PUBLISH_FLAGS + settings, home,
-                 resolves={**NPM_RESOLVES, **PUBLISH_RESOLVES},
+    result = npm(["publish", str(tarball)], options, home, resolves=resolves,
                  extra_env={"NPM_TOKEN": token})
     if result.returncode != 0:
         raise Refused(f"npm publish exited {result.returncode}")

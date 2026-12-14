@@ -369,7 +369,22 @@ class AmbientState(Sandbox):
         package["publishConfig"]["https-proxy"] = "http://127.0.0.1:9/"
         self.commit_to_origin({"web/package.json": json.dumps(package, indent=2) + "\n"})
         self.release()
-        self.assert_nothing_published(self.publish(), "publishConfig sets https-proxy")
+        self.assert_nothing_published(self.publish(), "sets https-proxy; only access is allowed")
+        self.assertEqual(self.calls("cv"), [], "found only after the build")
+
+    def test_publish_config_that_is_not_a_table_is_refused(self):
+        # null made the check itself fail with a traceback.
+        for value in (None, "public", ["access"]):
+            with self.subTest(publish_config=value):
+                package = json.loads((self.origin / "web/package.json").read_text())
+                package["publishConfig"] = value
+                self.commit_to_origin({"web/package.json": json.dumps(package, indent=2) + "\n"})
+                git(self.origin, "tag", "--force", f"v{self.version}")
+                shutil.rmtree(self.clone, ignore_errors=True)
+                self.make_clone()
+                result = self.publish()
+                self.assert_nothing_published(result, "it must be absent or set only access")
+                self.assertNotIn("Traceback", result.stdout)
 
     def test_origin_on_another_host_is_not_shadowed_by_a_local_directory(self):
         # Review 3: host:path is a remote to git, even when a directory of
@@ -475,6 +490,11 @@ class Publish(Sandbox):
         self.assertEqual(len(asked), 6, order)  # two questions each: view, ci, publish
         self.assertLess(max(asked), reads[0])
         self.assertIn("--tag=latest", self.calls("npm", "config")[-1]["argv"])
+        # The command that holds the token keeps its cache in the run's own
+        # directory, not under HOME.
+        argv = self.calls("npm", "publish")[0]["argv"]
+        cache = Path(argv[argv.index("--cache") + 1])
+        self.assertIn(self.dir / "tmp", cache.parents)
 
     def test_npm_never_runs_scripts_or_reads_other_configuration(self):
         # Review 2, finding 6.
@@ -520,6 +540,15 @@ class Preflight(Sandbox):
         self.make_clone()
         (self.state / "published").write_text(self.version + "\n")
         self.assert_nothing_published(self.preflight(), "already published")
+
+    def test_refuses_a_package_that_configures_its_own_publish(self):
+        # Found here, it costs a commit. Found after the tag, it would
+        # leave a release whose package cannot be published.
+        package = json.loads((self.origin / "web/package.json").read_text())
+        package["publishConfig"] = None
+        self.commit_to_origin({"web/package.json": json.dumps(package, indent=2) + "\n"})
+        self.make_clone()
+        self.assert_nothing_published(self.preflight(), "it must be absent or set only access")
 
     def test_refuses_without_the_keychain_item(self):
         self.make_clone()
@@ -578,6 +607,38 @@ class SelfCheck(Sandbox):
                             '(home / ".npmrc").write_text("strict-ssl=false\\n"); '
                             'settings[1] = str(home / "user-npmrc")')
         self.assertIn("refused: npm would read project configuration", said)
+
+    def test_setting_npm_hides_as_a_secret_is_not_taken_for_unset(self):
+        # Review 4: npm leaves a setting out of its answer when the value
+        # looks like a secret. A proxy URL with a password, in a file npm
+        # is allowed to read, was read back as no proxy at all.
+        said = self.confirm('with open(home / ".npmrc", "a") as npmrc: '
+                            'npmrc.write("https-proxy=http://user:pass@127.0.0.1:9/\\n")')
+        self.assertIn("refused: npm did not report https-proxy", said)
+
+    def test_missing_user_configuration_is_refused(self):
+        said = self.confirm('(home / ".npmrc").write_text("")')
+        self.assertIn("refused: npm did not read the configuration written for it", said)
+
+    def test_proxy_variable_let_through_the_allowed_list_is_refused(self):
+        # npm does not count these as settings, but it does list them.
+        said = self.confirm('m.ALLOWED_ENV += ("HTTPS_PROXY",); '
+                            'os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9/"')
+        self.assertIn("refused: npm was started with proxy variables", said)
+
+    def test_stricter_question_is_not_answered_from_an_earlier_one(self):
+        self.make_clone()
+        said = self.script("""
+            work = Path(tempfile.mkdtemp(dir=os.environ["TMPDIR"])).resolve()
+            home, settings = m.npm_settings(work)
+            m.confirm_npm(settings, home, m.NPM_RESOLVES)
+            try:
+                m.confirm_npm(settings, home, {**m.NPM_RESOLVES, "tag": "next"})
+                print("confirmed")
+            except m.Refused as refusal:
+                print("refused:", refusal)
+            """).stdout
+        self.assertIn("refused: npm resolves tag to 'latest', not 'next'", said)
 
 
 @unittest.skipUnless(os.environ.get("SQLPIPE_PUBLISH_E2E") == "1",

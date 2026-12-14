@@ -130,7 +130,7 @@ make publish-npm VERSION=<VERSION>            # after it
 ```
 
 `VERSION` has no leading `v` and must be given on the command line.
-The `/release` skill does not run these yet; run them at those two points.
+The `/release` skill runs both, as its steps 3a and 6a.
 
 `scripts/publish-npm.py` holds to one rule: nothing ambient reaches the
 registry. It builds `@marcelocantos/sqlpipe` in a fresh checkout of the
@@ -151,12 +151,12 @@ command that uses the network it asks the installed npm what those
 arguments resolve to (`npm config list`), and refuses unless every setting
 comes from npm's built-in file, the arguments, or the file the script
 wrote, and the registry, proxy and certificate settings are the expected
-ones. A tarball whose `publishConfig` sets anything but `access` is
-refused. When changing an npm argument here, prove it against the real
+ones. A package whose `publishConfig` sets anything but `access` is
+refused, in the preflight and again in the tarball. When changing an npm argument here, prove it against the real
 npm, not against the tests' stand-in. What that question cannot see is
-what npm and node read straight from the environment (`HTTPS_PROXY`,
-`NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`); the allowed list is the only thing
-that keeps those out, so do not widen it.
+what node reads straight from the environment (`NODE_EXTRA_CA_CERTS`,
+`NODE_OPTIONS`); the allowed list is the only thing that keeps those out,
+so do not widen it.
 
 The tarball that `scripts/check-npm-package.sh` installed and ran is the
 file that is published. Success is the registry listing the version, read
