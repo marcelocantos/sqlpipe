@@ -131,7 +131,10 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   `pragma_function_list`) is not known by its tables: an application's
   function may run SQL of its own, and `changes()`, `random()`,
   `last_insert_rowid()` and the current time answer by something other
-  than the rows. Such a subscription is evaluated at every notify, and
+  than the rows. sqldeep's own functions (`sqldeep_json*`, `xml_*`,
+  `jsonml_agg`, `jsx_agg`) count as pure, by name: those names are
+  sqlpipe's, and an application that registers a function under one of
+  them must keep it pure. Such a subscription is evaluated at every notify, and
   `scope_of_query` gives every replicated table, whole. A subscription
   that called such a function used to keep an answer the function had
   since changed, and its scope left out the rows the function read.

@@ -8392,8 +8392,24 @@ QueryReads query_reads(sqlite3* db, const std::string& sql) {
 /// read no account of what the answer depends on: the subscription is
 /// evaluated at every notify, and a derived scope takes every table.
 /// A function SQLite cannot describe is taken for the second kind.
+///
+/// sqldeep's own functions, which a Database registers and a transpiled
+/// query calls, build JSON and XML from their arguments and read nothing.
+/// SQLite lists them as it lists an application's, so they are known
+/// here by name: these names are sqlpipe's, and a function an
+/// application registers under one of them is taken for sqldeep's
+/// (STABILITY.md). A name sqldeep adds and this list lacks is taken for
+/// an application's, which is the wide answer.
 bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
+    static const NameSet kSqldeep = {
+        "xml_element", "xml_attrs", "xml_agg",
+        "xml_element_jsonml", "xml_attrs_jsonml", "jsonml_agg",
+        "xml_element_jsx", "xml_attrs_jsx", "jsx_agg",
+        "sqldeep_json", "sqldeep_json_object", "sqldeep_json_array",
+        "sqldeep_json_group_array",
+    };
     for (const auto& name : reads.functions) {
+        if (kSqldeep.contains(name)) continue;
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(db,
                 "SELECT builtin, type, flags FROM pragma_function_list WHERE name = ?1 COLLATE NOCASE",

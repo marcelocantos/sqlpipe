@@ -279,7 +279,7 @@ func TestScopeOfQueryAndSubscriptions(t *testing.T) {
 	p.converge()
 	p.same("customers", "0")
 	if _, err := p.replica.Subscribe(
-		"SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU' ORDER BY o.id"); err != nil {
+		"SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"); err != nil {
 		t.Fatal(err)
 	}
 	p.converge()

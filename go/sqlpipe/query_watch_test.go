@@ -23,9 +23,14 @@ func TestQueryWatchCommittedDependencies(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	// The nonce changes on every evaluation: empty notifications prove the
-	// query was not evaluated, rather than only hash-deduplicated afterward.
-	initial, err := w.Subscribe("SELECT {value, nonce: hex(randomblob(16))} FROM items WHERE id=1")
+	// An empty notification means nothing was delivered. (This query once
+	// carried hex(randomblob(16)) to show it was not even evaluated; a
+	// query that calls such a function is now evaluated at every notify,
+	// as it must be. That a narrowed query is not run is held by counting
+	// runs in tests/test_fifth_review.cpp. The steps inside a transaction
+	// still tell: evaluated there, the query would see the uncommitted
+	// value.)
+	initial, err := w.Subscribe("SELECT {value} FROM items WHERE id=1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +62,9 @@ func TestQueryWatchCommittedDependencies(t *testing.T) {
 	expect(0)
 	exec("COMMIT")
 	expect(1)
-	exec("INSERT INTO items VALUES(2,'same table conservatively invalidates')")
+	exec("INSERT INTO items VALUES(2,'another row of the same table')")
+	expect(0)
+	exec("UPDATE items SET value='again' WHERE id=1")
 	expect(1)
 	if err := w.Unsubscribe(initial.ID); err != nil {
 		t.Fatal(err)

@@ -329,11 +329,20 @@ TEST_CASE("fifth review: a query that calls a function is run on every change") 
         CAPTURE(std::string(sql));
         CHECK(runs_for(two, sql, "INSERT INTO u VALUES(5)", kRowsOfU) == 1);
     }
+    // A join under an ORDER BY is not narrowed: no one key orders it.
+    CHECK(runs_for(two, "SELECT t.id FROM t JOIN u ON u.uid=t.id WHERE t.v='bob' ORDER BY t.id",
+                   "UPDATE t SET v='nobody' WHERE id=9") == 1);
     // A pure built-in is still known by its tables: u is not t's affair.
     CHECK(runs_for(two, "SELECT id FROM t WHERE abs(id) = 1",
                    "INSERT INTO u VALUES(5)") == 0);
     CHECK(runs_for(two, "SELECT count(*) FROM t", "INSERT INTO u VALUES(5)") == 0);
     CHECK(runs_for(two, "SELECT count(*) FROM t", "UPDATE t SET h=7 WHERE id=9") == 1);
+    // sqldeep's own functions, which a transpiled query calls, are pure
+    // by name: such a query is still known by its tables.
+    const Setup sqldeep = [](sqlite3* db) { sqldeep_register_sqlite(db); };
+    const char* shaped = "SELECT sqldeep_json_object('id', id) FROM t WHERE v='bob'";
+    CHECK(runs_for(two, shaped, "INSERT INTO u VALUES(5)", sqldeep) == 0);
+    CHECK(runs_for(two, shaped, "UPDATE t SET h=7 WHERE id=9", sqldeep) == 1);
 
     // A scope derived from such a query takes every table, whole: the
     // rows the function reads are not ones the query names.
