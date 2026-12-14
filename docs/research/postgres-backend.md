@@ -123,19 +123,14 @@ Existing SQLite `handle_hello` already rejects `protocol_version != 7` with
 `ErrorCode::ProtocolError`. A Postgres Hello is therefore refused by any
 current SQLite peer without parsing vendor bytes.
 
-Postgres Hello payload (v8):
-
-```text
-u32  protocol_version = 8
-u8   engine           = Engine::Postgres   // 1
-fingerprint          schema_version         // [algo_id][digest…]
-u32  n_owned + strings
-i64  last_seq
-```
+Postgres Hello payload (v8): same fields as SQLite Hello — `protocol_version`,
+schema fingerprint, owned tables, and `last_seq`. Protocol **8** and sqlift's
+`SqliftPgSha256` fingerprint mark the Postgres lane; there is **no** engine byte
+on the wire.
 
 `BucketHashesMsg` on the Postgres lane carries `protocol_version = 8` the same
-way v7 already carries version for `converge()`-without-Hello. Engine mismatch
-or version ≠ 8 → `ProtocolError`.
+way v7 already carries version for `converge()`-without-Hello. Version ≠ 8 →
+`ProtocolError`.
 
 `AckMsg` / `ErrorMsg` / `NeedBucketsMsg` field layouts can be identical to v7.
 `ChangesetMsg.data` and `DiffReadyMsg.patchset` use the same **outer**

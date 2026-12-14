@@ -11,11 +11,11 @@ the **thresholds in `tests/test_bench.cpp`** are the regression contract.
 | 1k rows, already in sync | **2.2 ms** | < 1000 ms |
 | 10k rows, already in sync | **10.4 ms** | < 1000 ms |
 | 10k rows, 1% differences | **28.6 ms** | < 1000 ms |
-| 100k rows, already in sync | **95.2 ms** | no hard bound (smoke) |
-| 1M rows, already in sync | **964.8 ms** | no hard bound (smoke) |
+| 100k rows, already in sync | **95.2 ms** | < 5000 ms |
+| 1M rows, already in sync | **964.8 ms** | < 30000 ms |
 | 1M rows, converge again with nothing changed (2026-12-11, 🎯T112) | **2.7 ms** | 0 rows hashed on either side |
 | 10k rows + continuous writes during handshake (1 write/500 ms) | **2.4 ms** handshake; 7 writes interleaved | converge < 5000 ms |
-| Reconnect after 10k rows accumulated while disconnected (1k→11k) | **110.5 ms** | no stall (handshake completes) |
+| Reconnect after 10k rows accumulated while disconnected (1k→11k) | **110.5 ms** | < 5000 ms |
 
 ## Acceptance (🎯T12)
 

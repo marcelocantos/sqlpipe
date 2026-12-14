@@ -1,5 +1,8 @@
 # Audit Log
 
+*Historical through v0.31.0 below; CI mentions are as-of each release. Current
+verification oracle: local `make gate` (no GitHub Actions workflow).*
+
 Chronological record of audits, releases, documentation passes, and other
 maintenance activities. Append-only — newest entries at the bottom.
 

@@ -4,8 +4,9 @@ Evaluated: 2026-07-11 (ownership pass — reconcile graph with shipped product).
 
 ## Standing invariants
 
-Local `cv test` passed on this date. Run `cv test` for current results.
-CI master: last run success (2026-07-06, Swift deepparser vendoring #20).
+Local `cv test` passed on this date. Run `cv test` or `make gate` for current
+results. There is no GitHub Actions workflow; the owner oracle is local
+`make gate` (as of this report, not CI on master).
 
 ## Movement this pass
 
@@ -19,16 +20,18 @@ CI master: last run success (2026-07-06, Swift deepparser vendoring #20).
 
 ## Active frontier
 
-| Target | Status | Note |
-|---|---|---|
-| 🎯T2 reaches 1.0 | time-gated | Eligible 2026-10-06 |
+For the current target graph and frontier, see `bullseye.yaml` and
+`docs/audits/ledger-2026-11-28.md`. Product version and 1.0 settling clock:
+`STABILITY.md` (currently v0.38.0; 4-month settling from the last breaking
+change).
 
 Achieved this pass: 🎯T10 (lossy dual-channel transport), 🎯T13 (Go FTS5/sqlift/sqldeep), 🎯T14 (bundle-deps sqlift header sync).
 
 ## Recommendation
 
-Hold for **🎯T2** settling (eligible 2026-10-06); no other active library targets.  
-Optional follow-up: fix sqldeep FTS5 DDL rewrite (strips column list) so C++ can enable FTS5 the same way; Go skips transpile unless sqldeep syntax is present.
+*(Advice on 2026-07-11, not current contract.)* Hold for **🎯T2** settling
+(eligible 2026-10-06 at that time); no other active library targets then.  
+Optional follow-up from that pass: fix sqldeep FTS5 DDL rewrite (strips column list) so C++ can enable FTS5 the same way; Go skips transpile unless sqldeep syntax is present.
 
 ## Delivery
 

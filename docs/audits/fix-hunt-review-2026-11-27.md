@@ -1,5 +1,8 @@
 # Independent review of the 2026-11-26 fixes
 
+*As of 2026-11-27; 🎯T34.1 and 🎯T34.3 later landed in this tree (see
+`docs/audits/ledger-2026-11-28.md`).*
+
 Reviewed branch `filler/fix-hunt-2026-11-26`, maker tip `4ecf45f`, against
 merge base `f01a9b2` with local `master`. The starting worktree was clean;
 there were no uncommitted files to classify or inherit. No maker commits

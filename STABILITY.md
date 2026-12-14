@@ -369,7 +369,8 @@ class Subscription {
 | `QueryResult query(sqlite3* db, const std::string& sql)` | **Stable** |
 | `QueryResult query(sqlite3* db, const std::string& sql, const std::vector<Value>& params)` | **Fluid** (new) |
 | `constexpr bool protocol_supported(std::uint32_t v)` | **Fluid** (new) |
-| `std::string generate_migration(const std::string&, const std::string&)` | **Fluid** (new in v0.19.0) |
+| `std::string generate_migration(const std::string&, const std::string&)` | **Fluid** (declared in v0.19.0; not defined in the shipped `dist/sqlpipe.cpp` — use `Database::migration()` or `sqlift_diff()`) |
+| `Database::migration()` | **Fluid** (returns a sqlift JSON plan, not SQL) |
 
 ### Bundled C APIs (sqldeep, sqlift)
 
@@ -377,7 +378,7 @@ The following C APIs are bundled into `dist/sqlpipe.h` and available to consumer
 
 | Function | Stability |
 |---|---|
-| `sqldeep_transpile()` | **Stable** (matches sqldeep 0.8.0) |
+| `sqldeep_transpile()` | **Stable** (matches bundled sqldeep 0.23.0) |
 | `sqldeep_transpile_fk()` | **Stable** |
 | `sqldeep_transpile_backend()` | **Stable** |
 | `sqldeep_transpile_fk_backend()` | **Stable** |

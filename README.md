@@ -12,9 +12,8 @@ two-file distribution (`dist/sqlpipe.h` / `dist/sqlpipe.cpp`):
   bidirectional replication with table-level ownership. A **Relay** enables
   chain replication (source → relay → sink).
 - **sqlift** — declarative schema migration via structural diffing. The
-  `Database` constructor auto-migrates your schema on open; the
-  `generate_migration()` free function produces migration SQL from any two
-  DDL strings.
+  `Database` constructor auto-migrates your schema on open; offline plans use
+  `Database::migration()` or `sqlift_diff()` and apply with `sqlift_apply()`.
 - **sqldeep** — JSON5-like SQL transpiler. All SQL passed through `Database`
   methods is transpiled automatically. Extended syntax like
   `SELECT {id, name}` (JSON object construction) works out of the box.
@@ -40,11 +39,12 @@ lost and recovered by the next convergence round.
   automatically. Write `SELECT {id, name} FROM items` and get back a JSON
   object per row with no extra wiring.
 - **Bundled distribution** — `dist/sqlpipe.h` + `dist/sqlpipe.cpp` include
-  sqlpipe core, sqlift, and sqldeep. No separate dependency installation
-  needed beyond SQLite itself.
+  sqlpipe core, sqlift, and sqldeep. The build also links vendored **LZ4** and
+  **deepparser** (liteparser for query predicates) and compiles SQLite with
+  `-DSQLITE_ENABLE_DESERIALIZE`. No separate install of sqlift or sqldeep.
 - **Schema migration via sqlift** — `Database` constructor auto-migrates on
-  open; `Database::migration(from_ddl, to_ddl)` static method; and the
-  `generate_migration(old_ddl, new_ddl)` free function for offline use.
+  open; `Database::migration(from_ddl, to_ddl)` returns a sqlift JSON plan for
+  offline use (`sqlift_apply()` to run it).
 - **Convergence loop** — `Replica::converge()` provides stateless,
   loss-tolerant sync. The replica computes bucket hashes and sends them
   directly; the master responds with the delta. Works entirely over
@@ -77,11 +77,11 @@ lost and recovered by the next convergence round.
 - **LZ4 changeset compression** — automatic, with uncompressed fallback
 - **Schema fingerprinting** via structural hashing (sqlift) to detect mismatches
 - **Single header + source** (`sqlpipe.h` / `sqlpipe.cpp`) for easy integration
-- **Model-checked sessions** — the replica and master session logic is
+- **Model-checked sessions** — the replica, master, and peer session logic is
   defined once as state machines ([machines/](machines/)); the shipped C++
-  and a [TLA+ model](formal/Sync.tla) are both generated from those
-  definitions, and TLC checks the model over a network that loses,
-  duplicates and reorders messages on every gate run.
+  and TLA+ models ([formal/Sync.tla](formal/Sync.tla),
+  [formal/Peer.tla](formal/Peer.tla)) are generated from those definitions,
+  and TLC checks them over adversarial networks on every `make gate` run.
 
 ## Optional Postgres backend
 
@@ -405,10 +405,10 @@ sequenceDiagram
     Note over R: converge() — no prior hello needed
     R->>M: BucketHashesMsg
     Note over M: compare bucket hashes
-    M->>R: NeedBucketsMsg (skipped if all match)
-    R->>M: RowHashesMsg
+    M->>R: NeedBucketsMsg (empty if all buckets match)
+    R->>M: RowHashesMsg (only when a range differs)
     Note over M: compute diff
-    M->>R: DiffReadyMsg (patchset + deletes)
+    M->>R: DiffReadyMsg (empty patchset if already in sync)
     R->>M: AckMsg
 
     rect rgb(240, 248, 255)
@@ -441,6 +441,11 @@ sequenceDiagram
         Note over R,M: Live streaming
     end
 ```
+
+When `last_seq` matches on both sides and is above zero, the master answers
+`HelloMsg` and marks the replica **Live** without a diff round. Rows committed
+after that sequence but never `flush()`ed are not in the master's capture session,
+so Hello can skip them; use `converge()` to hash the database and copy any gap.
 
 ## API
 
@@ -478,14 +483,10 @@ public:
     // Access the raw sqlite3* handle (e.g. to pass to Master/Replica/Peer).
     sqlite3* handle() const;
 
-    // Generate migration SQL from one DDL to another (uses sqlift).
+    // JSON migration plan from one DDL to another (uses sqlift).
     static std::string migration(const std::string& from_ddl,
                                  const std::string& to_ddl);
 };
-
-// Free function: generate migration SQL between two DDL strings.
-std::string generate_migration(const std::string& old_ddl,
-                               const std::string& new_ddl);
 ```
 
 `Subscription` is a RAII handle: when it is destroyed, the underlying
@@ -810,8 +811,10 @@ the caller's bound, not a sqlpipe queue.
 ### What the fault suite claims
 
 Claimed, on SQLite, through the C++ API: disconnect/reconnect (unchanged
-sequence and offline insert/update/delete), restart by reopening the
-persisted file in a new `Master` or `Replica`, interrupted diff and
+sequence), restart by reopening the persisted file in a new `Master` or
+`Replica` (rows that were flushed survive; a commit never flushed stays in
+the file and is skipped by Hello — `converge()` hashes and copies it),
+interrupted diff and
 changeset apply (no partial commit, sequence not advanced), one-way
 blackhole visible as sequence lag and as `reset()` → `Unsynchronized`,
 loss of best-effort bucket hashes recovered by `converge()`, reliable
@@ -877,23 +880,26 @@ try {
 | `InvalidState` | Operation not valid in current state | Bug in calling code |
 | `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false |
 | `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or its PK is not a single `INTEGER PRIMARY KEY` rowid alias | Use a rowid table with a single `INTEGER PRIMARY KEY` |
+| `PostgresError` | A libpq call failed on the Postgres engine | Check the message; connection or server issue |
+| `UnsupportedTable` | Postgres table shape is not supported for replication (e.g. no single ascending integer PK) | Change the table definition or use SQLite |
 | `ResyncNeeded` | Not a failure. The master's rows changed outside its change capture (another connection committed) | None: the replica converges by itself. Forward its messages as usual |
 | `QueryFailed` | Subscription SQL failed to prepare or evaluate. Not a wire `ErrorMsg` | Fix the SQL or the rows and notify again. An empty notify is not this error |
 
 ## Schema migration
 
 `Database` handles migration automatically on construction. For custom
-migration workflows, use `generate_migration()` or the static
-`Database::migration()` method, which both delegate to sqlift's structural
-schema diffing:
+workflows, `Database::migration()` returns a sqlift JSON plan; apply it with
+`sqlift_apply()` (bundled C API in `dist/sqlpipe.h`):
 
 ```cpp
-// Generate migration SQL between two DDL strings.
-auto sql = generate_migration(old_schema_ddl, new_schema_ddl);
-sqlite3_exec(db, sql.c_str(), 0, 0, 0);
-
-// Or via the static method:
-auto sql = Database::migration(old_schema_ddl, new_schema_ddl);
+auto plan = Database::migration(old_schema_ddl, new_schema_ddl);
+sqlift_apply_options opts{};
+char* err_type = nullptr;
+char* err_msg = nullptr;
+if (sqlift_apply(reinterpret_cast<sqlift_db*>(db), plan.c_str(), opts,
+                  &err_type, &err_msg) != 0) {
+    // handle sqlift_apply failure (err_type / err_msg)
+}
 ```
 
 For lower-level use, install an `on_schema_mismatch` callback to run

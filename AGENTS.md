@@ -1,6 +1,7 @@
 # sqlpipe
 
-Streaming replication protocol for SQLite. Two-file C++ library:
+Streaming replication for SQLite and an optional Postgres engine at protocol 8;
+SQLite speaks 9 and still serves 7. Two-file C++ library:
 `dist/sqlpipe.h` (public API) and `dist/sqlpipe.cpp` (implementation,
 with sqlift + sqldeep bundled in). C++23. Apache 2.0.
 
@@ -23,7 +24,9 @@ Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
 Requires C++23, Docker, and govulncheck for the owner gate. Fuzz needs
 a compiler with libFuzzer (Homebrew LLVM on macOS; clang++ on Linux).
 SQLite is compiled with `-DSQLITE_ENABLE_SESSION
--DSQLITE_ENABLE_PREUPDATE_HOOK` (set in the cvfile). The cvfile builds at `-O1`:
+-DSQLITE_ENABLE_PREUPDATE_HOOK` and `-DSQLITE_ENABLE_DESERIALIZE` (set in the
+cvfile). The native build links vendored LZ4 and deepparser objects. The
+cvfile builds at `-O1`:
 unoptimised, the suite took eight times as long to run.
 
 `cv example` runs a handshake and live insert/update/delete, checks final
@@ -175,7 +178,8 @@ once in `machines/<name>.yaml` (states, events, guards, variable updates,
 effects with outcomes, emitted commands), and `tools/machgen` generates
 from it the C++ step function in `dist/sqlpipe.cpp` (between the
 `GENERATED SESSION MACHINES` markers) and the TLA+ model in `formal/`.
-The method is pigeon's (`docs/formal-state-machines.md` there).
+The method follows [pigeon](https://github.com/marcelocantos/pigeon)
+(`docs/formal-state-machines.md` in that repo).
 
 - **To change what a session does in some state, edit the YAML and run
   `cd tools/machgen && GOWORK=off go run . --root ../..`.** Never edit
@@ -436,6 +440,8 @@ reliable channels.
 ```
 dist/sqlpipe.h                 Public C++ API
 dist/sqlpipe.cpp               Implementation (sqlift + sqldeep bundled)
+dist/sqlpipe_pg.cpp            Postgres engine (included from sqlpipe.cpp)
+dist/sqlpipe_ffi.h             Wasm/C FFI helpers (Emscripten shim)
 dist/sqlpipe-agents-guide.md   Condensed C++ consumer / agent API
 tests/                         doctest files + fuzz_deserialize.cpp
 tests/world_trace.cpp          Harness: records runs of a real Master and Replicas for TLC
@@ -505,7 +511,8 @@ the recorded C++ steps and runs against the TLA+ models (`scripts/check-traces.s
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
 Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the
 TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker,
-run on a copy of the tracked files only (a file the build needs must be tracked). A suite whose
+run on a copy of the tracked tree staged via `git ls-files` (not a full worktree
+directory copy; a file the build needs must be tracked). A suite whose
 toolchain is missing fails the gate unless `SQLPIPE_GATE_SKIP` names it
 (`swift`, `wasm`, `linux`); the attestation lists what ran and what was
 skipped. Security scans are declared in `hygiene.yaml`.
