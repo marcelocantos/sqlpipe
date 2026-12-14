@@ -34,15 +34,18 @@
               in the order sent, except NeedBuckets (Delivery::BestEffort),
               which still arrives whenever it likes.
    Held       A replica keeps at most MaxHeld early changesets, as the code
-              keeps kMaxHeldChangesets, and sheds the highest when one more
-              arrives (Hold). Where the bound can bite, no replica catches
-              up against free reordering with a fixed number of rounds: a
+              keeps kMaxHeldChangesets, sheds the highest when one more
+              arrives (Hold) and remembers the highest sequence it shed
+              (r_shed). Where the bound can bite, no replica catches up
+              against free reordering with a fixed number of rounds: a
               bounded buffer needs as many retries as the transport has
               ways to reorder. So the liveness runs under free reordering
               set MaxHeld where it cannot bite (as many as there are
               writes), and the run where it does is under Ordered
               (SyncLiveOrdered.cfg), the transport the header documents.
-              The safety runs let it bite under free reordering.
+              The safety runs let it bite under free reordering, and there
+              a replica that has shed must still not sit Live behind the
+              master with nothing to tell it so (LiveKnowsItIsBehind).
 
  What the adversary may do besides, each bounded by a constant:
 
@@ -114,6 +117,8 @@ VARIABLES
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
     r_held,        \* per replica: changesets held until it is Live
+    r_shed,        \* per replica: the highest sequence shed from r_held
+                   \* since it was last dropped, or 0
     r_alarm,       \* per replica: since its last converge(), a call threw
                    \* or its link dropped
     r_schema,      \* per replica: its schema
@@ -123,7 +128,7 @@ VARIABLES
 mvars == <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds,
            m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
            m_escaped_ever, m_schema, m_cached, m_ord>>
-rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm, r_schema>>
+rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_shed, r_alarm, r_schema>>
 vars == <<mvars, rvars, net, adv>>
 
 MasterId == "master"
@@ -210,12 +215,25 @@ HeldOf(m) == [type |-> "Held", to |-> m.to, seq |-> m.seq, adds |-> m.adds,
 \* instead kept a buffer of changesets past a gap and refused the one that
 \* filled it, round after round).
 SheddingHighest == TRUE
+Highest(all) == CHOOSE h \in all : \A o \in all : o.seq <= h.seq
+Full(all) == Cardinality({h.seq : h \in all}) > MaxHeld
 Hold(held, m) ==
     LET all == held \cup {HeldOf(m)}
-    IN IF Cardinality({h.seq : h \in all}) <= MaxHeld THEN all
-       ELSE IF SheddingHighest
-       THEN all \ {CHOOSE h \in all : \A o \in all : o.seq <= h.seq}
+    IN IF ~Full(all) THEN all
+       ELSE IF SheddingHighest THEN all \ {Highest(all)}
        ELSE held
+
+\* What the replica remembers of what it shed: the highest sequence. The
+\* next round answers for it, and so does a diff that reaches it. A
+\* replica that goes Live below it has neither, and against free
+\* reordering nothing else brings the changeset back (Astra review,
+\* 2026-12-14: 65 changesets delivered in reverse ahead of their diff left
+\* the replica Live one short of a master that had stopped writing).
+RemembersShed == TRUE
+Shed(held, mark, m) ==
+    LET all == held \cup {HeldOf(m)}
+    IN IF Full(all) /\ SheddingHighest /\ RemembersShed
+       THEN Max(mark, Highest(all).seq) ELSE mark
 
 ----
 \* The master's capture session. It remembers, for each row written
@@ -282,6 +300,7 @@ Init ==
     /\ r_rows \in [Replicas -> IF StartEmpty THEN {{}} ELSE SUBSET Rows]
     /\ r_used = [r \in Replicas |-> 0]
     /\ r_held = [r \in Replicas |-> {}]
+    /\ r_shed = [r \in Replicas |-> 0]
     /\ r_alarm = [r \in Replicas |-> FALSE]
     /\ r_schema = [r \in Replicas |-> 0]
     /\ net = {}
@@ -396,7 +415,7 @@ Flush ==
         /\ m_ord' = [r \in Replicas |->
                         IF r \in sent THEN Sent(r, batch(r)) ELSE m_ord[r]]
     /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, m_schema, r_state, r_vars,
-                   r_rows, r_used, r_held, r_schema>>
+                   r_rows, r_used, r_held, r_shed, r_schema>>
 
 \* The master process stops and starts again on the same database. What
 \* the capture session had recorded is lost with it: those rows stay as
@@ -424,7 +443,7 @@ MasterRestart ==
     /\ m_cached' = m_schema
     /\ r_alarm' = [r \in Replicas |-> TRUE]
     /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, m_ord, r_state, r_vars,
-                   r_rows, r_used, r_held, r_schema, net>>
+                   r_rows, r_used, r_held, r_shed, r_schema, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -590,6 +609,27 @@ Applies(step) ==
     \E i \in DOMAIN step.ran :
         step.ran[i] \in {"apply_diff", "apply_partial_diff", "apply_changeset"}
 
+\* A round answers for everything before it. The master builds its answer
+\* after the replica asked, so the answer covers every changeset the
+\* replica had been sent by then: a diff reaches at least their sequence,
+\* and a replay sends them again. What the replica holds when it starts a
+\* round is therefore dropped. Kept, it reads as a gap the moment the
+\* replay's empty diff arrives, ahead of the changesets that fill it, and
+\* the replica starts the round again (Gemini review, 2026-12-14: two
+\* rounds for every gap, and no end to them once the buffer was full).
+\* Checked on every step a replica takes: the one a message or a call
+\* causes (ReplicaCommit) and each one a release then steps (Released).
+\* An earlier version checked only the first, and passed a held_gap that
+\* kept what it held (Astra review, 2026-12-14).
+RoundStartsHoldingNothing(step) ==
+    Has(step.cmds, "send_bucket_hashes") =>
+        (Has(step.cmds, "drop_held") /\ ~Has(step.cmds, "hold_changeset"))
+HoldsNothing(step) ==
+    Assert(RoundStartsHoldingNothing(step),
+           <<"a round started with changesets still held", step>>)
+
+ShedInput(seq) == [ReplicaNoInput EXCEPT !.seq = seq]
+
 \* release_held: the executor steps each held changeset, lowest sequence
 \* first, in the same call. The machine says which are stale, which apply
 \* and which stay held; the first that stays ends the pass, since every
@@ -597,26 +637,43 @@ Applies(step) ==
 \* One made under another schema is applied in name only: the sequence
 \* moves and no row does, the worst a replica's tables can make of it.
 \* A held changeset that shows a gap starts a round instead; the pass
-\* ends there too, and the record says so (`starts`).
-RECURSIVE Released(_, _, _, _, _)
-Released(r, st, v, rows, held) ==
-    IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
-                       starts |-> FALSE]
+\* ends there too, and the record says so (`starts`). When every held
+\* changeset has been stepped, the machine is shown the highest sequence
+\* the buffer shed, if it shed any (recv_shed): the replica is at or past
+\* it, or it starts a round.
+RECURSIVE Released(_, _, _, _, _, _)
+Released(r, st, v, rows, held, shed) ==
+    IF held = {} THEN
+      IF shed = 0 THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
+                        shed |-> shed, starts |-> FALSE]
+      ELSE
+        LET step == ReplicaStep(st, v, "recv_shed", ShedInput(shed),
+                                ReplicaFx(r, "ok", "unresolved"))
+        IN IF HoldsNothing(step) /\ Has(step.cmds, "send_bucket_hashes")
+           THEN [state |-> step.next, vars |-> step.vars, rows |-> rows,
+                 held |-> held,
+                 shed |-> IF Has(step.cmds, "drop_held") THEN 0 ELSE shed,
+                 starts |-> TRUE]
+           ELSE [state |-> step.next, vars |-> step.vars, rows |-> rows,
+                 held |-> held,
+                 shed |-> IF Has(step.cmds, "forget_shed") THEN 0 ELSE shed,
+                 starts |-> FALSE]
     ELSE
       LET h == CHOOSE x \in held : \A y \in held : x.seq <= y.seq
           step == ReplicaStep(st, v, "recv_held", ReplicaInput(h),
                               ReplicaFx(r, "ok", "unresolved"))
-      IN IF Has(step.cmds, "send_bucket_hashes")
+      IN IF HoldsNothing(step) /\ Has(step.cmds, "send_bucket_hashes")
          THEN [state |-> step.next, vars |-> step.vars, rows |-> rows,
                held |-> IF Has(step.cmds, "drop_held") THEN {} ELSE held,
+               shed |-> IF Has(step.cmds, "drop_held") THEN 0 ELSE shed,
                starts |-> TRUE]
          ELSE IF ~Has(step.cmds, "forget_held")
          THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
-               starts |-> FALSE]
+               shed |-> shed, starts |-> FALSE]
          ELSE Released(r, step.next, step.vars,
                        IF Applies(step) /\ h.schema = r_schema[r]
                        THEN (rows \cup h.adds) \ h.dels ELSE rows,
-                       held \ {h})
+                       held \ {h}, shed)
 
 \* Carry out a step for replica r. The message's row change is taken only
 \* if an apply effect ran and succeeded: one that is refused changes
@@ -633,19 +690,6 @@ Released(r, st, v, rows, held) ==
 \* the changesets released before it are applied, and they stay applied.
 InstallsBeforeSending == TRUE
 
-\* A round answers for everything before it. The master builds its answer
-\* after the replica asked, so the answer covers every changeset the
-\* replica had been sent by then: a diff reaches at least their sequence,
-\* and a replay sends them again. What the replica holds when it starts a
-\* round is therefore dropped. Kept, it reads as a gap the moment the
-\* replay's empty diff arrives, ahead of the changesets that fill it, and
-\* the replica starts the round again (Gemini review, 2026-12-14: two
-\* rounds for every gap, and no end to them once the buffer was full).
-\* Checked on every step a replica takes.
-RoundStartsHoldingNothing(step) ==
-    Has(step.cmds, "send_bucket_hashes") =>
-        (Has(step.cmds, "drop_held") /\ ~Has(step.cmds, "hold_changeset"))
-
 ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
     LET applied == Applies(step) /\ outcome = "ok"
         \* A diff that failed was rolled back; clear_rows then empties the
@@ -661,16 +705,18 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
         held0 == IF Has(step.cmds, "hold_changeset") THEN Hold(r_held[r], m)
                  ELSE IF Has(step.cmds, "drop_held") THEN {}
                  ELSE r_held[r]
+        shed0 == IF Has(step.cmds, "hold_changeset") THEN Shed(r_held[r], r_shed[r], m)
+                 ELSE IF Has(step.cmds, "drop_held") THEN 0
+                 ELSE r_shed[r]
         after == IF Has(step.cmds, "release_held")
-                 THEN Released(r, step.next, step.vars, rows0, held0)
-                 ELSE [state |-> step.next, vars |-> step.vars,
-                       rows |-> rows0, held |-> held0, starts |-> FALSE]
+                 THEN Released(r, step.next, step.vars, rows0, held0, shed0)
+                 ELSE [state |-> step.next, vars |-> step.vars, rows |-> rows0,
+                       held |-> held0, shed |-> shed0, starts |-> FALSE]
         rows == after.rows
         starts == Has(step.cmds, "send_bucket_hashes") \/ after.starts
         sends == ~interrupted
     IN
-    /\ Assert(RoundStartsHoldingNothing(step),
-              <<"a round started with changesets still held", step>>)
+    /\ HoldsNothing(step)
     \* Only a step that sends hashes can be interrupted computing them.
     /\ interrupted => (starts \/ Has(step.cmds, "send_row_hashes"))
     /\ starts => r_used[r] < MaxRounds
@@ -681,6 +727,7 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
     /\ r_rows' = [r_rows EXCEPT ![r] = rows]
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
     /\ r_held' = [r_held EXCEPT ![r] = after.held]
+    /\ r_shed' = [r_shed EXCEPT ![r] = after.shed]
     /\ r_schema' = [r_schema EXCEPT ![r] = schema]
     \* handle_message throws when an effect is refused or fails and the
     \* replica does not recover by itself. The application then knows.
@@ -807,6 +854,7 @@ Crash(r) ==
        IN /\ r_state' = [r_state EXCEPT ![r] = step.next]
           /\ r_vars' = [r_vars EXCEPT ![r] = step.vars]
     /\ r_held' = [r_held EXCEPT ![r] = {}]
+    /\ r_shed' = [r_shed EXCEPT ![r] = 0]
     /\ r_alarm' = [r_alarm EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<mvars, r_rows, r_used, r_schema, net>>
 
@@ -831,7 +879,7 @@ Lose(m) ==
     /\ Spend("losses")
     /\ net' = net \ {m}
     /\ r_alarm' = [r_alarm EXCEPT ![LinkOf(m)] = TRUE]
-    /\ UNCHANGED <<mvars, r_state, r_vars, r_rows, r_used, r_held, r_schema>>
+    /\ UNCHANGED <<mvars, r_state, r_vars, r_rows, r_used, r_held, r_shed, r_schema>>
 
 Next ==
     \/ \E x \in Rows : Write(x) \/ ForeignWrite(x)
@@ -885,7 +933,23 @@ SeqWithinMaster ==
 \* gap while the replica sits Live waits for one that may never come
 \* (Astra review, 2026-12-14; this replaces NoHeldReady, which allowed it).
 LiveHoldsNothing ==
-    \A r \in Replicas : r_state[r] = "Live" => r_held[r] = {}
+    \A r \in Replicas : r_state[r] = "Live" => (r_held[r] = {} /\ r_shed[r] = 0)
+
+\* A Live replica that is behind has something to tell it so. With nothing
+\* in flight either way and nothing left for the master to send, a Live
+\* replica is at the master's sequence, unless its application has been
+\* told to ask (a call threw, or the link dropped: r_alarm). This is what
+\* an application that converges only when told relies on
+\* (ConvergeWhen = "aware"), stated where the buffer's bound can bite.
+\* Checked in the configurations that do not check liveness. In a SyncLive
+\* configuration the same fault is a behaviour that never converges, and
+\* the mutants there are named for that verdict: an invariant that caught
+\* them first would leave the temporal properties with nothing that turns
+\* them red.
+LiveKnowsItIsBehind ==
+    \A r \in Replicas :
+        (r_state[r] = "Live" /\ ~r_alarm[r] /\ Quiet(r) /\ Flushed)
+            => r_vars[r].seq = m_seq
 
 \* A replica's sequence never goes backwards.
 SeqNeverBackwards ==

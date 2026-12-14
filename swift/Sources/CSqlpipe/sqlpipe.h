@@ -622,7 +622,7 @@ public:
                                     const Changeset& changeset_data);
 
     /// Returns true if there are no active subscriptions.
-    bool empty() const;
+    bool empty() const noexcept;
 
     /// Active registrations. Does not grow with producer writes.
     std::size_t subscription_count() const;
@@ -667,6 +667,68 @@ public:
 private:
     ErrorCode code_;
 };
+
+// ── The foreign boundary ────────────────────────────────────────────
+//
+// sqlpipe reports failure by throwing. Go, Swift and JavaScript reach it
+// through functions with C linkage, and a C++ exception that leaves one
+// of those has nowhere to go: the process ends (Go, Swift) or the caller
+// catches a bare pointer (Wasm). So no entry point's own code may throw.
+// Each one is written in one of three forms, and scripts/check-code.py
+// refuses an entry point that is in none of them:
+//
+//   guard(body)            body may throw; what it throws comes back as a
+//                          code and a message.
+//   SQLPIPE_NOTHROW(expr)  the compiler has proved expr cannot throw.
+//   plain C                calls only C functions the check lists.
+//
+// (Astra review, 2026-12-14: an entry point written as a bare call ended
+// a Go process when the call began to throw.)
+namespace detail {
+
+/// What an entry point hands a caller that is not C++.
+struct BoundaryError {
+    int   code = 0;       ///< 0 = OK, otherwise an ErrorCode.
+    char* msg  = nullptr; ///< From malloc, or null. The caller frees it.
+};
+
+/// Run `body`; whatever it throws is the result. An exception that is not
+/// a sqlpipe::Error is reported as SqliteError, as the bindings always
+/// reported a std::exception.
+template <typename Body>
+BoundaryError guard(Body&& body) noexcept {
+    auto failed = [](ErrorCode code, const char* what) noexcept {
+        std::size_t n = 0;
+        while (what[n] != '\0') ++n;
+        auto* copy = static_cast<char*>(std::malloc(n + 1));
+        if (copy) {
+            for (std::size_t i = 0; i <= n; ++i) copy[i] = what[i];
+        }
+        // An Error that says Ok still failed.
+        if (code == ErrorCode::Ok) code = ErrorCode::SqliteError;
+        return BoundaryError{static_cast<int>(code), copy};
+    };
+    try {
+        body();
+        return {};
+    } catch (const Error& e) {
+        return failed(e.code(), e.what());
+    } catch (const std::exception& e) {
+        return failed(ErrorCode::SqliteError, e.what());
+    } catch (...) {
+        return failed(ErrorCode::SqliteError, "a C++ exception that is not a std::exception");
+    }
+}
+
+}  // namespace detail
+
+/// The value of an expression the compiler has proved cannot throw.
+#define SQLPIPE_NOTHROW(expr)                                                  \
+    ([&]() noexcept -> decltype(auto) {                                        \
+        static_assert(noexcept(expr), "this entry point's call may throw: "    \
+                                      "run it inside sqlpipe::detail::guard"); \
+        return (expr);                                                         \
+    }())
 
 } // namespace sqlpipe
 
@@ -1131,7 +1193,7 @@ public:
     /// Process an incoming message from a replica.
     std::vector<OutMessage> handle_message(const Message& msg);
 
-    Seq current_seq() const;
+    Seq current_seq() const noexcept;
     SchemaVersion schema_version() const;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
@@ -1186,7 +1248,7 @@ public:
     std::vector<OutMessage> filter(const std::vector<OutMessage>& flushed);
 
     /// Whether this replica currently receives less than everything.
-    bool scoped() const;
+    bool scoped() const noexcept;
 
 private:
     struct Impl;
@@ -1377,10 +1439,10 @@ public:
 
     /// Number of inbound messages held while `queue_while_predicting` is
     /// set and a prediction is active. Zero when not queueing.
-    std::size_t prediction_queue_size() const;
+    std::size_t prediction_queue_size() const noexcept;
 
     /// Whether this replica was constructed with queue_while_predicting.
-    bool queues_while_predicting() const;
+    bool queues_while_predicting() const noexcept;
 
     /// Reset to Init state for reconnection. Call this when the transport
     /// reports disconnect or a stalled link; sqlpipe does not detect that
@@ -1390,7 +1452,7 @@ public:
     /// (reconnect/diff will resync). Clears observed remote progress.
     void reset();
 
-    Seq current_seq() const;
+    Seq current_seq() const noexcept;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;
@@ -1424,7 +1486,7 @@ public:
         Error,       ///< A protocol or application error occurred.
     };
 
-    State state() const;
+    State state() const noexcept;
 
     /// `state()` grouped for callers that should not treat Live as freshness.
     SyncStatus sync_status() const;
@@ -1460,7 +1522,10 @@ struct PeerConfig {
 
     /// Glob patterns for tables this peer wants to own (client-side).
     /// Patterns are matched against tracked tables using SQLite GLOB
-    /// semantics (* = any sequence, ? = any char, [...] = character class).
+    /// semantics (* = any sequence, ? = any char, [...] = character class),
+    /// which tell upper case from lower. An entry with none of `*`, `?`
+    /// and `[` is a table's name and is matched as SQLite matches names:
+    /// `Users` owns a table created as `users` (Postgres: exactly).
     /// Use "*" to own all user tables. Resolved at start() time.
     /// Ignored on the server side (computed as complement of client's).
     std::set<std::string> owned_tables;
@@ -1592,7 +1657,7 @@ public:
         Error,       ///< A protocol or application error occurred.
     };
 
-    State state() const;
+    State state() const noexcept;
 
     /// `state()` grouped the same way as `Replica::sync_status`.
     SyncStatus sync_status() const;
@@ -1602,10 +1667,10 @@ public:
     std::size_t subscription_count() const;
 
     /// The tables this peer owns (mastering).
-    const std::set<std::string>& owned_tables() const;
+    const std::set<std::string>& owned_tables() const noexcept;
 
     /// The tables the remote peer owns (replicating).
-    const std::set<std::string>& remote_tables() const;
+    const std::set<std::string>& remote_tables() const noexcept;
 
 private:
     struct Impl;

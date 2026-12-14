@@ -130,14 +130,13 @@ sqlpipe_buf to_buf(const std::string& text) {
     return to_buf(Buf(text.begin(), text.end()));
 }
 
-sqlpipe_error ok() { return {0, nullptr}; }
-
-sqlpipe_error make_error(const sqlpipe::Error& e) {
-    return {static_cast<int>(e.code()), strdup(e.what())};
-}
-
-sqlpipe_error make_error(int code, const char* msg) {
-    return {code, strdup(msg)};
+// Every entry point below that runs sqlpipe's C++ runs it in here, so
+// that nothing it throws reaches Go or Swift (sqlpipe.h, "The foreign
+// boundary"; scripts/check-code.py holds the entry points to it).
+template <typename Body>
+sqlpipe_error guard(Body&& body) noexcept {
+    auto failure = sqlpipe::detail::guard(std::forward<Body>(body));
+    return {failure.code, failure.msg};
 }
 
 // Convert C config to C++ MasterConfig.
@@ -312,7 +311,7 @@ sqlpipe::PeerConfig to_peer_config(sqlpipe_peer_config cfg) {
 
 // Helper to copy a std::set<std::string> into a C string array.
 void set_to_string_array(const std::set<std::string>& s,
-                         char*** out, size_t* count) {
+                         char*** out, size_t* count) noexcept {
     *count = s.size();
     if (s.empty()) { *out = nullptr; return; }
     *out = static_cast<char**>(std::malloc(s.size() * sizeof(char*)));
@@ -320,6 +319,12 @@ void set_to_string_array(const std::set<std::string>& s,
     for (auto& str : s) {
         (*out)[i++] = strdup(str.c_str());
     }
+}
+
+void free_string_array(char** arr, size_t count) noexcept {
+    if (!arr) return;
+    for (size_t i = 0; i < count; ++i) std::free(arr[i]);
+    std::free(arr);
 }
 
 } // anonymous namespace
@@ -337,172 +342,132 @@ void sqlpipe_free_error(sqlpipe_error err) {
 }
 
 void sqlpipe_free_string_array(char** arr, size_t count) {
-    if (!arr) return;
-    for (size_t i = 0; i < count; ++i) std::free(arr[i]);
-    std::free(arr);
+    SQLPIPE_NOTHROW(free_string_array(arr, count));
 }
 
 // ── Master ──────────────────────────────────────────────────────
 
 sqlpipe_error sqlpipe_master_new(
     sqlite3* db, sqlpipe_master_config cfg, sqlpipe_master** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_master(db, to_master_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 sqlpipe_error sqlpipe_master_new_pg(
     PGconn* conn, sqlpipe_master_config cfg, sqlpipe_master** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_master(conn, to_master_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 void sqlpipe_master_free(sqlpipe_master* m) { delete m; }
 
 sqlpipe_error sqlpipe_master_flush(sqlpipe_master* m, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msgs = m->impl.flush();
         *out = to_buf(encode_messages(msgs));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql) {
-    try {
+    return guard([&] {
         m->impl.exec(sql);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_master_handle_message(
     sqlpipe_master* m,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         auto resp = m->impl.handle_message(msg);
         *out = to_buf(encode_messages(resp));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
-    return m->impl.current_seq();
+    return SQLPIPE_NOTHROW(m->impl.current_seq());
 }
 
-sqlpipe_buf sqlpipe_master_schema_version(sqlpipe_master* m) {
-    return to_buf(Buf(m->impl.schema_version()));
+sqlpipe_error sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out) {
+    return guard([&] {
+        *out = to_buf(Buf(m->impl.schema_version()));
+    });
 }
 
 // ── Replica ─────────────────────────────────────────────────────
 
 sqlpipe_error sqlpipe_replica_new(
     sqlite3* db, sqlpipe_replica_config cfg, sqlpipe_replica** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_replica(db, to_replica_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_new_pg(
     PGconn* conn, sqlpipe_replica_config cfg, sqlpipe_replica** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_replica(conn, to_replica_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 void sqlpipe_replica_free(sqlpipe_replica* r) { delete r; }
 
 sqlpipe_error sqlpipe_replica_hello(sqlpipe_replica* r, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto hello_out = r->impl.hello();
         auto wire = sqlpipe::serialize(hello_out.msg);
         Buf b(wire.begin(), wire.end());
         put_u8(b, static_cast<uint8_t>(hello_out.delivery));
         *out = to_buf(std::move(b));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_handle_message(
     sqlpipe_replica* r,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         auto hr = r->impl.handle_message(msg);
         *out = to_buf(encode_handle_result(hr));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_handle_messages(
     sqlpipe_replica* r,
     const uint8_t* msgs_buf, size_t msgs_buf_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msgs = decode_messages(msgs_buf, msgs_buf_len);
         auto hr = r->impl.handle_messages(msgs);
         *out = to_buf(encode_handle_result(hr));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_subscribe(
     sqlpipe_replica* r, const char* sql, uint64_t* out) {
-    try {
+    return guard([&] {
         *out = r->impl.subscribe(sql);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id) {
-    try {
+    return guard([&] {
         r->impl.unsubscribe(id);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msgs = r->impl.converge();
         // Encode the same way as Hello: single message + delivery byte.
         // converge() always returns exactly one BucketHashesMsg.
@@ -514,52 +479,42 @@ sqlpipe_error sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out) {
             put_u8(b, static_cast<uint8_t>(msgs[0].delivery));
             *out = to_buf(std::move(b));
         }
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 // ── Scoped replication ──────────────────────────────────────────
 
 sqlpipe_error sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json) {
-    try {
+    return guard([&] {
         r->impl.set_scope(scope_json
             ? std::optional<sqlpipe::Scope>(sqlpipe::scope_from_json(scope_json))
             : std::nullopt);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         const auto& scope = r->impl.scope();
         *out = scope ? to_buf(sqlpipe::scope_to_json(*scope)) : sqlpipe_buf{nullptr, 0};
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         *out = to_buf(sqlpipe::scope_to_json(sqlpipe::scope_of_query(db, sql)));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_master_view_new(
     sqlpipe_master* m, const char* limit_json, const char* fixed_json,
     sqlpipe_master_view** out) {
     *out = nullptr;
-    try {
+    return guard([&] {
         sqlpipe::MasterViewConfig cfg;
         if (limit_json) cfg.limit = sqlpipe::scope_from_json(limit_json);
         if (fixed_json) cfg.fixed = sqlpipe::scope_from_json(fixed_json);
         *out = new sqlpipe_master_view(m->impl, std::move(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 void sqlpipe_master_view_free(sqlpipe_master_view* v) { delete v; }
@@ -568,195 +523,170 @@ sqlpipe_error sqlpipe_master_view_handle_message(
     sqlpipe_master_view* v,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         *out = to_buf(encode_messages(v->impl.handle_message(msg)));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_master_view_filter(
     sqlpipe_master_view* v,
     const uint8_t* flushed, size_t flushed_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         *out = to_buf(encode_messages(
             v->impl.filter(decode_out_messages(flushed, flushed_len))));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v) {
-    return v->impl.scoped() ? 1 : 0;
+    return SQLPIPE_NOTHROW(v->impl.scoped()) ? 1 : 0;
 }
 
-void sqlpipe_replica_reset(sqlpipe_replica* r) {
-    r->impl.reset();
+sqlpipe_error sqlpipe_replica_reset(sqlpipe_replica* r) {
+    return guard([&] {
+        r->impl.reset();
+    });
 }
 
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r) {
-    return static_cast<uint8_t>(r->impl.state());
+    return static_cast<uint8_t>(SQLPIPE_NOTHROW(r->impl.state()));
 }
 
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r) {
-    return r->impl.current_seq();
+    return SQLPIPE_NOTHROW(r->impl.current_seq());
 }
 
-sqlpipe_buf sqlpipe_replica_schema_version(sqlpipe_replica* r) {
-    return to_buf(Buf(r->impl.schema_version()));
+sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out) {
+    return guard([&] {
+        *out = to_buf(Buf(r->impl.schema_version()));
+    });
 }
 
 sqlpipe_error sqlpipe_replica_begin_prediction(sqlpipe_replica* r) {
-    try {
+    return guard([&] {
         r->impl.begin_prediction();
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_commit_prediction(sqlpipe_replica* r) {
-    try {
+    return guard([&] {
         r->impl.commit_prediction();
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_end_prediction(sqlpipe_replica* r, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto hr = r->impl.end_prediction();
         *out = to_buf(encode_handle_result(hr));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_replica_rollback_prediction(sqlpipe_replica* r) {
-    try {
+    return guard([&] {
         r->impl.rollback_prediction();
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 size_t sqlpipe_replica_prediction_queue_size(sqlpipe_replica* r) {
-    return r->impl.prediction_queue_size();
+    return SQLPIPE_NOTHROW(r->impl.prediction_queue_size());
 }
 
 uint8_t sqlpipe_replica_queues_while_predicting(sqlpipe_replica* r) {
-    return r->impl.queues_while_predicting() ? 1 : 0;
+    return SQLPIPE_NOTHROW(r->impl.queues_while_predicting()) ? 1 : 0;
 }
 
 // ── Peer ────────────────────────────────────────────────────────
 
 sqlpipe_error sqlpipe_peer_new(
     sqlite3* db, sqlpipe_peer_config cfg, sqlpipe_peer** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_peer(db, to_peer_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 sqlpipe_error sqlpipe_peer_new_pg(
     PGconn* conn, sqlpipe_peer_config cfg, sqlpipe_peer** out) {
-    try {
+    return guard([&] {
+        *out = nullptr;
         *out = new sqlpipe_peer(conn, to_peer_config(cfg));
-        return ok();
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        return make_error(e);
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        return make_error(1, e.what());
-    }
+    });
 }
 
 void sqlpipe_peer_free(sqlpipe_peer* p) { delete p; }
 
 sqlpipe_error sqlpipe_peer_start(sqlpipe_peer* p, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msgs = p->impl.start();
         *out = to_buf(encode_peer_messages(msgs));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_peer_flush(sqlpipe_peer* p, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msgs = p->impl.flush();
         *out = to_buf(encode_peer_messages(msgs));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_peer_handle_message(
     sqlpipe_peer* p,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto msg = sqlpipe::deserialize_peer(
             std::span<const uint8_t>(msg_data, msg_len));
         auto phr = p->impl.handle_message(msg);
         *out = to_buf(encode_peer_handle_result(phr));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_peer_subscribe(
     sqlpipe_peer* p, const char* sql, uint64_t* out) {
-    try {
+    return guard([&] {
         *out = p->impl.subscribe(sql);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id) {
-    try {
+    return guard([&] {
         p->impl.unsubscribe(id);
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
-void sqlpipe_peer_reset(sqlpipe_peer* p) {
-    p->impl.reset();
+sqlpipe_error sqlpipe_peer_reset(sqlpipe_peer* p) {
+    return guard([&] {
+        p->impl.reset();
+    });
 }
 
 uint8_t sqlpipe_peer_state(sqlpipe_peer* p) {
-    return static_cast<uint8_t>(p->impl.state());
+    return static_cast<uint8_t>(SQLPIPE_NOTHROW(p->impl.state()));
 }
 
 void sqlpipe_peer_owned_tables(
     sqlpipe_peer* p, char*** out_tables, size_t* out_count) {
-    set_to_string_array(p->impl.owned_tables(), out_tables, out_count);
+    SQLPIPE_NOTHROW(set_to_string_array(p->impl.owned_tables(), out_tables, out_count));
 }
 
 void sqlpipe_peer_remote_tables(
     sqlpipe_peer* p, char*** out_tables, size_t* out_count) {
-    set_to_string_array(p->impl.remote_tables(), out_tables, out_count);
+    SQLPIPE_NOTHROW(set_to_string_array(p->impl.remote_tables(), out_tables, out_count));
 }
 
 sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out) {
-    try { *out = new sqlpipe_query_watch(db); return ok(); }
-    catch (const sqlpipe::Error& e) { return make_error(e); }
-    catch (const std::exception& e) { return make_error(1, e.what()); }
+    return guard([&] {
+        *out = nullptr;
+        *out = new sqlpipe_query_watch(db);
+    });
 }
+
 void sqlpipe_query_watch_free(sqlpipe_query_watch* w) { delete w; }
+
 sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* sql, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         if (!sqlite3_get_autocommit(w->db))
             throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "subscribe requires a committed database");
         auto id = w->watch.subscribe(sql);
@@ -769,22 +699,26 @@ sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* 
                     Buf b;
                     encode_query_result(b, result);
                     *out = to_buf(std::move(b));
-                    return ok();
+                    return;
                 }
             }
             throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "missing initial query result");
         } catch (...) { w->watch.unsubscribe(id); throw; }
-    }
-    catch (const sqlpipe::Error& e) { return make_error(e); }
-    catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
-void sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id) { w->watch.unsubscribe(id); }
+
+sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id) {
+    return guard([&] {
+        w->watch.unsubscribe(id);
+    });
+}
+
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* w, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         // A partial transaction is never a published observation. Session
         // changesets compare the original and current rows, so rollback,
         // savepoint rollback and same-value updates produce no dirty rows.
-        if (!sqlite3_get_autocommit(w->db)) { *out = {nullptr, 0}; return ok(); }
+        if (!sqlite3_get_autocommit(w->db)) { *out = {nullptr, 0}; return; }
         int size = 0;
         void* raw = nullptr;
         int rc = sqlite3session_changeset(w->session, &size, &raw);
@@ -814,33 +748,29 @@ sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* w, sqlpipe_buf* ou
         put_u32(b, static_cast<uint32_t>(results.size()));
         for (const auto& result : results) encode_query_result(b, result);
         *out = to_buf(std::move(b));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 // ── Database utilities ──────────────────────────────────────────
 
 sqlpipe_error sqlpipe_db_query(sqlite3* db, const char* sql, sqlpipe_buf* out) {
-    try {
+    return guard([&] {
         auto qr = sqlpipe::query(db, sql);
         Buf b;
         encode_query_result(b, qr);
         *out = to_buf(std::move(b));
-        return ok();
-    } catch (const sqlpipe::Error& e) { return make_error(e); }
-      catch (const std::exception& e) { return make_error(1, e.what()); }
+    });
 }
 
 sqlpipe_error sqlpipe_db_exec(sqlite3* db, const char* sql) {
-    char* err = nullptr;
-    int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
-    if (rc != SQLITE_OK) {
-        std::string msg = err ? err : "sqlite3_exec failed";
-        if (err) sqlite3_free(err);
-        return make_error(1, msg.c_str());
-    }
-    return ok();
+    return guard([&] {
+        char* err = nullptr;
+        if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+            std::string msg = err ? err : "sqlite3_exec failed";
+            sqlite3_free(err);
+            throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, msg);
+        }
+    });
 }
 
 } // extern "C"

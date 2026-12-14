@@ -334,7 +334,8 @@ public final class SyncPeer: @unchecked Sendable {
     /// Reset the peer for reconnection.
     public func reset() {
         guard let peer else { return }
-        sqlpipe_peer_reset(peer)
+        let err = sqlpipe_peer_reset(peer)
+        if err.code != 0 { logError(err, "reset") }
     }
 
     /// Close the peer and database.

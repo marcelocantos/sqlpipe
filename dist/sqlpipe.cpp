@@ -256,6 +256,21 @@ inline NameSet name_set(const std::set<std::string>& names, bool exact = false) 
     return NameSet(names.begin(), names.end(), NameLess{exact});
 }
 
+/// Whether an owned_tables entry takes `table`. An entry with a GLOB
+/// character is a GLOB and nothing else: matched by case, as documented,
+/// and never as a name. One without is a table's name, and owns that
+/// table however it spells it (`exact`, for Postgres: only as spelled).
+/// (Astra review, 2026-12-14: tried as both, `log[ab]` took a table named
+/// "log[ab]" beside loga and logb.) scripts/check-code.py keeps pattern
+/// matching here.
+inline bool pattern_owns(const std::string& pattern, const std::string& table, bool exact) {
+    static constexpr const char* kGlobCharacters = "*?[";
+    if (pattern.find_first_of(kGlobCharacters) != std::string::npos) {
+        return sqlite3_strglob(pattern.c_str(), table.c_str()) == 0;
+    }
+    return exact ? pattern == table : same_name(pattern, table);
+}
+
 } // namespace sqlpipe::detail
 
 // ── session_guard.h ─────────────────────────────────────────────
@@ -4398,6 +4413,7 @@ enum class ReplicaEvent : std::uint8_t {
     recv_diff_ready,  ///< DiffReadyMsg
     recv_changeset,  ///< ChangesetMsg
     recv_held,  ///< a changeset that arrived early and was held, now released
+    recv_shed,  ///< the highest sequence a full buffer shed, stepped after the held changesets on release
     recv_error,  ///< ErrorMsg
     recv_other,  ///< a message a master never sends
 };
@@ -4430,11 +4446,15 @@ enum class ReplicaTransition : std::uint8_t {
     changeset_duplicate,
     changeset_gap,
     changeset_apply,
+    changeset_early_stale,
     changeset_early,
     held_stale,
     held_apply,
     held_gap,
     held_later,
+    shed_covered,
+    shed_behind,
+    shed_later,
     error_stale,
     error_resync,
     error_resync_not_syncing,
@@ -4474,11 +4494,15 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::changeset_duplicate: return "changeset_duplicate";
     case ReplicaTransition::changeset_gap: return "changeset_gap";
     case ReplicaTransition::changeset_apply: return "changeset_apply";
+    case ReplicaTransition::changeset_early_stale: return "changeset_early_stale";
     case ReplicaTransition::changeset_early: return "changeset_early";
     case ReplicaTransition::held_stale: return "held_stale";
     case ReplicaTransition::held_apply: return "held_apply";
     case ReplicaTransition::held_gap: return "held_gap";
     case ReplicaTransition::held_later: return "held_later";
+    case ReplicaTransition::shed_covered: return "shed_covered";
+    case ReplicaTransition::shed_behind: return "shed_behind";
+    case ReplicaTransition::shed_later: return "shed_later";
     case ReplicaTransition::error_stale: return "error_stale";
     case ReplicaTransition::error_resync: return "error_resync";
     case ReplicaTransition::error_resync_not_syncing: return "error_resync_not_syncing";
@@ -4591,10 +4615,11 @@ enum class ReplicaCmdKind : std::uint8_t {
     note_remote_seq,  ///< record the sequence the master reported
     reply_error,  ///< send ErrorMsg to the master
     reply_stale_diff,  ///< send ErrorMsg: the DiffReady sequence is below this replica's
-    hold_changeset,  ///< keep the changeset until the replica is Live (bounded; the highest is shed when full)
-    release_held,  ///< step each held changeset, in sequence order, as recv_held
+    hold_changeset,  ///< keep the changeset until the replica is Live (bounded; when full the highest is shed and its sequence remembered)
+    release_held,  ///< step each held changeset, in sequence order, as recv_held; then the highest sequence shed, if one was, as recv_shed
     forget_held,  ///< drop the held changeset this step was about
-    drop_held,  ///< drop every held changeset (a round answers for everything before it, so every round starts with this)
+    forget_shed,  ///< forget the sequence a full buffer shed
+    drop_held,  ///< drop every held changeset and the sequence shed (a round answers for everything before it, so every round starts with this)
     rethrow,  ///< rethrow the error the effect reported
 };
 
@@ -4952,6 +4977,10 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 break;
             }
         }
+        if (msg.seq <= v.seq) {
+            step.transition = ReplicaTransition::changeset_early_stale;
+            return step;
+        }
         {
             step.transition = ReplicaTransition::changeset_early;
             step.cmds.push_back({ReplicaCmdKind::hold_changeset});
@@ -5009,6 +5038,28 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         }
         {
             step.transition = ReplicaTransition::held_later;
+            return step;
+        }
+        break;
+    case ReplicaEvent::recv_shed:
+        if ((state == S::Live) && (msg.seq <= v.seq)) {
+            step.transition = ReplicaTransition::shed_covered;
+            step.cmds.push_back({ReplicaCmdKind::forget_shed});
+            return step;
+        }
+        if (state == S::Live) {
+            step.transition = ReplicaTransition::shed_behind;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "a changeset shed from the full buffer is past what was applied; converging";
+            return step;
+        }
+        {
+            step.transition = ReplicaTransition::shed_later;
             return step;
         }
         break;
@@ -5174,6 +5225,7 @@ inline const char* event_name(ReplicaEvent e) {
     case ReplicaEvent::recv_diff_ready: return "recv_diff_ready";
     case ReplicaEvent::recv_changeset: return "recv_changeset";
     case ReplicaEvent::recv_held: return "recv_held";
+    case ReplicaEvent::recv_shed: return "recv_shed";
     case ReplicaEvent::recv_error: return "recv_error";
     case ReplicaEvent::recv_other: return "recv_other";
     }
@@ -5193,6 +5245,7 @@ inline const char* cmd_name(ReplicaCmdKind k) {
     case ReplicaCmdKind::hold_changeset: return "hold_changeset";
     case ReplicaCmdKind::release_held: return "release_held";
     case ReplicaCmdKind::forget_held: return "forget_held";
+    case ReplicaCmdKind::forget_shed: return "forget_shed";
     case ReplicaCmdKind::drop_held: return "drop_held";
     case ReplicaCmdKind::rethrow: return "rethrow";
     }
@@ -6725,7 +6778,7 @@ MasterView::~MasterView() = default;
 MasterView::MasterView(MasterView&&) noexcept = default;
 MasterView& MasterView::operator=(MasterView&&) noexcept = default;
 
-bool MasterView::scoped() const { return impl_->scoped(); }
+bool MasterView::scoped() const noexcept { return impl_->scoped(); }
 
 std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     auto& m = *impl_->master->impl_;
@@ -6752,7 +6805,7 @@ std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushe
     return impl_->master->impl_->scoped_share(flushed, impl_->compile());
 }
 
-Seq Master::current_seq() const {
+Seq Master::current_seq() const noexcept {
     return impl_->seq;
 }
 
@@ -6813,6 +6866,36 @@ int column_index(const SchemaMap& schema, const std::string& table,
         if (same_name(ci.name, column)) return ci.index;
     }
     return -1;
+}
+
+// A query spells a table, an alias and a column as its author did. The
+// relational form below keys maps by table name, counts a table's scans
+// and matches a comparison to its table with ==, and what it is matched
+// against (the authorizer's tables, a changeset's) is spelled as the
+// database spells it. So a name is turned into the catalogue's spelling
+// where the parser hands it over, in the three functions that read one
+// from the syntax tree, and an alias is looked up as SQLite would
+// (Astra review, 2026-12-14: `users a JOIN USERS b` was two tables, each
+// scanned once, and a comparison on one side narrowed the subscription
+// to rows that matched it; an update on the other side was never told).
+// A name the catalogue does not have (a view, a CTE) stays as written,
+// which is why the containers that count are NameMaps all the same.
+
+/// The table as the database spells it.
+std::string catalogue_table(const SchemaMap& schema, const std::string& name) {
+    auto it = schema.find(name);
+    return it == schema.end() ? name : it->first;
+}
+
+/// The column as the database spells it.
+std::string catalogue_column(const SchemaMap& schema, const std::string& table,
+                             const std::string& column) {
+    auto it = schema.find(table);
+    if (it == schema.end()) return column;
+    for (const auto& ci : it->second) {
+        if (same_name(ci.name, column)) return ci.name;
+    }
+    return column;
 }
 
 // ── Relational algebra nodes ───────────────────────────────────
@@ -6957,8 +7040,9 @@ struct RASetOp : RANode {
 
 // ── Alias resolution scope ─────────────────────────────────────
 
-/// Maps alias → real table name within a FROM clause scope.
-using AliasMap = std::unordered_map<std::string, std::string>;
+/// Maps alias → real table name within a FROM clause scope. An alias is a
+/// name like any other: `a` and `A` are one.
+using AliasMap = NameMap<std::string>;
 
 /// Resolve a possibly-aliased table reference to the real table name.
 std::string resolve_table(const AliasMap& aliases, const std::string& name) {
@@ -7153,6 +7237,7 @@ bool resolve_column(const LpNode* col_node, const SchemaMap& schema,
         table_out = resolve_unqualified_column(schema, aliases, col_out);
     }
     if (table_out.empty()) return false;
+    col_out = catalogue_column(schema, table_out, col_out);
     idx_out = column_index(schema, table_out, col_out);
     return true;
 }
@@ -7420,6 +7505,8 @@ void extract_join_equalities(
             }
 
             if (!lt.empty() && !rt.empty()) {
+                lc = catalogue_column(schema, lt, lc);
+                rc = catalogue_column(schema, rt, rc);
                 int li = column_index(schema, lt, lc);
                 int ri = column_index(schema, rt, rc);
                 out.push_back({lt, lc, li, rt, rc, ri});
@@ -7439,12 +7526,11 @@ void extract_using_equalities(
     // Resolve table names from the immediate FROM items.
     auto resolve_from = [&](const LpNode* from) -> std::string {
         if (from && from->kind == LP_FROM_TABLE) {
-            std::string name = from->u.from_table.name;
             if (from->u.from_table.alias) {
                 return resolve_table(aliases,
                     std::string(from->u.from_table.alias));
             }
-            return name;
+            return catalogue_table(schema, from->u.from_table.name);
         }
         return {};
     };
@@ -7471,7 +7557,8 @@ void extract_using_equalities(
         int li = column_index(schema, lt, col);
         int ri = column_index(schema, rt, col);
         if (li >= 0 && ri >= 0) {
-            out.push_back({lt, col, li, rt, col, ri});
+            out.push_back({lt, catalogue_column(schema, lt, col), li,
+                           rt, catalogue_column(schema, rt, col), ri});
         }
     }
 }
@@ -7489,7 +7576,7 @@ void extract_natural_equalities(
                 return resolve_table(aliases,
                     std::string(from->u.from_table.alias));
             }
-            return std::string(from->u.from_table.name);
+            return catalogue_table(schema, from->u.from_table.name);
         }
         return {};
     };
@@ -7519,7 +7606,7 @@ RAPtr build_from(const LpNode* from, const SchemaMap& schema,
     if (!from) return nullptr;
 
     if (from->kind == LP_FROM_TABLE) {
-        std::string table = from->u.from_table.name;
+        std::string table = catalogue_table(schema, from->u.from_table.name);
         std::string alias = from->u.from_table.alias
             ? from->u.from_table.alias : table;
         aliases[alias] = table;
@@ -7616,7 +7703,9 @@ void extract_implicit_equijoins(
             }
 
             // Only capture cross-table equalities (implicit joins).
-            if (!lt.empty() && !rt.empty() && lt != rt) {
+            if (!lt.empty() && !rt.empty() && !same_name(lt, rt)) {
+                lc = catalogue_column(schema, lt, lc);
+                rc = catalogue_column(schema, rt, rc);
                 int li = column_index(schema, lt, lc);
                 int ri = column_index(schema, rt, rc);
                 equijoins.push_back({lt, lc, li, rt, rc, ri});
@@ -8770,7 +8859,11 @@ struct SubProgram {
 };
 
 /// The predicate index: maps table → list of compiled programs.
-using ProgramIndex = std::unordered_map<std::string, std::vector<SubProgram>>;
+using ProgramIndex = NameMap<std::vector<SubProgram>>;
+
+/// Table → the subscriptions that read it. A caller of notify() names a
+/// table as it likes.
+using TableSubscriptions = NameMap<std::set<SubscriptionId>>;
 
 /// Evaluate a changeset against compiled VM programs.
 /// Runs each program twice (old values, new values) per changeset row.
@@ -8779,7 +8872,7 @@ std::set<SubscriptionId> evaluate_changeset(
         sqlite3* db,
         const Changeset& data,
         const ProgramIndex& index,
-        const std::unordered_map<std::string, std::set<SubscriptionId>>& table_subs) {
+        const TableSubscriptions& table_subs) {
     std::set<SubscriptionId> affected;
     if (data.empty()) return affected;
 
@@ -8971,7 +9064,7 @@ struct QueryWatch::Impl {
     }
     std::map<SubscriptionId, Subscription> subscriptions;
     // Reverse index: table name → subscription IDs that depend on it.
-    std::unordered_map<std::string, std::set<SubscriptionId>> table_subs;
+    detail::TableSubscriptions table_subs;
     // Program index: table → compiled VM programs per subscription.
     detail::ProgramIndex prog_index;
     // Subscriptions registered since last notify — need initial evaluation.
@@ -9367,7 +9460,7 @@ std::vector<QueryResult> QueryWatch::notify(
     return impl_->evaluate_invalidated(affected_tables, &changeset_data);
 }
 
-bool QueryWatch::empty() const {
+bool QueryWatch::empty() const noexcept {
     return impl_->subscriptions.empty();
 }
 
@@ -9500,9 +9593,12 @@ int count_set_ops(const detail::RANode* node) {
 /// For each scan of a table, the literal comparisons on that table found
 /// on the way down to it. Every one of them must hold for a row to reach
 /// the query's result.
+using ScanPredicates =
+    detail::NameMap<std::vector<std::vector<detail::ResolvedPredicate>>>;
+
 void scan_predicates(
         const detail::RANode* node, std::vector<detail::ResolvedPredicate> above,
-        std::map<std::string, std::vector<std::vector<detail::ResolvedPredicate>>>& out) {
+        ScanPredicates& out) {
     using detail::RANode;
     if (!node) return;
     switch (node->kind) {
@@ -9510,7 +9606,7 @@ void scan_predicates(
         const auto& table = static_cast<const detail::RAScan*>(node)->table;
         std::vector<detail::ResolvedPredicate> mine;
         for (auto& p : above) {
-            if (p.table == table) mine.push_back(std::move(p));
+            if (detail::same_name(p.table, table)) mine.push_back(std::move(p));
         }
         out[table].push_back(std::move(mine));
         break;
@@ -9588,7 +9684,7 @@ bool detail::comparisons_are_necessary(const std::string& sql, const RANode* ra)
     if (!ra) return false;
     auto shape = scan_query_shape(sql);
     if (shape.outer_join || shape.selects != 1 + count_set_ops(ra)) return false;
-    std::map<std::string, std::vector<std::vector<ResolvedPredicate>>> scans;
+    ScanPredicates scans;
     scan_predicates(ra, {}, scans);
     for (const auto& [table, times] : scans) {
         if (times.size() != 1) return false;
@@ -9625,7 +9721,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     // join (whose unmatched rows matter), no bound parameter (whose value
     // is not in the text), and one scan of the table (a self-join's other
     // side is not restricted).
-    std::map<std::string, std::vector<std::vector<detail::ResolvedPredicate>>> scans;
+    ScanPredicates scans;
     std::vector<detail::JoinEquality> joins;
     auto shape = scan_query_shape(sql);
     if (!shape.outer_join && !shape.parameters) {
@@ -9640,7 +9736,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         return it != scans.end() && it->second.size() == 1;
     };
 
-    std::map<std::string, ScopeClause> clauses;
+    detail::NameMap<ScopeClause> clauses;
     for (const auto& table : tables) {
         auto& clause = clauses[table];
         if (!scanned_once(table)) continue;
@@ -9670,12 +9766,12 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         return detail::step_row(idx.get()) ? std::string{} : name;
     };
     auto reaches = [&](const std::string& from, const std::string& to) {
-        std::set<std::string> seen;
+        detail::NameSet seen;
         std::vector<std::string> todo{from};
         while (!todo.empty()) {
             auto table = std::move(todo.back());
             todo.pop_back();
-            if (table == to) return true;
+            if (detail::same_name(table, to)) return true;
             if (!seen.insert(table).second) continue;
             for (const auto& f : clauses[table].follows) todo.push_back(f.parent);
         }
@@ -9689,18 +9785,19 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
                 const auto& column = swap ? eq.right_column : eq.left_column;
                 const auto& parent = swap ? eq.left_table : eq.right_table;
                 const auto& key = swap ? eq.left_column : eq.right_column;
-                if (child == parent || !scanned_once(child) || !scanned_once(parent) ||
+                if (detail::same_name(child, parent) ||
+                    !scanned_once(child) || !scanned_once(parent) ||
                     !clauses.contains(child) || !clauses.contains(parent)) {
                     continue;
                 }
                 const auto& pc = clauses[parent];
                 if (pc.terms.empty() && pc.follows.empty()) continue;
                 auto alias = rowid_alias(parent);
-                if (alias.empty() || sqlite3_stricmp(alias.c_str(), key.c_str()) != 0) continue;
+                if (alias.empty() || !detail::same_name(alias, key)) continue;
                 auto& follows = clauses[child].follows;
                 bool have = std::any_of(follows.begin(), follows.end(), [&](const auto& f) {
-                    return f.parent == parent &&
-                           sqlite3_stricmp(f.column.c_str(), column.c_str()) == 0;
+                    return detail::same_name(f.parent, parent) &&
+                           detail::same_name(f.column, column);
                 });
                 if (have || reaches(parent, child)) continue;
                 follows.push_back({column, parent});
@@ -9891,10 +9988,17 @@ Scope scope_from_json(std::string_view text) {
 }
 
 Scope scope_union(const Scope& a, const Scope& b) {
+    // A scope names its tables as its author did (JSON from a binding, or
+    // a query's text), and two scopes for one database need not agree on
+    // the spelling. Each name is one table to the master that compiles
+    // the result, whatever its case, so it is one table here (Astra
+    // review, 2026-12-14: `A` following `B` in one scope and `b`
+    // following `a` in the other were four tables and no cycle, and the
+    // master refused the union).
     Scope out = a;
     for (const auto& t : b.tables) {
         auto it = std::find_if(out.tables.begin(), out.tables.end(),
-            [&](const TableScope& o) { return o.table == t.table; });
+            [&](const TableScope& o) { return detail::same_name(o.table, t.table); });
         if (it == out.tables.end()) {
             out.tables.push_back(t);
         } else {
@@ -9906,15 +10010,15 @@ Scope scope_union(const Scope& a, const Scope& b) {
     // cycle, which no master will compile. Dropping a follow only widens
     // its clause, so drop the ones that close a cycle.
     auto reaches = [&](const std::string& from, const std::string& to) {
-        std::set<std::string> seen;
+        detail::NameSet seen;
         std::vector<std::string> todo{from};
         while (!todo.empty()) {
             auto table = std::move(todo.back());
             todo.pop_back();
-            if (table == to) return true;
+            if (detail::same_name(table, to)) return true;
             if (!seen.insert(table).second) continue;
             for (const auto& t : out.tables) {
-                if (t.table != table) continue;
+                if (!detail::same_name(t.table, table)) continue;
                 for (const auto& clause : t.any_of) {
                     for (const auto& f : clause.follows) todo.push_back(f.parent);
                 }
@@ -10857,12 +10961,20 @@ struct Replica::Impl {
     std::map<Seq, ChangesetMsg> held;
     /// A master far ahead of a replica that never goes Live must not grow
     /// this without limit. When one more arrives the highest is shed: the
-    /// lowest are the ones that apply next, and a higher one is found
-    /// again by the gap it leaves or by the next round, which answers for
-    /// everything before it (Hold in formal/Sync.tla). Turning the arrival
-    /// away instead kept a buffer of changesets past a gap and refused the
-    /// one that filled it, round after round (Gemini review, 2026-12-14).
+    /// lowest are the ones that apply next (Hold in formal/Sync.tla).
+    /// Turning the arrival away instead kept a buffer of changesets past a
+    /// gap and refused the one that filled it, round after round (Gemini
+    /// review, 2026-12-14).
     static constexpr std::size_t kMaxHeldChangesets = 64;
+    /// The highest sequence shed from `held` since it was last dropped, or
+    /// 0. The next round answers for it, and so does a diff that reaches
+    /// it. A replica that goes Live below it has neither, and on a
+    /// transport that does not keep order nothing else brings the changeset
+    /// back: after the held ones are released the machine is shown this
+    /// sequence (recv_shed) and starts a round if the replica is short of
+    /// it (Astra review, 2026-12-14: forgotten, it left a replica Live
+    /// behind a master that had stopped writing).
+    Seq shed = 0;
     /// Said once each time the buffer fills, not for every changeset shed.
     bool held_full_logged = false;
 
@@ -10923,7 +11035,7 @@ struct Replica::Impl {
             out += (first ? "" : ",") + std::to_string(seq);
             first = false;
         }
-        return out + "]}";
+        return out + "],\"shed\":" + std::to_string(shed) + "}";
     }
 
     void init() {
@@ -11762,15 +11874,16 @@ struct Replica::Impl {
                 const auto& m = std::get<ChangesetMsg>(*msg);
                 held[m.seq] = m;
                 if (held.size() > kMaxHeldChangesets) {
-                    const Seq shed = std::prev(held.end())->first;
+                    const Seq highest = std::prev(held.end())->first;
                     held.erase(std::prev(held.end()));
+                    shed = std::max(shed, highest);
                     if (!held_full_logged) {
                         held_full_logged = true;
                         SQLPIPE_LOG(config.on_log, LogLevel::Warn,
                                     "holding {} changesets that arrived before this replica "
-                                    "is Live; shedding the highest (seq {}), which the next "
-                                    "round or the gap it leaves brings back",
-                                    held.size(), shed);
+                                    "is Live; shedding the highest (seq {}). If the replica "
+                                    "goes Live below it, a round brings it back",
+                                    held.size(), highest);
                     }
                 }
                 break;
@@ -11782,8 +11895,12 @@ struct Replica::Impl {
                 held.erase(in.seq);
                 if (held.empty()) held_full_logged = false;
                 break;
+            case K::forget_shed:
+                shed = 0;
+                break;
             case K::drop_held:
                 held.clear();
+                shed = 0;
                 held_full_logged = false;
                 break;
             case K::rethrow:
@@ -11813,6 +11930,14 @@ struct Replica::Impl {
                                     more.messages.begin(), more.messages.end());
                 out.changes.insert(out.changes.end(),
                                    more.changes.begin(), more.changes.end());
+            }
+            // Then what was shed. A round started above has dropped it.
+            if (shed != 0) {
+                machine::ReplicaInput shed_in;
+                shed_in.seq = shed;
+                auto more = dispatch(machine::ReplicaEvent::recv_shed, shed_in, nullptr);
+                out.messages.insert(out.messages.end(),
+                                    more.messages.begin(), more.messages.end());
             }
         }
         return out;
@@ -12114,11 +12239,11 @@ void Replica::rollback_prediction() {
     (void)end_prediction();
 }
 
-std::size_t Replica::prediction_queue_size() const {
+std::size_t Replica::prediction_queue_size() const noexcept {
     return impl_->prediction_queue.size();
 }
 
-bool Replica::queues_while_predicting() const {
+bool Replica::queues_while_predicting() const noexcept {
     return impl_->config.queue_while_predicting;
 }
 
@@ -12164,7 +12289,7 @@ void Replica::set_scope(std::optional<Scope> scope) {
 
 const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
 
-Seq Replica::current_seq() const {
+Seq Replica::current_seq() const noexcept {
     return impl_->vars.seq;
 }
 
@@ -12195,7 +12320,7 @@ SchemaVersion Replica::schema_version() const {
     return detail::compute_schema_fingerprint(impl_->db, f);
 }
 
-Replica::State Replica::state() const {
+Replica::State Replica::state() const noexcept {
     return impl_->state;
 }
 
@@ -12341,7 +12466,7 @@ struct Peer::Impl {
             std::set<std::string> resolved;
             for (const auto& pattern : config.owned_tables) {
                 for (const auto& table : all) {
-                    if (sqlite3_strglob(pattern.c_str(), table.c_str()) == 0)
+                    if (detail::pattern_owns(pattern, table, /*exact=*/true))
                         resolved.insert(table);
                 }
             }
@@ -12354,10 +12479,7 @@ struct Peer::Impl {
         std::set<std::string> resolved;
         for (const auto& pattern : config.owned_tables) {
             for (const auto& table : all) {
-                // A glob is matched by case; a pattern that is a table's
-                // name owns that table however it spells it.
-                if (detail::same_name(pattern, table) ||
-                    sqlite3_strglob(pattern.c_str(), table.c_str()) == 0) {
+                if (detail::pattern_owns(pattern, table, /*exact=*/false)) {
                     resolved.insert(table);
                 }
             }
@@ -12748,7 +12870,7 @@ void Peer::reset() {
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
 }
 
-Peer::State Peer::state() const { return impl_->public_state(); }
+Peer::State Peer::state() const noexcept { return impl_->public_state(); }
 
 SyncStatus Peer::sync_status() const {
     switch (impl_->public_state()) {
@@ -12766,11 +12888,11 @@ std::size_t Peer::subscription_count() const {
     return impl_->replica->subscription_count();
 }
 
-const std::set<std::string>& Peer::owned_tables() const {
+const std::set<std::string>& Peer::owned_tables() const noexcept {
     return impl_->my_tables;
 }
 
-const std::set<std::string>& Peer::remote_tables() const {
+const std::set<std::string>& Peer::remote_tables() const noexcept {
     return impl_->their_tables;
 }
 
@@ -12969,9 +13091,14 @@ void sync_handshake(Master& master, Relay& relay) {
 
 // C entry point for bindings that drive sqlift themselves (the Go
 // wrapper's Migrate): the same reconciliation Database applies before an
-// open-time migration.
-extern "C" void sqlpipe_reconcile_schema_hash(sqlite3* db) {
-    sqlpipe::detail::reconcile_schema_hash(db);
+// open-time migration. Returns 0, or an ErrorCode with *err_msg set to a
+// message the caller frees (sqlift_free, or free).
+extern "C" int sqlpipe_reconcile_schema_hash(sqlite3* db, char** err_msg) {
+    auto failure = sqlpipe::detail::guard([&] {
+        sqlpipe::detail::reconcile_schema_hash(db);
+    });
+    *err_msg = failure.msg;
+    return failure.code;
 }
 
 // ── BUNDLED DEPENDENCIES (auto-generated by scripts/bundle-deps.sh) ──

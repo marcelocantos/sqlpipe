@@ -91,20 +91,20 @@ using namespace sqlpipe::ffi;
 sqlpipe_buf to_buf(Buf&& v) {
     if (v.empty()) return {nullptr, 0};
     // checked_malloc throws std::bad_alloc on failure so the enclosing
-    // try/catch returns a clean error instead of memcpy dereferencing null (F9).
+    // guard returns a clean error instead of memcpy dereferencing null (F9).
     auto* p = static_cast<uint8_t*>(sqlpipe::detail::checked_malloc(v.size()));
     std::memcpy(p, v.data(), v.size());
     return {p, v.size()};
 }
 
-sqlpipe_error ok() { return {0, nullptr}; }
-
-sqlpipe_error make_error(const sqlpipe::Error& e) {
-    return {static_cast<int>(e.code()), strdup(e.what())};
-}
-
-sqlpipe_error make_error(int code, const char* msg) {
-    return {code, strdup(msg)};
+// Every entry point whose work can throw runs it in here, so the failure
+// reaches JavaScript as a code and a message. See "The foreign boundary"
+// in sqlpipe.h; scripts/check-code.py holds this file to it.
+template <typename Body>
+int guard(sqlpipe_error* err, Body&& body) noexcept {
+    auto failure = sqlpipe::detail::guard(std::forward<Body>(body));
+    *err = {failure.code, failure.msg};
+    return failure.code;
 }
 
 // Convert callback + context to C++ config helpers.
@@ -368,15 +368,12 @@ void sqlpipe_db_free_serialized(uint8_t* data) {
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_db_query(sqlite3* db, const char* sql,
                      sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto qr = sqlpipe::query(db, sql);
         Buf b;
         encode_query_result(b, qr);
         *out = to_buf(std::move(b));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // ── Result accessors ────────────────────────────────────────────
@@ -405,23 +402,14 @@ int sqlpipe_master_new(
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
     sqlpipe_master** out, sqlpipe_error* err) {
-    try {
+    *out = nullptr;
+    return guard(err, [&] {
         *out = new sqlpipe_master(db, to_master_config(
             table_filter, table_filter_count, seq_key, bucket_size,
             on_progress, progress_ctx,
             on_schema_mismatch, schema_mismatch_ctx,
             on_log, log_ctx));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        *err = make_error(e);
-        return e.code() == sqlpipe::ErrorCode::Ok ? 1 : static_cast<int>(e.code());
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        *err = make_error(1, e.what());
-        return 1;
-    }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -429,13 +417,10 @@ void sqlpipe_master_free(sqlpipe_master* m) { delete m; }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_master_flush(sqlpipe_master* m, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msgs = m->impl.flush();
         *out = to_buf(encode_messages(msgs));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -443,25 +428,24 @@ int sqlpipe_master_handle_message(
     sqlpipe_master* m,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         auto resp = m->impl.handle_message(msg);
         *out = to_buf(encode_messages(resp));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
-    return m->impl.current_seq();
+    return SQLPIPE_NOTHROW(m->impl.current_seq());
 }
 
 EMSCRIPTEN_KEEPALIVE
-void sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out) {
-    *out = to_buf(Buf(m->impl.schema_version()));
+int sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out, sqlpipe_error* err) {
+    return guard(err, [&] {
+        *out = to_buf(Buf(m->impl.schema_version()));
+    });
 }
 
 // ── Replica ─────────────────────────────────────────────────────
@@ -478,7 +462,8 @@ int sqlpipe_replica_new(
     int scope_from_subscriptions,
     int schema_policy, int protocol_version,
     sqlpipe_replica** out, sqlpipe_error* err) {
-    try {
+    *out = nullptr;
+    return guard(err, [&] {
         auto config = to_replica_config(
             on_conflict, conflict_ctx,
             table_filter, table_filter_count, seq_key, bucket_size,
@@ -491,17 +476,7 @@ int sqlpipe_replica_new(
             config.protocol_version = static_cast<std::uint32_t>(protocol_version);
         }
         *out = new sqlpipe_replica(db, std::move(config));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        *err = make_error(e);
-        return static_cast<int>(e.code());
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        *err = make_error(1, e.what());
-        return 1;
-    }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -509,28 +484,22 @@ void sqlpipe_replica_free(sqlpipe_replica* r) { delete r; }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_hello(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto hello_out = r->impl.hello();
         auto wire = sqlpipe::serialize(hello_out.msg);
         *out = to_buf(Buf(wire.begin(), wire.end()));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // Start a convergence round: one serialized BucketHashesMsg. Needs no
 // handshake first, and may be called in any state.
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msgs = r->impl.converge();
         auto wire = sqlpipe::serialize(msgs.at(0).msg);
         *out = to_buf(Buf(wire.begin(), wire.end()));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // ── Scoped replication ──────────────────────────────────────────
@@ -540,38 +509,29 @@ int sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error
 // scope_json == NULL goes back to holding everything.
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         r->impl.set_scope(scope_json
             ? std::optional<sqlpipe::Scope>(sqlpipe::scope_from_json(scope_json))
             : std::nullopt);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // The replica's scope as JSON; an empty buffer when it has none.
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         const auto& scope = r->impl.scope();
         std::string json = scope ? sqlpipe::scope_to_json(*scope) : std::string{};
         *out = to_buf(Buf(json.begin(), json.end()));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         std::string json = sqlpipe::scope_to_json(sqlpipe::scope_of_query(db, sql));
         *out = to_buf(Buf(json.begin(), json.end()));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // limit_json and fixed_json are scopes or NULL. Free the view before its master.
@@ -580,15 +540,12 @@ int sqlpipe_master_view_new(
     sqlpipe_master* m, const char* limit_json, const char* fixed_json,
     sqlpipe_master_view** out, sqlpipe_error* err) {
     *out = nullptr;
-    try {
+    return guard(err, [&] {
         sqlpipe::MasterViewConfig cfg;
         if (limit_json) cfg.limit = sqlpipe::scope_from_json(limit_json);
         if (fixed_json) cfg.fixed = sqlpipe::scope_from_json(fixed_json);
         *out = new sqlpipe_master_view(m->impl, std::move(cfg));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -599,14 +556,11 @@ int sqlpipe_master_view_handle_message(
     sqlpipe_master_view* v,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         *out = to_buf(encode_messages(v->impl.handle_message(msg)));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // This replica's share of a flush. `flushed` is the flushed messages end
@@ -616,7 +570,7 @@ int sqlpipe_master_view_filter(
     sqlpipe_master_view* v,
     const uint8_t* flushed, size_t flushed_len,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         std::vector<sqlpipe::OutMessage> msgs;
         for (size_t pos = 0; pos < flushed_len;) {
             if (flushed_len - pos < 4) {
@@ -637,15 +591,12 @@ int sqlpipe_master_view_filter(
             pos += total;
         }
         *out = to_buf(encode_messages(v->impl.filter(msgs)));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_master_view_scoped(sqlpipe_master_view* v) {
-    return v->impl.scoped() ? 1 : 0;
+    return SQLPIPE_NOTHROW(v->impl.scoped()) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -653,57 +604,52 @@ int sqlpipe_replica_handle_message(
     sqlpipe_replica* r,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msg = sqlpipe::deserialize(
             std::span<const uint8_t>(msg_data, msg_len));
         auto hr = r->impl.handle_message(msg);
         *out = to_buf(encode_handle_result(hr));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_subscribe(
     sqlpipe_replica* r, const char* sql,
     uint64_t* out_id, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         *out_id = r->impl.subscribe(sql);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         r->impl.unsubscribe(id);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
-void sqlpipe_replica_reset(sqlpipe_replica* r) {
-    r->impl.reset();
+int sqlpipe_replica_reset(sqlpipe_replica* r, sqlpipe_error* err) {
+    return guard(err, [&] {
+        r->impl.reset();
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r) {
-    return static_cast<uint8_t>(r->impl.state());
+    return static_cast<uint8_t>(SQLPIPE_NOTHROW(r->impl.state()));
 }
 
 EMSCRIPTEN_KEEPALIVE
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r) {
-    return r->impl.current_seq();
+    return SQLPIPE_NOTHROW(r->impl.current_seq());
 }
 
 EMSCRIPTEN_KEEPALIVE
-void sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out) {
-    *out = to_buf(Buf(r->impl.schema_version()));
+int sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out, sqlpipe_error* err) {
+    return guard(err, [&] {
+        *out = to_buf(Buf(r->impl.schema_version()));
+    });
 }
 
 // ── Peer ────────────────────────────────────────────────────────
@@ -720,7 +666,8 @@ int sqlpipe_peer_new(
     sqlpipe_log_fn on_log, int log_ctx,
     int schema_policy,
     sqlpipe_peer** out, sqlpipe_error* err) {
-    try {
+    *out = nullptr;
+    return guard(err, [&] {
         auto config = to_peer_config(
             owned_tables, owned_table_count,
             table_filter, table_filter_count,
@@ -731,17 +678,7 @@ int sqlpipe_peer_new(
             on_log, log_ctx);
         if (schema_policy != 0) config.schema_policy = sqlpipe::SchemaPolicy::Adopt;
         *out = new sqlpipe_peer(db, std::move(config));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) {
-        *out = nullptr;
-        *err = make_error(e);
-        return static_cast<int>(e.code());
-    } catch (const std::exception& e) {
-        *out = nullptr;
-        *err = make_error(1, e.what());
-        return 1;
-    }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -749,24 +686,18 @@ void sqlpipe_peer_free(sqlpipe_peer* p) { delete p; }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_peer_start(sqlpipe_peer* p, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msgs = p->impl.start();
         *out = to_buf(encode_peer_messages(msgs));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_peer_flush(sqlpipe_peer* p, sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msgs = p->impl.flush();
         *out = to_buf(encode_peer_messages(msgs));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -774,54 +705,50 @@ int sqlpipe_peer_handle_message(
     sqlpipe_peer* p,
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         auto msg = sqlpipe::deserialize_peer(
             std::span<const uint8_t>(msg_data, msg_len));
         auto phr = p->impl.handle_message(msg);
         *out = to_buf(encode_peer_handle_result(phr));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_peer_subscribe(
     sqlpipe_peer* p, const char* sql,
     uint64_t* out_id, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         *out_id = p->impl.subscribe(sql);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         p->impl.unsubscribe(id);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
-void sqlpipe_peer_reset(sqlpipe_peer* p) {
-    p->impl.reset();
+int sqlpipe_peer_reset(sqlpipe_peer* p, sqlpipe_error* err) {
+    return guard(err, [&] {
+        p->impl.reset();
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 uint8_t sqlpipe_peer_state(sqlpipe_peer* p) {
-    return static_cast<uint8_t>(p->impl.state());
+    return static_cast<uint8_t>(SQLPIPE_NOTHROW(p->impl.state()));
 }
 
 // ── QueryWatch ──────────────────────────────────────────────────
 
 EMSCRIPTEN_KEEPALIVE
-sqlpipe_query_watch* sqlpipe_query_watch_new(sqlite3* db) {
-    return new sqlpipe_query_watch(db);
+int sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out, sqlpipe_error* err) {
+    *out = nullptr;
+    return guard(err, [&] {
+        *out = new sqlpipe_query_watch(db);
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -831,17 +758,16 @@ EMSCRIPTEN_KEEPALIVE
 int sqlpipe_query_watch_subscribe(
     sqlpipe_query_watch* w, const char* sql,
     uint64_t* out_id, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         *out_id = w->impl.subscribe(sql);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
-void sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id) {
-    w->impl.unsubscribe(id);
+int sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id, sqlpipe_error* err) {
+    return guard(err, [&] {
+        w->impl.unsubscribe(id);
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -849,7 +775,7 @@ int sqlpipe_query_watch_notify(
     sqlpipe_query_watch* w,
     const char** tables, size_t table_count,
     sqlpipe_buf* out, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         std::set<std::string> ts;
         for (size_t i = 0; i < table_count; ++i)
             ts.insert(tables[i]);
@@ -858,15 +784,12 @@ int sqlpipe_query_watch_notify(
         put_u32(b, static_cast<uint32_t>(results.size()));
         for (auto& qr : results) encode_query_result(b, qr);
         *out = to_buf(std::move(b));
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_query_watch_empty(sqlpipe_query_watch* w) {
-    return w->impl.empty() ? 1 : 0;
+    return SQLPIPE_NOTHROW(w->impl.empty()) ? 1 : 0;
 }
 
 // ── Sync handshake (convenience) ────────────────────────────────
@@ -874,23 +797,17 @@ int sqlpipe_query_watch_empty(sqlpipe_query_watch* w) {
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_sync_handshake(
     sqlpipe_master* m, sqlpipe_replica* r, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         sqlpipe::sync_handshake(m->impl, r->impl);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
 int sqlpipe_sync_handshake_peer(
     sqlpipe_peer* client, sqlpipe_peer* server, sqlpipe_error* err) {
-    try {
+    return guard(err, [&] {
         sqlpipe::sync_handshake(client->impl, server->impl);
-        *err = ok();
-        return 0;
-    } catch (const sqlpipe::Error& e) { *err = make_error(e); return static_cast<int>(e.code()); }
-      catch (const std::exception& e) { *err = make_error(1, e.what()); return 1; }
+    });
 }
 
 // ── Version ─────────────────────────────────────────────────────
@@ -902,7 +819,7 @@ const char* sqlpipe_version() {
 
 EMSCRIPTEN_KEEPALIVE
 uint32_t sqlpipe_protocol_version() {
-    return sqlpipe::kProtocolVersion;
+    return SQLPIPE_NOTHROW(sqlpipe::kProtocolVersion);
 }
 
 } // extern "C"

@@ -149,7 +149,9 @@ replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (o
 // (a constraint) clears the replicated tables and starts a round from empty,
 // once; a second refusal, or any other failure, leaves Error with the rows
 // as they were. A sequence gap starts a round, whose answer brings the
-// missing changesets; nothing is held across the start of a round.
+// missing changesets; nothing is held across the start of a round. A
+// replica that had to shed a held changeset starts a round if it goes
+// Live without it.
 
 // Preferred reconnect: converge() — no HelloMsg required
 auto buckets = replica.converge();             // vector<OutMessage> (BucketHashesMsg)
@@ -338,7 +340,9 @@ client.reset();                          // return to Init for reconnect
 ```
 
 `PeerConfig`:
-- `owned_tables` — tables this side wants to own; supports glob patterns
+- `owned_tables` — tables this side wants to own. An entry with `*`, `?`
+  or `[` is a GLOB (matched by case); any other is a table's name, in any
+  case SQLite takes for it
 - `approve_ownership` — server-side callback; non-null marks this peer as
   server. `nullptr` = auto-approve.
 - `on_conflict` — forwarded to internal Replica

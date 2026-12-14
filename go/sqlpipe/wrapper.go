@@ -19,7 +19,7 @@ char* sqldeep_transpile(const char* input, char** err_msg, int* err_line, int* e
 void sqldeep_free(void* ptr);
 int sqldeep_register_sqlite(sqlite3* db);
 
-void sqlpipe_reconcile_schema_hash(sqlite3* db);
+int sqlpipe_reconcile_schema_hash(sqlite3* db, char** err_msg);
 
 #include "internal/c/sqlift.h"
 // sqlpipe shim over the canonical sqlift C API.
@@ -186,7 +186,12 @@ func (d *Database) Migrate(schemaDDL string) error {
 	// sqlpipe's own tables (_sqlpipe_meta) appear after the first
 	// migration; without this the next migration of an existing store is
 	// refused as drift. See reconcile_schema_hash in dist/sqlpipe.cpp.
-	C.sqlpipe_reconcile_schema_hash(d.db)
+	var reconcileMsg *C.char
+	if code := C.sqlpipe_reconcile_schema_hash(d.db, &reconcileMsg); code != 0 {
+		msg := C.GoString(reconcileMsg)
+		C.free(unsafe.Pointer(reconcileMsg))
+		return &Error{Code: ErrorCode(code), Msg: "failed to reconcile the recorded schema hash: " + msg}
+	}
 
 	errMsg = nil
 	rc := C.sqlift_apply(sdb, planJSON,
@@ -726,6 +731,18 @@ func convertError(e C.sqlpipe_error) error {
 	err := &Error{Code: ErrorCode(e.code), Msg: C.GoString(e.msg)}
 	C.sqlpipe_free_error(e)
 	return err
+}
+
+// mustOK is for a method whose signature has no error to return (Reset,
+// SchemaVersion, QueryWatch.Unsubscribe). The C++ behind each can fail:
+// a query on the database, a log callback, an allocation. A failure there
+// used to leave the C++ as an exception with no Go frame to land in, and
+// ended the process. It now panics with the *Error, which says what
+// failed and which a caller can recover.
+func mustOK(e C.sqlpipe_error) {
+	if err := convertError(e); err != nil {
+		panic(err)
+	}
 }
 
 // ── Message buffer decoding ─────────────────────────────────────
@@ -1274,7 +1291,8 @@ func (m *Master) CurrentSeq() Seq {
 
 // SchemaVersion returns the current schema fingerprint (opaque bytes).
 func (m *Master) SchemaVersion() SchemaVersion {
-	buf := C.sqlpipe_master_schema_version(m.ptr)
+	var buf C.sqlpipe_buf
+	mustOK(C.sqlpipe_master_schema_version(m.ptr, &buf))
 	defer C.sqlpipe_free_buf(buf)
 	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)))
 }
@@ -1452,7 +1470,7 @@ func (r *Replica) Unsubscribe(id SubscriptionID) error {
 }
 
 // Reset returns to Init state for reconnection.
-func (r *Replica) Reset() { C.sqlpipe_replica_reset(r.ptr) }
+func (r *Replica) Reset() { mustOK(C.sqlpipe_replica_reset(r.ptr)) }
 
 // State returns the current replica state.
 func (r *Replica) State() ReplicaState {
@@ -1466,7 +1484,8 @@ func (r *Replica) CurrentSeq() Seq {
 
 // SchemaVersion returns the current schema fingerprint (opaque bytes).
 func (r *Replica) SchemaVersion() SchemaVersion {
-	buf := C.sqlpipe_replica_schema_version(r.ptr)
+	var buf C.sqlpipe_buf
+	mustOK(C.sqlpipe_replica_schema_version(r.ptr, &buf))
 	defer C.sqlpipe_free_buf(buf)
 	return SchemaVersion(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)))
 }
@@ -1634,7 +1653,7 @@ func (p *Peer) HandleMessage(msg PeerMessage) (PeerHandleResult, error) {
 }
 
 // Reset returns to Init state for reconnection.
-func (p *Peer) Reset() { C.sqlpipe_peer_reset(p.ptr) }
+func (p *Peer) Reset() { mustOK(C.sqlpipe_peer_reset(p.ptr)) }
 
 // State returns the current peer state.
 func (p *Peer) State() PeerState {

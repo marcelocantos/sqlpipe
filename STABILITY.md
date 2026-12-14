@@ -42,7 +42,9 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   past a gap when the replica goes Live starts a round too, rather than
   waiting for the next live changeset. Every round starts with nothing
   held, and a replica holding 64 changesets sheds the highest when another
-  arrives.
+  arrives. It remembers the highest it shed, and starts a round if it goes
+  Live below that. With `changeset_queue_size` above 64, a replay longer
+  than the buffer therefore takes one more round than it did.
 - A diff whose rows the replica's tables refuse (a constraint, or a foreign
   key left without its row) clears the replicated tables and starts a round
   from empty, once, with a warning. Any other failure (I/O, an interrupt, a
@@ -54,13 +56,26 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
 - `table_filter`, `owned_tables` and a `Scope` name a table, and a scope a
   column, in any case SQLite takes for the same name. A filter that named
   `users` for a table created as `Users` used to leave it out without a
-  word.
+  word. An `owned_tables` entry with `*`, `?` or `[` in it is a GLOB,
+  matched by case as before; one without is a name. Two scopes that spell
+  a table differently are merged by `scope_union` as one table, and a
+  query that reads one table under two spellings is narrowed (as a
+  subscription and by `scope_of_query`) as the self-join it is.
 - A complete diff is refused for a foreign key violation only when a
   replicated table is involved; rows of two of the application's own
   tables that already disagreed no longer clear the replicated ones.
 - Go: `Database.Query` with arguments, and `Database.Migrate`, return the
   error of a step that fails; `Query` used to return the rows read so far.
   Swift: `query` returns nil for it.
+- No failure inside the library ends a Go or Swift process any more. Go:
+  `Migrate` returns the error of a hash reconciliation that fails, and
+  `Reset`, `SchemaVersion` and `QueryWatch.Unsubscribe`, which have no
+  error to return, panic with the `*Error`. Swift: `SyncPeer.reset()`
+  logs it. TypeScript: `reset()`, `schemaVersion`, `new QueryWatch` and
+  `unsubscribe` throw `SqlpipeError`. C++: `current_seq()`, `state()`,
+  `scoped()`, `empty()`, `owned_tables()`, `remote_tables()`,
+  `prediction_queue_size()` and `queues_while_predicting()` are
+  `noexcept`.
 - `flush()` can return `ErrorMsg` entries among its messages, ahead of the
   changesets: `SchemaMismatch` when the master's schema changed, and
   `ResyncNeeded` when another connection committed. A Live replica that
@@ -178,7 +193,7 @@ Snapshot as of v0.39.0. Items annotated with stability assessments.
 |---|---|---|
 | `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
 | `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version` and `schema_policy` are new) |
-| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0; `on_changes` and `schema_policy` are new) |
+| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
 ### Constants
@@ -215,7 +230,7 @@ class Master {
     void exec(const std::string& sql);
     std::vector<OutMessage> flush();
     std::vector<OutMessage> handle_message(const Message& msg);
-    Seq current_seq() const;
+    Seq current_seq() const noexcept;
     SchemaVersion schema_version() const;
     HashStats hash_stats() const;
 };
@@ -243,16 +258,16 @@ class Replica {
     void commit_prediction();
     HandleResult end_prediction();
     void rollback_prediction();
-    std::size_t prediction_queue_size() const;
-    bool queues_while_predicting() const;
+    std::size_t prediction_queue_size() const noexcept;
+    bool queues_while_predicting() const noexcept;
     void reset();
-    Seq current_seq() const;
+    Seq current_seq() const noexcept;
     HashStats hash_stats() const;
     void set_scope(std::optional<Scope> scope);
     const std::optional<Scope>& scope() const;
     std::optional<Seq> observed_remote_seq() const;
     SchemaVersion schema_version() const;
-    State state() const;
+    State state() const noexcept;
     SyncStatus sync_status() const;
     std::size_t subscription_count() const;
 };
@@ -277,11 +292,11 @@ class Peer {
     SubscriptionId subscribe(const std::string& sql);
     void unsubscribe(SubscriptionId id);
     void reset();
-    State state() const;
+    State state() const noexcept;
     SyncStatus sync_status() const;
     std::size_t subscription_count() const;
-    const std::set<std::string>& owned_tables() const;
-    const std::set<std::string>& remote_tables() const;
+    const std::set<std::string>& owned_tables() const noexcept;
+    const std::set<std::string>& remote_tables() const noexcept;
 };
 ```
 
@@ -325,7 +340,7 @@ class QueryWatch {
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables);
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables,
                                     const Changeset& changeset_data);
-    bool empty() const;
+    bool empty() const noexcept;
     std::size_t subscription_count() const;
 };
 ```

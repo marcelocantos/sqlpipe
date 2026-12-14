@@ -180,10 +180,11 @@ commands:
   note_remote_seq: {desc: record the sequence the master reported}
   reply_error: {args: [code, text], desc: send ErrorMsg to the master}
   reply_stale_diff: {desc: 'send ErrorMsg: the DiffReady sequence is below this replica''s'}
-  hold_changeset: {desc: 'keep the changeset until the replica is Live (bounded; the highest is shed when full)'}
-  release_held: {desc: 'step each held changeset, in sequence order, as recv_held'}
+  hold_changeset: {desc: 'keep the changeset until the replica is Live (bounded; when full the highest is shed and its sequence remembered)'}
+  release_held: {desc: 'step each held changeset, in sequence order, as recv_held; then the highest sequence shed, if one was, as recv_shed'}
   forget_held: {desc: 'drop the held changeset this step was about'}
-  drop_held: {desc: 'drop every held changeset (a round answers for everything before it, so every round starts with this)'}
+  forget_shed: {desc: 'forget the sequence a full buffer shed'}
+  drop_held: {desc: 'drop every held changeset and the sequence shed (a round answers for everything before it, so every round starts with this)'}
   rethrow: {desc: rethrow the error the effect reported}
 
 events:
@@ -196,6 +197,7 @@ events:
   recv_diff_ready: {desc: DiffReadyMsg}
   recv_changeset: {desc: ChangesetMsg}
   recv_held: {desc: 'a changeset that arrived early and was held, now released'}
+  recv_shed: {desc: 'the highest sequence a full buffer shed, stepped after the held changesets on release'}
   recv_error: {desc: ErrorMsg}
   recv_other: {desc: a message a master never sends}
 
@@ -470,6 +472,18 @@ transitions:
       refused: {to: same, emits: [rethrow]}
       failed: {to: Error, emits: [rethrow]}
 
+  - name: changeset_early_stale
+    on: recv_changeset
+    from: '*'
+    guard: 'msg.seq <= seq'
+    to: same
+    desc: >-
+      Not Live, and the replica is already at or past this changeset. Its
+      sequence never goes back, so the changeset would be stale whenever
+      it was released: it is not held. Held, the copies a replay sends of
+      what the replica had just applied took the buffer's places (it keeps
+      the lowest), and the changesets after them were shed.
+
   - name: changeset_early
     on: recv_changeset
     from: '*'
@@ -528,6 +542,44 @@ transitions:
       Not Live any more. Nothing reaches here while every step that leaves
       Live from a release drops what is held or throws; it is what a
       released changeset does if one ever does not.
+
+  # ── What a full buffer shed, after the held changesets ──────────────
+  - name: shed_covered
+    on: recv_shed
+    from: [Live]
+    guard: 'msg.seq <= seq'
+    to: same
+    emits: [forget_shed]
+    desc: >-
+      The diff that made the replica Live, or the held changesets applied
+      after it, reach the changeset that was shed. On a transport that
+      keeps order this is every case: what arrives before a diff is at or
+      below the diff's sequence.
+
+  - name: shed_behind
+    on: recv_shed
+    from: [Live]
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [drop_held, send_bucket_hashes]
+    log: {level: Info, text: 'a changeset shed from the full buffer is past what was applied; converging'}
+    desc: >-
+      The replica went Live below a changeset it was sent and shed. The
+      master will not send it again by itself, and a master that stops
+      writing sends nothing that shows the gap: the replica sat Live on old
+      rows with nothing that said so (Astra review, 2026-12-14: 65
+      changesets delivered in reverse ahead of their diff). The replica
+      knows what it shed, so it asks: a round brings the rows over. The
+      master keeps nothing for this.
+
+  - name: shed_later
+    on: recv_shed
+    from: '*'
+    to: same
+    desc: >-
+      Not Live any more. Nothing reaches here while every step that leaves
+      Live from a release drops what is held, and the sequence shed with
+      it, or throws.
 
   # ── ErrorMsg ────────────────────────────────────────────────────────
   - name: error_stale

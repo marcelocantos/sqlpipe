@@ -63,6 +63,9 @@ Next ==
     \/ \E m_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, o_apply_changeset \in ReplicaApplyChangesetOutcomes, x_fresh_round \in 1..2 :
          Take("recv_held", [ReplicaNoInput EXCEPT !.seq = m_seq, !.schema_mismatch = m_schema_mismatch],
               [Base EXCEPT !.apply_changeset = o_apply_changeset, !.fresh_round = x_fresh_round])
+    \/ \E m_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
+         Take("recv_shed", [ReplicaNoInput EXCEPT !.seq = m_seq, !.schema_mismatch = m_schema_mismatch],
+              [Base EXCEPT !.fresh_round = x_fresh_round])
     \/ \E m_round \in 0..2, m_schema_mismatch \in BOOLEAN, m_resync_needed \in BOOLEAN, m_version_refusal \in BOOLEAN, o_resolve_schema \in ReplicaResolveSchemaOutcomes, x_fresh_round \in 1..2 :
          Take("recv_error", [ReplicaNoInput EXCEPT !.round = m_round, !.schema_mismatch = m_schema_mismatch, !.resync_needed = m_resync_needed, !.version_refusal = m_version_refusal],
               [Base EXCEPT !.resolve_schema = o_resolve_schema, !.fresh_round = x_fresh_round])

@@ -184,6 +184,7 @@ check_passes SyncLiveFaults
 check_passes SyncLiveRestart
 check_passes SyncLiveSchema
 check_passes SyncLiveOrdered
+check_passes SyncLiveOrderedEven
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
 # LiveMatchesHistory or SettledAgrees, whichever TLC's workers reach first.
@@ -340,7 +341,7 @@ check_mutant full-buffer-turns-away-the-gap SyncLiveOrdered "$never_converges" \
     ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "changeset_gap"' \
                    'cmds |-> <<"hold_changeset", "send_bucket_hashes">>, transition |-> "changeset_gap"' \
     Sync 'SheddingHighest == TRUE' 'SheddingHighest == FALSE' \
-    Sync '/\ Assert(RoundStartsHoldingNothing(step),' '/\ Assert(TRUE,'
+    Sync 'Assert(RoundStartsHoldingNothing(step),' 'Assert(TRUE,'
 
 # The order is what the run above rests on. A transport that delivers in
 # any order can hand a replica with room for one changeset the higher of
@@ -348,4 +349,31 @@ check_mutant full-buffer-turns-away-the-gap SyncLiveOrdered "$never_converges" \
 check_mutant bounded-buffer-any-order SyncLiveOrdered "$never_converges" \
     Sync 'IF ~Ordered \/ m.type = "NeedBuckets" THEN TRUE' 'IF TRUE THEN TRUE'
 
-echo "tlc: 20 configurations passed; 29 mutants failed as they must"
+# A held changeset past a gap starts a round from inside a release, a step
+# the executor takes within another step. A replica that keeps what it
+# holds there, and only there, converges all the same, so only the rule
+# catches it, and the rule was first asserted on the outer step alone
+# (Astra review, 2026-12-14). Under free reordering, where a held
+# changeset can sit past a gap.
+check_mutant held-gap-keeps-what-is-held SyncSafety \
+    "a round started with changesets still held" \
+    ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "held_gap"' \
+                   'cmds |-> <<"send_bucket_hashes">>, transition |-> "held_gap"'
+
+# The replica as it was at b9b2415: it forgets what its full buffer shed.
+# Two changesets arrive in reverse ahead of their diff at a replica with
+# room for one; it sheds the higher, applies the lower once Live, and sits
+# there one short of a master that has nothing more to send (Astra review,
+# 2026-12-14).
+shed_unknown="Error: Invariant LiveKnowsItIsBehind is violated."
+check_mutant shed-forgotten SyncSafety "$shed_unknown" \
+    Sync 'RemembersShed == TRUE' 'RemembersShed == FALSE'
+
+# A replica that remembers what it shed and does nothing about it.
+check_mutant shed-behind-waits SyncSafety "Error: Invariant " \
+    ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "shed_behind"' \
+                   'cmds |-> <<>>, transition |-> "shed_behind"' \
+    ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<>>, transition |-> "shed_behind"' \
+                   '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "shed_behind"'
+
+echo "tlc: 21 configurations passed; 32 mutants failed as they must"

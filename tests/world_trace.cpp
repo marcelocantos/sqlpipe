@@ -545,7 +545,7 @@ struct World {
           << ", m_unnoticed |-> " << tla(unnoticed) << ", m_escaped |-> " << tla(escaped)
           << ", m_escaped_ever |-> " << tla(escaped_ever) << ", m_schema |-> 0, m_cached |-> 0";
 
-        std::string state, vars, rows, usedv, held, alarms, schemas, ords;
+        std::string state, vars, rows, usedv, held, sheds, alarms, schemas, ords;
         for (int r = 0; r < kReplicas; ++r) {
             auto rp = rprobe(r);
             const std::string name = replica_name(r);
@@ -572,6 +572,7 @@ struct World {
                      ", dels |-> " + tla(it->second.second) + ", schema |-> 0]";
             }
             held += sep + "(" + name + " :> " + h + "})";
+            sheds += sep + "(" + name + " :> " + std::to_string(rp["shed"].get<Seq>()) + ")";
             alarms += sep + "(" + name + " :> " + tla(alarm[r]) + ")";
             schemas += sep + "(" + name + " :> 0)";
             // Ordered = FALSE: the links here deliver in any order, and
@@ -579,7 +580,8 @@ struct World {
             ords += sep + "(" + name + " :> 0)";
         }
         o << ", r_state |-> " << state << ", r_vars |-> " << vars << ", r_rows |-> " << rows
-          << ", r_used |-> " << usedv << ", r_held |-> " << held << ", r_alarm |-> " << alarms
+          << ", r_used |-> " << usedv << ", r_held |-> " << held << ", r_shed |-> " << sheds
+          << ", r_alarm |-> " << alarms
           << ", r_schema |-> " << schemas << ", m_ord |-> " << ords << ", net |-> {";
         for (auto it = net.begin(); it != net.end(); ++it) {
             o << (it == net.begin() ? "" : ", ") << it->second.record;

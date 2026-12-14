@@ -1,12 +1,15 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Faults the Gemini confirming review of the replica-faults work found
-// (2026-12-14), each from the reviewer's own reproduction at 8493b55, with
-// its class and the rule that closes it. Principles: docs/principles.md.
+// Faults the confirming reviews of the replica-faults work found, each
+// from the reviewer's own reproduction, with its class and the rule that
+// closes it: first Gemini's at 8493b55, then (from "second review" on)
+// Astra's at b9b2415, both 2026-12-14. Principles: docs/principles.md.
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <sqlite3.h>
@@ -21,6 +24,9 @@ extern bool world_probes;
 std::string probe_replica(sqlite3* db);
 std::string get_adoptable_schema_sql(sqlite3* db, const std::set<std::string>* filter);
 }
+
+// The entry point the Go wrapper's Migrate calls.
+extern "C" int sqlpipe_reconcile_schema_hash(sqlite3* db, char** err_msg);
 
 namespace {
 
@@ -99,6 +105,32 @@ struct Logs {
         return n;
     }
 };
+
+// A replica made while one of these lives can be asked what it holds.
+struct Probes {
+    Probes() { detail::world_probes = true; }
+    ~Probes() { detail::world_probes = false; }
+};
+
+nlohmann::json probe(sqlite3* db) {
+    return nlohmann::json::parse(detail::probe_replica(db));
+}
+
+// The same link as pump, to a master seen through a view.
+void pump_view(MasterView& view, Replica& replica, std::vector<OutMessage> to_master) {
+    for (int exchange = 0; exchange < 16 && !to_master.empty(); ++exchange) {
+        std::vector<OutMessage> to_replica;
+        for (auto& out : to_master) {
+            auto replies = view.handle_message(wire(out.msg));
+            to_replica.insert(to_replica.end(), replies.begin(), replies.end());
+        }
+        to_master.clear();
+        for (auto& out : to_replica) {
+            auto hr = replica.handle_message(wire(out.msg));
+            to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
+        }
+    }
+}
 
 const char* kRows = "SELECT coalesce(group_concat(id, ','), 'empty') FROM (SELECT id FROM t ORDER BY id)";
 
@@ -186,19 +218,22 @@ TEST_CASE("confirming review: a master queue longer than the replica's buffer st
     auto cost = pump(p.master, p.replica, round);
     CHECK(cost.error.empty());
     // The first round's diff arrives ahead of the replay, and what was
-    // held then is past the gap; the second starts empty and ends Live.
-    CHECK(cost.rounds == 2);  // 8493b55: never ends
+    // held then is past the gap; the second starts empty. Its replay is
+    // longer than the buffer, so the replica goes Live below a changeset
+    // it shed and cannot tell that the same replay is about to deliver it:
+    // a third round brings the rest. (b9b2415 ended in two, by forgetting
+    // what it shed, which left a replica stale when nothing was on its
+    // way: see "second review: a replica that shed a changeset" below.
+    // 8493b55 never ended.) A queue no longer than the buffer, as by
+    // default, never sheds on a link that delivers in order.
+    CHECK(cost.rounds == 3);
     CHECK(p.replica.state() == Replica::State::Live);
     CHECK(p.replica.current_seq() == p.master.current_seq());
     CHECK(p.rdb.text("SELECT CAST(count(*) AS TEXT) FROM t") == "70");
 }
 
 TEST_CASE("confirming review: a full buffer keeps the lowest changesets and says so once") {
-    // A replica made while this is set can be asked what it holds.
-    struct Probes {
-        Probes() { detail::world_probes = true; }
-        ~Probes() { detail::world_probes = false; }
-    } probes;
+    Probes probes;
     Logs logs;
     ReplicaConfig rc;
     rc.on_log = logs.callback();
@@ -210,15 +245,17 @@ TEST_CASE("confirming review: a full buffer keeps the lowest changesets and says
     for (int id = 70; id >= 2; --id) {
         for (auto& out : p.write(id)) p.replica.handle_message(wire(out.msg));
     }
-    auto held = nlohmann::json::parse(detail::probe_replica(p.rdb.db))["held"];
+    auto held = probe(p.rdb.db)["held"];
     REQUIRE(held.size() == 64);
     CHECK(held.front().get<Seq>() == 2);
     CHECK(held.back().get<Seq>() == 65);
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 70);  // the highest it shed
     CHECK(logs.count(LogLevel::Warn, "shedding the highest") == 1);
 
-    // The next round starts with nothing held.
+    // The next round starts with nothing held, and answers for what was shed.
     REQUIRE(p.replica.converge().size() == 1);
-    CHECK(nlohmann::json::parse(detail::probe_replica(p.rdb.db))["held"].empty());
+    CHECK(probe(p.rdb.db)["held"].empty());
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 0);
 }
 
 // Class: two spellings of one name compared byte for byte. SQLite takes
@@ -305,20 +342,8 @@ TEST_CASE("confirming review: a scope names tables and columns in any case") {
     scope.where("notes", {}, {{"room_id", "rooms"}});
     replica.set_scope(scope);
 
-    std::vector<OutMessage> to_master = replica.converge();
-    for (int guard = 0; guard < 16 && !to_master.empty(); ++guard) {
-        std::vector<OutMessage> to_replica;
-        for (auto& out : to_master) {
-            auto replies = view.handle_message(wire(out.msg));
-            to_replica.insert(to_replica.end(), replies.begin(), replies.end());
-        }
-        to_master.clear();
-        for (auto& out : to_replica) {
-            // 8493b55: "scope names a table that is not replicated: ROOMS"
-            auto hr = replica.handle_message(wire(out.msg));
-            to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
-        }
-    }
+    // 8493b55: "scope names a table that is not replicated: ROOMS"
+    pump_view(view, replica, replica.converge());
     CHECK(replica.state() == Replica::State::Live);
     CHECK(rdb.text("SELECT group_concat(id) FROM Rooms") == "1");
     CHECK(rdb.text("SELECT group_concat(id) FROM Notes") == "10");
@@ -441,4 +466,282 @@ TEST_CASE("confirming review: local tables that disagree do not get the replicat
     CHECK(replica.state() == Replica::State::Live);
     CHECK(rdb.text("SELECT group_concat(v) FROM t") == "new");
     CHECK(rdb.text("SELECT CAST(count(*) AS TEXT) FROM pet") == "1");
+}
+
+// ── The second review (Astra, at b9b2415) ───────────────────────────
+
+// Class: a bounded buffer that forgets what it turned away. A full buffer
+// sheds its highest changeset, which is right only while something will
+// send it again. On a link that does not keep order, the only copy may be
+// the one shed: the replica applied what it kept, went Live below the
+// master, and nothing told either side. Rule: the replica remembers the
+// highest sequence it shed, and a replica that is Live below that mark
+// starts a round (machines/replica.yaml, shed_behind; formal/Sync.tla,
+// LiveKnowsItIsBehind; mutants shed-forgotten and shed-behind-waits). The
+// master does nothing new: the replica reacts to what it knows.
+//
+// The reviewer's reproduction: the answer to a round is delayed, and the
+// changesets written meanwhile arrive in reverse.
+TEST_CASE("second review: a replica that shed a changeset does not go Live without it") {
+    Probes probes;
+    Pair p;  // the default queue
+    auto round = p.replica.converge();
+    REQUIRE(round.size() == 1);
+    auto answer = p.master.handle_message(wire(round[0].msg));  // delayed
+    std::vector<OutMessage> written;
+    for (int id = 2; id <= 66; ++id) {
+        for (auto& out : p.write(id)) written.push_back(out);
+    }
+    for (auto it = written.rbegin(); it != written.rend(); ++it) {
+        CHECK(p.replica.handle_message(wire(it->msg)).messages.empty());
+    }
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 66);
+
+    std::vector<OutMessage> to_master;
+    for (auto& out : answer) {
+        auto hr = p.replica.handle_message(wire(out.msg));
+        to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
+    }
+    // What it says in return is an ack for each changeset it applied and,
+    // being Live below what it shed, one round. b9b2415: Live at 65, no
+    // round, and it stayed there.
+    auto cost = pump(p.master, p.replica, to_master);
+    CHECK(cost.error.empty());
+    CHECK(cost.rounds == 1);
+    CHECK(p.replica.state() == Replica::State::Live);
+    CHECK(p.replica.current_seq() == p.master.current_seq());
+    CHECK(p.rdb.text("SELECT CAST(count(*) AS TEXT) FROM t") == "66");
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 0);
+}
+
+// The mark costs nothing when the round's own answer covers what was
+// shed: the replica is Live at or past the mark and starts no round.
+TEST_CASE("second review: a shed changeset the round already answered for costs no round") {
+    Probes probes;
+    Pair p;
+    // The replica's round is on its way while the master writes, and the
+    // master's changesets reach the replica first.
+    auto round = p.replica.converge();
+    REQUIRE(round.size() == 1);
+    for (int id = 2; id <= 70; ++id) {
+        for (auto& out : p.write(id)) {
+            CHECK(p.replica.handle_message(wire(out.msg)).messages.empty());
+        }
+    }
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 70);
+
+    // The master answers at 70, past its queue of 64: a diff.
+    auto cost = pump(p.master, p.replica, round);
+    CHECK(cost.error.empty());
+    CHECK(cost.rounds == 1);
+    CHECK(p.replica.state() == Replica::State::Live);
+    CHECK(p.replica.current_seq() == p.master.current_seq());
+    CHECK(p.rdb.text("SELECT CAST(count(*) AS TEXT) FROM t") == "70");
+    CHECK(probe(p.rdb.db)["shed"].get<Seq>() == 0);
+}
+
+// Class: a C++ exception leaving through a boundary that cannot carry it.
+// Go, Swift and JavaScript call functions with C linkage; an exception
+// that leaves one ends the process. reconcile_schema_hash began to throw
+// (its write is checked, as it should be) behind an entry point written
+// as a bare call. Rule: every entry point is one of three forms (see "The
+// foreign boundary" in sqlpipe.h), and scripts/check-code.py refuses one
+// that is not. The reproduction that ends a Go process is
+// TestMigrateReportsAFailedReconciliation in go/sqlpipe.
+TEST_CASE("second review: nothing thrown leaves an entry point") {
+    auto said = detail::guard([] { throw Error(ErrorCode::InvalidState, "said so"); });
+    CHECK(said.code == static_cast<int>(ErrorCode::InvalidState));
+    REQUIRE(said.msg != nullptr);
+    CHECK(std::string(said.msg) == "said so");
+    std::free(said.msg);
+
+    // Not a std::exception at all.
+    auto odd = detail::guard([] { throw 42; });
+    CHECK(odd.code == static_cast<int>(ErrorCode::SqliteError));
+    REQUIRE(odd.msg != nullptr);
+    std::free(odd.msg);
+
+    // An Error that says Ok has still failed.
+    auto ok_error = detail::guard([] { throw Error(ErrorCode::Ok, "not ok"); });
+    CHECK(ok_error.code != 0);
+    std::free(ok_error.msg);
+
+    auto fine = detail::guard([] {});
+    CHECK(fine.code == 0);
+    CHECK(fine.msg == nullptr);
+}
+
+TEST_CASE("second review: a reconciliation that cannot write is an error code") {
+    auto path = std::filesystem::temp_directory_path() /
+                ("sqlpipe-reconcile-" + std::to_string(std::rand()) + ".db");
+    std::filesystem::remove(path);
+    struct Remove {
+        std::filesystem::path path;
+        ~Remove() { std::filesystem::remove(path); }
+    } remove{path};
+    {
+        // Migrated once, then given a Master: _sqlpipe_meta is not in the
+        // hash the migration recorded, so the next one has to reconcile.
+        Database db(path.string(), "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
+        Master master(db.handle());
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "PRAGMA query_only = ON", nullptr, nullptr, nullptr) == SQLITE_OK);
+    char* msg = nullptr;
+    int code = 0;
+    // b9b2415: throws, through a function Go calls.
+    CHECK_NOTHROW(code = sqlpipe_reconcile_schema_hash(db, &msg));
+    CHECK(code == static_cast<int>(ErrorCode::SqliteError));
+    REQUIRE(msg != nullptr);
+    CHECK(std::string(msg).find("readonly") != std::string::npos);
+    std::free(msg);
+    sqlite3_close(db);
+}
+
+// Class: two spellings of one name, again, where names are counted. The
+// first review's rule covered comparing names; this fault was in counting
+// them. `users a JOIN USERS b` was two tables, each scanned once, so a
+// comparison on one scan was taken to hold for every row the query reads
+// of that table. Rule: a query's names are turned into the catalogue's
+// spelling where the parser hands them over (catalogue_table and
+// catalogue_column in dist/sqlpipe.cpp), and what is keyed by a name is a
+// detail::NameMap.
+//
+// The reviewer's reproduction, as an ordinary subscription on a replica:
+// each write changes the result and touches no row with id 1.
+TEST_CASE("second review: a table joined to itself under two spellings is one table") {
+    const char* sql = "SELECT b.id FROM users a JOIN USERS b ON a.region = b.region "
+                      "WHERE a.ID = 1 ORDER BY b.id";
+    for (const char* write : {"UPDATE users SET region = 'eu' WHERE id = 3",
+                              "INSERT INTO users VALUES (4, 'eu')",
+                              "DELETE FROM users WHERE id = 2",
+                              "UPDATE users SET region = 'us' WHERE id = 2"}) {
+        CAPTURE(write);
+        DB mdb, rdb;
+        for (DB* db : {&mdb, &rdb}) db->exec("CREATE TABLE users (id INTEGER PRIMARY KEY, region TEXT)");
+        Master master(mdb.db);
+        Replica replica(rdb.db);
+        REQUIRE(pump(master, replica, replica.converge()).error.empty());
+        auto deliver = [&](const std::string& statement) {
+            mdb.exec(statement);
+            std::vector<QueryResult> told;
+            for (auto& out : master.flush()) {
+                auto hr = replica.handle_message(wire(out.msg));
+                told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+            }
+            return told;
+        };
+        deliver("INSERT INTO users VALUES (1, 'eu'), (2, 'eu'), (3, 'us')");
+        replica.subscribe(sql);
+        // The first changeset after subscribing brings the first result.
+        REQUIRE(deliver("INSERT INTO users VALUES (9, 'zz')").size() == 1);
+
+        auto told = deliver(write);
+        REQUIRE(told.size() == 1);  // b9b2415: not told
+        CHECK(told[0].rows.size() == query(rdb.db, sql).rows.size());
+    }
+
+    // And as a scope: a table read twice is held whole.
+    DB db;
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, region TEXT)");
+    auto scope = scope_of_query(db.db, sql);
+    REQUIRE(scope.tables.size() == 1);
+    CHECK(scope.tables[0].table == "users");
+    for (const auto& clause : scope.tables[0].any_of) {
+        CHECK(clause.terms.empty());  // b9b2415: narrowed to id 1
+        CHECK(clause.follows.empty());
+    }
+}
+
+// The reviewer's reproduction end to end: a replica scoped by that query
+// went Live holding one row of the two its query returns.
+TEST_CASE("second review: a replica scoped by a mixed-case self-join holds its query's rows") {
+    const char* sql = "SELECT b.id FROM users a JOIN USERS b ON a.region = b.region "
+                      "WHERE a.ID = 1 ORDER BY b.id";
+    DB mdb, rdb;
+    for (DB* db : {&mdb, &rdb}) db->exec("CREATE TABLE users (id INTEGER PRIMARY KEY, region TEXT)");
+    mdb.exec("INSERT INTO users VALUES (1, 'eu'), (2, 'eu'), (3, 'us')");
+    Master master(mdb.db);
+    MasterView view(master);
+    Replica replica(rdb.db);
+    replica.set_scope(scope_of_query(mdb.db, sql));
+    pump_view(view, replica, replica.converge());
+    REQUIRE(replica.state() == Replica::State::Live);
+    auto ids = [&](DB& db) {
+        std::string out;
+        for (const auto& row : query(db.db, sql).rows) {
+            out += std::to_string(std::get<std::int64_t>(row[0])) + " ";
+        }
+        return out;
+    };
+    CHECK(ids(rdb) == ids(mdb));  // b9b2415: "1 " against "1 2 "
+}
+
+// Class: a fix for one spelling of a name that changed what another
+// means. Folding case in an ownership pattern went through SQL's LIKE-free
+// route by lowering both sides, which turned the GLOB `log[ab]` into a
+// pattern that also matched a table literally named `log[ab]`. Rule: a
+// pattern with a GLOB character is a GLOB and nothing else; a pattern
+// without one is a name, compared as SQLite compares names.
+TEST_CASE("second review: an ownership pattern is a GLOB or a name, never both") {
+    auto owned = [](std::set<std::string> patterns) {
+        DB db;
+        db.exec("CREATE TABLE loga (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE \"log[ab]\" (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE Users (id INTEGER PRIMARY KEY)");
+        PeerConfig cfg;
+        cfg.owned_tables = std::move(patterns);
+        Peer client(db.db, cfg);
+        client.start();
+        return client.owned_tables();
+    };
+    // b9b2415: both loga and log[ab].
+    CHECK(owned({"log[ab]"}) == std::set<std::string>{"loga"});
+    CHECK(owned({"log*"}) == std::set<std::string>{"loga", "log[ab]"});
+    // A name owns its table in any case; a GLOB keeps GLOB's case.
+    CHECK(owned({"USERS"}) == std::set<std::string>{"Users"});
+    CHECK(owned({"LOGA", "users"}) == std::set<std::string>{"Users", "loga"});
+    CHECK_THROWS_AS(owned({"LOG*"}), Error);
+}
+
+// The same class as the self-join, in merging scopes: two scopes for one
+// database need not spell its tables alike. `Orders` following `Customers`
+// in one and `customers` following `orders` in the other were four tables
+// and no cycle, and the master refused the union.
+TEST_CASE("second review: a union of scopes sees a cycle however they spell the tables") {
+    DB mdb, rdb;
+    const char* ddl =
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, region TEXT, last_order INTEGER);"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, total REAL)";
+    mdb.exec(ddl);
+    rdb.exec(ddl);
+    mdb.exec("INSERT INTO customers VALUES (1, 'EU', NULL), (2, 'US', 13), (3, 'US', NULL);"
+             "INSERT INTO orders VALUES (11, 1, 1.0), (12, 3, 2.0), (13, 3, 9.0)");
+    Scope a, b;
+    a.where("Customers", {{"region", ScopeOp::Eq, {std::string("EU")}}});
+    a.where("Orders", {}, {{"customer_id", "Customers"}});
+    b.where("orders", {{"total", ScopeOp::Gt, {7.5}}});
+    b.where("customers", {}, {{"last_order", "orders"}});
+
+    auto both = scope_union(a, b);
+    CHECK(both.tables.size() == 2);  // b9b2415: 4
+    std::size_t follows = 0;
+    for (const auto& t : both.tables) {
+        for (const auto& clause : t.any_of) follows += clause.follows.size();
+    }
+    CHECK(follows < 2);  // b9b2415: both kept, which is a cycle
+
+    Master master(mdb.db);
+    MasterView view(master);
+    Replica replica(rdb.db);
+    replica.set_scope(both);
+    // b9b2415: the master refuses the scope.
+    CHECK_NOTHROW(pump_view(view, replica, replica.converge()));
+    REQUIRE(replica.state() == Replica::State::Live);
+    // Everything either scope admits is there.
+    CHECK(rdb.text("SELECT group_concat(id) FROM (SELECT id FROM customers ORDER BY id)")
+              .find("1") != std::string::npos);
+    CHECK(rdb.text("SELECT group_concat(id) FROM orders WHERE total > 7.5") == "13");
+    CHECK(rdb.text("SELECT group_concat(id) FROM orders WHERE customer_id = 1") == "11");
 }

@@ -261,7 +261,8 @@ export class Master {
   }
 
   get schemaVersion(): Uint8Array {
-    this.M._sqlpipe_master_schema_version(this.ptr, this.bufPtr);
+    this.M._sqlpipe_master_schema_version(this.ptr, this.bufPtr, this.errPtr);
+    checkError(this.M, this.errPtr);
     return readBuf(this.M, this.bufPtr);
   }
 
@@ -487,7 +488,8 @@ export class Replica {
 
   /** Reset to Init state for reconnection. Subscriptions are preserved. */
   reset(): void {
-    this.M._sqlpipe_replica_reset(this.ptr);
+    this.M._sqlpipe_replica_reset(this.ptr, this.errPtr);
+    checkError(this.M, this.errPtr);
   }
 
   get state(): ReplicaState {
@@ -499,7 +501,8 @@ export class Replica {
   }
 
   get schemaVersion(): Uint8Array {
-    this.M._sqlpipe_replica_schema_version(this.ptr, this.bufPtr);
+    this.M._sqlpipe_replica_schema_version(this.ptr, this.bufPtr, this.errPtr);
+    checkError(this.M, this.errPtr);
     return readBuf(this.M, this.bufPtr);
   }
 
@@ -610,7 +613,10 @@ export class Peer {
     checkError(this.M, this.errPtr);
   }
 
-  reset(): void { this.M._sqlpipe_peer_reset(this.ptr); }
+  reset(): void {
+    this.M._sqlpipe_peer_reset(this.ptr, this.errPtr);
+    checkError(this.M, this.errPtr);
+  }
 
   get state(): PeerState {
     return this.M._sqlpipe_peer_state(this.ptr);
@@ -635,9 +641,20 @@ export class QueryWatch {
   /** @internal */
   constructor(M: WasmModule, db: Database) {
     this.M = M;
-    this.ptr = M._sqlpipe_query_watch_new(db._ptr);
     this.errPtr = M._malloc(8);
     this.bufPtr = M._malloc(8);
+    const outPtr = M._malloc(4);
+    try {
+      M._sqlpipe_query_watch_new(db._ptr, outPtr, this.errPtr);
+      checkError(M, this.errPtr);
+      this.ptr = M.getValue(outPtr, 'i32');
+    } catch (e) {
+      M._free(this.errPtr);
+      M._free(this.bufPtr);
+      throw e;
+    } finally {
+      M._free(outPtr);
+    }
   }
 
   /** Subscribe to a query. Returns the subscription ID.
@@ -659,7 +676,8 @@ export class QueryWatch {
   }
 
   unsubscribe(id: bigint): void {
-    this.M._sqlpipe_query_watch_unsubscribe(this.ptr, id);
+    this.M._sqlpipe_query_watch_unsubscribe(this.ptr, id, this.errPtr);
+    checkError(this.M, this.errPtr);
   }
 
   /** Re-evaluate subscriptions affected by changes to the given tables. */

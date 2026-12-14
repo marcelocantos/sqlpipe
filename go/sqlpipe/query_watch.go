@@ -52,7 +52,7 @@ func (w *QueryWatch) Subscribe(query string) (QueryResult, error) {
 
 func (w *QueryWatch) Unsubscribe(id SubscriptionID) {
 	if w.ptr != nil {
-		C.sqlpipe_query_watch_unsubscribe(w.ptr, C.uint64_t(id))
+		mustOK(C.sqlpipe_query_watch_unsubscribe(w.ptr, C.uint64_t(id)))
 	}
 }
 

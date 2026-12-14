@@ -175,7 +175,7 @@ sqlpipe_error sqlpipe_master_handle_message(
 sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql);
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m);
-sqlpipe_buf sqlpipe_master_schema_version(sqlpipe_master* m);
+sqlpipe_error sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out);
 
 // ── Replica ─────────────────────────────────────────────────────
 
@@ -244,10 +244,10 @@ sqlpipe_error sqlpipe_master_view_filter(
     sqlpipe_buf* out);
 uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v);
 
-void sqlpipe_replica_reset(sqlpipe_replica* r);
+sqlpipe_error sqlpipe_replica_reset(sqlpipe_replica* r);
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r);
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r);
-sqlpipe_buf sqlpipe_replica_schema_version(sqlpipe_replica* r);
+sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out);
 
 // Prediction (optimistic local truth on Replica). See agents guide.
 sqlpipe_error sqlpipe_replica_begin_prediction(sqlpipe_replica* r);
@@ -281,7 +281,7 @@ sqlpipe_error sqlpipe_peer_handle_message(
     const uint8_t* msg_data, size_t msg_len,
     sqlpipe_buf* out);
 
-void sqlpipe_peer_reset(sqlpipe_peer* p);
+sqlpipe_error sqlpipe_peer_reset(sqlpipe_peer* p);
 uint8_t sqlpipe_peer_state(sqlpipe_peer* p);
 
 // Returns table name arrays. Caller must free with sqlpipe_free_string_array.
@@ -296,7 +296,7 @@ void sqlpipe_free_string_array(char** arr, size_t count);
 sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out);
 void sqlpipe_query_watch_free(sqlpipe_query_watch* watch);
 sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* watch, const char* sql, sqlpipe_buf* out);
-void sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
+sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
 // Encoded [u32 count][QueryResult...]. Only changed results are returned.
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 

@@ -17,9 +17,9 @@ ReplicaNoInput == [version |-> 0, last_seq |-> 0, seq |-> 0, round |-> 0, partia
 
 ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
-ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
+ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_shed", "recv_error", "recv_other"}
 
-ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_gap", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch_in_round", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
+ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early_stale", "changeset_early", "held_stale", "held_apply", "held_gap", "held_later", "shed_covered", "shed_behind", "shed_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch_in_round", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
 
 ReplicaApplyDiffOutcomes == {"ok", "refused", "rejected", "failed"}
 ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "rejected", "failed"}
@@ -135,6 +135,9 @@ ReplicaStep(state, v, event, msg, fx) ==
             [] fx.apply_changeset = "failed" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "changeset_apply", ran |-> <<"apply_changeset">>])
         ELSE
+        IF (msg.seq <= v.seq) THEN
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "changeset_early_stale", ran |-> <<>>]
+        ELSE
         [next |-> state, vars |-> v, cmds |-> <<"hold_changeset">>, transition |-> "changeset_early", ran |-> <<>>]
     [] event = "recv_held" ->
         IF state \in {"Live"} /\ (msg.seq <= v.seq) THEN
@@ -152,6 +155,14 @@ ReplicaStep(state, v, event, msg, fx) ==
           [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "held_gap", ran |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "held_later", ran |-> <<>>]
+    [] event = "recv_shed" ->
+        IF state \in {"Live"} /\ (msg.seq <= v.seq) THEN
+          [next |-> state, vars |-> v, cmds |-> <<"forget_shed">>, transition |-> "shed_covered", ran |-> <<>>]
+        ELSE
+        IF state \in {"Live"} THEN
+          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "shed_behind", ran |-> <<>>]
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "shed_later", ran |-> <<>>]
     [] event = "recv_error" ->
         IF (((msg.round /= 0) /\ ((msg.round /= v.round) \/ ~(v.round_open)))) THEN
           [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "error_stale", ran |-> <<>>]

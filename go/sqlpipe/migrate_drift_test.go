@@ -4,6 +4,7 @@
 package sqlpipe
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,5 +85,33 @@ func TestMigrateStillRefusesGenuineDrift(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "DRIFT") {
 		t.Fatalf("error = %v, want a drift error", err)
+	}
+}
+
+// Migrate must hand back a failure of the hash reconciliation as an
+// error. The reconciliation is C++ behind a C entry point; when its write
+// failed, the exception left that entry point and ended the process
+// (Astra review, 2026-12-14). A read-only connection makes the write fail.
+func TestMigrateReportsAFailedReconciliation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	openWithMaster(t, path, driftSchemaV1)
+
+	db, err := OpenDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mustExec(t, db, `PRAGMA query_only = ON`)
+
+	err = db.Migrate(driftSchemaV2)
+	if err == nil {
+		t.Fatal("a migration that cannot write reported success")
+	}
+	var failure *Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("error = %T %v, want a *sqlpipe.Error", err, err)
+	}
+	if !strings.Contains(failure.Msg, "reconcile") {
+		t.Fatalf("error = %v, want it to name the reconciliation", err)
 	}
 }

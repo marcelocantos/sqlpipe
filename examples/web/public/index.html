@@ -163,7 +163,9 @@ function setPixel(x, y, color) {
 
 function renderFromDb() {
   // Read all pixels via a temporary QueryWatch subscribe.
-  const watch = M._sqlpipe_query_watch_new(db);
+  M._sqlpipe_query_watch_new(db, outPtr, errPtr);
+  checkErr(errPtr);
+  const watch = M.getValue(outPtr, 'i32');
   M._sqlpipe_query_watch_subscribe(
     watch, stackStr('SELECT x, y, color FROM pixels'), bufPtr, errPtr);
   checkErr(errPtr);
@@ -276,7 +278,8 @@ function connect() {
     live = false;
     statusEl.textContent = 'Disconnected. Reconnecting...';
     // Reset replica for reconnection.
-    M._sqlpipe_replica_reset(replica);
+    M._sqlpipe_replica_reset(replica, errPtr);
+    checkErr(errPtr);
     setTimeout(connect, 2000);
   };
 

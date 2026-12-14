@@ -382,6 +382,18 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   (`Ordered`); `SyncLiveOrdered.cfg` is where the bound bites, and under
   free reordering a bounded buffer cannot promise to catch up in a fixed
   number of rounds, which mutant `bounded-buffer-any-order` shows.
+  What a full buffer sheds is not forgotten: the replica keeps the highest
+  sequence it shed, and when it is Live below that mark it starts a round
+  (`recv_shed` after the held changesets; `shed_behind`, `shed_covered`).
+  On a link that does not keep order the shed copy may be the only one,
+  and without the mark the replica went Live behind the master and stayed
+  there (Sync.tla `LiveKnowsItIsBehind`; mutants `shed-forgotten` and
+  `shed-behind-waits`). The replica reacts to what it knows; the master
+  has no part in it. The cost: on a link that keeps order, a replay longer
+  than the buffer (`changeset_queue_size` above 64) takes one more round,
+  because the replica cannot tell that the replay is about to deliver
+  what it shed. `SyncLiveOrderedEven.cfg` holds the default proportions
+  (queue no longer than the buffer) to the old number of rounds.
 - **Claimed sequence.** After a partial diff a replica's rows have moved
   without its sequence, so its Hello and BucketHashes report -1 until a
   complete diff lands (`dirty` in machines/replica.yaml). The flag is
@@ -594,7 +606,7 @@ Add new tests to the file matching the component:
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
-- `test_confirming_review.cpp` — faults the Gemini confirming review found in it (2026-12-14): rounds and replays per gap, the bounded hold buffer, names in any case, generated columns, local foreign keys
+- `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
@@ -624,14 +636,35 @@ skipped. Security scans are declared in `hygiene.yaml`.
   `std::set`: SQLite takes `Users` and `USERS` for one table, and a
   filter, a scope, a REFERENCES clause and a trigger each spell a name
   their own way. Postgres names are exact (`NameLess{.exact = true}`).
+  A query's own names are turned into the catalogue's spelling where the
+  parser hands them over (`catalogue_table`, `catalogue_column`,
+  `resolve_table`), and anything counted or keyed by name is a
+  `detail::NameMap`: `users a JOIN USERS b` is one table read twice.
+  Nothing else folds case, and an ownership pattern is matched by
+  `detail::pattern_owns` alone (a GLOB if it has `*`, `?` or `[`,
+  otherwise a name).
 - A table's columns are read with `detail::table_columns` (generated
   columns included, with each column's place in a changeset), and its
   foreign keys with `detail::foreign_keys` and
   `detail::foreign_key_violation`.
-- `scripts/check-code.py` holds the last three as allowlists: the names
+- No C++ exception leaves a function with C linkage: Go and Swift end
+  the process, and JavaScript catches a bare pointer. Every entry point
+  (`go/sqlpipe/sqlpipe_capi.cpp`, `web/sqlpipe_wapi.cpp`,
+  `sqlpipe_reconcile_schema_hash`) is written in one of three forms: its
+  work inside `guard(...)`, which turns what is thrown into an error code
+  (`sqlpipe::detail::guard` in `dist/sqlpipe.h`); a call inside
+  `SQLPIPE_NOTHROW(...)`, which does not compile unless the call is
+  `noexcept`; or plain C. An entry point with no way to return an error
+  gets one before it gets a call that can throw.
+- `scripts/check-code.py` holds these as allowlists: the names
   `sqlite3_step`, `table_info`, `table_xinfo`, `foreign_key_list`,
-  `foreign_key_check` and `tbl_name` may appear only in the bodies of the
-  helpers named there. It tests itself on every run.
+  `foreign_key_check` and `tbl_name` (in any case), the parser's name
+  fields, the case-folding functions and `sqlite3_strglob` may appear only
+  in the bodies of the helpers named there, and the body of an entry
+  point may use, outside `guard` and `SQLPIPE_NOTHROW`, only its own
+  names and a short list of C ones. It tests itself on every run. It
+  cannot see two names compared with `==`; that part of the rule is
+  still yours to keep.
 - Apache 2.0 with SPDX headers on source files.
 - Agent-facing C++ API: `dist/sqlpipe-agents-guide.md`.
 - Stability catalogue: `STABILITY.md` (must match `dist/sqlpipe.h`).

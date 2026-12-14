@@ -44,6 +44,7 @@ TraceInit ==
         /\ m_ord = s.m_ord
         /\ r_state = s.r_state /\ r_vars = s.r_vars /\ r_rows = s.r_rows
         /\ r_used = s.r_used /\ r_held = s.r_held /\ r_alarm = s.r_alarm
+        /\ r_shed = s.r_shed
         /\ net = s.net /\ adv = s.adv
 
 \* The next recorded state is what this step produced.
@@ -58,6 +59,7 @@ Reaches(s) ==
     /\ m_ord' = s.m_ord
     /\ r_state' = s.r_state /\ r_vars' = s.r_vars /\ r_rows' = s.r_rows
     /\ r_used' = s.r_used /\ r_held' = s.r_held /\ r_alarm' = s.r_alarm
+    /\ r_shed' = s.r_shed
     /\ net' = s.net /\ adv' = s.adv
 
 TraceNext ==

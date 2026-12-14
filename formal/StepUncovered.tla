@@ -13,6 +13,9 @@ PeerUncovered == {}
 \* fails or is refused throws, which ends the release. The transition
 \* stays so that a released changeset has a defined step if either ever
 \* changes, and this line fails the day the suite takes it.
-ReplicaUncovered == {"held_later"}
+\* shed_later: the same, for the sequence a full buffer shed. It is shown
+\* to the machine after the held changesets, and a round started among
+\* them has dropped it with them.
+ReplicaUncovered == {"held_later", "shed_later"}
 
 ====
