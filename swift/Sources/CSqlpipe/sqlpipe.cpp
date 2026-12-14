@@ -1799,39 +1799,39 @@ std::int64_t bucket_hi_inclusive(std::int64_t blo, std::int64_t size) {
     return blo + span;
 }
 
+// Buckets are found from the rows that exist: each step seeks the first
+// row past the bucket just hashed, so the cost follows the number of rows,
+// never the span of the keys. Walking every bucket from the smallest rowid
+// to the largest hung a first sync on a key near 2^52 (2^42 empty buckets).
 std::vector<BucketInfo> compute_table_buckets(
         sqlite3* db, const std::string& table, std::int64_t bucket_size) {
     require_positive_bucket_size(bucket_size);
-    // Get min and max rowid.
-    std::string minmax_sql = "SELECT MIN(rowid), MAX(rowid) FROM " + quote_ident(table);
-    auto stmt = prepare(db, minmax_sql.c_str());
-    if (sqlite3_step(stmt.get()) != SQLITE_ROW ||
-        sqlite3_column_type(stmt.get(), 0) == SQLITE_NULL) {
-        return {};  // empty table
-    }
-    std::int64_t min_rid = sqlite3_column_int64(stmt.get(), 0);
-    std::int64_t max_rid = sqlite3_column_int64(stmt.get(), 1);
-
-    std::int64_t lo_bucket = floor_div_bucket(min_rid, bucket_size);
-    std::int64_t hi_bucket = floor_div_bucket(max_rid, bucket_size);
-
+    auto first = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table)).c_str());
+    auto next = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table) +
+                             " WHERE rowid > ?").c_str());
     std::vector<BucketInfo> buckets;
-    if (lo_bucket > hi_bucket) return buckets;
-    for (std::int64_t k = lo_bucket;;) {
-        std::int64_t blo = saturating_mul_bucket(k, bucket_size);
+    sqlite3_stmt* seek = first.get();
+    for (;;) {
+        if (sqlite3_step(seek) != SQLITE_ROW ||
+            sqlite3_column_type(seek, 0) == SQLITE_NULL) {
+            break;  // no row past the last bucket
+        }
+        std::int64_t rid = sqlite3_column_int64(seek, 0);
+        sqlite3_reset(seek);
+        std::int64_t blo = saturating_mul_bucket(floor_div_bucket(rid, bucket_size),
+                                                 bucket_size);
         std::int64_t bhi = bucket_hi_inclusive(blo, bucket_size);
 
         auto rows = compute_row_hashes(db, table, blo, bhi);
-        if (!rows.empty()) {
-            std::uint64_t bucket_hash = 0;
-            for (const auto& row : rows) {
-                bucket_hash ^= hash_bucket_entry(row.rowid, row.hash);
-            }
-            buckets.push_back({blo, bhi, bucket_hash,
-                               static_cast<std::int64_t>(rows.size())});
+        std::uint64_t bucket_hash = 0;
+        for (const auto& row : rows) {
+            bucket_hash ^= hash_bucket_entry(row.rowid, row.hash);
         }
-        if (k == hi_bucket) break;
-        ++k;
+        buckets.push_back({blo, bhi, bucket_hash,
+                           static_cast<std::int64_t>(rows.size())});
+        if (bhi == std::numeric_limits<std::int64_t>::max()) break;
+        seek = next.get();
+        sqlite3_bind_int64(seek, 1, bhi);
     }
     return buckets;
 }

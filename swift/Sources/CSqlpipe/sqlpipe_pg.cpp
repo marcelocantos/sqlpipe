@@ -667,27 +667,30 @@ std::vector<detail::RowHashInfo> pg_row_hashes(PGconn* c, const PgTable& t,
     return out;
 }
 
+// As compute_table_buckets: each step seeks the first key past the bucket
+// just hashed, so the cost follows the rows, not the span of the keys, and
+// no empty bucket is sent.
 std::vector<BucketHashEntry> pg_all_buckets(PGconn* c,
                                             const std::vector<PgTable>& tables,
                                             std::int64_t bucket_size) {
     detail::require_positive_bucket_size(bucket_size);
     std::vector<BucketHashEntry> out;
     for (const auto& t : tables) {
-        auto* r = pg_query(c, "SELECT MIN(" + pg_quote_id(t.pk) + "), MAX(" +
-                                  pg_quote_id(t.pk) + ") FROM " +
-                                  pg_quote_id(t.name));
-        if (PQntuples(r) == 0 || PQgetisnull(r, 0, 0)) {
+        std::string seek_sql = "SELECT MIN(" + pg_quote_id(t.pk) + ") FROM " +
+                               pg_quote_id(t.name);
+        std::optional<std::int64_t> after;
+        for (;;) {
+            auto* r = pg_query(c, after ? seek_sql + " WHERE " + pg_quote_id(t.pk) +
+                                              " > " + std::to_string(*after)
+                                        : seek_sql);
+            if (PQntuples(r) == 0 || PQgetisnull(r, 0, 0)) {
+                PQclear(r);
+                break;
+            }
+            auto pk = std::stoll(PQgetvalue(r, 0, 0));
             PQclear(r);
-            continue;
-        }
-        auto min_pk = std::stoll(PQgetvalue(r, 0, 0));
-        auto max_pk = std::stoll(PQgetvalue(r, 0, 1));
-        PQclear(r);
-        auto lo_b = detail::floor_div_bucket(min_pk, bucket_size);
-        auto hi_b = detail::floor_div_bucket(max_pk, bucket_size);
-        if (lo_b > hi_b) continue;
-        for (auto k = lo_b;;) {
-            auto blo = detail::saturating_mul_bucket(k, bucket_size);
+            auto blo = detail::saturating_mul_bucket(
+                detail::floor_div_bucket(pk, bucket_size), bucket_size);
             auto bhi = detail::bucket_hi_inclusive(blo, bucket_size);
             auto rows = pg_row_hashes(c, t, blo, bhi);
             std::uint64_t bh = 0;
@@ -695,8 +698,8 @@ std::vector<BucketHashEntry> pg_all_buckets(PGconn* c,
                 bh ^= detail::hash_bucket_entry(row.rowid, row.hash);
             out.push_back({t.name, blo, bhi, bh,
                            static_cast<std::int64_t>(rows.size())});
-            if (k == hi_b) break;
-            ++k;
+            if (bhi == std::numeric_limits<std::int64_t>::max()) break;
+            after = bhi;
         }
     }
     return out;

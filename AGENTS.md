@@ -565,6 +565,7 @@ Add new tests to the file matching the component:
 - `test_foreign_writes.cpp` — commits by another connection, the resync notice, a row never flushed before a restart
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
+- `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
