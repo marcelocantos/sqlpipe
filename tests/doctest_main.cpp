@@ -70,7 +70,10 @@ std::int64_t small_round(sqlpipe::RoundId id) {
 
 }  // namespace
 
+void install_subscription_test_allocator();
+
 int main(int argc, char** argv) {
+    install_subscription_test_allocator();
     const char* path = std::getenv("SQLPIPE_STEP_TRACE");
     if (path) {
         sqlpipe::detail::machine_trace = record_step;

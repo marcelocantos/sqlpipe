@@ -193,25 +193,36 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   remains. A notify that failed before it had marked anyone owed used
   to lose the notification; one that had rebuilt for a schema which was
   then rolled back went on delivering that schema's column names.
-- `Database` hands every changed result to its subscriber even when a
-  subscriber's callback throws; the first such failure is thrown once
-  all have been called. One throwing callback used to cost the
-  subscribers after it their deliveries, which the watch already held
-  as made.
+- `Database` dispatches every changed result, including during initial
+  registration. If registration's first evaluation fails, it removes the
+  registration. Callbacks may write and notify again. Their notifications
+  are combined and evaluated after the current batch of callbacks, so a
+  subscriber receives snapshots and deltas in publication order. The outer
+  call reports the first failure after dispatch. Registration during a
+  callback is refused with `InvalidState`. A handle destroyed during
+  evaluation or dispatch stops receiving callbacks immediately, with its
+  watch entry removed at the end of that phase.
 - A notification is one reading of the database. `QueryWatch::notify`
   runs in one read transaction when the connection is not already in a
   transaction, and asks for the schema again after evaluating, starting
   over if it moved (three times, then `QueryFailed`). A delivery is
   never one schema's column names over another's rows when a second
   connection commits DDL in between. A rollback-journal database is
-  read-locked for the length of the notification. The read transaction
-  is ended before anything is delivered, and a failure to end it is a
-  failed notification: it is rolled back. If that cannot be done
-  either (a progress handler that goes on interrupting), the error
-  says so, the connection is left in that transaction, and the next
-  notification commits it first, with whatever the application ran on
-  the connection meanwhile. A connection already in a transaction of
-  the application's keeps it through a failed notification.
+  read-locked for the length of the notification. An outermost named
+  savepoint identifies the watch's transaction. Its release commits
+  before publication. Evaluation resets each statement even on failure.
+  On failure the watch rolls back to its own savepoint and releases it.
+  If cleanup also fails, the watch reports it and refuses notifications
+  until it observes autocommit, even with zero subscriptions. The caller
+  restores autocommit, normally by clearing the fault and running
+  `ROLLBACK`, then calls `notify({})` to deliver any changes owed. The
+  watch issues no transaction-control SQL for an application transaction.
+  SQLite can itself roll it back on certain errors, including
+  `SQLITE_NOMEM`. Check autocommit after such failures. Savepoint names
+  starting with `_sqlpipe_notify_` are reserved.
+- A SQLite function run by the watch cannot register, unsubscribe, or
+  notify the same watch while it is being evaluated. Such reentry fails
+  with `InvalidState`.
 - A schema read inside a transaction of the application's is not taken
   for settled. SQLite gives a rolled-back schema change's number to the
   next one, so the watch also compares the schema's text until it has

@@ -612,7 +612,7 @@ Add new tests to the file matching the component:
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
 - `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs
-- `test_sixth_review.cpp` — faults the sixth review found (Astra, 2026-12-15), each from the reviewer's reproduction: an interrupted COMMIT, a rebuild rolled back, a schema number given out twice, a table named `pragma_table_list`, a replica's own table in a derived scope, a notify that fails before anyone is owed, the clock; and the fault-injection oracle for a notify (every VM step interrupted once and held, every call of a function failed, a file locked at every statement), which enumerates its injection points from a clean run
+- `test_sixth_review.cpp` — reproductions from the sixth and seventh confirming reviews and the notification fault oracle. It replays the measured operation from a fresh fixture at each VM step, SQL function call, file-lock site, and C++ and SQLite allocation. It also measures and faults cleanup paths and an empty-table-set retry after a failed evaluation.
 - `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view, now and then a temporary index with a table's name), queries of 30 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order, aggregates, `DISTINCT` and `GROUP BY`, orders with ties, an application's function that reads a table, an alias with the key's name), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows as a multiset, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does, by the same comparison. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
 - `upgrade/peer.cpp` with `scripts/check-upgrade.py` — one master or replica as a process, built against v0.39.0 and against the tree and joined by pipes in all four pairings under `Adopt` and `Refuse`: no pairing loses a table's rows
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
@@ -680,20 +680,19 @@ skipped. Security scans are declared in `hygiene.yaml`.
   a name something else also uses, a function whose reads are unknown
   (`detail::functions_are_pure`): each gives the wider answer (the
   table whole, every table, every notify), never an empty one.
-- A notify happens whole or not at all, in one place
-  (`QueryWatch::Impl::evaluate_invalidated`): `stage()` does everything
-  that can fail and writes only to a `Staged` value, the read
-  transaction is ended and its result checked (`ReadTransaction::end`),
-  and only then `publish()` moves the staged state in. `stage()` and
-  all it calls are `const` members, so the compiler refuses a write to
-  the subscriptions, the owed set or the schema held from a fallible
-  step; keep them const. `publish()` is moves only and `noexcept`. Any
-  failure rolls the read transaction back and marks every subscription
-  owed. Do not add state a notify changes anywhere else, and do not
-  give a fallible step a way to write. The oracle is the fault
-  injection in `tests/test_sixth_review.cpp`, which finds its injection
-  points by counting what SQLite does in a clean notify; a new fallible
-  step is covered without being listed.
+- `QueryWatch::Impl::transition` owns the lifecycle shared by the watch
+  and `Database` dispatch. Registration and evaluation exclude reentry.
+  `stage()` and its helpers stay const and write only to `Staged`. After
+  staging, `ReadTransaction::end()` checks the release of the watch's
+  outermost savepoint, which commits it. Only then does the noexcept
+  `publish()` install the result. Recovery sets an allocation-free
+  owe-all flag and resets each statement. If savepoint cleanup fails,
+  `Stranded` waits for observed autocommit, regardless of subscription
+  count. A notification never ends a transaction it did not acquire.
+  `Dispatching` combines nested notifications for evaluation after its
+  batch. A callback failure leaves the batch in order and marks the
+  watch owed. The fault oracle checks the lifecycle state, held rows and
+  deltas, application transaction, and a second connection's writes.
 - A schema's number (`detail::schema_generation`) read inside a
   transaction the notify did not start is not a settled identity: a
   rolled-back change gives its number to the next. `unsettled` holds

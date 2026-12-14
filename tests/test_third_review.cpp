@@ -30,7 +30,10 @@ struct OutOfMemory {
 };
 } // namespace
 
+bool fail_subscription_test_allocation() noexcept;
+
 void* operator new(std::size_t size) {
+    if (fail_subscription_test_allocation()) throw std::bad_alloc();
     long left = allocations_left.load();
     if (left == 0) throw std::bad_alloc();
     if (left > 0) allocations_left.store(left - 1);

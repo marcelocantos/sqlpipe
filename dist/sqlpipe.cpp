@@ -2963,12 +2963,15 @@ Value to_value(sqlite3_value* val) {
         return sqlite3_value_double(val);
     case SQLITE_TEXT: {
         auto* text = reinterpret_cast<const char*>(sqlite3_value_text(val));
+        if (!text) throw std::bad_alloc();
         int len = sqlite3_value_bytes(val);
         return std::string(text, static_cast<std::size_t>(len));
     }
     case SQLITE_BLOB: {
         auto* data = static_cast<const std::uint8_t*>(sqlite3_value_blob(val));
         int len = sqlite3_value_bytes(val);
+        if (len == 0) return std::vector<std::uint8_t>{};
+        if (!data) throw std::bad_alloc();
         return std::vector<std::uint8_t>(data, data + len);
     }
     default:
@@ -8401,32 +8404,45 @@ constexpr const char* kNotMainColumn = "?";
 
 QueryReads query_reads(sqlite3* db, const std::string& sql) {
     QueryReads reads;
+    struct Authorizer {
+        sqlite3* db;
+        QueryReads& reads;
+        std::exception_ptr failure;
+        ~Authorizer() { sqlite3_set_authorizer(db, nullptr, nullptr); }
+    } authorizer{db, reads, {}};
     sqlite3_set_authorizer(db, [](void* ctx, int action,
             const char* table, const char* column, const char* database,
-            const char*) -> int {
-        if (action == SQLITE_FUNCTION) {
-            // SQLite names the function where it names a column.
-            static_cast<QueryReads*>(ctx)->functions.insert(column ? column : "");
+            const char*) noexcept -> int {
+        auto& auth = *static_cast<Authorizer*>(ctx);
+        if (auth.failure) return SQLITE_DENY;
+        try {
+            if (action == SQLITE_FUNCTION) {
+                // SQLite names the function where it names a column.
+                auth.reads.functions.insert(column ? column : "");
+            }
+            if (action == SQLITE_READ && table && !reserved_table(table)) {
+                auto& out = auth.reads;
+                out.tables.insert(table);
+                // SQLite names no database when it names no column (the
+                // table is read for its rows alone: count(*)).
+                const bool rows_alone = column && !*column;
+                const bool main = database && same_name(database, "main");
+                if (!database) out.unplaced.insert(table);
+                else if (!main) out.other_database = true;
+                out.columns[table].insert(
+                    rows_alone ? "" : main && column ? column : kNotMainColumn);
+            }
+            return SQLITE_OK;
+        } catch (...) {
+            auth.failure = std::current_exception();
+            return SQLITE_DENY;
         }
-        if (action == SQLITE_READ && table && !reserved_table(table)) {
-            auto& out = *static_cast<QueryReads*>(ctx);
-            out.tables.insert(table);
-            // SQLite names no database when it names no column (the
-            // table is read for its rows alone: count(*)).
-            const bool rows_alone = column && !*column;
-            const bool main = database && same_name(database, "main");
-            if (!database) out.unplaced.insert(table);
-            else if (!main) out.other_database = true;
-            out.columns[table].insert(
-                rows_alone ? "" : main && column ? column : kNotMainColumn);
-        }
-        return SQLITE_OK;
-    }, &reads);
-    sqlite3_stmt* stmt = nullptr;
-    reads.rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    }, &authorizer);
+    sqlite3_stmt* raw = nullptr;
+    reads.rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr);
+    StmtGuard stmt(raw);
+    if (authorizer.failure) std::rethrow_exception(authorizer.failure);
     if (reads.rc != SQLITE_OK) reads.error = sqlite3_errmsg(db);
-    if (stmt) sqlite3_finalize(stmt);
-    sqlite3_set_authorizer(db, nullptr, nullptr);
     return reads;
 }
 
@@ -9476,13 +9492,11 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     std::string sql = "SELECT " + writable_columns(db, table).names + " FROM main." +
                       quote_ident(table) + " WHERE " + where;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        if (stmt) sqlite3_finalize(stmt);
-        return row;
-    }
+    const int prepared = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+    detail::StmtGuard guard(stmt);
+    if (prepared != SQLITE_OK) return row;
     for (std::size_t i = 0; i < key.size(); ++i) {
         if (sqlite3_bind_value(stmt, static_cast<int>(i + 1), key[i]) != SQLITE_OK) {
-            sqlite3_finalize(stmt);
             return row;
         }
     }
@@ -9490,23 +9504,12 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     // A row that is not there (or not in this shape) is not loaded: the
     // caller then reads what the changeset has, which answers "may
     // match" for a value it lacks.
-    bool found = false;
-    try {
-        found = sqlite3_column_count(stmt) == ncol && detail::step_row(stmt);
-    } catch (...) {
-        sqlite3_finalize(stmt);
-        throw;
-    }
-    if (!found) {
-        sqlite3_finalize(stmt);
-        return row;
-    }
+    if (sqlite3_column_count(stmt) != ncol || !detail::step_row(stmt)) return row;
     row.new_values.resize(static_cast<size_t>(ncol));
     for (int i = 0; i < ncol; ++i) {
         row.new_values[static_cast<size_t>(i)] =
             sqlite3_value_to_value(sqlite3_column_value(stmt, i));
     }
-    sqlite3_finalize(stmt);
 
     // Old = new, then overlay changeset old values for changed columns.
     row.old_values = row.new_values;
@@ -9791,18 +9794,19 @@ std::set<SubscriptionId> evaluate_changeset(
     std::set<SubscriptionId> affected;
     if (data.empty()) return affected;
 
+    auto fallback = [&] {
+        for (const auto& [_, subs] : table_subs) affected.insert(subs.begin(), subs.end());
+        return std::move(affected);
+    };
     sqlite3_changeset_iter* iter = nullptr;
     int rc = sqlite3changeset_start(&iter,
         static_cast<int>(data.size()),
         const_cast<void*>(static_cast<const void*>(data.data())));
-    if (rc != SQLITE_OK) {
-        for (const auto& [_, subs] : table_subs) {
-            affected.insert(subs.begin(), subs.end());
-        }
-        return affected;
-    }
+    if (rc != SQLITE_OK) return fallback();
+    std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
+        guard(iter, sqlite3changeset_finalize);
 
-    while (sqlite3changeset_next(iter) == SQLITE_ROW) {
+    while ((rc = sqlite3changeset_next(iter)) == SQLITE_ROW) {
         const char* tbl = nullptr;
         int ncol = 0, cs_op = 0, indirect = 0;
         sqlite3changeset_op(iter, &tbl, &ncol, &cs_op, &indirect);
@@ -9901,7 +9905,7 @@ std::set<SubscriptionId> evaluate_changeset(
         }
     }
 
-    sqlite3changeset_finalize(iter);
+    if (rc != SQLITE_DONE) return fallback();
     return affected;
 }
 
@@ -10017,13 +10021,89 @@ struct QueryWatch::Impl {
     detail::TableSubscriptions table_subs;
     // Program index: table → compiled VM programs per subscription.
     detail::ProgramIndex prog_index;
-    // Subscriptions owed an evaluation: registered since the last notify,
-    // or invalidated by a notify that did not finish. One stays here
-    // until a whole evaluation succeeds, so a failure in one query never
-    // loses what another was owed (Astra review, 2026-12-15: a schema
-    // rebuild's deliveries were forgotten when one query then failed).
+    // New registrations wait here until a whole evaluation succeeds.
+    // A failed notify owes all subscriptions, even when allocation fails.
     std::set<SubscriptionId> pending;
+    bool owe_all = false;
     SubscriptionId next_sub_id = 1;
+
+    enum class State {
+        Idle, Registering, Acquiring, Staging, StagingOwned, Ending,
+        Publishing, Dispatching, Recovering, Stranded,
+    };
+    State state = State::Idle;
+
+    static const char* name(State state) noexcept {
+        switch (state) {
+            case State::Idle: return "Idle";
+            case State::Registering: return "Registering";
+            case State::Acquiring: return "Acquiring";
+            case State::Staging: return "Staging";
+            case State::StagingOwned: return "StagingOwned";
+            case State::Ending: return "Ending";
+            case State::Publishing: return "Publishing";
+            case State::Dispatching: return "Dispatching";
+            case State::Recovering: return "Recovering";
+            case State::Stranded: return "Stranded";
+        }
+        return "unknown";
+    }
+
+    // The sole writer of the phase. A rejected edge leaves the phase and
+    // its obligations alone. Application SQL can reenter while SQLite
+    // prepares or steps, so const staging also needs this runtime boundary.
+    void transition(State next) {
+        using enum State;
+        const bool allowed = [&] {
+            switch (state) {
+                case Idle: return next == Registering || next == Acquiring ||
+                                  next == Staging || next == Dispatching;
+                case Registering: return next == Idle || next == Recovering;
+                case Acquiring: return next == StagingOwned || next == Recovering;
+                case Staging: return next == Publishing || next == Recovering;
+                case StagingOwned: return next == Ending || next == Recovering;
+                case Ending: return next == Publishing || next == Recovering;
+                case Publishing: return next == Idle;
+                case Dispatching: return next == Idle || next == Dispatching;
+                case Recovering: return next == Idle || next == Stranded;
+                case Stranded: return next == Idle && sqlite3_get_autocommit(db) != 0;
+            }
+            return false;
+        }();
+        if (!allowed) {
+            throw Error(ErrorCode::InvalidState,
+                        std::string("query watch cannot transition from ") + name(state) +
+                        " to " + name(next));
+        }
+        // Dispatching -> Dispatching records a callback or deferral failure
+        // without interrupting delivery of the already published batch.
+        if (next == Recovering || (state == Dispatching && next == Dispatching)) owe_all = true;
+        state = next;
+    }
+
+    bool quiescent() const noexcept { return state == State::Idle || state == State::Stranded; }
+
+    void resume() {
+        if (state != State::Stranded) return;
+        if (sqlite3_get_autocommit(db) == 0) {
+            throw Error(ErrorCode::QueryFailed,
+                        "subscriptions: read transaction cleanup failed; restore autocommit before notifying");
+        }
+        transition(State::Idle);
+    }
+
+    struct Registration {
+        Impl& watch;
+        int exceptions = std::uncaught_exceptions();
+        explicit Registration(Impl& watch) : watch(watch) {
+            watch.resume();
+            watch.transition(State::Registering);
+        }
+        ~Registration() {
+            if (std::uncaught_exceptions() > exceptions) watch.transition(State::Recovering);
+            watch.transition(State::Idle);
+        }
+    };
 
     // ── A schema that changes under its subscriptions ───────────────
     //
@@ -10094,8 +10174,6 @@ struct QueryWatch::Impl {
     // schema's text, and the text is compared as well as the number,
     // until a notify reads the same schema committed.
     std::optional<std::uint64_t> unsettled;
-    // A notify could not end its read transaction (ReadTransaction).
-    bool stranded = false;
 
     SchemaCookie schema_cookie() const { return detail::schema_generation(db); }
 
@@ -10123,62 +10201,42 @@ struct QueryWatch::Impl {
     /// transaction keeps it: that one is then the reading, and it is the
     /// caller's to end.
     ///
-    /// Ending can itself fail (an interrupt reaches COMMIT as it reaches
-    /// any statement). A notify that left its transaction open made the
-    /// connection read one old snapshot from then on, and wrote the
-    /// application's next changes into a transaction nobody would commit.
-    /// So end() reports, abandon() rolls back, and if even that fails the
-    /// watch remembers (`stranded`), says so in the error, and the next
-    /// notify ends it first: by COMMIT, since whatever the application
-    /// ran on the connection in between went into it.
+    /// A named outermost savepoint gives SQLite the identity of the
+    /// transaction to commit or roll back, even if a SQL function used
+    /// the handle during evaluation. RELEASE of that savepoint commits.
     struct ReadTransaction {
-        sqlite3* db;      // null: no transaction is wanted
-        bool& stranded;
-        bool owned = false;
+        static constexpr auto kNameSize = sizeof("_sqlpipe_notify_") + 2 * sizeof(void*) + 2;
+        char open_sql[sizeof("SAVEPOINT ") + kNameSize];
+        char commit_sql[sizeof("RELEASE ") + kNameSize];
+        char rollback_sql[sizeof("ROLLBACK TO ") + kNameSize];
 
-        ReadTransaction(sqlite3* db, bool& stranded) : db(db), stranded(stranded) {}
-        ReadTransaction(const ReadTransaction&) = delete;
-        ReadTransaction& operator=(const ReadTransaction&) = delete;
-        /// A guard for the paths that do not go through abandon().
-        ~ReadTransaction() { abandon(); }
+        ReadTransaction() {
+            char savepoint[kNameSize];
+            sqlite3_snprintf(sizeof(savepoint), savepoint, "_sqlpipe_notify_%p",
+                             static_cast<void*>(this));
+            sqlite3_snprintf(sizeof(open_sql), open_sql, "SAVEPOINT %s", savepoint);
+            sqlite3_snprintf(sizeof(commit_sql), commit_sql, "RELEASE %s", savepoint);
+            sqlite3_snprintf(sizeof(rollback_sql), rollback_sql, "ROLLBACK TO %s", savepoint);
+        }
 
-        void run(const char* sql, const char* doing) {
-            char* message = nullptr;
-            if (sqlite3_exec(db, sql, nullptr, nullptr, &message) == SQLITE_OK) return;
-            std::string why = message ? message : sqlite3_errmsg(db);
-            sqlite3_free(message);
+        static void checked(sqlite3* db, const char* sql, const char* doing) {
+            if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK) return;
             throw Error(ErrorCode::QueryFailed,
-                        std::string("subscriptions: ") + doing + ": " + why);
+                        std::string("subscriptions: ") + doing + ": " + sqlite3_errmsg(db));
         }
-        void begin() {
-            if (!db) return;
-            if (stranded) {
-                if (sqlite3_get_autocommit(db) == 0) {
-                    run("COMMIT", "ending the read transaction an earlier notify left open");
-                }
-                stranded = false;
-            }
-            if (sqlite3_get_autocommit(db) == 0) return;
-            // Ours from here, even if BEGIN then reports a failure: an
-            // interrupted BEGIN has been seen to leave its transaction
-            // open (the fault-injection oracle, tests/test_sixth_review.cpp).
-            owned = true;
-            run("BEGIN", "starting a read transaction");
+        void begin(sqlite3* db) const { checked(db, open_sql, "starting a read transaction"); }
+        void end(sqlite3* db) const {
+            checked(db, commit_sql, "committing the read transaction");
         }
-        void end() {
-            if (!owned) return;
-            run("COMMIT", "ending the read transaction");
-            owned = false;
-        }
-        void abandon() noexcept {
-            if (!owned) return;
-            owned = false;
+        bool abandon(sqlite3* db) const noexcept {
             // SQLite ends a transaction itself after some errors.
-            if (sqlite3_get_autocommit(db) != 0) return;
-            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-            if (sqlite3_get_autocommit(db) == 0) stranded = true;
+            if (sqlite3_get_autocommit(db) != 0) return true;
+            if (sqlite3_exec(db, rollback_sql, nullptr, nullptr, nullptr) == SQLITE_OK) {
+                sqlite3_exec(db, commit_sql, nullptr, nullptr, nullptr);
+            }
+            return sqlite3_get_autocommit(db) != 0;
         }
-    };
+    } reading;
     /// How often a notify starts over because the schema moved while it
     /// evaluated, before it says so instead.
     static constexpr int kSchemaRetries = 3;
@@ -10224,7 +10282,7 @@ struct QueryWatch::Impl {
         return a;
     }
 
-    void adopt(Subscription& sub, Analysed a) {
+    void adopt(Subscription& sub, Analysed a) noexcept {
         sub.tables = std::move(a.tables);
         sub.ra = std::move(a.ra);
         sub.predicates = std::move(a.predicates);
@@ -10304,8 +10362,41 @@ struct QueryWatch::Impl {
         }
     }
 
-    /// Rebuild the program index from all subscriptions.
-    void rebuild_prog_index() { index_programs(schema, subscriptions, prog_index); }
+    /// Remove a registration, including any indexes installed before an
+    /// allocation failed. Cancellation and registration cleanup cannot allocate.
+    void erase_subscription(SubscriptionId id) noexcept {
+        auto it = subscriptions.find(id);
+        if (it == subscriptions.end()) return;
+        for (const auto& table : it->second.tables) {
+            if (auto at = table_subs.find(table); at != table_subs.end()) {
+                at->second.erase(id);
+                if (at->second.empty()) table_subs.erase(at);
+            }
+            if (auto at = prog_index.find(table); at != prog_index.end()) {
+                std::erase_if(at->second, [id](const auto& p) { return p.sub_id == id; });
+                if (at->second.empty()) prog_index.erase(at);
+            }
+        }
+        pending.erase(id);
+        subscriptions.erase(it);
+    }
+
+    void register_subscription(Subscription sub, const detail::SchemaMap* latest) {
+        const auto id = sub.id;
+        auto it = subscriptions.emplace(id, std::move(sub)).first;
+        try {
+            for (const auto& table : it->second.tables) table_subs[table].insert(id);
+            pending.insert(id);
+            if (latest) {
+                detail::ProgramIndex index;
+                index_programs(*latest, subscriptions, index);
+                prog_index = std::move(index);
+            }
+        } catch (...) {
+            erase_subscription(id);
+            throw;
+        }
+    }
 
     /// Analyze a subscription query using the RA transform.
     /// Returns table dependencies and extracts predicates.
@@ -10330,6 +10421,9 @@ struct QueryWatch::Impl {
         // when RA analysis succeeded, so a write that touches only an
         // inner table still invalidates.
         auto reads = detail::query_reads(db, sql);
+        if (reads.rc != SQLITE_OK) {
+            throw Error(ErrorCode::QueryFailed, "subscription query: " + reads.error);
+        }
         tables.insert(reads.tables.begin(), reads.tables.end());
         elsewhere_out = reads.other_database ||
             std::any_of(reads.unplaced.begin(), reads.unplaced.end(),
@@ -10357,11 +10451,12 @@ struct QueryWatch::Impl {
     std::pair<QueryResult, std::uint64_t> evaluate_query_pg(const Subscription& sub) const {
         QueryResult result;
         result.id = sub.id;
-        PGresult* r = PQexec(pg, sub.sql.c_str());
+        std::unique_ptr<PGresult, decltype(&PQclear)> response(
+            PQexec(pg, sub.sql.c_str()), PQclear);
+        auto* r = response.get();
         if (PQresultStatus(r) != PGRES_TUPLES_OK) {
-            std::string msg = PQresultErrorMessage(r);
-            PQclear(r);
-            throw Error(ErrorCode::PostgresError, "subscribe query: " + msg);
+            throw Error(ErrorCode::PostgresError,
+                        std::string("subscribe query: ") + PQresultErrorMessage(r));
         }
         int ncols = PQnfields(r);
         // The names of this answer, not of the first one.
@@ -10386,7 +10481,6 @@ struct QueryWatch::Impl {
             }
             result.rows.push_back(std::move(row));
         }
-        PQclear(r);
         return {std::move(result), h};
     }
 #endif
@@ -10412,7 +10506,10 @@ struct QueryWatch::Impl {
         for (const auto& name : columns) {
             detail::hash_value(h, Value{name});
         }
-        sqlite3_reset(stmt);
+        struct ResetStatement {
+            sqlite3_stmt* stmt;
+            ~ResetStatement() { sqlite3_reset(stmt); }
+        } reset{stmt};
         int ncols = static_cast<int>(columns.size());
         // SQLPIPE_EVAL_STEP_CHECK: a step that fails throws, so a partial
         // result is never returned, and the caller leaves result_hash
@@ -10436,38 +10533,53 @@ struct QueryWatch::Impl {
     /// at all" above.
     std::vector<QueryResult> evaluate_invalidated(
             const std::set<std::string>& affected,
-            const Changeset* changeset = nullptr) {
+            const Changeset* changeset = nullptr, bool all = false) {
+        using enum State;
+        resume();
         const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
-        ReadTransaction reading(versioned ? db : nullptr, stranded);
+        const bool acquire = versioned && sqlite3_get_autocommit(db) != 0;
+        transition(acquire ? Acquiring : Staging);
+        Staged staged;
         try {
-            reading.begin();
-            Staged staged = stage(affected, changeset, versioned, reading.owned);
-            reading.end();
-            return publish(std::move(staged));
-        } catch (...) {
-            // What was staged is gone with the try block: no analysis was
-            // installed and nothing was published.
-            reading.abandon();
-            for (const auto& [id, sub] : subscriptions) pending.insert(id);
-            if (!stranded) throw;
-            std::string why = "unknown error";
-            try {
-                throw;
-            } catch (const std::exception& e) {
-                why = e.what();
-            } catch (...) {
+            if (state == Acquiring) {
+                reading.begin(db);
+                transition(StagingOwned);
             }
+            staged = stage(affected, changeset, versioned, state == StagingOwned, all);
+            if (state == StagingOwned) {
+                transition(Ending);
+                reading.end(db);
+                if (sqlite3_get_autocommit(db) == 0) {
+                    throw Error(ErrorCode::QueryFailed,
+                                "subscriptions: releasing the read savepoint did not end its transaction");
+                }
+            } else if (versioned && sqlite3_get_autocommit(db) != 0) {
+                // SQLite can abort a caller's transaction on its own.
+                throw Error(ErrorCode::QueryFailed,
+                            "subscriptions: the application's transaction ended during evaluation");
+            }
+        } catch (...) {
+            const bool may_own = state == Acquiring || state == StagingOwned || state == Ending;
+            transition(Recovering);
+            if (!may_own || reading.abandon(db)) {
+                transition(Idle);
+                throw;
+            }
+            transition(Stranded);
             throw Error(ErrorCode::QueryFailed,
-                        why + " (and the read transaction could not be ended; the "
-                        "next notify ends it)");
+                        "subscriptions: read transaction could not be ended; restore autocommit before notifying");
         }
+        transition(Publishing);
+        auto results = publish(std::move(staged));
+        transition(Idle);
+        return results;
     }
 
     /// Everything a notify does that can fail. It is const, and so is
     /// all it calls: the compiler refuses a write to the subscriptions,
     /// to what is owed or to the schema held from anywhere in it.
     Staged stage(const std::set<std::string>& affected, const Changeset* changeset,
-                 bool versioned, bool owned) const {
+                 bool versioned, bool owned, bool all) const {
         for (int attempt = 0;; ++attempt) {
             Staged staged;
             if (versioned) {
@@ -10493,7 +10605,7 @@ struct QueryWatch::Impl {
                 }
             }
             const auto owed = owed_now(affected, staged.reanalysed ? nullptr : changeset,
-                                       staged.reanalysed);
+                                       all || staged.reanalysed);
             for (auto id : owed) {
                 auto it = subscriptions.find(id);
                 if (it == subscriptions.end()) continue;
@@ -10563,6 +10675,7 @@ struct QueryWatch::Impl {
             unsettled = staged.unsettled;
         }
         pending.clear();
+        owe_all = false;
         return std::move(staged.results);
     }
 
@@ -10570,11 +10683,12 @@ struct QueryWatch::Impl {
     /// and those it invalidates.
     std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
                                       const Changeset* changeset, bool all) const {
-        std::set<SubscriptionId> owed = pending;
-        if (all) {
+        if (all || owe_all) {
+            std::set<SubscriptionId> owed;
             for (const auto& [id, _] : subscriptions) owed.insert(id);
             return owed;
         }
+        std::set<SubscriptionId> owed = pending;
         // A subscription known by no table is evaluated at every notify.
         for (const auto& [id, sub] : subscriptions) {
             if (sub.tables.empty()) owed.insert(id);
@@ -10746,6 +10860,7 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
 
 SubscriptionId QueryWatch::subscribe(const std::string& sql,
                                      SubscribeOptions options) {
+    Impl::Registration exclusive(*impl_);
     auto& params = options.params;
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -10754,8 +10869,10 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
             throw Error(ErrorCode::InvalidState,
                         "bound parameters are not supported on the Postgres engine");
         }
-        detail::RAPtr ra;
-        std::vector<detail::ResolvedPredicate> predicates;
+        if (!options.key.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "keyed deltas are not supported on the Postgres engine");
+        }
         // The tables a notify must name for this query to be run again,
         // known only for a query that reads its FROM tables and nothing
         // else: one SELECT with no subquery, each name a stored table. A
@@ -10768,27 +10885,17 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
             tables = postgres_tables(sql, *named);
             if (!postgres_stored_tables(impl_->pg, tables)) tables.clear();
         }
-        auto id = impl_->next_sub_id++;
-        for (const auto& t : tables)
-            impl_->table_subs[t].insert(id);
-        impl_->subscriptions[id] = {id, sql, std::move(tables), std::move(ra),
-                                    std::move(predicates), {}, {}, {}, 0};
-        impl_->pending.insert(id);
-        // The result's columns are not known here until the query runs.
-        if (!options.key.empty()) {
-            impl_->subscriptions.erase(id);
-            impl_->pending.erase(id);
-            for (auto& [table, ids] : impl_->table_subs) ids.erase(id);
-            throw Error(ErrorCode::InvalidState,
-                        "keyed deltas are not supported on the Postgres engine");
-        }
-        impl_->subscriptions.at(id).deltas = options.deltas;
+        const auto id = impl_->next_sub_id++;
+        Impl::Subscription sub{};
+        sub.id = id;
+        sub.sql = sql;
+        sub.tables = std::move(tables);
+        sub.deltas = options.deltas;
+        impl_->register_subscription(std::move(sub), nullptr);
         return id;
     }
 #endif
 #endif
-    // Everything that can fail comes first, so a subscribe that throws
-    // has changed nothing.
     auto generation = impl_->schema_cookie();
     auto schema = detail::build_schema_map(impl_->db);
     auto analysed = impl_->analyse(schema, sql, params, options.key);
@@ -10799,52 +10906,45 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     // schema is read inside a transaction that may roll back and give
     // its number to another, the analysis is of no one schema and the
     // next notify makes it all again.
+    const bool empty = impl_->subscriptions.empty();
     const bool in_transaction = sqlite3_get_autocommit(impl_->db) == 0;
-    if (impl_->subscriptions.empty() && !in_transaction) {
-        impl_->analysed_under = std::move(generation);
-        impl_->unsettled.reset();
-    } else if (impl_->subscriptions.empty() || impl_->unsettled ||
-               impl_->analysed_under != generation) {
-        impl_->analysed_under.reset();
-        impl_->unsettled.reset();
-    }
-    impl_->schema = std::move(schema);
-    auto id = impl_->next_sub_id++;
 
-    // Register with hash=0 (never evaluated). The next notify() will
-    // evaluate and deliver the initial result.
-    auto& sub = impl_->subscriptions[id];
+    const auto id = impl_->next_sub_id++;
+    // Hash zero means it still owes its initial evaluation.
+    Impl::Subscription sub{};
     sub.id = id;
     sub.sql = sql;
     sub.deltas = options.deltas;
     sub.params = std::move(params);
     sub.key_names = std::move(options.key);
     impl_->adopt(sub, std::move(analysed));
-    for (const auto& t : sub.tables) {
-        impl_->table_subs[t].insert(id);
+    impl_->register_subscription(std::move(sub), &schema);
+
+    if (empty && !in_transaction) {
+        impl_->analysed_under = std::move(generation);
+        impl_->unsettled.reset();
+    } else if (empty || impl_->unsettled ||
+               impl_->analysed_under != generation) {
+        impl_->analysed_under.reset();
+        impl_->unsettled.reset();
     }
-    impl_->pending.insert(id);
-    impl_->rebuild_prog_index();
+    impl_->schema = std::move(schema);
+
     return id;
 }
 
 void QueryWatch::unsubscribe(SubscriptionId id) {
-    auto it = impl_->subscriptions.find(id);
-    if (it != impl_->subscriptions.end()) {
-        // Remove reverse index entries.
-        for (const auto& t : it->second.tables) {
-            auto ts_it = impl_->table_subs.find(t);
-            if (ts_it != impl_->table_subs.end()) {
-                ts_it->second.erase(id);
-                if (ts_it->second.empty()) {
-                    impl_->table_subs.erase(ts_it);
-                }
-            }
-        }
-        impl_->pending.erase(id);
-        impl_->subscriptions.erase(it);
-        impl_->rebuild_prog_index();
+    if (!impl_->quiescent()) {
+        throw Error(ErrorCode::InvalidState,
+                    std::string("cannot remove a subscription while the query watch is ") +
+                    Impl::name(impl_->state));
     }
+    impl_->erase_subscription(id);
+}
+
+// Test seam, kept out of the public API.
+const char* query_watch_state(const QueryWatch& watch) noexcept {
+    return QueryWatch::Impl::name(watch.impl_->state);
 }
 
 std::vector<QueryResult> QueryWatch::notify(
@@ -11469,8 +11569,13 @@ struct Database::Impl {
 #endif
     Engine                      engine = Engine::Sqlite;
     QueryWatch                  watch;
-    std::map<SubscriptionId, SubscriptionCallback> callbacks;
+    std::map<SubscriptionId, std::shared_ptr<SubscriptionCallback>> callbacks;
     std::set<std::string>       dirty_tables;
+    bool                        cancellations = false;
+    bool                        deferred = false;
+    bool                        deferred_all = false;
+    std::set<std::string>       deferred_tables;
+    using State = QueryWatch::Impl::State;
 
     Impl(sqlite3* db_) : db(db_), watch(db_) {}
 #ifdef SQLPIPE_HAVE_POSTGRES
@@ -11490,23 +11595,101 @@ struct Database::Impl {
 #endif
     }
 
-    void unsubscribe(SubscriptionId id) {
-        watch.unsubscribe(id);
-        callbacks.erase(id);
+    void require_outside_evaluation() const {
+        if (!watch.impl_->quiescent() && watch.impl_->state != State::Dispatching) {
+            throw Error(ErrorCode::InvalidState,
+                        "cannot write, register or notify a database while its query watch is evaluating");
+        }
     }
 
-    /// Hand each result to its subscriber. The watch already holds every
-    /// one of these as told, so a callback that throws must not cost the
-    /// others theirs: all are called, then the first failure is thrown.
-    void dispatch(const std::vector<QueryResult>& results) {
-        std::exception_ptr failed;
-        for (auto& r : results) {
-            auto it = callbacks.find(r.id);
-            if (it == callbacks.end()) continue;
+    void unsubscribe(SubscriptionId id) noexcept {
+        const auto it = callbacks.find(id);
+        if (!watch.impl_->quiescent()) {
+            // A handle can die while staging or dispatching. Suppress its
+            // callback immediately and remove the watch entry on exit.
+            if (it != callbacks.end()) {
+                cancellations = true;
+                auto removed = std::move(it->second);
+            }
+            return;
+        }
+        watch.unsubscribe(id);
+        if (it != callbacks.end()) {
+            auto removed = std::move(it->second);
+            callbacks.erase(it);
+        }
+    }
+
+    void clear_cancellations() noexcept {
+        if (!cancellations) return;
+        for (auto it = callbacks.begin(); it != callbacks.end();) {
+            if (it->second) {
+                ++it;
+            } else {
+                watch.impl_->erase_subscription(it->first);
+                it = callbacks.erase(it);
+            }
+        }
+        cancellations = false;
+    }
+
+    struct CancelOnExit {
+        Impl& db;
+        ~CancelOnExit() { db.clear_cancellations(); }
+    };
+
+    std::vector<QueryResult> evaluate(const std::set<std::string>& tables, bool all) {
+        CancelOnExit guard{*this};
+        return watch.impl_->evaluate_invalidated(tables, nullptr, all);
+    }
+
+    void notify(const std::set<std::string>& tables, bool all = false) {
+        require_outside_evaluation();
+        if (watch.impl_->state == State::Dispatching) {
+            deferred = true;
+            deferred_all = deferred_all || all;
+            if (deferred_all) return;
             try {
-                it->second(r);
+                deferred_tables.insert(tables.begin(), tables.end());
+            } catch (...) {
+                watch.impl_->transition(State::Dispatching);
+                throw;
+            }
+            return;
+        }
+
+        auto results = evaluate(tables, all);
+        std::exception_ptr failed;
+        for (;;) {
+            watch.impl_->transition(State::Dispatching);
+            for (const auto& r : results) {
+                const auto it = callbacks.find(r.id);
+                if (it == callbacks.end() || !it->second) continue;
+                // A callback may destroy its own subscription.
+                auto callback = it->second;
+                try {
+                    (*callback)(r);
+                } catch (...) {
+                    if (!failed) failed = std::current_exception();
+                    watch.impl_->transition(State::Dispatching);
+                }
+            }
+            watch.impl_->transition(State::Idle);
+            clear_cancellations();
+            if (!deferred) break;
+
+            // A later delta is made only after every recipient has had
+            // the earlier batch. Combine writes from the current dispatch
+            // into one follow-up reading.
+            deferred = false;
+            const bool next_all = std::exchange(deferred_all, false);
+            std::set<std::string> next;
+            next.swap(deferred_tables);
+            try {
+                results = evaluate(next, next_all);
             } catch (...) {
                 if (!failed) failed = std::current_exception();
+                break;
             }
         }
         if (failed) std::rethrow_exception(failed);
@@ -11665,17 +11848,16 @@ struct Database::Impl {
 struct Subscription::Impl {
     std::weak_ptr<Database::Impl> db_impl;
     SubscriptionId id = 0;
+
+    ~Impl() {
+        if (auto db = db_impl.lock()) db->unsubscribe(id);
+    }
 };
 
 Subscription::Subscription(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
-Subscription::~Subscription() {
-    if (!impl_) return;
-    if (auto db = impl_->db_impl.lock()) {
-        db->unsubscribe(impl_->id);
-    }
-}
+Subscription::~Subscription() = default;
 
 Subscription::Subscription(Subscription&&) noexcept = default;
 Subscription& Subscription::operator=(Subscription&&) noexcept = default;
@@ -11965,6 +12147,7 @@ Database::Database(Database&&) noexcept = default;
 Database& Database::operator=(Database&&) noexcept = default;
 
 void Database::exec(const std::string& sql) {
+    impl_->require_outside_evaluation();
     auto tsql = impl_->transpile(sql);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -11977,10 +12160,7 @@ void Database::exec(const std::string& sql) {
             throw Error(ErrorCode::PostgresError, msg);
         }
         PQclear(r);
-        if (!impl_->callbacks.empty()) {
-            auto results = impl_->watch.notify(std::set<std::string>{});
-            impl_->dispatch(results);
-        }
+        if (!impl_->callbacks.empty()) impl_->notify({});
         return;
     }
 #endif
@@ -12002,13 +12182,13 @@ void Database::exec(const std::string& sql) {
     }
 
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
-        auto results = impl_->watch.notify(impl_->dirty_tables);
-        impl_->dispatch(results);
+        impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
     }
 }
 
 void Database::exec(const std::string& sql, const std::vector<Value>& params) {
+    impl_->require_outside_evaluation();
     if (impl_->engine != Engine::Sqlite) {
         throw Error(ErrorCode::InvalidState,
                     "bound parameters are not supported on the Postgres engine");
@@ -12019,8 +12199,7 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
     detail::bind_values(impl_->db, stmt.get(), params);
     while (detail::step_row(stmt.get())) {}
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
-        auto results = impl_->watch.notify(impl_->dirty_tables);
-        impl_->dispatch(results);
+        impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
     }
 }
@@ -12086,61 +12265,28 @@ Subscription Database::subscribe(const std::string& sql,
 Subscription Database::subscribe(const std::string& sql,
                                   SubscribeOptions options,
                                   SubscriptionCallback cb) {
-    auto tsql = impl_->transpile(sql);
-    auto id = impl_->watch.subscribe(tsql, std::move(options));
-    impl_->callbacks[id] = std::move(cb);
-
-    std::vector<QueryResult> results;
-    try {
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-        if (impl_->engine == Engine::Postgres) {
-            results = impl_->watch.notify(std::set<std::string>{});
-        } else
-#endif
-#endif
-        {
-            // Fire immediately with the initial result.
-            auto tables = detail::get_tracked_tables(impl_->db);
-            std::set<std::string> table_set(tables.begin(), tables.end());
-            results = impl_->watch.notify(table_set);
-        }
-    } catch (...) {
-        impl_->unsubscribe(id);
-        throw;
+    impl_->require_outside_evaluation();
+    if (impl_->watch.impl_->state == Impl::State::Dispatching) {
+        throw Error(ErrorCode::InvalidState, "cannot register a subscription during callback dispatch");
     }
-    for (auto& r : results) {
-        if (r.id == id) {
-            impl_->callbacks[id](r);
-            break;
-        }
+    auto sub = std::make_unique<Subscription::Impl>();
+    auto callback = std::make_shared<SubscriptionCallback>(std::move(cb));
+    {
+        Impl::CancelOnExit guard{*impl_};
+        sub->id = impl_->watch.subscribe(impl_->transpile(sql), std::move(options));
     }
-
-    auto sub_impl = std::make_unique<Subscription::Impl>();
-    sub_impl->db_impl = impl_;
-    sub_impl->id = id;
-    return Subscription(std::move(sub_impl));
+    sub->db_impl = impl_;
+    impl_->callbacks.emplace(sub->id, std::move(callback));
+    notify();
+    return Subscription(std::move(sub));
 }
 
 void Database::notify(const std::set<std::string>& affected_tables) {
-    if (impl_->callbacks.empty()) return;
-    auto results = impl_->watch.notify(affected_tables);
-    impl_->dispatch(results);
+    impl_->notify(affected_tables);
 }
 
 void Database::notify() {
-    if (impl_->callbacks.empty()) return;
-#ifdef SQLPIPE_HAVE_POSTGRES
-#ifndef EMSCRIPTEN
-    if (impl_->engine == Engine::Postgres) {
-        notify(std::set<std::string>{});
-        return;
-    }
-#endif
-#endif
-    auto tables = detail::get_tracked_tables(impl_->db);
-    std::set<std::string> table_set(tables.begin(), tables.end());
-    notify(table_set);
+    impl_->notify({}, true);
 }
 
 namespace {
@@ -12169,7 +12315,7 @@ Replica Database::replica(ReplicaConfig config) {
         [weak](const std::set<std::string>& tables) {
             auto impl = weak.lock();
             if (!impl || impl->callbacks.empty()) return;
-            impl->dispatch(impl->watch.notify(tables));
+            impl->notify(tables);
         });
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -12185,7 +12331,7 @@ Peer Database::peer(PeerConfig config) {
         [weak](const std::set<std::string>& tables) {
             auto impl = weak.lock();
             if (!impl || impl->callbacks.empty()) return;
-            impl->dispatch(impl->watch.notify(tables));
+            impl->notify(tables);
         });
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN

@@ -495,7 +495,9 @@ public:
     /// Subscribe to a query. The callback fires whenever the query's
     /// result set changes — from local exec(), replication, or any
     /// other source of writes to the underlying database.
-    /// The callback fires once immediately with the initial result.
+    /// The initial result is evaluated before this call returns. Callbacks
+    /// run in publication order. Register outside subscription callbacks
+    /// and outside SQL functions invoked by a subscription.
     Subscription subscribe(const std::string& sql, SubscriptionCallback cb);
 
     /// The same, with parameters bound for the life of the subscription
@@ -510,10 +512,12 @@ public:
 
     /// Fire subscriptions for changes to the given tables. Called
     /// automatically by exec(); call manually after Master/Replica/Peer
-    /// operations that modify the database.
+    /// operations that modify the database. A callback may write or
+    /// notify again. Nested notifications are combined and evaluated after
+    /// the current batch. The outer call reports the first error.
     void notify(const std::set<std::string>& affected_tables);
 
-    /// Fire subscriptions by scanning all tracked tables.
+    /// Evaluate all subscriptions.
     /// Convenience overload when you don't know which tables changed.
     void notify();
 
@@ -584,7 +588,7 @@ namespace sqlpipe {
 /// (`Replica::handle_messages` does that). This is not exactly-once
 /// event delivery.
 ///
-/// Evaluation failure throws `ErrorCode::QueryFailed`, publishes nothing,
+/// Evaluation failure (typically `ErrorCode::QueryFailed`) publishes nothing,
 /// and does not advance the last successful result hash. The next
 /// `notify` retries. An empty vector means "unchanged", never "failed".
 ///
@@ -603,7 +607,9 @@ public:
     QueryWatch& operator=(QueryWatch&&) noexcept;
 
     /// Register a query subscription. Returns the subscription ID.
-    /// Results arrive via notify() — subscribe does not evaluate the query.
+    /// Results arrive via notify(). A SQLite function invoked by this watch
+    /// cannot register, remove or notify a subscription on the same watch
+    /// (`ErrorCode::InvalidState`).
     SubscriptionId subscribe(const std::string& sql);
 
     /// The same, with `params` bound to the query's `?` placeholders for
@@ -623,10 +629,17 @@ public:
     /// Returns results only for subscriptions whose output actually changed.
     ///
     /// Whole or not at all: if anything fails (a query, a locked file, an
-    /// interrupt, the read transaction it runs in) it throws, nothing was
-    /// delivered, no transaction of its own is left open, and every
-    /// subscription is evaluated by the next notify, whatever that names.
-    /// Call it again; `notify({})` is enough.
+    /// interrupt, the read transaction it runs in) it throws, publishes
+    /// nothing, resets its statements and owes every subscription another
+    /// evaluation. It rolls back its own read transaction, if one is open.
+    /// If SQLite also refuses cleanup, restore autocommit explicitly
+    /// (normally by clearing the cause and issuing ROLLBACK). The watch
+    /// refuses further notifications until it observes autocommit, including
+    /// when empty. It never issues COMMIT or ROLLBACK on an application
+    /// transaction. SQLite itself may roll back such a transaction on
+    /// certain errors, including SQLITE_NOMEM. After recovery,
+    /// `notify({})` evaluates everything owed.
+    /// Savepoint names beginning with `_sqlpipe_notify_` are reserved.
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables);
 
     /// Re-evaluate subscriptions with predicate-aware filtering.
@@ -642,6 +655,8 @@ public:
     std::size_t subscription_count() const;
 
 private:
+    friend class Database;
+    friend const char* query_watch_state(const QueryWatch&) noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

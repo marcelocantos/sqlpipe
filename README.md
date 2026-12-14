@@ -496,7 +496,7 @@ public:
     Subscription subscribe(const std::string& sql,
                            std::function<void(const QueryResult&)> callback);
 
-    // Manually trigger subscription re-evaluation (all tables).
+    // Re-evaluate all subscriptions.
     void notify();
 
     // Trigger subscription re-evaluation for a specific set of tables.
@@ -683,9 +683,14 @@ compared column keeps that cheap. A query that calls an application's
 function, one like `random()`, or a date or time function, is evaluated
 at every notification. When the schema changes under a subscription it
 is rebuilt and delivered again; a query the new schema cannot run throws
-`QueryFailed` rather than going quiet. A notification that fails for any
-reason delivers nothing, leaves no transaction open, and leaves every
-subscription owed an evaluation at the next one.
+`QueryFailed` rather than going quiet. A failed evaluation publishes no
+results and owes every subscription an evaluation at the next notify.
+The watch resets its statements and rolls back only its own read
+transaction. If SQLite also refuses cleanup, restore autocommit
+explicitly, usually by clearing the cause and running `ROLLBACK`, then
+call `notify({})`. This applies even when no subscriptions remain.
+SQLite itself can roll back a caller's transaction on errors such as
+`SQLITE_NOMEM`. Check autocommit if notification fails inside one.
 
 ### Prediction API
 
@@ -841,8 +846,14 @@ survive `Peer::reset()`, which destroys the internal replica. After
 `Peer::reset()`, call `start()` (or let `sync_handshake` do it) and
 `subscribe` again. There is no cached payload to repair by polling.
 
-Closing a `Database` drops its subscriptions. A `Subscription` destructor
-does not invoke the callback if the database is already gone.
+Initial registration dispatches every result the watch publishes. A
+registration whose first evaluation fails is removed. A callback can write
+or call `notify` again. The current batch is delivered first, then the
+combined nested notification is evaluated and delivered. This keeps
+snapshot and delta delivery in publication order even when a callback
+throws. The outer call reports the first error. Register subscriptions
+outside callbacks, and keep watch operations out of SQLite functions run
+by that watch. Closing a `Database` drops its subscriptions.
 
 ### Slow consumers
 
