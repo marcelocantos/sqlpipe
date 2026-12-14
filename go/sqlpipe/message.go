@@ -171,18 +171,26 @@ type PeerOutMessage struct {
 	Delivery Delivery
 }
 
+// QueryFailure identifies a subscription that failed to produce rows.
+type QueryFailure struct {
+	ID      SubscriptionID
+	Message string
+}
+
 // HandleResult is the return type for Replica.HandleMessage.
 type HandleResult struct {
-	Messages      []OutMessage
-	Changes       []ChangeEvent
-	Subscriptions []QueryResult
+	Messages             []OutMessage
+	Changes              []ChangeEvent
+	Subscriptions        []QueryResult
+	SubscriptionFailures []QueryFailure
 }
 
 // PeerHandleResult is the return type for Peer.HandleMessage.
 type PeerHandleResult struct {
-	Messages      []PeerOutMessage
-	Changes       []ChangeEvent
-	Subscriptions []QueryResult
+	Messages             []PeerOutMessage
+	Changes              []ChangeEvent
+	Subscriptions        []QueryResult
+	SubscriptionFailures []QueryFailure
 }
 
 // Config structs.

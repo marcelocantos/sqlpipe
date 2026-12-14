@@ -22,6 +22,12 @@ public struct QueryResult: Sendable {
     public let rows: [[SQLValue]]
 }
 
+/// A subscription whose query failed to produce rows.
+public struct QueryFailure: Sendable {
+    public let id: UInt64
+    public let message: String
+}
+
 /// Result of handling an incoming message.
 public struct HandleResult: Sendable {
     /// Response data to send back (serialized PeerMessages, no count prefix).
@@ -30,6 +36,7 @@ public struct HandleResult: Sendable {
     public let hasChanges: Bool
     /// Updated subscription query results.
     public let subscriptions: [QueryResult]
+    public let subscriptionFailures: [QueryFailure]
 }
 
 /// Peer connection state.
@@ -197,12 +204,13 @@ public final class SyncPeer: @unchecked Sendable {
     /// Handle an incoming binary message. Returns response + changes + subscriptions.
     public func handleMessage(_ data: Data) -> HandleResult {
         guard let peer else {
-            return HandleResult(response: nil, hasChanges: false, subscriptions: [])
+            return HandleResult(response: nil, hasChanges: false, subscriptions: [], subscriptionFailures: [])
         }
 
         var allResponse = Data()
         var anyChanges = false
         var allSubscriptions: [QueryResult] = []
+        var allFailures: [QueryFailure] = []
 
         data.withUnsafeBytes { rawBuf in
             let bytes = rawBuf.bindMemory(to: UInt8.self)
@@ -227,6 +235,7 @@ public final class SyncPeer: @unchecked Sendable {
                     if let resp = decoded.messages { allResponse.append(resp) }
                     if decoded.changeCount > 0 { anyChanges = true }
                     allSubscriptions.append(contentsOf: decoded.subscriptions)
+                    allFailures.append(contentsOf: decoded.subscriptionFailures)
                 }
                 sqlpipe_free_buf(outBuf)
                 offset += total
@@ -236,7 +245,8 @@ public final class SyncPeer: @unchecked Sendable {
         return HandleResult(
             response: allResponse.isEmpty ? nil : allResponse,
             hasChanges: anyChanges,
-            subscriptions: allSubscriptions
+            subscriptions: allSubscriptions,
+            subscriptionFailures: allFailures
         )
     }
 
@@ -350,11 +360,12 @@ public final class SyncPeer: @unchecked Sendable {
         let messages: Data?
         let changeCount: Int
         let subscriptions: [QueryResult]
+        let subscriptionFailures: [QueryFailure]
     }
 
     private func decodePeerHandleResult(_ buf: sqlpipe_buf) -> DecodedPeerHandleResult {
         guard let data = buf.data, buf.len > 0 else {
-            return DecodedPeerHandleResult(messages: nil, changeCount: 0, subscriptions: [])
+            return DecodedPeerHandleResult(messages: nil, changeCount: 0, subscriptions: [], subscriptionFailures: [])
         }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
         var offset = 0
@@ -391,8 +402,18 @@ public final class SyncPeer: @unchecked Sendable {
             }
         }
 
+        var failures: [QueryFailure] = []
+        if offset + 4 <= bytes.count {
+            let count = readU32(bytes, offset: &offset)
+            for _ in 0..<count {
+                guard offset + 12 <= bytes.count else { break }
+                let id = readU64(bytes, offset: &offset)
+                failures.append(QueryFailure(id: id, message: readString(bytes, offset: &offset)))
+            }
+        }
         return DecodedPeerHandleResult(
-            messages: responseData, changeCount: Int(changeCount), subscriptions: subs)
+            messages: responseData, changeCount: Int(changeCount), subscriptions: subs,
+            subscriptionFailures: failures)
     }
 
     private func decodeQueryResult(

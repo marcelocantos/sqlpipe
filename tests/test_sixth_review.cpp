@@ -38,6 +38,7 @@
 using namespace sqlpipe;
 
 namespace sqlpipe {
+const char* database_notify_state(const Database&) noexcept;
 const char* query_watch_state(const QueryWatch&) noexcept;
 }
 namespace sqlpipe::detail {
@@ -452,7 +453,11 @@ TEST_CASE("seventh review: cancellations during staging and dispatch take effect
     auto callback = db.subscribe(kLookup, [&](const QueryResult& result) {
         if (value(result) > 1) {
             dispatched.reset();
-            CHECK_THROWS_AS(db.subscribe(kLookup, [](const QueryResult&) {}), Error);
+            // A new handle destroyed in this batch must never get its
+            // deferred initial delivery. Invalid SQL still fails locally.
+            auto transient = db.subscribe(kLookup, [](const QueryResult&) { FAIL("cancelled"); });
+            CHECK_THROWS_AS(db.subscribe("SELECT no_such_column FROM t",
+                                         [](const QueryResult&) {}), Error);
         }
     });
     std::int64_t a = 0, b = 0;
@@ -463,6 +468,105 @@ TEST_CASE("seventh review: cancellations during staging and dispatch take effect
     CHECK(a == 1);
     CHECK(b == 1);
     CHECK(db.subscription_count() == 2);
+}
+
+TEST_CASE("round nine: callback replaces a detail subscription after the current batch") {
+    Database db(":memory:");
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+            "INSERT INTO t VALUES(1, 10), (10, 10), (20, 20)");
+    std::optional<Subscription> detail;
+    std::vector<std::int64_t> detail_values, selected;
+    std::vector<std::string> order;
+    auto root = db.subscribe(kLookup, [&](const QueryResult& r) {
+        detail.reset();
+        detail.emplace(db.subscribe("SELECT v FROM t WHERE id = ?", {value(r)},
+            [&](const QueryResult& row) {
+                detail_values.push_back(value(row));
+                order.push_back("detail");
+            }));
+    });
+    auto peer = db.subscribe(kLookup, [&](const QueryResult& r) {
+        selected.push_back(value(r));
+        order.push_back("root");
+    });
+    order.clear();
+    db.exec("UPDATE t SET v = 20 WHERE id = 1");
+    db.exec("UPDATE t SET v = 21 WHERE id = 20");
+    CHECK(detail_values == std::vector<std::int64_t>{10, 20, 21});
+    CHECK(selected == std::vector<std::int64_t>{10, 20});
+    CHECK(order == std::vector<std::string>{"root", "detail", "detail"});
+    CHECK(db.subscription_count() == 3);
+}
+
+TEST_CASE("round nine: a deferred initial evaluation that fails removes its registration") {
+    for (bool batch_failure : {false, true}) {
+        CAPTURE(batch_failure);
+        Database db(":memory:");
+        db.exec(kSetup);
+        REQUIRE(sqlite3_create_function(db.handle(), "fail_initial", 0, SQLITE_UTF8,
+            &batch_failure, [](sqlite3_context* context, int, sqlite3_value**) {
+                if (*static_cast<bool*>(sqlite3_user_data(context))) {
+                    sqlite3_result_error_code(context, SQLITE_INTERRUPT);
+                } else {
+                    sqlite3_result_error(context, "initial query failed", -1);
+                }
+            }, nullptr, nullptr) == SQLITE_OK);
+        std::optional<Subscription> rejected;
+        auto a = db.subscribe(kLookup, [&](const QueryResult& r) {
+            if (value(r) == 2) {
+                rejected.emplace(db.subscribe("SELECT fail_initial()", [](const QueryResult&) {
+                    FAIL("the query did not produce a result");
+                }));
+            }
+        });
+        std::int64_t seen = 0;
+        auto b = db.subscribe(kLookup, [&](const QueryResult& r) { seen = value(r); });
+        CHECK_THROWS_AS(db.exec("UPDATE t SET v = 2"), Error);
+        CHECK(seen == 2);
+        CHECK(db.subscription_count() == 2);
+        CHECK(std::string_view(database_notify_state(db)) == "Idle");
+        CHECK_NOTHROW(db.exec("UPDATE t SET v = 3"));
+        CHECK(seen == 3);
+    }
+}
+
+TEST_CASE("round nine: replica delivers healthy subscriptions when another query fails") {
+    constexpr const char* bad_query = "SELECT json_extract(doc, '$.a') FROM u";
+    DB m, r;
+    for (DB* db : {&m, &r}) {
+        db->exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+                 "CREATE TABLE u(id INTEGER PRIMARY KEY, doc TEXT)");
+    }
+    m.exec("INSERT INTO t VALUES(1, 1); INSERT INTO u VALUES(1, '{\"a\":7}')");
+    Master master(m.db);
+    MasterView view(master);
+    Replica replica(r.db);
+    const auto healthy = replica.subscribe(kLookup);
+    const auto broken = replica.subscribe(bad_query);
+    CHECK(pump(view, replica, replica.converge()).empty());
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    auto apply = [&](const char* sql, bool batched, bool fails, bool good) {
+        m.exec(sql);
+        auto outbound = master.flush();
+        REQUIRE(outbound.size() == 1);
+        auto msg = wire(outbound.front().msg);
+        auto out = batched ? replica.handle_messages(std::span<const Message>(&msg, 1))
+                           : replica.handle_message(msg);
+        CHECK(out.subscription_failures.size() == (fails ? 1 : 0));
+        CHECK_FALSE(out.changes.empty());
+        if (fails) {
+            REQUIRE(out.subscription_failures.size() == 1);
+            CHECK(out.subscription_failures.front().id == broken);
+            CHECK(out.subscription_failures.front().message.find("malformed JSON") != std::string::npos);
+        }
+        REQUIRE(out.subscriptions.size() == 1);
+        CHECK(out.subscriptions.front().id == (good ? healthy : broken));
+        CHECK(out.subscriptions.front().rows == query(m.db, good ? kLookup : bad_query).rows);
+    };
+    apply("UPDATE t SET v = 2; UPDATE u SET doc = 'not json'", true, true, true);
+    apply("UPDATE t SET v = 3", false, false, true);
+    apply("UPDATE u SET doc = '{\"a\":7}'", false, false, false);
 }
 
 // ── Finding 1: a COMMIT that did not happen ─────────────────────
@@ -565,11 +669,19 @@ TEST_CASE("sixth review: a schema change that fails to deliver and is rolled bac
         QueryWatch watch(d.db);
         const std::string sql = "SELECT * FROM t";
         const auto id = watch.subscribe(sql);
-        watch.subscribe("SELECT abs(v) FROM u");
+        REQUIRE(sqlite3_create_function(d.db, "interrupt_negative", 1, SQLITE_UTF8, nullptr,
+            [](sqlite3_context* context, int, sqlite3_value** values) {
+                if (sqlite3_value_int(values[0]) < 0) {
+                    sqlite3_result_error_code(context, SQLITE_INTERRUPT);
+                } else {
+                    sqlite3_result_value(context, values[0]);
+                }
+            }, nullptr, nullptr) == SQLITE_OK);
+        watch.subscribe("SELECT interrupt_negative(v) FROM u");
         Told told;
         told.take(watch.notify({"t", "u"}));
 
-        d.exec("BEGIN; ALTER TABLE t " + alter + "; UPDATE u SET v = -9223372036854775808");
+        d.exec("BEGIN; ALTER TABLE t " + alter + "; UPDATE u SET v = -1");
         CHECK_THROWS_AS(watch.notify({"t", "u"}), Error);
         // The transaction is the application's, and still open.
         CHECK(sqlite3_get_autocommit(d.db) == 0);
@@ -881,7 +993,7 @@ struct Probe {
             const long call = probe.calls++;
             if (probe.kind == Kind::Throw && call == probe.at) {
                 probe.fired = true;
-                sqlite3_result_error(ctx, "fault", -1);
+                sqlite3_result_error_code(ctx, SQLITE_INTERRUPT);
                 return;
             }
         }
@@ -1459,6 +1571,123 @@ TEST_CASE("seventh oracle: notify and its retry withstand allocation failures") 
             << inventory.sqlite_aborts << " SQLite-initiated application rollbacks");
     MESSAGE("retry faults: " << clean.retry.cpp << " C++ allocations, " << clean.retry.sqlite
             << " SQLite allocations, " << clean.retry.steps << " VM interrupts");
+}
+
+TEST_CASE("round nine: Database fault oracle for registration and failure isolation") {
+    auto run = [](long at, bool local_error) {
+        TempDir dir;
+        Database db((dir.path / "db").string());
+        DB writer(dir.path / "db");
+        db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); "
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, doc TEXT); "
+                "INSERT INTO t VALUES(1, 1); INSERT INTO u VALUES(1, '{\"a\":7}')");
+        std::optional<Subscription> detail;
+        std::vector<std::int64_t> snapshots, initial, json;
+        AllocationProbe allocations{.at = at};
+        const std::set<std::string> affected{"t"};
+        auto a = db.subscribe(kLookup, [&](const QueryResult& result) {
+            if (value(result) != 2) return;
+            if (!local_error) allocation_probe = &allocations;
+            try {
+                detail.emplace(db.subscribe(kLookup, [&](const QueryResult& r) {
+                    initial.push_back(value(r));
+                }));
+                db.notify(affected);
+            } catch (...) {
+                allocation_probe = nullptr;
+                throw;
+            }
+            allocation_probe = nullptr;
+        });
+        auto b = db.subscribe(kLookup, [&](const QueryResult& r) { snapshots.push_back(value(r)); });
+        auto c = db.subscribe("SELECT json_extract(doc, '$.a') FROM u",
+                              [&](const QueryResult& r) { json.push_back(value(r)); });
+
+        writer.exec(local_error ? "UPDATE t SET v=2; UPDATE u SET doc='not json'"
+                                : "UPDATE t SET v=2");
+        db.exec("BEGIN");
+        bool failed = false;
+        try { db.notify({"t", "u"}); }
+        catch (...) { failed = true; }
+        CHECK(sqlite3_get_autocommit(db.handle()) == 0);
+        db.exec("ROLLBACK");
+        CHECK(failed == (local_error || allocations.fired));
+        CHECK(std::string_view(database_notify_state(db)) == "Idle");
+        CHECK(snapshots == std::vector<std::int64_t>{1, 2});
+        CHECK(db.subscription_count() == (detail ? 4 : 3));
+        if (detail) CHECK(initial == std::vector<std::int64_t>{2});
+        CHECK(writer.tries("UPDATE t SET v=3"));
+        CHECK_NOTHROW(db.notify({"t"}));
+        CHECK(snapshots == std::vector<std::int64_t>{1, 2, 3});
+        CHECK(snapshots.back() == value(db.query(kLookup)));
+        if (detail) CHECK(initial == std::vector<std::int64_t>{2, 3});
+        CHECK(writer.tries("UPDATE u SET doc='{\"a\":7}'"));
+        CHECK_NOTHROW(db.notify({"u"}));
+        if (local_error) CHECK(json == std::vector<std::int64_t>{7, 7});
+        return allocations.cpp;
+    };
+    run(-1, true);
+    // Keep the allocator inventory free of tracing allocations. The
+    // production trace is still checked by the non-injected run above.
+    ProductionNotify production;
+    const long points = run(-1, false);
+    REQUIRE(points > 0);
+    for (long at = 0; at < points; ++at) {
+        CAPTURE(at);
+        CHECK(run(at, false) > at);
+    }
+    MESSAGE("Database callback registration/deferral C++ allocation points: " << points);
+}
+
+TEST_CASE("round nine: failed deferred invalidation records a whole-batch obligation") {
+    Database db(":memory:");
+    db.exec(kSetup);
+    AllocationProbe allocations{.at = 0};
+    const std::set<std::string> tables{"t"};
+    auto a = db.subscribe(kLookup, [&](const QueryResult& result) {
+        if (value(result) == 2) db.notify(tables);
+    });
+    std::int64_t seen = 0;
+    auto b = db.subscribe(kLookup, [&](const QueryResult& result) { seen = value(result); });
+
+    // Arm after recording the deferral decision, so the fault hits
+    // insertion into the deferred tables rather than the trace itself.
+    struct Trace {
+        using Sink = decltype(detail::machine_trace);
+        Sink next;
+        AllocationProbe& probe;
+        bool armed = false;
+        static Trace*& current() { static thread_local Trace* active = nullptr; return active; }
+        explicit Trace(AllocationProbe& probe) : next(detail::machine_trace), probe(probe) {
+            current() = this;
+            detail::machine_trace = [](const char* machine, const std::string& record) {
+                auto& trace = *current();
+                if (trace.next) trace.next(machine, record);
+                if (!trace.armed && std::string_view(machine) == "Notify" &&
+                    record.find("defer_notify") != std::string::npos) {
+                    trace.armed = true;
+                    allocation_probe = &trace.probe;
+                }
+            };
+        }
+        ~Trace() {
+            allocation_probe = nullptr;
+            detail::machine_trace = next;
+            current() = nullptr;
+        }
+    };
+    bool failed = false;
+    {
+        Trace trace(allocations);
+        try { db.exec("UPDATE t SET v = 2"); }
+        catch (const std::bad_alloc&) { failed = true; }
+    }
+    CHECK(failed);
+    CHECK(allocations.fired);
+    CHECK(seen == 2);
+    CHECK(std::string_view(database_notify_state(db)) == "Idle");
+    CHECK_NOTHROW(db.exec("UPDATE t SET v = 3"));
+    CHECK(seen == 3);
 }
 
 }  // namespace

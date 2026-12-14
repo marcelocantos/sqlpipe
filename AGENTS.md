@@ -683,7 +683,9 @@ skipped. Security scans are declared in `hygiene.yaml`.
 - `machines/notify.yaml` defines the lifecycle shared by the watch and
   `Database` dispatch. Machgen uses inline commands so even failure and
   publication steps can run without allocation. The executor rejects
-  events with no transition. Registration and evaluation exclude reentry.
+  events with no transition. Evaluation excludes watch mutation.
+  `RegisteringDuringDispatch` accepts a registration and defers its
+  initial evaluation until after the current callback batch.
   `stage()` and its helpers stay const and write only to `Staged`. After
   staging, `ReadTransaction::end()` checks the release of the watch's
   outermost savepoint, which commits it. Only then does the noexcept
@@ -691,10 +693,16 @@ skipped. Security scans are declared in `hygiene.yaml`.
   owe-all flag and resets each statement. If savepoint cleanup fails,
   `Stranded` waits for observed autocommit, regardless of subscription
   count. A notification never ends a transaction it did not acquire.
-  `Dispatching` combines nested notifications for evaluation after its
-  batch. A callback failure leaves the batch in order and marks the
-  watch owed. The fault oracle checks the lifecycle state, held rows and
-  deltas, application transaction, and a second connection's writes.
+  A batch-wide fault marks every subscription owed. A query-local
+  failure stages a diagnostic and resets only that query's hash at
+  publication. That query retries on invalidation of its known tables,
+  schema changes or a full evaluation. `Dispatching` continues after a
+  callback throws, with nested notifications evaluated after its batch.
+  The fault oracle checks the lifecycle state, held rows and deltas,
+  application transaction, and a second connection's writes.
+  `formal/Notify.tla` checks the generated step under fault and reentrancy
+  schedules with two subscribers. The gate rejects seeded failures of
+  recovery, delivery order, transaction ownership and query isolation.
 - A schema's number (`detail::schema_generation`) read inside a
   transaction the notify did not start is not a settled identity: a
   rolled-back change gives its number to the next. `unsettled` holds

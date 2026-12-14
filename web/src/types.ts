@@ -221,11 +221,18 @@ export interface PeerConfig {
   schemaPolicy?: SchemaPolicy;
 }
 
+/** A subscription that failed to produce rows. */
+export interface QueryFailure {
+  id: bigint;
+  message: string;
+}
+
 /** Result from Replica.handleMessage(). */
 export interface HandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];
   subscriptions: QueryResult[];
+  subscriptionFailures?: QueryFailure[];
 }
 
 /** Result from Peer.handleMessage(). */
@@ -233,4 +240,5 @@ export interface PeerHandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];
   subscriptions: QueryResult[];
+  subscriptionFailures?: QueryFailure[];
 }

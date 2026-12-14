@@ -194,12 +194,20 @@ inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
 // of the rows: a scan that stops there reads as a table that ends there,
 // and a hash over it says rows are missing that are not, or a stored
 // sequence reads as 0 (Astra review, 2026-12-14).
+struct SqliteStepError : Error {
+    int sqlite_code;
+    SqliteStepError(ErrorCode code, int sqlite_code, std::string message)
+        : Error(code, std::move(message)), sqlite_code(sqlite_code) {}
+};
+
 inline bool step_row(sqlite3_stmt* stmt, ErrorCode code = ErrorCode::SqliteError,
                      const char* what = "") {
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) return true;
     if (rc == SQLITE_DONE) return false;
-    throw Error(code, std::string(what) + sqlite3_errmsg(sqlite3_db_handle(stmt)));
+    auto* db = sqlite3_db_handle(stmt);
+    throw SqliteStepError(code, sqlite3_extended_errcode(db),
+                          std::string(what) + sqlite3_errmsg(db));
 }
 
 // ── Names ───────────────────────────────────────────────────────
@@ -3699,13 +3707,14 @@ MasterStep master_step_traced(MasterState state, const MasterVars& v, MasterEven
 
 // Notify session machine. Generated from machines/notify.yaml.
 
-enum class NotifyState : std::uint8_t { Idle, Registering, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded };
+enum class NotifyState : std::uint8_t { Idle, Registering, RegisteringDuringDispatch, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded };
 
 inline constexpr auto notify_initial_state = NotifyState::Idle;
 
 enum class NotifyEvent : std::uint8_t {
     register_query,  ///< register a query before evaluation
     registered,  ///< registration succeeded
+    registration_failed,  ///< registration failed before installing the subscription
     remove_query,  ///< remove a query while the watch is quiescent
     write,  ///< an application write through Database
     request_notify,  ///< Database was asked to notify
@@ -3716,7 +3725,9 @@ enum class NotifyEvent : std::uint8_t {
     published,  ///< publication installed all staged state
     dispatch,  ///< start the Database callback batch
     dispatched,  ///< the callback batch was attempted in order
-    fault,  ///< fallible work failed
+    query_failed,  ///< one query failed to produce rows
+    callback_failed,  ///< one callback threw while consuming its result
+    fault,  ///< fallible work for the whole batch failed
     recovered,  ///< no watch read transaction remains to be cleaned up
     cleanup_failed,  ///< SQLite refused cleanup of the watch's read transaction
     restore,  ///< check for autocommit after failed cleanup
@@ -3728,6 +3739,10 @@ enum class NotifyTransition : std::uint8_t {
     none,
     start_registration,
     finish_registration,
+    fail_registration,
+    register_during_dispatch,
+    defer_initial,
+    fail_registration_during_dispatch,
     remove,
     accept_write,
     accept_notify,
@@ -3735,6 +3750,7 @@ enum class NotifyTransition : std::uint8_t {
     start_read,
     start_staging,
     stage_owned,
+    stage_query_failure,
     finish_staging,
     end_read,
     finish_read,
@@ -3744,6 +3760,7 @@ enum class NotifyTransition : std::uint8_t {
     finish_dispatch,
     fail_read,
     fail_without_read,
+    report_callback_failure,
     fail_dispatch,
     finish_recovery,
     strand,
@@ -3755,6 +3772,10 @@ inline const char* transition_name(NotifyTransition t) {
     case NotifyTransition::none: return "none";
     case NotifyTransition::start_registration: return "start_registration";
     case NotifyTransition::finish_registration: return "finish_registration";
+    case NotifyTransition::fail_registration: return "fail_registration";
+    case NotifyTransition::register_during_dispatch: return "register_during_dispatch";
+    case NotifyTransition::defer_initial: return "defer_initial";
+    case NotifyTransition::fail_registration_during_dispatch: return "fail_registration_during_dispatch";
     case NotifyTransition::remove: return "remove";
     case NotifyTransition::accept_write: return "accept_write";
     case NotifyTransition::accept_notify: return "accept_notify";
@@ -3762,6 +3783,7 @@ inline const char* transition_name(NotifyTransition t) {
     case NotifyTransition::start_read: return "start_read";
     case NotifyTransition::start_staging: return "start_staging";
     case NotifyTransition::stage_owned: return "stage_owned";
+    case NotifyTransition::stage_query_failure: return "stage_query_failure";
     case NotifyTransition::finish_staging: return "finish_staging";
     case NotifyTransition::end_read: return "end_read";
     case NotifyTransition::finish_read: return "finish_read";
@@ -3771,6 +3793,7 @@ inline const char* transition_name(NotifyTransition t) {
     case NotifyTransition::finish_dispatch: return "finish_dispatch";
     case NotifyTransition::fail_read: return "fail_read";
     case NotifyTransition::fail_without_read: return "fail_without_read";
+    case NotifyTransition::report_callback_failure: return "report_callback_failure";
     case NotifyTransition::fail_dispatch: return "fail_dispatch";
     case NotifyTransition::finish_recovery: return "finish_recovery";
     case NotifyTransition::strand: return "strand";
@@ -3797,6 +3820,7 @@ enum class NotifyCmdKind : std::uint8_t {
     acquire_read,  ///< start the watch's own named read transaction
     commit_read,  ///< release the watch's outermost savepoint
     abort_read,  ///< attempt cleanup using the watch's savepoint name
+    record_query_failure,  ///< stage a failure for this query while continuing the batch
     defer_notify,  ///< combine these invalidations with the follow-up reading after dispatch
     evaluate_deferred,  ///< evaluate the combined invalidations now that dispatch has finished
 };
@@ -3835,11 +3859,34 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
             step.next = S::Registering;
             return step;
         }
+        if (state == S::Dispatching) {
+            step.transition = NotifyTransition::register_during_dispatch;
+            step.next = S::RegisteringDuringDispatch;
+            return step;
+        }
         break;
     case NotifyEvent::registered:
         if (state == S::Registering) {
             step.transition = NotifyTransition::finish_registration;
             step.next = S::Idle;
+            return step;
+        }
+        if (state == S::RegisteringDuringDispatch) {
+            step.transition = NotifyTransition::defer_initial;
+            step.next = S::Dispatching;
+            step.vars.deferred = true;
+            return step;
+        }
+        break;
+    case NotifyEvent::registration_failed:
+        if (state == S::Registering) {
+            step.transition = NotifyTransition::fail_registration;
+            step.next = S::Idle;
+            return step;
+        }
+        if (state == S::RegisteringDuringDispatch) {
+            step.transition = NotifyTransition::fail_registration_during_dispatch;
+            step.next = S::Dispatching;
             return step;
         }
         break;
@@ -3936,6 +3983,19 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
             return step;
         }
         break;
+    case NotifyEvent::query_failed:
+        if (state == S::Staging || state == S::StagingOwned) {
+            step.transition = NotifyTransition::stage_query_failure;
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::record_query_failure};
+            return step;
+        }
+        break;
+    case NotifyEvent::callback_failed:
+        if (state == S::Dispatching) {
+            step.transition = NotifyTransition::report_callback_failure;
+            return step;
+        }
+        break;
     case NotifyEvent::fault:
         if (state == S::Acquiring || state == S::StagingOwned || state == S::Ending) {
             step.transition = NotifyTransition::fail_read;
@@ -3944,7 +4004,7 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
             step.cmds[step.cmd_count++] = {NotifyCmdKind::abort_read};
             return step;
         }
-        if (state == S::Registering || state == S::Staging) {
+        if (state == S::Staging) {
             step.transition = NotifyTransition::fail_without_read;
             step.next = S::Recovering;
             step.vars.owe_all = true;
@@ -3985,6 +4045,7 @@ inline const char* notify_state_name(NotifyState s) {
     switch (s) {
     case NotifyState::Idle: return "Idle";
     case NotifyState::Registering: return "Registering";
+    case NotifyState::RegisteringDuringDispatch: return "RegisteringDuringDispatch";
     case NotifyState::Acquiring: return "Acquiring";
     case NotifyState::Staging: return "Staging";
     case NotifyState::StagingOwned: return "StagingOwned";
@@ -4001,6 +4062,7 @@ inline const char* event_name(NotifyEvent e) {
     switch (e) {
     case NotifyEvent::register_query: return "register_query";
     case NotifyEvent::registered: return "registered";
+    case NotifyEvent::registration_failed: return "registration_failed";
     case NotifyEvent::remove_query: return "remove_query";
     case NotifyEvent::write: return "write";
     case NotifyEvent::request_notify: return "request_notify";
@@ -4011,6 +4073,8 @@ inline const char* event_name(NotifyEvent e) {
     case NotifyEvent::published: return "published";
     case NotifyEvent::dispatch: return "dispatch";
     case NotifyEvent::dispatched: return "dispatched";
+    case NotifyEvent::query_failed: return "query_failed";
+    case NotifyEvent::callback_failed: return "callback_failed";
     case NotifyEvent::fault: return "fault";
     case NotifyEvent::recovered: return "recovered";
     case NotifyEvent::cleanup_failed: return "cleanup_failed";
@@ -4024,6 +4088,7 @@ inline const char* cmd_name(NotifyCmdKind k) {
     case NotifyCmdKind::acquire_read: return "acquire_read";
     case NotifyCmdKind::commit_read: return "commit_read";
     case NotifyCmdKind::abort_read: return "abort_read";
+    case NotifyCmdKind::record_query_failure: return "record_query_failure";
     case NotifyCmdKind::defer_notify: return "defer_notify";
     case NotifyCmdKind::evaluate_deferred: return "evaluate_deferred";
     }
@@ -10324,6 +10389,7 @@ struct QueryWatch::Impl {
         SubscriptionId               id;
         std::string                  sql;
         std::set<std::string>        tables;
+        bool                         unbounded = false;
         detail::RAPtr                ra;        // relational algebra tree
         std::vector<detail::ResolvedPredicate> predicates;  // extracted filters
         // Table → the columns SQLite reads from it (query_reads); empty
@@ -10331,7 +10397,8 @@ struct QueryWatch::Impl {
         detail::NameMap<detail::NameSet> columns_read;
         detail::StmtGuard            stmt;     // cached prepared statement
         std::vector<std::string>     columns;  // cached column names
-        std::uint64_t                result_hash = 0;  // hash of last delivered result
+        std::optional<std::uint64_t> result_hash;
+        bool                         failed = false;
         // Row deltas (SubscribeOptions::deltas): the positions of the key
         // columns, and the rows last delivered to compare against.
         bool                         deltas = false;
@@ -10353,6 +10420,7 @@ struct QueryWatch::Impl {
     /// A query analysed and prepared against the schema as it is now.
     struct Analysed {
         std::set<std::string>        tables;
+        bool                         unbounded = false;
         detail::RAPtr                ra;
         std::vector<detail::ResolvedPredicate> predicates;
         detail::NameMap<detail::NameSet> columns_read;
@@ -10421,6 +10489,7 @@ struct QueryWatch::Impl {
     // A failed notify owes all subscriptions, even when allocation fails.
     std::set<SubscriptionId> pending;
     SubscriptionId next_sub_id = 1;
+    std::vector<QueryFailure> failures;
 
     using State = machine::NotifyState;
     using Event = machine::NotifyEvent;
@@ -10469,12 +10538,8 @@ struct QueryWatch::Impl {
             watch.transition(Event::register_query);
         }
         ~Registration() {
-            if (std::uncaught_exceptions() > exceptions) {
-                watch.transition(Event::fault);
-                watch.transition(Event::recovered);
-            } else {
-                watch.transition(Event::registered);
-            }
+            watch.transition(std::uncaught_exceptions() > exceptions
+                                 ? Event::registration_failed : Event::registered);
         }
     };
 
@@ -10639,7 +10704,7 @@ struct QueryWatch::Impl {
                      const std::vector<std::string>& key_names) const {
         Analysed a;
         a.tables = analyze_query(schema, sql, a.ra, a.predicates, a.columns_read,
-                                 a.elsewhere);
+                                 a.elsewhere, a.unbounded);
         if (!params.empty() ||
             !detail::comparisons_are_necessary(sql, a.ra.get())) {
             // The predicates were extracted from text whose placeholders have
@@ -10677,6 +10742,7 @@ struct QueryWatch::Impl {
 
     void adopt(Subscription& sub, Analysed a) noexcept {
         sub.tables = std::move(a.tables);
+        sub.unbounded = a.unbounded;
         sub.ra = std::move(a.ra);
         sub.predicates = std::move(a.predicates);
         sub.columns_read = std::move(a.columns_read);
@@ -10696,6 +10762,7 @@ struct QueryWatch::Impl {
         /// Every subscription analysed and prepared again, when the
         /// schema is not the one the installed analysis is of.
         bool reanalysed = false;
+        bool schema_changed = false;
         detail::SchemaMap schema;
         std::map<SubscriptionId, Analysed> analysis;
         detail::TableSubscriptions table_subs;
@@ -10709,6 +10776,7 @@ struct QueryWatch::Impl {
         };
         std::vector<Told> told;
         std::vector<QueryResult> results;
+        std::vector<QueryFailure> failures;
     };
 
     /// Analyse and prepare every subscription again, all or none, into
@@ -10727,7 +10795,9 @@ struct QueryWatch::Impl {
             }
         }
         for (const auto& [id, a] : staged.analysis) {
-            for (const auto& table : a.tables) staged.table_subs[table].insert(id);
+            if (!a.unbounded) {
+                for (const auto& table : a.tables) staged.table_subs[table].insert(id);
+            }
         }
         index_programs(staged.schema, staged.analysis, staged.prog_index);
         staged.reanalysed = true;
@@ -10740,6 +10810,7 @@ struct QueryWatch::Impl {
                                detail::ProgramIndex& index) {
         index.clear();
         for (const auto& [id, sub] : analyses) {
+            if (sub.unbounded) continue;
             for (const auto& table : sub.tables) {
                 auto cr = detail::compile_predicates(
                     sub.predicates, table);
@@ -10779,7 +10850,9 @@ struct QueryWatch::Impl {
         const auto id = sub.id;
         auto it = subscriptions.emplace(id, std::move(sub)).first;
         try {
-            for (const auto& table : it->second.tables) table_subs[table].insert(id);
+            if (!it->second.unbounded) {
+                for (const auto& table : it->second.tables) table_subs[table].insert(id);
+            }
             pending.insert(id);
             if (latest) {
                 detail::ProgramIndex index;
@@ -10799,7 +10872,7 @@ struct QueryWatch::Impl {
                                         detail::RAPtr& ra_out,
                                         std::vector<detail::ResolvedPredicate>& preds_out,
                                         detail::NameMap<detail::NameSet>& columns_out,
-                                        bool& elsewhere_out) const {
+                                        bool& elsewhere_out, bool& unbounded) const {
         ra_out = detail::sql_to_ra(sql, schema);
         std::set<std::string> tables;
 
@@ -10823,11 +10896,12 @@ struct QueryWatch::Impl {
             std::any_of(reads.unplaced.begin(), reads.unplaced.end(),
                         [&](const auto& table) { return schema.shadowed.contains(table); });
         if (!detail::functions_are_pure(db, reads)) {
-            // What the answer depends on is not known by its tables: no
-            // tables, which means every notify evaluates it.
+            // Evaluate on every notification while healthy. Retain the
+            // known dependencies to tell when a failed query is invalidated.
+            unbounded = true;
             ra_out.reset();
             preds_out.clear();
-            return {};
+            return tables;
         }
         if (detail::fully_accounted(sql, schema, reads)) {
             columns_out = std::move(reads.columns);
@@ -10840,6 +10914,10 @@ struct QueryWatch::Impl {
         return tables;
     }
 
+    struct LocalQueryError : Error {
+        using Error::Error;
+    };
+
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     std::pair<QueryResult, std::uint64_t> evaluate_query_pg(const Subscription& sub) const {
@@ -10849,6 +10927,12 @@ struct QueryWatch::Impl {
             PQexec(pg, sub.sql.c_str()), PQclear);
         auto* r = response.get();
         if (PQresultStatus(r) != PGRES_TUPLES_OK) {
+            const auto* sqlstate = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : nullptr;
+            if (sqlstate && std::string_view(sqlstate).starts_with("22") &&
+                PQtransactionStatus(pg) == PQTRANS_IDLE) {
+                throw LocalQueryError(ErrorCode::PostgresError,
+                                      std::string("subscribe query: ") + PQresultErrorMessage(r));
+            }
             throw Error(ErrorCode::PostgresError,
                         std::string("subscribe query: ") + PQresultErrorMessage(r));
         }
@@ -10908,8 +10992,18 @@ struct QueryWatch::Impl {
         // SQLPIPE_EVAL_STEP_CHECK: a step that fails throws, so a partial
         // result is never returned, and the caller leaves result_hash
         // unchanged because the hash is stored after this returns.
-        while (detail::step_row(stmt, ErrorCode::QueryFailed,
-                                "subscription query: ")) {
+        auto step = [&] {
+            try {
+                return detail::step_row(stmt, ErrorCode::QueryFailed, "subscription query: ");
+            } catch (const detail::SqliteStepError& e) {
+                // SQL execution errors such as malformed JSON, integer
+                // overflow, or a function error are local. Connection,
+                // transaction and schema errors abort the batch.
+                if (e.sqlite_code != SQLITE_ERROR && e.sqlite_code != SQLITE_MISMATCH) throw;
+                throw LocalQueryError(e.code(), e.what());
+            }
+        };
+        while (step()) {
             detail::fnv64_byte(h, 0xFF);  // row separator
             std::vector<Value> row;
             row.reserve(static_cast<std::size_t>(ncols));
@@ -10985,6 +11079,7 @@ struct QueryWatch::Impl {
                 const bool elsewhere = std::any_of(
                     subscriptions.begin(), subscriptions.end(),
                     [](const auto& entry) { return entry.second.elsewhere; });
+                staged.schema_changed = !current;
                 if (!current || elsewhere) stage_analysis(staged);
                 // A schema read in the caller's transaction may yet be
                 // rolled back; one read in ours is committed.
@@ -10997,7 +11092,7 @@ struct QueryWatch::Impl {
                 }
             }
             const auto owed = owed_now(affected, staged.reanalysed ? nullptr : changeset,
-                                       all || staged.reanalysed);
+                                       all || staged.schema_changed, staged.reanalysed);
             for (auto id : owed) {
                 auto it = subscriptions.find(id);
                 if (it == subscriptions.end()) continue;
@@ -11005,13 +11100,28 @@ struct QueryWatch::Impl {
                 const Analysed* fresh =
                     staged.reanalysed ? &staged.analysis.at(id) : nullptr;
 
-                auto [result, hash] = evaluate_query(
-                    sub, fresh ? fresh->stmt.get() : sub.stmt.get(),
-                    fresh ? fresh->columns : sub.columns);
+                QueryResult result;
+                std::uint64_t hash;
+                try {
+                    auto evaluated = evaluate_query(
+                        sub, fresh ? fresh->stmt.get() : sub.stmt.get(),
+                        fresh ? fresh->columns : sub.columns);
+                    result = std::move(evaluated.first);
+                    hash = evaluated.second;
+                } catch (const LocalQueryError& e) {
+                    // Ask the machine for the failure's scope without
+                    // installing a state or mutating the published watch.
+                    const auto step = machine::notify_step_traced(
+                        state, lifecycle, Event::query_failed, {}, *this);
+                    if (step.cmd_count == 0 ||
+                        step.cmds.front().kind != Command::record_query_failure) throw;
+                    staged.failures.push_back({id, e.what()});
+                    continue;
+                }
                 if (hash == sub.result_hash) continue;
                 Staged::Told told{id, hash, result.columns, std::nullopt};
                 if (sub.deltas) {
-                    if (sub.result_hash != 0 && sub.delivered_columns != result.columns) {
+                    if ((sub.result_hash || sub.failed) && sub.delivered_columns != result.columns) {
                         // Rows of another shape are other rows: every one
                         // delivered before is gone, and these are new.
                         QueryDelta all;
@@ -11059,6 +11169,7 @@ struct QueryWatch::Impl {
             if (it == subscriptions.end()) continue;
             auto& sub = it->second;
             sub.result_hash = told.hash;
+            sub.failed = false;
             sub.delivered_columns = std::move(told.columns);
             if (told.rows) sub.last_rows = std::move(*told.rows);
         }
@@ -11066,6 +11177,12 @@ struct QueryWatch::Impl {
             analysed_under = std::move(staged.generation);
             unsettled = staged.unsettled;
         }
+        for (const auto& failure : staged.failures) {
+            auto& sub = subscriptions.find(failure.id)->second;
+            sub.result_hash.reset();
+            sub.failed = true;
+        }
+        failures = std::move(staged.failures);
         pending.clear();
         return std::move(staged.results);
     }
@@ -11073,29 +11190,46 @@ struct QueryWatch::Impl {
     /// The subscriptions this notify must evaluate: those already owed
     /// and those it invalidates.
     std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
-                                      const Changeset* changeset, bool all) const {
+                                      const Changeset* changeset, bool all,
+                                      bool reanalysed) const {
         if (all || lifecycle.owe_all) {
             std::set<SubscriptionId> owed;
             for (const auto& [id, _] : subscriptions) owed.insert(id);
             return owed;
         }
         std::set<SubscriptionId> owed = pending;
-        // A subscription known by no table is evaluated at every notify.
+        // Healthy queries with unbounded dependencies run on every
+        // notify. Failed queries retry on a known dependency change,
+        // bypassing predicate narrowing until they have recovered.
         for (const auto& [id, sub] : subscriptions) {
-            if (sub.tables.empty()) owed.insert(id);
+            if (sub.failed) {
+                if (std::any_of(sub.tables.begin(), sub.tables.end(), [&](const auto& table) {
+                        if (!db) return affected.contains(table);
+                        return std::any_of(affected.begin(), affected.end(), [&](const auto& name) {
+                            return detail::same_name(name, table);
+                        });
+                    })) owed.insert(id);
+            } else if (reanalysed || sub.unbounded || sub.tables.empty()) {
+                owed.insert(id);
+            }
         }
+        if (reanalysed) return owed;
         if (changeset && !changeset->empty() && !prog_index.empty()) {
             // VM evaluation: iterate changeset once, run compiled
             // programs for each subscription.
             auto ids = detail::evaluate_changeset(db, *changeset, prog_index, table_subs);
-            owed.insert(ids.begin(), ids.end());
+            for (const auto id : ids) {
+                if (!subscriptions.find(id)->second.failed) owed.insert(id);
+            }
             return owed;
         }
         // No changeset or no predicates — table-level invalidation.
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
         if (pg && affected.empty()) {
-            for (const auto& [id, _] : subscriptions) owed.insert(id);
+            for (const auto& [id, sub] : subscriptions) {
+                if (!sub.failed) owed.insert(id);
+            }
             return owed;
         }
 #endif
@@ -11252,6 +11386,11 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
 SubscriptionId QueryWatch::subscribe(const std::string& sql,
                                      SubscribeOptions options) {
     Impl::Registration exclusive(*impl_);
+    return register_query(sql, std::move(options));
+}
+
+SubscriptionId QueryWatch::register_query(const std::string& sql,
+                                          SubscribeOptions options) {
     auto& params = options.params;
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -11301,7 +11440,7 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     const bool in_transaction = sqlite3_get_autocommit(impl_->db) == 0;
 
     const auto id = impl_->next_sub_id++;
-    // Hash zero means it still owes its initial evaluation.
+    // Without a published hash, its initial result still needs evaluation.
     Impl::Subscription sub{};
     sub.id = id;
     sub.sql = sql;
@@ -11343,6 +11482,10 @@ std::vector<QueryResult> QueryWatch::notify(
         const std::set<std::string>& affected_tables,
         const Changeset& changeset_data) {
     return impl_->evaluate_invalidated(affected_tables, &changeset_data);
+}
+
+std::span<const QueryFailure> QueryWatch::failures() const noexcept {
+    return impl_->failures;
 }
 
 bool QueryWatch::empty() const noexcept {
@@ -11956,7 +12099,11 @@ struct Database::Impl {
 #endif
     Engine                      engine = Engine::Sqlite;
     QueryWatch                  watch;
-    std::map<SubscriptionId, std::shared_ptr<SubscriptionCallback>> callbacks;
+    struct Subscriber {
+        std::shared_ptr<SubscriptionCallback> callback;
+        bool awaiting_initial = true;
+    };
+    std::map<SubscriptionId, Subscriber> callbacks;
     std::set<std::string>       dirty_tables;
     bool                        cancellations = false;
     bool                        deferred_all = false;
@@ -11989,13 +12136,13 @@ struct Database::Impl {
             // callback immediately and remove the watch entry on exit.
             if (it != callbacks.end()) {
                 cancellations = true;
-                auto removed = std::move(it->second);
+                auto removed = std::move(it->second.callback);
             }
             return;
         }
         watch.unsubscribe(id);
         if (it != callbacks.end()) {
-            auto removed = std::move(it->second);
+            auto removed = std::move(it->second.callback);
             callbacks.erase(it);
         }
     }
@@ -12003,7 +12150,7 @@ struct Database::Impl {
     void clear_cancellations() noexcept {
         if (!cancellations) return;
         for (auto it = callbacks.begin(); it != callbacks.end();) {
-            if (it->second) {
+            if (it->second.callback) {
                 ++it;
             } else {
                 watch.impl_->erase_subscription(it->first);
@@ -12020,7 +12167,18 @@ struct Database::Impl {
 
     std::vector<QueryResult> evaluate(const std::set<std::string>& tables, bool all) {
         CancelOnExit guard{*this};
-        return watch.impl_->evaluate_invalidated(tables, nullptr, all);
+        try {
+            return watch.impl_->evaluate_invalidated(tables, nullptr, all);
+        } catch (...) {
+            // No initial result was published for this batch. Retire its
+            // provisional registrations even if their handles escaped a callback.
+            for (auto it = callbacks.begin(); it != callbacks.end();) {
+                const auto id = it->first;
+                if (it->second.awaiting_initial) unsubscribe(id);
+                it = callbacks.upper_bound(id);
+            }
+            throw;
+        }
     }
 
     void notify(const std::set<std::string>& tables, bool all = false) {
@@ -12037,19 +12195,28 @@ struct Database::Impl {
         }
 
         auto results = evaluate(tables, all);
-        std::exception_ptr failed;
+        std::variant<std::monostate, QueryFailure, std::exception_ptr> failed;
         for (;;) {
             watch.impl_->transition(Event::dispatch);
+            for (auto& failure : watch.impl_->failures) {
+                if (auto it = callbacks.find(failure.id);
+                    it != callbacks.end() && it->second.awaiting_initial) {
+                    unsubscribe(failure.id);
+                }
+                if (failed.index() == 0) failed = std::move(failure);
+            }
             for (const auto& r : results) {
                 const auto it = callbacks.find(r.id);
-                if (it == callbacks.end() || !it->second) continue;
+                if (it == callbacks.end() || !it->second.callback) continue;
                 // A callback may destroy its own subscription.
-                auto callback = it->second;
+                auto callback = it->second.callback;
+                const bool initial = std::exchange(it->second.awaiting_initial, false);
                 try {
                     (*callback)(r);
                 } catch (...) {
-                    if (!failed) failed = std::current_exception();
-                    watch.impl_->transition(Event::fault);
+                    if (initial) unsubscribe(r.id);
+                    if (failed.index() == 0) failed = std::current_exception();
+                    watch.impl_->transition(Event::callback_failed);
                 }
             }
             const auto followup = watch.impl_->transition(Event::dispatched);
@@ -12065,11 +12232,16 @@ struct Database::Impl {
             try {
                 results = evaluate(next, next_all);
             } catch (...) {
-                if (!failed) failed = std::current_exception();
+                if (failed.index() == 0) failed = std::current_exception();
                 break;
             }
         }
-        if (failed) std::rethrow_exception(failed);
+        if (const auto* error = std::get_if<QueryFailure>(&failed)) {
+            throw Error(ErrorCode::QueryFailed, error->message);
+        }
+        if (const auto* error = std::get_if<std::exception_ptr>(&failed)) {
+            std::rethrow_exception(*error);
+        }
     }
 
     /// One foreign key, as sqldeep wants it: which columns of `from` refer
@@ -12642,19 +12814,25 @@ Subscription Database::subscribe(const std::string& sql,
 Subscription Database::subscribe(const std::string& sql,
                                   SubscribeOptions options,
                                   SubscriptionCallback cb) {
-    impl_->watch.impl_->resume();
-    if (!impl_->watch.impl_->permits(Impl::Event::register_query)) {
-        impl_->watch.impl_->refuse(Impl::Event::register_query);
-    }
-    auto sub = std::make_unique<Subscription::Impl>();
-    auto callback = std::make_shared<SubscriptionCallback>(std::move(cb));
+    std::unique_ptr<Subscription::Impl> sub;
     {
         Impl::CancelOnExit guard{*impl_};
-        sub->id = impl_->watch.subscribe(impl_->transpile(sql), std::move(options));
+        QueryWatch::Impl::Registration registration(*impl_->watch.impl_);
+        sub = std::make_unique<Subscription::Impl>();
+        auto callback = std::make_shared<SubscriptionCallback>(std::move(cb));
+        sub->id = impl_->watch.register_query(impl_->transpile(sql), std::move(options));
+        try {
+            impl_->callbacks.emplace(sub->id, Impl::Subscriber{std::move(callback)});
+        } catch (...) {
+            // There is no callback slot yet for cancellation to find.
+            impl_->watch.impl_->erase_subscription(sub->id);
+            throw;
+        }
+        sub->db_impl = impl_;
     }
-    sub->db_impl = impl_;
-    impl_->callbacks.emplace(sub->id, std::move(callback));
-    notify();
+    // The registration transition schedules an initial evaluation when
+    // a batch is already dispatching. Otherwise run it synchronously.
+    if (impl_->watch.impl_->state == QueryWatch::Impl::State::Idle) notify();
     return Subscription(std::move(sub));
 }
 
@@ -12716,6 +12894,10 @@ Peer Database::peer(PeerConfig config) {
 #endif
 #endif
     return Peer(impl_->db, std::move(config));
+}
+
+const char* database_notify_state(const Database& db) noexcept {
+    return query_watch_state(db.impl_->watch);
 }
 
 std::size_t Database::subscription_count() const {
@@ -14097,6 +14279,7 @@ HandleResult Replica::handle_message(const Message& msg) {
             result.subscriptions = impl_->watch.notify(
                 std::set<std::string>(tracked.begin(), tracked.end()));
         }
+        result.subscription_failures.swap(impl_->watch.impl_->failures);
     }
 
     impl_->announce(result);
@@ -14116,6 +14299,9 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
                 r.changes.begin(), r.changes.end());
             combined.subscriptions.insert(combined.subscriptions.end(),
                 r.subscriptions.begin(), r.subscriptions.end());
+            combined.subscription_failures.insert(combined.subscription_failures.end(),
+                std::make_move_iterator(r.subscription_failures.begin()),
+                std::make_move_iterator(r.subscription_failures.end()));
         }
         impl_->announce(combined);
         return combined;
@@ -14167,6 +14353,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         }
     }
 
+    combined.subscription_failures.swap(impl_->watch.impl_->failures);
     impl_->announce(combined);
     return combined;
 }
@@ -14745,6 +14932,7 @@ struct Peer::Impl {
                 }
                 out.changes = std::move(hr.changes);
                 out.subscriptions = std::move(hr.subscriptions);
+                out.subscription_failures = std::move(hr.subscription_failures);
                 if (failed(reports_failure(msg->payload))) {
                     return O::failed;
                 }

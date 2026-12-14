@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ChangeEvent, HandleResult, PeerHandleResult, QueryResult, Value } from './types.js';
+import type { ChangeEvent, HandleResult, PeerHandleResult, QueryFailure, QueryResult, Value } from './types.js';
 import { OpType } from './types.js';
 
 /** Wire message — a length-prefixed serialized protocol message. */
@@ -21,6 +21,8 @@ export class Reader {
     this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     this.pos = offset;
   }
+
+  get remaining(): number { return this.view.byteLength - this.pos; }
 
   u8(): number {
     return this.view.getUint8(this.pos++);
@@ -128,6 +130,15 @@ export function decodeMessages(buf: Uint8Array): WireMessage[] {
   return decodeWireMessages(buf, r, count);
 }
 
+export function decodeQueryFailures(r: Reader): QueryFailure[] {
+  const failures: QueryFailure[] = [];
+  if (r.remaining > 0) {
+    const count = r.u32();
+    for (let i = 0; i < count; i++) failures.push({ id: r.u64(), message: r.string() });
+  }
+  return failures;
+}
+
 /** Decode a HandleResult buffer. */
 export function decodeHandleResult(buf: Uint8Array): HandleResult {
   const r = new Reader(buf);
@@ -143,7 +154,10 @@ export function decodeHandleResult(buf: Uint8Array): HandleResult {
   const subscriptions: QueryResult[] = [];
   for (let i = 0; i < subCount; i++) subscriptions.push(decodeQueryResult(r));
 
-  return { messages, changes, subscriptions };
+  const subscriptionFailures = decodeQueryFailures(r);
+  return subscriptionFailures.length > 0
+    ? { messages, changes, subscriptions, subscriptionFailures }
+    : { messages, changes, subscriptions };
 }
 
 /** Decode a PeerHandleResult buffer. */
@@ -161,5 +175,8 @@ export function decodePeerHandleResult(buf: Uint8Array): PeerHandleResult {
   const subscriptions: QueryResult[] = [];
   for (let i = 0; i < subCount; i++) subscriptions.push(decodeQueryResult(r));
 
-  return { messages, changes, subscriptions };
+  const subscriptionFailures = decodeQueryFailures(r);
+  return subscriptionFailures.length > 0
+    ? { messages, changes, subscriptions, subscriptionFailures }
+    : { messages, changes, subscriptions };
 }

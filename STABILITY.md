@@ -184,22 +184,23 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   is attached under a name can be replaced without a trace. A replica's
   scopes derived from subscriptions are derived again under the new
   schema, and a query that no longer prepares keeps its tables whole.
-- A notification happens whole or not at all. Whatever fails in it (a
-  query that throws, a locked file, an interrupt, a schema it cannot
-  read, the COMMIT of its own read transaction), `notify` throws,
-  nothing is delivered, no analysis of a new schema is kept, and every
-  subscription is owed an evaluation: the next notification evaluates
-  them all whatever tables it names, and throws again while the cause
-  remains. A notify that failed before it had marked anyone owed used
-  to lose the notification; one that had rebuilt for a schema which was
-  then rolled back went on delivering that schema's column names.
-- `Database` dispatches every changed result, including during initial
-  registration. If registration's first evaluation fails, it removes the
-  registration. Callbacks may write and notify again. Their notifications
-  are combined and evaluated after the current batch of callbacks, so a
-  subscriber receives snapshots and deltas in publication order. The outer
-  call reports the first failure after dispatch. Registration during a
-  callback is refused with `InvalidState`. A handle destroyed during
+- A batch-wide failure (a locked file, an interrupt, an allocation
+  failure, an unreadable schema or a failed read commit) aborts the
+  notification and owes every subscription another evaluation. Healthy
+  results and query-local errors publish together after the read commits.
+  A query-local error leaves the subscriber's last good rows in place
+  for deltas and resets its result hash. The failed query is evaluated
+  again when a known dependency or the schema changes, on a whole-batch
+  retry, or on an explicit full `Database::notify()`.
+- `QueryWatch::failures()` exposes query-local errors from its most recent
+  publication. Replica and Peer handle results carry those errors alongside
+  the healthy results, changes and replies. `Database` dispatches all
+  healthy results and reports the first error to the outer caller.
+- Database callbacks may write, notify again and register new subscriptions.
+  The initial evaluation of a new registration joins the follow-up batch, so
+  subscribers receive snapshots and deltas in publication order. Failed
+  initial evaluations remove their registrations. SQL functions invoked
+  during evaluation cannot register or notify. A handle destroyed during
   evaluation or dispatch stops receiving callbacks immediately, with its
   watch entry removed at the end of that phase.
 - A notification is one reading of the database. `QueryWatch::notify`

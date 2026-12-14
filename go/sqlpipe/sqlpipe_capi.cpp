@@ -702,6 +702,11 @@ sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* 
                     return;
                 }
             }
+            for (const auto& failure : w->watch.failures()) {
+                if (failure.id == id) {
+                    throw sqlpipe::Error(sqlpipe::ErrorCode::QueryFailed, failure.message);
+                }
+            }
             throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "missing initial query result");
         } catch (...) { w->watch.unsubscribe(id); throw; }
     });
@@ -747,6 +752,7 @@ sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* w, sqlpipe_buf* ou
         Buf b;
         put_u32(b, static_cast<uint32_t>(results.size()));
         for (const auto& result : results) encode_query_result(b, result);
+        encode_query_failures(b, w->watch.failures());
         *out = to_buf(std::move(b));
     });
 }

@@ -834,12 +834,14 @@ and `QueryWatch` APIs on file-backed databases.
 | `Live` | Handshake complete. Not freshness |
 | `Failed` | Terminal protocol error (`State::Error`) |
 
-Query evaluation is a different axis. `ErrorCode::QueryFailed` is thrown for
-a subscription that fails to prepare or to evaluate. Nothing is published,
-and the last successful result hash is not advanced, so a later `notify` is
-not reported as "unchanged". Fix the SQL or the data and notify again; the
-next valid result is delivered. An empty `notify` result means the result
-set did not change.
+A query that cannot prepare raises a subscription error. A runtime
+query error, such as malformed JSON, publishes a diagnostic for that
+subscription alongside any healthy results. Read it from
+`QueryWatch::failures()` or from the Replica or Peer handle result's
+`subscription_failures`. The failed query is evaluated again when a known
+dependency or the schema changes. Its first successful result is delivered
+even if it matches the last good one. Batch-wide failures such as an
+interrupt or a failed read commit throw and leave every subscription owed.
 
 `Replica::subscribe` registrations survive `Replica::reset()`. They do not
 survive `Peer::reset()`, which destroys the internal replica. After
@@ -851,9 +853,10 @@ registration whose first evaluation fails is removed. A callback can write
 or call `notify` again. The current batch is delivered first, then the
 combined nested notification is evaluated and delivered. This keeps
 snapshot and delta delivery in publication order even when a callback
-throws. The outer call reports the first error. Register subscriptions
-outside callbacks, and keep watch operations out of SQLite functions run
-by that watch. Closing a `Database` drops its subscriptions.
+throws. The outer call reports the first error. A callback can register a
+subscription, whose initial evaluation joins the follow-up batch. Keep
+watch operations out of SQLite functions invoked during evaluation.
+Closing a `Database` drops its subscriptions.
 
 ### Slow consumers
 

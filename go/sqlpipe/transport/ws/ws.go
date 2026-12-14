@@ -484,7 +484,7 @@ func (c *Client) session(parent context.Context) (reachedLive bool, err error) {
 			if err := sendAll(ctx, conn, hr.Messages); err != nil {
 				return reachedLive, err
 			}
-			if c.Handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0) {
+			if c.Handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0 || len(hr.SubscriptionFailures) > 0) {
 				if err := c.Handler(hr); err != nil {
 					return reachedLive, errHandler{err}
 				}

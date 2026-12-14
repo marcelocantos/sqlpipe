@@ -4,7 +4,8 @@
 #
 # Model-check the session machines: formal/Sync.tla over the generated
 # ReplicaMachine.tla and MasterMachine.tla, and formal/Peer.tla over the
-# generated PeerMachine.tla. Each configuration must pass,
+# generated PeerMachine.tla, and formal/Notify.tla over NotifyMachine.tla.
+# Each configuration must pass,
 # and a copy of the model with one seeded fault must violate a named
 # invariant: a run that cannot go red proves nothing. The mutants are made
 # from the current generated specs on every run, so they cannot drift.
@@ -46,11 +47,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # The model a configuration belongs to: <Name>Any.cfg checks the generated
-# <Name>Any.tla, Peer.cfg checks Peer.tla, and every other one Sync.tla.
+# <Name>Any.tla, Peer.cfg and Notify.cfg check their named models. Other configs check Sync.tla.
 model_of() {
     case "$1" in
         *Any) echo "$1" ;;
         Peer*) echo Peer ;;
+        Notify*) echo Notify ;;
         *) echo Sync ;;
     esac
 }
@@ -89,6 +91,7 @@ check_mutant() {
     mkdir -p "$dir"
     cp "$formal"/Sync.tla "$formal"/ReplicaMachine.tla "$formal"/MasterMachine.tla \
         "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal"/*Any.tla \
+        "$formal"/Notify.tla "$formal"/NotifyMachine.tla \
         "$formal/$config.cfg" "$dir/"
     while [[ $# -ge 3 ]]; do
         local module="$1" from="$2" to="$3"
@@ -117,10 +120,33 @@ check_mutant() {
     echo "tlc: mutant $name fails as it must ($verdict)"
 }
 
+check_notify() {
+    check_passes Notify
+    check_mutant notify-never-recovers Notify 'Error: Temporal properties were violated.' \
+        NotifyMachine 'next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "finish_recovery"' \
+                      'next |-> "Recovering", vars |-> v, cmds |-> <<>>, transition |-> "finish_recovery"'
+    check_mutant notify-nested-overtakes Notify 'Error: Invariant MonotoneDelivery is violated.' \
+        NotifyMachine 'next |-> state, vars |-> [v EXCEPT !.deferred = TRUE], cmds |-> <<"defer_notify">>' \
+                      'next |-> "Idle", vars |-> [v EXCEPT !.deferred = TRUE], cmds |-> <<"evaluate_deferred">>'
+    check_mutant notify-ends-app-transaction Notify 'Error: Invariant OwnTransactionOnly is violated.' \
+        NotifyMachine 'cmds |-> <<>>, transition |-> "fail_without_read"' \
+                      'cmds |-> <<"abort_read">>, transition |-> "fail_without_read"'
+    check_mutant notify-mutates-while-reading Notify 'Error: Invariant NoMutationWhileReading is violated.' \
+        Notify 'NotifyStep(x.state, x.v, e, facts, <<>>)' \
+              'NotifyStep(IF x.state = "StagingOwned" /\ e = "register_query" THEN "Idle" ELSE x.state, x.v, e, facts, <<>>)'
+    check_mutant notify-poisons-batch Notify 'Error: Invariant IndependentDelivery is violated.' \
+        NotifyMachine 'cmds |-> <<"record_query_failure">>, transition |-> "stage_query_failure"' \
+                      'cmds |-> <<>>, transition |-> "stage_query_failure"'
+}
+
 if [[ $# -gt 0 ]]; then
-    for config in "$@"; do check_passes "$config"; done
+    for config in "$@"; do
+        if [[ "$config" == Notify ]]; then check_notify; else check_passes "$config"; fi
+    done
     exit 0
 fi
+
+check_notify
 
 # The Peer machine against an environment that picks every event and
 # every effect outcome (formal/Peer.tla).

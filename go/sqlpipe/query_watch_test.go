@@ -271,3 +271,49 @@ func TestQueryWatchRuntimeErrorsPreserveRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQueryWatchReportsLocalFailureWithHealthyResults(t *testing.T) {
+	db, err := OpenDatabase(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(sql string) {
+		t.Helper()
+		if err := db.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);
+          CREATE TABLE u(id INTEGER PRIMARY KEY, doc TEXT);
+          INSERT INTO t VALUES(1,1); INSERT INTO u VALUES(1,'{"a":7}');`)
+	w, err := NewQueryWatch(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	good, err := w.Subscribe("SELECT v FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := w.Subscribe("SELECT json_extract(doc, '$.a') AS value FROM u")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(query string, want SubscriptionID, faults int) {
+		t.Helper()
+		exec(query)
+		results, err := w.Notify()
+		if err != nil || len(results) != 1 || results[0].ID != want {
+			t.Fatalf("results=%+v, err=%v, want result for %v", results, err, want)
+		}
+		failures := w.Failures()
+		if len(failures) != faults || (faults > 0 && failures[0].ID != bad.ID) {
+			t.Fatalf("failures=%+v, want %d for %v", failures, faults, bad.ID)
+		}
+	}
+	check("UPDATE t SET v=2; UPDATE u SET doc='not json'", good.ID, 1)
+	check("UPDATE t SET v=3", good.ID, 0)
+	check(`UPDATE u SET doc='{"a":7}'`, bad.ID, 0)
+}

@@ -6,11 +6,11 @@ export * from './types.js';
 import type {
   ApproveOwnershipCallback, ConflictCallback, HandleResult,
   LogCallback, MasterConfig, WireMessage, PeerConfig, PeerHandleResult,
-  MasterViewConfig, ProgressCallback, QueryResult, ReplicaConfig, SchemaMismatchCallback, Scope,
+  MasterViewConfig, ProgressCallback, QueryFailure, QueryResult, ReplicaConfig, SchemaMismatchCallback, Scope,
 } from './types.js';
 import { scopeFromJSON, scopeToJSON } from './scope.js';
 import { ConflictAction, PeerState, ReplicaState, SqldeepBackend } from './types.js';
-import { decodeHandleResult, decodeMessages, decodePeerHandleResult, decodeQueryResult, decodeChangeEvent, Reader } from './decode.js';
+import { decodeHandleResult, decodeMessages, decodePeerHandleResult, decodeQueryResult, decodeQueryFailures, decodeChangeEvent, Reader } from './decode.js';
 import { type WasmModule, SqlpipeError, readBuf, checkError, withStack } from './wasm.js';
 
 export { SqlpipeError, scopeFromJSON, scopeToJSON };
@@ -633,6 +633,11 @@ export class Peer {
 // ── QueryWatch ──────────────────────────────────────────────────
 
 export class QueryWatch {
+  private lastFailures: QueryFailure[] = [];
+
+  /** Query errors from the last published notification. */
+  get failures(): readonly QueryFailure[] { return this.lastFailures; }
+
   private M: WasmModule;
   private ptr: number;
   private errPtr: number;
@@ -693,6 +698,7 @@ export class QueryWatch {
       const n = r.u32();
       const results: QueryResult[] = [];
       for (let i = 0; i < n; i++) results.push(decodeQueryResult(r));
+      this.lastFailures = decodeQueryFailures(r);
       return results;
     } finally {
       this.M._free(arrPtr);

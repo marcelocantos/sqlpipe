@@ -6,7 +6,7 @@
 
 EXTENDS Integers, Sequences
 
-NotifyStates == {"Idle", "Registering", "Acquiring", "Staging", "StagingOwned", "Ending", "Publishing", "Dispatching", "Recovering", "Stranded"}
+NotifyStates == {"Idle", "Registering", "RegisteringDuringDispatch", "Acquiring", "Staging", "StagingOwned", "Ending", "Publishing", "Dispatching", "Recovering", "Stranded"}
 NotifyInitialState == "Idle"
 
 NotifyInitialVars == [owe_all |-> FALSE, deferred |-> FALSE]
@@ -15,9 +15,9 @@ NotifyInitialVars == [owe_all |-> FALSE, deferred |-> FALSE]
 \* event defines with EXCEPT.
 NotifyNoInput == [acquire |-> FALSE, autocommit |-> FALSE]
 
-NotifyEvents == {"register_query", "registered", "remove_query", "write", "request_notify", "evaluate", "acquired", "staged", "ended", "published", "dispatch", "dispatched", "fault", "recovered", "cleanup_failed", "restore"}
+NotifyEvents == {"register_query", "registered", "registration_failed", "remove_query", "write", "request_notify", "evaluate", "acquired", "staged", "ended", "published", "dispatch", "dispatched", "query_failed", "callback_failed", "fault", "recovered", "cleanup_failed", "restore"}
 
-NotifyTransitions == {"start_registration", "finish_registration", "remove", "accept_write", "accept_notify", "defer", "start_read", "start_staging", "stage_owned", "finish_staging", "end_read", "finish_read", "finish_publication", "start_dispatch", "dispatch_deferred", "finish_dispatch", "fail_read", "fail_without_read", "fail_dispatch", "finish_recovery", "strand", "restore"}
+NotifyTransitions == {"start_registration", "finish_registration", "fail_registration", "register_during_dispatch", "defer_initial", "fail_registration_during_dispatch", "remove", "accept_write", "accept_notify", "defer", "start_read", "start_staging", "stage_owned", "stage_query_failure", "finish_staging", "end_read", "finish_read", "finish_publication", "start_dispatch", "dispatch_deferred", "finish_dispatch", "fail_read", "fail_without_read", "report_callback_failure", "fail_dispatch", "finish_recovery", "strand", "restore"}
 
 
 \* One step. `fx` gives each effect's outcome and each extern's value.
@@ -29,10 +29,24 @@ NotifyStep(state, v, event, msg, fx) ==
         IF state \in {"Idle"} THEN
           [next |-> "Registering", vars |-> v, cmds |-> <<>>, transition |-> "start_registration", ran |-> <<>>]
         ELSE
+        IF state \in {"Dispatching"} THEN
+          [next |-> "RegisteringDuringDispatch", vars |-> v, cmds |-> <<>>, transition |-> "register_during_dispatch", ran |-> <<>>]
+        ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
     [] event = "registered" ->
         IF state \in {"Registering"} THEN
           [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "finish_registration", ran |-> <<>>]
+        ELSE
+        IF state \in {"RegisteringDuringDispatch"} THEN
+          [next |-> "Dispatching", vars |-> [v EXCEPT !.deferred = TRUE], cmds |-> <<>>, transition |-> "defer_initial", ran |-> <<>>]
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
+    [] event = "registration_failed" ->
+        IF state \in {"Registering"} THEN
+          [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "fail_registration", ran |-> <<>>]
+        ELSE
+        IF state \in {"RegisteringDuringDispatch"} THEN
+          [next |-> "Dispatching", vars |-> v, cmds |-> <<>>, transition |-> "fail_registration_during_dispatch", ran |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
     [] event = "remove_query" ->
@@ -97,11 +111,21 @@ NotifyStep(state, v, event, msg, fx) ==
           [next |-> "Idle", vars |-> v, cmds |-> <<>>, transition |-> "finish_dispatch", ran |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
+    [] event = "query_failed" ->
+        IF state \in {"Staging", "StagingOwned"} THEN
+          [next |-> state, vars |-> v, cmds |-> <<"record_query_failure">>, transition |-> "stage_query_failure", ran |-> <<>>]
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
+    [] event = "callback_failed" ->
+        IF state \in {"Dispatching"} THEN
+          [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "report_callback_failure", ran |-> <<>>]
+        ELSE
+        [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
     [] event = "fault" ->
         IF state \in {"Acquiring", "StagingOwned", "Ending"} THEN
           [next |-> "Recovering", vars |-> [v EXCEPT !.owe_all = TRUE], cmds |-> <<"abort_read">>, transition |-> "fail_read", ran |-> <<>>]
         ELSE
-        IF state \in {"Registering", "Staging"} THEN
+        IF state \in {"Staging"} THEN
           [next |-> "Recovering", vars |-> [v EXCEPT !.owe_all = TRUE], cmds |-> <<>>, transition |-> "fail_without_read", ran |-> <<>>]
         ELSE
         IF state \in {"Dispatching"} THEN

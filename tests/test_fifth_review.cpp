@@ -434,10 +434,7 @@ TEST_CASE("fifth review: a name another database also uses takes the table whole
                    "UPDATE t SET v='nobody' WHERE id=9") == 1);
 }
 
-// Astra, finding 4. The schema rebuild owed every subscription a
-// delivery; a query that then failed made the notify throw, and the
-// next one had forgotten what the rest were owed.
-TEST_CASE("fifth review: what a failed notify owed is still owed") {
+TEST_CASE("fifth review: a local query failure does not consume a schema publication") {
     DB d;
     d.exec("CREATE TABLE t(id INTEGER PRIMARY KEY);"
            "CREATE TABLE u(id INTEGER PRIMARY KEY, v INTEGER);"
@@ -449,30 +446,21 @@ TEST_CASE("fifth review: what a failed notify owed is still owed") {
 
     d.exec("ALTER TABLE t ADD COLUMN note TEXT;"
            "UPDATE u SET v=-9223372036854775808");
-    CHECK_THROWS_AS(watch.notify({"t", "u"}), Error);
-    // Still broken: still an error, whatever the notify names.
-    CHECK_THROWS_AS(watch.notify(std::set<std::string>{}), Error);
-    CHECK_THROWS_AS(watch.notify({"t"}), Error);
+    auto told = watch.notify({"t", "u"});
+    REQUIRE(told.size() == 1);
+    CHECK(told.front().id == star);
+    CHECK(told.front().columns == std::vector<std::string>{"id", "note"});
+    REQUIRE(watch.failures().size() == 1);
+    CHECK(watch.failures().front().id == failing);
 
-    d.exec("UPDATE u SET v=2");
-    const auto told = watch.notify({"u"});
-    REQUIRE(told.size() == 2);
-    for (const auto& result : told) {
-        if (result.id == star) {
-            CHECK(result.columns == std::vector<std::string>{"id", "note"});
-        } else {
-            CHECK(result.id == failing);
-            CHECK(result.rows == std::vector<std::vector<Value>>{{std::int64_t{2}}});
-        }
-    }
-    CHECK(watch.notify({"t", "u"}).empty());
-
-    // The same without a schema change: a row changes under one query
-    // while another fails.
-    d.exec("INSERT INTO t VALUES(2,'n'); UPDATE u SET v=-9223372036854775808");
-    CHECK_THROWS_AS(watch.notify({"t", "u"}), Error);
-    d.exec("UPDATE u SET v=3");
-    CHECK(watch.notify({"u"}).size() == 2);
+    CHECK(watch.notify({"t"}).empty());
+    CHECK(watch.failures().empty());
+    d.exec("UPDATE u SET v=1");
+    // Same result as before the error, still delivered on recovery.
+    told = watch.notify({"u"});
+    REQUIRE(told.size() == 1);
+    CHECK(told.front().id == failing);
+    CHECK(told.front().rows == std::vector<std::vector<Value>>{{std::int64_t{1}}});
 }
 
 // Astra, finding 5. Another connection commits DDL and an update between

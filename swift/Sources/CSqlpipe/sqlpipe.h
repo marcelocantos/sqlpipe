@@ -330,6 +330,12 @@ struct QueryResult {
     std::optional<QueryDelta>       delta = std::nullopt;
 };
 
+/// A subscription whose query could not produce a result in this notification.
+struct QueryFailure {
+    SubscriptionId id;
+    std::string message;
+};
+
 /// How to subscribe to a query.
 struct SubscribeOptions {
     /// Values for the query's `?` placeholders, held for the subscription's
@@ -495,9 +501,10 @@ public:
     /// Subscribe to a query. The callback fires whenever the query's
     /// result set changes — from local exec(), replication, or any
     /// other source of writes to the underlying database.
-    /// The initial result is evaluated before this call returns. Callbacks
-    /// run in publication order. Register outside subscription callbacks
-    /// and outside SQL functions invoked by a subscription.
+    /// Callbacks run in publication order. Registration from a callback
+    /// defers its initial evaluation until the current batch finishes.
+    /// Otherwise the initial result is evaluated before this call returns.
+    /// SQL functions invoked while evaluating subscriptions cannot register.
     Subscription subscribe(const std::string& sql, SubscriptionCallback cb);
 
     /// The same, with parameters bound for the life of the subscription
@@ -556,6 +563,7 @@ public:
 
 private:
     friend class Subscription;
+    friend const char* database_notify_state(const Database&) noexcept;
     struct Impl;
     std::shared_ptr<Impl> impl_;
     Database() = default;
@@ -628,10 +636,12 @@ public:
     /// Re-evaluate subscriptions that depend on any of the given tables.
     /// Returns results only for subscriptions whose output actually changed.
     ///
-    /// Whole or not at all: if anything fails (a query, a locked file, an
-    /// interrupt, the read transaction it runs in) it throws, publishes
-    /// nothing, resets its statements and owes every subscription another
-    /// evaluation. It rolls back its own read transaction, if one is open.
+    /// An error reading one query's rows is reported in failures().
+    /// Healthy results publish with that error after the read commits.
+    /// The failed query is retried on invalidation of its tables or schema.
+    /// A batch-wide failure (for example, a locked file, interrupt, allocation
+    /// failure, or invalid schema) throws, resets statements and owes every
+    /// subscription another evaluation. It rolls back its own read transaction.
     /// If SQLite also refuses cleanup, restore autocommit explicitly
     /// (normally by clearing the cause and issuing ROLLBACK). The watch
     /// refuses further notifications until it observes autocommit, including
@@ -648,6 +658,10 @@ public:
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables,
                                     const Changeset& changeset_data);
 
+    /// Query errors from the last successfully published notification.
+    /// The span is valid until the next publication or watch destruction.
+    std::span<const QueryFailure> failures() const noexcept;
+
     /// Returns true if there are no active subscriptions.
     bool empty() const noexcept;
 
@@ -656,7 +670,9 @@ public:
 
 private:
     friend class Database;
+    friend class Replica;
     friend const char* query_watch_state(const QueryWatch&) noexcept;
+    SubscriptionId register_query(const std::string& sql, SubscribeOptions options);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -1376,6 +1392,7 @@ struct HandleResult {
     std::vector<OutMessage>   messages;       ///< Tagged protocol responses to send back.
     std::vector<ChangeEvent>  changes;        ///< Row-level changes applied this call.
     std::vector<QueryResult>  subscriptions;  ///< Invalidated subscription results.
+    std::vector<QueryFailure> subscription_failures = {}; ///< Query errors in the same batch.
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): converge() is the delivery; add no application acks, retries or backoff on top.
@@ -1631,6 +1648,7 @@ struct PeerHandleResult {
     std::vector<PeerOutMessage> messages;       ///< Tagged protocol responses.
     std::vector<ChangeEvent>    changes;        ///< Row-level changes applied.
     std::vector<QueryResult>    subscriptions;  ///< Invalidated subscription results.
+    std::vector<QueryFailure>   subscription_failures = {}; ///< Query errors in the same batch.
 };
 
 // Principle 2, stable identity (docs/principles.md): each side owns tables of facts keyed by stable identity, never by list position.

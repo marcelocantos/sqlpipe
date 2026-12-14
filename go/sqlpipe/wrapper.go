@@ -1005,6 +1005,17 @@ func decodeQueryResult(d *decoder) QueryResult {
 	}
 }
 
+func decodeQueryFailures(d *decoder) []QueryFailure {
+	var failures []QueryFailure
+	if d.err == nil && d.pos < len(d.data) {
+		count := d.u32()
+		for i := uint32(0); i < count && d.err == nil; i++ {
+			failures = append(failures, QueryFailure{ID: SubscriptionID(d.u64()), Message: d.str()})
+		}
+	}
+	return failures
+}
+
 // decodeHandleResult decodes the binary HandleResult encoding from C.
 func decodeHandleResult(buf C.sqlpipe_buf) (HandleResult, error) {
 	if buf.data == nil || buf.len == 0 {
@@ -1070,11 +1081,12 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 	for i := uint32(0); i < subCount; i++ {
 		subs = append(subs, decodeQueryResult(d))
 	}
+	failures := decodeQueryFailures(d)
 	if d.err != nil {
 		return HandleResult{}, d.err
 	}
 
-	return HandleResult{Messages: msgs, Changes: changes, Subscriptions: subs}, nil
+	return HandleResult{Messages: msgs, Changes: changes, Subscriptions: subs, SubscriptionFailures: failures}, nil
 }
 
 // decodePeerHandleResult decodes the binary PeerHandleResult encoding.
@@ -1138,11 +1150,12 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 	for i := uint32(0); i < subCount; i++ {
 		subs = append(subs, decodeQueryResult(d))
 	}
+	failures := decodeQueryFailures(d)
 	if d.err != nil {
 		return PeerHandleResult{}, d.err
 	}
 
-	return PeerHandleResult{Messages: msgs, Changes: changes, Subscriptions: subs}, nil
+	return PeerHandleResult{Messages: msgs, Changes: changes, Subscriptions: subs, SubscriptionFailures: failures}, nil
 }
 
 // ── Callback handle management ──────────────────────────────────

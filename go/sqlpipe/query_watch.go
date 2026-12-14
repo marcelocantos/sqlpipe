@@ -19,7 +19,14 @@ import (
 // keys, as required by sqlpipe replication. Serialize access with all database
 // operations and close the watch before its database. Only one watch is needed
 // for any number of subscriptions.
-type QueryWatch struct{ ptr *C.sqlpipe_query_watch }
+type QueryWatch struct {
+	ptr      *C.sqlpipe_query_watch
+	failures []QueryFailure
+}
+
+// Failures reports query errors from the last published notification.
+// Other subscriptions may have delivered results in the same notification.
+func (w *QueryWatch) Failures() []QueryFailure { return w.failures }
 
 func NewQueryWatch(db *Database) (*QueryWatch, error) {
 	w := &QueryWatch{}
@@ -80,6 +87,11 @@ func (w *QueryWatch) Notify() ([]QueryResult, error) {
 	for i := range results {
 		results[i] = decodeQueryResult(&d)
 	}
+	failures := decodeQueryFailures(&d)
+	if d.err != nil {
+		return nil, d.err
+	}
+	w.failures = failures
 	return results, nil
 }
 

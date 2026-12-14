@@ -783,6 +783,7 @@ int sqlpipe_query_watch_notify(
         Buf b;
         put_u32(b, static_cast<uint32_t>(results.size()));
         for (auto& qr : results) encode_query_result(b, qr);
+        encode_query_failures(b, w->impl.failures());
         *out = to_buf(std::move(b));
     });
 }

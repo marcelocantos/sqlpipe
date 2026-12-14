@@ -106,6 +106,16 @@ inline Buf encode_peer_messages(const std::vector<sqlpipe::PeerOutMessage>& msgs
     return b;
 }
 
+// Optional trailer in local binding results. Old buffers end after the rows.
+inline void encode_query_failures(Buf& b, std::span<const sqlpipe::QueryFailure> failures) {
+    if (failures.empty()) return;
+    put_u32(b, static_cast<uint32_t>(failures.size()));
+    for (const auto& failure : failures) {
+        put_u64(b, failure.id);
+        put_string(b, failure.message);
+    }
+}
+
 // Encode HandleResult.
 inline Buf encode_handle_result(const sqlpipe::HandleResult& hr) {
     Buf b;
@@ -119,6 +129,7 @@ inline Buf encode_handle_result(const sqlpipe::HandleResult& hr) {
     for (auto& ce : hr.changes) encode_change_event(b, ce);
     put_u32(b, static_cast<uint32_t>(hr.subscriptions.size()));
     for (auto& qr : hr.subscriptions) encode_query_result(b, qr);
+    encode_query_failures(b, hr.subscription_failures);
     return b;
 }
 
@@ -135,6 +146,7 @@ inline Buf encode_peer_handle_result(const sqlpipe::PeerHandleResult& phr) {
     for (auto& ce : phr.changes) encode_change_event(b, ce);
     put_u32(b, static_cast<uint32_t>(phr.subscriptions.size()));
     for (auto& qr : phr.subscriptions) encode_query_result(b, qr);
+    encode_query_failures(b, phr.subscription_failures);
     return b;
 }
 

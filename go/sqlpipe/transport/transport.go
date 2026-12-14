@@ -318,7 +318,7 @@ func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler Repli
 					return err
 				}
 			}
-			if handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0) {
+			if handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0 || len(hr.SubscriptionFailures) > 0) {
 				if err := handler(hr); err != nil {
 					return err
 				}
