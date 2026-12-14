@@ -34,6 +34,17 @@ The rules:
                   and TBL_NAME passed an earlier version (Astra review,
                   2026-12-14).
 
+  catalogue tables
+                  SQLite offers each pragma as a table too (pragma_table_list,
+                  pragma_table_xinfo(...)), and that name is a name like
+                  any other: an application table called pragma_table_list
+                  is what `FROM pragma_table_list` then reads. Every table
+                  was so taken for one with no rows to replicate, and a
+                  derived scope came out empty (Astra review, 2026-12-15).
+                  So the catalogue is read by PRAGMA statement
+                  (detail::catalogue), and no query reads FROM or JOINs a
+                  pragma_ name.
+
   query names     The names a query's text gives its tables and columns
                   (the parser's from_table, column_ref and star fields, and
                   a join's using_columns) are read in the functions that
@@ -199,6 +210,13 @@ RULES = [
         remedy="read columns through detail::table_columns and foreign keys through "
                "detail::foreign_keys or detail::foreign_key_violation, and compare the "
                "names they return with detail::same_name or a detail::NameSet",
+    ),
+    Rule(
+        name="catalogue tables",
+        token=re.compile(r"\b(?:FROM|JOIN)\s+pragma_\w+", re.IGNORECASE),
+        allowed={},
+        remedy="read the catalogue with a PRAGMA statement (detail::catalogue): an "
+               "application table may have a pragma_ table's name",
     ),
     Rule(
         name="query names",
@@ -639,11 +657,11 @@ inline bool step_row(sqlite3_stmt* stmt, ErrorCode code = ErrorCode::SqliteError
     return rc == SQLITE_ROW;
 }
 std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
-    auto stmt = prepare(db, "SELECT name FROM pragma_table_xinfo(?1, 'main')");
+    auto stmt = catalogue(db, "table_xinfo", &table);
     return {};
 }
 std::vector<ForeignKeyColumn> foreign_keys(sqlite3* db, const std::string& table) {
-    auto stmt = prepare(db, "SELECT * FROM pragma_foreign_key_list(?1, 'main')");
+    auto stmt = catalogue(db, "foreign_key_list", &table);
     return {};
 }
 std::optional<ForeignKeyViolation> foreign_key_violation(
@@ -698,6 +716,16 @@ extern "C" int sqlpipe_reconcile_schema_hash(sqlite3* db, char** err_msg) {
 """
 
 REFUSED = {
+    "a pragma read as a table": """
+void kinds(sqlite3* db) {
+    auto stmt = prepare(db, "SELECT type FROM pragma_table_list WHERE name = ?1");
+    while (step_row(stmt.get())) use(stmt);
+}""",
+    "a pragma joined as a table function": """
+void keys(sqlite3* db) {
+    auto stmt = prepare(db, "SELECT 1 FROM sqlite_master m JOIN pragma_index_list(m.name) i");
+    while (step_row(stmt.get())) use(stmt);
+}""",
     # The three forms the line-based rule let through (Gemini review).
     "the result kept, then compared on the next line": """
 void scan(sqlite3_stmt* stmt) {
@@ -884,6 +912,11 @@ int sqlpipe_exec(sqlite3* db, const char* sql) {
 
 ALLOWED = {
     "the helpers alone": "",
+    "the catalogue by PRAGMA statement": """
+void kinds(sqlite3* db) {
+    auto stmt = prepare(db, "PRAGMA main.table_list");
+    while (step_row(stmt.get())) use(stmt);
+}""",
     "the names in comments": """
 // Never call sqlite3_step here; PRAGMA table_info leaves columns out.
 /* sqlite3_step(stmt) == SQLITE_ROW

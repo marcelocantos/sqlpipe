@@ -128,16 +128,35 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   unchanged.
 - A query that calls a function which is not one of SQLite's own pure
   ones (a deterministic scalar or an aggregate, by
-  `pragma_function_list`) is not known by its tables: an application's
+  `PRAGMA function_list`) is not known by its tables: an application's
   function may run SQL of its own, and `changes()`, `random()`,
   `last_insert_rowid()` and the current time answer by something other
-  than the rows. sqldeep's own functions (`sqldeep_json*`, `xml_*`,
+  than the rows. The date and time functions (`date`, `time`,
+  `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`,
+  `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`) are of this
+  kind whatever their arguments: SQLite calls them deterministic, and
+  whether one reads the clock (`'now'`, or no time given) can be in a
+  column or a bound value. sqldeep's own functions (`sqldeep_json*`, `xml_*`,
   `jsonml_agg`, `jsx_agg`) count as pure, by name: those names are
   sqlpipe's, and an application that registers a function under one of
   them must keep it pure. Such a subscription is evaluated at every notify, and
   `scope_of_query` gives every replicated table, whole. A subscription
   that called such a function used to keep an answer the function had
   since changed, and its scope left out the rows the function read.
+- A scope a replica derives from its subscriptions
+  (`scope_from_subscriptions`) names only tables the replica replicates:
+  those its `table_filter` leaves it, or every table that can be
+  replicated. A table of the replica's own that a subscribed query
+  reads is left out, as it has no rows to ask the master for. A
+  `subscribe` whose scope cannot be derived throws and registers
+  nothing.
+- The catalogue is read by `PRAGMA` statement on `main`. An application
+  table named as a pragma's table form (`pragma_table_list`,
+  `pragma_table_xinfo`, `pragma_index_list`, `pragma_function_list`, ...)
+  is a table like any other. With the table form, a table named
+  `pragma_table_list` emptied every derived scope, and one named
+  `pragma_table_xinfo` or `pragma_index_list` stopped a master or
+  replica from being made.
 - A table is taken for what it is, whatever else has its name: a
   temporary table, view, index or trigger, or anything in an attached
   database, of the same name stops narrowing and nothing more.
@@ -165,18 +184,40 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   is attached under a name can be replaced without a trace. A replica's
   scopes derived from subscriptions are derived again under the new
   schema, and a query that no longer prepares keeps its tables whole.
-- A notification that fails (a query that throws) loses nothing: every
-  subscription it was to evaluate stays owed, the next notification
-  evaluates them again whatever tables it names, and it throws again
-  while the cause remains. A schema rebuild followed by one failing
-  query used to leave the other subscriptions stale for good.
+- A notification happens whole or not at all. Whatever fails in it (a
+  query that throws, a locked file, an interrupt, a schema it cannot
+  read, the COMMIT of its own read transaction), `notify` throws,
+  nothing is delivered, no analysis of a new schema is kept, and every
+  subscription is owed an evaluation: the next notification evaluates
+  them all whatever tables it names, and throws again while the cause
+  remains. A notify that failed before it had marked anyone owed used
+  to lose the notification; one that had rebuilt for a schema which was
+  then rolled back went on delivering that schema's column names.
+- `Database` hands every changed result to its subscriber even when a
+  subscriber's callback throws; the first such failure is thrown once
+  all have been called. One throwing callback used to cost the
+  subscribers after it their deliveries, which the watch already held
+  as made.
 - A notification is one reading of the database. `QueryWatch::notify`
   runs in one read transaction when the connection is not already in a
   transaction, and asks for the schema again after evaluating, starting
   over if it moved (three times, then `QueryFailed`). A delivery is
   never one schema's column names over another's rows when a second
   connection commits DDL in between. A rollback-journal database is
-  read-locked for the length of the notification.
+  read-locked for the length of the notification. The read transaction
+  is ended before anything is delivered, and a failure to end it is a
+  failed notification: it is rolled back. If that cannot be done
+  either (a progress handler that goes on interrupting), the error
+  says so, the connection is left in that transaction, and the next
+  notification commits it first, with whatever the application ran on
+  the connection meanwhile. A connection already in a transaction of
+  the application's keeps it through a failed notification.
+- A schema read inside a transaction of the application's is not taken
+  for settled. SQLite gives a rolled-back schema change's number to the
+  next one, so the watch also compares the schema's text until it has
+  read that schema committed, and a replica derives its scopes again.
+  `BEGIN; ALTER ...; notify; ROLLBACK;` then another `ALTER` used to
+  leave `SELECT *` under the rolled-back column names.
 - A comparison with a literal that is not finite (`1e999`) is not used
   to narrow; the scope takes the table whole. A table that declares a
   collation only the application's connection has (one made with

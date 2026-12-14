@@ -621,6 +621,12 @@ public:
 
     /// Re-evaluate subscriptions that depend on any of the given tables.
     /// Returns results only for subscriptions whose output actually changed.
+    ///
+    /// Whole or not at all: if anything fails (a query, a locked file, an
+    /// interrupt, the read transaction it runs in) it throws, nothing was
+    /// delivered, no transaction of its own is left open, and every
+    /// subscription is evaluated by the next notify, whatever that names.
+    /// Call it again; `notify({})` is enough.
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables);
 
     /// Re-evaluate subscriptions with predicate-aware filtering.

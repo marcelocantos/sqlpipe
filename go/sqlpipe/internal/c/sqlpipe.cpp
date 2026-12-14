@@ -1336,6 +1336,32 @@ std::string quote_ident(const std::string& name) {
     return out;
 }
 
+/// The catalogue of the main database, read by PRAGMA statement.
+///
+/// SQLite also offers each pragma as a table (pragma_table_list,
+/// pragma_table_xinfo(...)), and that name is a name like any other: an
+/// application table called pragma_table_list is what a query then reads,
+/// in place of the catalogue. Every stored table was so classified as not
+/// ordinary and a derived scope lost them all (Astra review, 2026-12-15).
+/// A PRAGMA statement cannot be taken for anything else, and `main.` says
+/// whose catalogue. scripts/check-code.py refuses the table form here.
+StmtGuard catalogue(sqlite3* db, const char* pragma, const std::string* of = nullptr) {
+    std::string sql = std::string("PRAGMA main.") + pragma;
+    if (of) sql += "(" + quote_ident(*of) + ")";
+    return prepare(db, sql.c_str());
+}
+
+/// Whether a main table's primary key has an index of its own (which a
+/// plain INTEGER PRIMARY KEY, the rowid, has not).
+bool has_key_index(sqlite3* db, const std::string& table) {
+    auto indexes = catalogue(db, "index_list", &table);
+    while (step_row(indexes.get())) {
+        const auto* origin = sqlite3_column_text(indexes.get(), 3);
+        if (origin && same_name(reinterpret_cast<const char*>(origin), "pk")) return true;
+    }
+    return false;
+}
+
 bool is_without_rowid(sqlite3* db, const std::string& table) {
     // A WITHOUT ROWID table will fail when you try to select rowid.
     std::string sql = "SELECT rowid FROM " + quote_ident(table) + " LIMIT 0";
@@ -1348,11 +1374,9 @@ bool is_without_rowid(sqlite3* db, const std::string& table) {
 std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
     // hidden: 0 for an ordinary column, 2 and 3 for a generated one
     // (virtual and stored), 1 for a hidden column of a virtual table.
-    auto stmt = prepare(db,
-        "SELECT name, type, pk, hidden FROM pragma_table_xinfo(?1, 'main') ORDER BY cid");
-    if (sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
-        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-    }
+    // cid, name, type, notnull, dflt_value, pk, hidden, in cid order.
+    constexpr int kName = 1, kType = 2, kPk = 5, kHidden = 6;
+    auto stmt = catalogue(db, "table_xinfo", &table);
     std::vector<TableColumn> columns;
     int carried = 0;
     while (step_row(stmt.get())) {
@@ -1361,10 +1385,10 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
             return std::string(s ? reinterpret_cast<const char*>(s) : "");
         };
         TableColumn c;
-        c.name = text(0);
-        c.type = text(1);
-        c.pk = sqlite3_column_int(stmt.get(), 2);
-        c.generated = sqlite3_column_int(stmt.get(), 3) != 0;
+        c.name = text(kName);
+        c.type = text(kType);
+        c.pk = sqlite3_column_int(stmt.get(), kPk);
+        c.generated = sqlite3_column_int(stmt.get(), kHidden) != 0;
         if (!c.generated) c.position = carried++;
         columns.push_back(std::move(c));
     }
@@ -1372,20 +1396,24 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
 }
 
 std::vector<ForeignKeyColumn> foreign_keys(sqlite3* db, const std::string& table) {
-    auto stmt = prepare(db,
-        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main') "
-        "ORDER BY id, seq");
-    if (sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
-        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-    }
-    std::vector<ForeignKeyColumn> keys;
+    // id, seq, table, from, to, ...; in whatever order SQLite lists them.
+    constexpr int kId = 0, kSeq = 1, kTable = 2, kFrom = 3, kTo = 4;
+    auto stmt = catalogue(db, "foreign_key_list", &table);
+    std::vector<std::pair<int, ForeignKeyColumn>> listed;
     while (step_row(stmt.get())) {
         auto text = [&](int col) {
             auto* s = sqlite3_column_text(stmt.get(), col);
             return std::string(s ? reinterpret_cast<const char*>(s) : "");
         };
-        keys.push_back({sqlite3_column_int(stmt.get(), 0), text(1), text(2), text(3)});
+        listed.push_back({sqlite3_column_int(stmt.get(), kSeq),
+                          {sqlite3_column_int(stmt.get(), kId), text(kTable), text(kFrom),
+                           text(kTo)}});
     }
+    std::stable_sort(listed.begin(), listed.end(), [](const auto& a, const auto& b) {
+        return std::pair(a.second.id, a.first) < std::pair(b.second.id, b.first);
+    });
+    std::vector<ForeignKeyColumn> keys;
+    for (auto& [seq, key] : listed) keys.push_back(std::move(key));
     return keys;
 }
 
@@ -1474,18 +1502,22 @@ std::vector<std::string> get_tracked_tables(
         // which bucket ranges go on the wire, so the table is refused.
         // A plain INTEGER PRIMARY KEY has no sqlite_autoindex; only a
         // descending key shows up here with desc set.
-        auto idx_stmt = prepare(db,
-            "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'");
-        sqlite3_bind_text(idx_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        // index_list: seq, name, unique, origin, partial.
+        // index_xinfo: seqno, cid, name, desc, coll, key.
+        constexpr int kIndexName = 1, kOrigin = 3, kDesc = 3, kKey = 5;
+        auto idx_stmt = catalogue(db, "index_list", &name);
         while (detail::step_row(idx_stmt.get())) {
-            const auto* idx_name = sqlite3_column_text(idx_stmt.get(), 0);
-            if (!idx_name) continue;
-            auto info = prepare(db,
-                "SELECT desc FROM pragma_index_xinfo(?1) WHERE key != 0");
-            sqlite3_bind_text(info.get(), 1,
-                reinterpret_cast<const char*>(idx_name), -1, SQLITE_TRANSIENT);
+            const auto* idx_name = sqlite3_column_text(idx_stmt.get(), kIndexName);
+            const auto* origin = sqlite3_column_text(idx_stmt.get(), kOrigin);
+            if (!idx_name || !origin ||
+                !same_name(reinterpret_cast<const char*>(origin), "pk")) {
+                continue;
+            }
+            const std::string index(reinterpret_cast<const char*>(idx_name));
+            auto info = catalogue(db, "index_xinfo", &index);
             while (detail::step_row(info.get())) {
-                if (sqlite3_column_int(info.get(), 0) != 0) {
+                if (sqlite3_column_int(info.get(), kKey) == 0) continue;
+                if (sqlite3_column_int(info.get(), kDesc) != 0) {
                     throw Error(ErrorCode::WithoutRowidTable,
                                 "table '" + name + "' primary key is not an "
                                 "INTEGER PRIMARY KEY rowid alias (descending "
@@ -6990,18 +7022,37 @@ SchemaMap build_schema_map(sqlite3* db) {
             }
         }
     }
-    auto stmt = prepare(db,
-        "SELECT m.name, coalesce((SELECT l.strict FROM pragma_table_list l "
-        "  WHERE l.schema = 'main' AND l.name = m.name), 0), "
-        "  coalesce((SELECT l.type = 'table' FROM pragma_table_list l "
-        "  WHERE l.schema = 'main' AND l.name = m.name), 0) "
-        "FROM main.sqlite_master m WHERE m.type = 'table'");
+    // What kind of table each is (stored, virtual, shadow) and whether it
+    // is STRICT: schema, name, type, ncol, wr, strict.
+    struct Kind { bool ordinary = false; bool strict = false; };
+    NameMap<Kind> kinds;
+    {
+        constexpr int kName = 1, kType = 2, kStrict = 5;
+        auto listed = catalogue(db, "table_list");
+        while (step_row(listed.get())) {
+            const auto* name = sqlite3_column_text(listed.get(), kName);
+            const auto* type = sqlite3_column_text(listed.get(), kType);
+            if (!name || !type) continue;
+            kinds[reinterpret_cast<const char*>(name)] = {
+                same_name(reinterpret_cast<const char*>(type), "table"),
+                sqlite3_column_int(listed.get(), kStrict) != 0};
+        }
+    }
+    auto stmt = prepare(db, "SELECT name FROM main.sqlite_master WHERE type = 'table'");
     while (detail::step_row(stmt.get())) {
         std::string table(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
-        const bool strict = sqlite3_column_int(stmt.get(), 1) != 0;
-        const bool ordinary = sqlite3_column_int(stmt.get(), 2) != 0;
         if (reserved_table(table)) continue;
+        // A table SQLite lists and does not describe is not known to be
+        // anything. Taking it for one with no rows to replicate dropped
+        // it from every scope, so this says so instead.
+        auto kind = kinds.find(table);
+        if (kind == kinds.end()) {
+            throw Error(ErrorCode::InvalidState,
+                        "SQLite does not say what kind of table this is: " + table);
+        }
+        const bool strict = kind->second.strict;
+        const bool ordinary = kind->second.ordinary;
         // The index is the column's place in a changeset, which carries
         // no generated column.
         TableSchema cols;
@@ -7009,12 +7060,7 @@ SchemaMap build_schema_map(sqlite3* db) {
         const auto keys = std::count_if(declared.begin(), declared.end(),
                                         [](const auto& c) { return c.pk != 0; });
         // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
-        bool key_index = false;
-        if (keys == 1) {
-            auto idx = prepare(db, "SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk'");
-            sqlite3_bind_text(idx.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-            key_index = step_row(idx.get());
-        }
+        const bool key_index = keys == 1 && has_key_index(db, table);
         for (const auto& column : declared) {
             ColumnInfo info;
             info.rowid_key = keys == 1 && column.pk != 0 && !key_index && ordinary &&
@@ -8408,31 +8454,37 @@ bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
         "sqldeep_json", "sqldeep_json_object", "sqldeep_json_array",
         "sqldeep_json_group_array",
     };
+    // SQLite marks these deterministic, and they are for a time given to
+    // them. Given 'now', or no time at all, they read the clock, and which
+    // it is may be in a column or a bound value. So: not pure.
+    static const NameSet kClock = {
+        "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff",
+        "current_date", "current_time", "current_timestamp",
+    };
+    NameSet wanted;
     for (const auto& name : reads.functions) {
         if (kSqldeep.contains(name)) continue;
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db,
-                "SELECT builtin, type, flags FROM pragma_function_list WHERE name = ?1 COLLATE NOCASE",
-                -1, &raw, nullptr) != SQLITE_OK) {
-            if (raw) sqlite3_finalize(raw);
+        if (kClock.contains(name)) return false;
+        wanted.insert(name);
+    }
+    if (wanted.empty()) return true;
+    // name, builtin, type, enc, narg, flags: one row for each overload.
+    constexpr int kName = 0, kBuiltin = 1, kType = 2, kFlags = 5;
+    NameSet described;
+    auto stmt = prepare(db, "PRAGMA function_list");
+    while (step_row(stmt.get())) {
+        const auto* name = sqlite3_column_text(stmt.get(), kName);
+        if (!name || !wanted.contains(reinterpret_cast<const char*>(name))) continue;
+        described.insert(reinterpret_cast<const char*>(name));
+        const auto* type = sqlite3_column_text(stmt.get(), kType);
+        const bool aggregate = type && (*type == 'a' || *type == 'w');
+        const bool deterministic =
+            (sqlite3_column_int(stmt.get(), kFlags) & SQLITE_DETERMINISTIC) != 0;
+        if (sqlite3_column_int(stmt.get(), kBuiltin) == 0 || !(aggregate || deterministic)) {
             return false;
         }
-        StmtGuard stmt(raw);
-        sqlite3_bind_text(stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
-        bool described = false;
-        while (step_row(stmt.get())) {
-            described = true;
-            const auto* type = sqlite3_column_text(stmt.get(), 1);
-            const bool aggregate = type && (*type == 'a' || *type == 'w');
-            const bool deterministic =
-                (sqlite3_column_int(stmt.get(), 2) & SQLITE_DETERMINISTIC) != 0;
-            if (sqlite3_column_int(stmt.get(), 0) == 0 || !(aggregate || deterministic)) {
-                return false;
-            }
-        }
-        if (!described) return false;
     }
-    return true;
+    return described.size() == wanted.size();
 }
 
 // ── The queries narrowing is applied to ─────────────────────────
@@ -9886,7 +9938,7 @@ struct QueryWatch::Impl {
         std::vector<std::size_t>     key;
         std::vector<std::vector<Value>> last_rows;
         // What the subscriber gave, kept to analyse and prepare the query
-        // again when the schema changes (reanalyse).
+        // again when the schema changes (stage_analysis).
         std::vector<Value>           params;
         std::vector<std::string>     key_names;
         // The columns of the result last delivered.
@@ -10002,38 +10054,141 @@ struct QueryWatch::Impl {
     // rows when a second connection commits in between. So the whole
     // notify runs in one read transaction where it can start one, and
     // in any case asks for the schema again after evaluating and starts
-    // over if it moved. The generation the subscriptions are held to be
-    // analysed under is recorded only with the deliveries it produced.
+    // over if it moved.
+    //
+    // ── A notify happens whole or not at all ────────────────────────
+    //
+    // A notify changes what the subscriptions are held to be: how each
+    // query is analysed and prepared, the schema that analysis is of,
+    // which subscriptions are owed an evaluation, and what each was last
+    // told. It used to change them one at a time, between steps that can
+    // fail: reading the schema, preparing, evaluating, ending the read
+    // transaction. Each step that failed left the rest half done, and
+    // each was found apart (Astra reviews, 2026-12-15): a schema rebuild
+    // installed and then rolled back under the old schema's number; a
+    // notification lost because reading the schema failed before anyone
+    // was marked owed; a COMMIT that did not happen, unnoticed, after the
+    // results were already published, so every later notify read the
+    // same old snapshot.
+    //
+    // Rule: evaluate_invalidated is the one place a notify changes this
+    // state, and it does so in three steps.
+    //   1. stage(): everything that can fail. It reads the subscriptions
+    //      and writes only to a Staged value.
+    //   2. ReadTransaction::end(): the read transaction is ended and the
+    //      result checked.
+    //   3. publish(): the staged state is moved in. It cannot fail.
+    // A failure anywhere before 3 throws away what was staged, rolls the
+    // read transaction back, and marks every subscription owed, which is
+    // never fewer than were owed before. The caller gets the error, and
+    // the next notify, whatever tables it names, evaluates them all.
+    // stage() is a const member, so that it writes none of this state is
+    // the compiler's to hold, not a reader's.
     using SchemaCookie = detail::SchemaGeneration;
     std::optional<SchemaCookie> analysed_under;
+    // SQLite numbers a schema, and gives the number back when a
+    // transaction that changed the schema rolls back: the next change is
+    // then numbered as the lost one was. So a number first seen inside a
+    // transaction this did not start says less than it seems. While this
+    // is set, the analysis is of such a schema, this is a hash of that
+    // schema's text, and the text is compared as well as the number,
+    // until a notify reads the same schema committed.
+    std::optional<std::uint64_t> unsettled;
+    // A notify could not end its read transaction (ReadTransaction).
+    bool stranded = false;
 
-    SchemaCookie schema_cookie() { return detail::schema_generation(db); }
+    SchemaCookie schema_cookie() const { return detail::schema_generation(db); }
 
-    /// One read transaction for as long as this lives, unless the
-    /// connection is already in a transaction (which then is the one).
-    struct ReadSnapshot {
-        sqlite3* held = nullptr;
-        explicit ReadSnapshot(sqlite3* db) {
-            if (db && sqlite3_get_autocommit(db) != 0 &&
-                sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK) {
-                held = db;
+    /// A hash of every database's schema as written.
+    std::uint64_t schema_text() const {
+        std::uint64_t h = detail::kFnv64Offset;
+        for (const auto& [database, file, version] : schema_cookie()) {
+            detail::hash_value(h, Value{database});
+            detail::hash_value(h, Value{file});
+            auto rows = detail::prepare(db,
+                ("SELECT type, name, sql FROM " + detail::quote_ident(database) +
+                 ".sqlite_master").c_str());
+            const int columns = sqlite3_column_count(rows.get());
+            while (detail::step_row(rows.get())) {
+                detail::fnv64_byte(h, 0xFF);
+                for (int i = 0; i < columns; ++i) {
+                    detail::hash_value(h, detail::to_value(sqlite3_column_value(rows.get(), i)));
+                }
             }
         }
-        ~ReadSnapshot() {
-            // Nothing was written, so ending it cannot fail to keep anything.
-            if (held) sqlite3_exec(held, "COMMIT", nullptr, nullptr, nullptr);
+        return h;
+    }
+
+    /// The read transaction a notify runs in. A connection already in a
+    /// transaction keeps it: that one is then the reading, and it is the
+    /// caller's to end.
+    ///
+    /// Ending can itself fail (an interrupt reaches COMMIT as it reaches
+    /// any statement). A notify that left its transaction open made the
+    /// connection read one old snapshot from then on, and wrote the
+    /// application's next changes into a transaction nobody would commit.
+    /// So end() reports, abandon() rolls back, and if even that fails the
+    /// watch remembers (`stranded`), says so in the error, and the next
+    /// notify ends it first: by COMMIT, since whatever the application
+    /// ran on the connection in between went into it.
+    struct ReadTransaction {
+        sqlite3* db;      // null: no transaction is wanted
+        bool& stranded;
+        bool owned = false;
+
+        ReadTransaction(sqlite3* db, bool& stranded) : db(db), stranded(stranded) {}
+        ReadTransaction(const ReadTransaction&) = delete;
+        ReadTransaction& operator=(const ReadTransaction&) = delete;
+        /// A guard for the paths that do not go through abandon().
+        ~ReadTransaction() { abandon(); }
+
+        void run(const char* sql, const char* doing) {
+            char* message = nullptr;
+            if (sqlite3_exec(db, sql, nullptr, nullptr, &message) == SQLITE_OK) return;
+            std::string why = message ? message : sqlite3_errmsg(db);
+            sqlite3_free(message);
+            throw Error(ErrorCode::QueryFailed,
+                        std::string("subscriptions: ") + doing + ": " + why);
         }
-        ReadSnapshot(const ReadSnapshot&) = delete;
-        ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+        void begin() {
+            if (!db) return;
+            if (stranded) {
+                if (sqlite3_get_autocommit(db) == 0) {
+                    run("COMMIT", "ending the read transaction an earlier notify left open");
+                }
+                stranded = false;
+            }
+            if (sqlite3_get_autocommit(db) == 0) return;
+            // Ours from here, even if BEGIN then reports a failure: an
+            // interrupted BEGIN has been seen to leave its transaction
+            // open (the fault-injection oracle, tests/test_sixth_review.cpp).
+            owned = true;
+            run("BEGIN", "starting a read transaction");
+        }
+        void end() {
+            if (!owned) return;
+            run("COMMIT", "ending the read transaction");
+            owned = false;
+        }
+        void abandon() noexcept {
+            if (!owned) return;
+            owned = false;
+            // SQLite ends a transaction itself after some errors.
+            if (sqlite3_get_autocommit(db) != 0) return;
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            if (sqlite3_get_autocommit(db) == 0) stranded = true;
+        }
     };
     /// How often a notify starts over because the schema moved while it
     /// evaluated, before it says so instead.
     static constexpr int kSchemaRetries = 3;
 
-    Analysed analyse(const std::string& sql, const std::vector<Value>& params,
-                     const std::vector<std::string>& key_names) {
+    Analysed analyse(const detail::SchemaMap& schema, const std::string& sql,
+                     const std::vector<Value>& params,
+                     const std::vector<std::string>& key_names) const {
         Analysed a;
-        a.tables = analyze_query(sql, a.ra, a.predicates, a.columns_read, a.elsewhere);
+        a.tables = analyze_query(schema, sql, a.ra, a.predicates, a.columns_read,
+                                 a.elsewhere);
         if (!params.empty() ||
             !detail::comparisons_are_necessary(sql, a.ra.get())) {
             // The predicates were extracted from text whose placeholders have
@@ -10080,12 +10235,39 @@ struct QueryWatch::Impl {
         sub.elsewhere = a.elsewhere;
     }
 
-    /// Analyse and prepare every subscription again, all or none.
-    void reanalyse() {
-        std::map<SubscriptionId, Analysed> fresh;
+    /// What a notify would make of the subscriptions, apart from them
+    /// until publish() moves it in.
+    struct Staged {
+        /// The schema this was read under and whether that is settled
+        /// (see `unsettled`); neither is asked on the Postgres engine.
+        std::optional<SchemaCookie> generation;
+        std::optional<std::uint64_t> unsettled;
+        /// Every subscription analysed and prepared again, when the
+        /// schema is not the one the installed analysis is of.
+        bool reanalysed = false;
+        detail::SchemaMap schema;
+        std::map<SubscriptionId, Analysed> analysis;
+        detail::TableSubscriptions table_subs;
+        detail::ProgramIndex prog_index;
+        /// What each subscription whose answer changed is now told.
+        struct Told {
+            SubscriptionId id;
+            std::uint64_t hash;
+            std::vector<std::string> columns;
+            std::optional<std::vector<Row>> rows;  // kept for a delta subscription
+        };
+        std::vector<Told> told;
+        std::vector<QueryResult> results;
+    };
+
+    /// Analyse and prepare every subscription again, all or none, into
+    /// `staged`.
+    void stage_analysis(Staged& staged) const {
+        staged.schema = detail::build_schema_map(db);
         for (const auto& [id, sub] : subscriptions) {
             try {
-                fresh.emplace(id, analyse(sub.sql, sub.params, sub.key_names));
+                staged.analysis.emplace(
+                    id, analyse(staged.schema, sub.sql, sub.params, sub.key_names));
             } catch (const Error& e) {
                 throw Error(ErrorCode::QueryFailed,
                             "subscription " + std::to_string(id) +
@@ -10093,19 +10275,20 @@ struct QueryWatch::Impl {
                             "): " + sub.sql);
             }
         }
-        table_subs.clear();
-        for (auto& [id, a] : fresh) {
-            auto& sub = subscriptions.at(id);
-            adopt(sub, std::move(a));
-            for (const auto& table : sub.tables) table_subs[table].insert(id);
+        for (const auto& [id, a] : staged.analysis) {
+            for (const auto& table : a.tables) staged.table_subs[table].insert(id);
         }
-        rebuild_prog_index();
+        index_programs(staged.schema, staged.analysis, staged.prog_index);
+        staged.reanalysed = true;
     }
 
-    /// Rebuild the program index from all subscriptions.
-    void rebuild_prog_index() {
-        prog_index.clear();
-        for (const auto& [id, sub] : subscriptions) {
+    /// The compiled programs of each table's subscriptions. `analyses`
+    /// maps an id to a Subscription or an Analysed.
+    template <typename Analyses>
+    static void index_programs(const detail::SchemaMap& schema, const Analyses& analyses,
+                               detail::ProgramIndex& index) {
+        index.clear();
+        for (const auto& [id, sub] : analyses) {
             for (const auto& table : sub.tables) {
                 auto cr = detail::compile_predicates(
                     sub.predicates, table);
@@ -10114,23 +10297,24 @@ struct QueryWatch::Impl {
                     read != sub.columns_read.end()) {
                     cols = detail::Narrowing::columns_read(schema, table, read->second);
                 }
-                prog_index[table].push_back(
+                index[table].push_back(
                     {id, std::move(cr.program), std::move(cols),
                      cr.needs_preload});
             }
         }
     }
 
+    /// Rebuild the program index from all subscriptions.
+    void rebuild_prog_index() { index_programs(schema, subscriptions, prog_index); }
+
     /// Analyze a subscription query using the RA transform.
     /// Returns table dependencies and extracts predicates.
-    std::set<std::string> analyze_query(const std::string& sql,
+    std::set<std::string> analyze_query(const detail::SchemaMap& schema,
+                                        const std::string& sql,
                                         detail::RAPtr& ra_out,
                                         std::vector<detail::ResolvedPredicate>& preds_out,
                                         detail::NameMap<detail::NameSet>& columns_out,
-                                        bool& elsewhere_out) {
-        // Ensure schema is current.
-        schema = detail::build_schema_map(db);
-
+                                        bool& elsewhere_out) const {
         ra_out = detail::sql_to_ra(sql, schema);
         std::set<std::string> tables;
 
@@ -10170,7 +10354,7 @@ struct QueryWatch::Impl {
 
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
-    std::pair<QueryResult, std::uint64_t> evaluate_query_pg(Subscription& sub) {
+    std::pair<QueryResult, std::uint64_t> evaluate_query_pg(const Subscription& sub) const {
         QueryResult result;
         result.id = sub.id;
         PGresult* r = PQexec(pg, sub.sql.c_str());
@@ -10180,14 +10364,12 @@ struct QueryWatch::Impl {
             throw Error(ErrorCode::PostgresError, "subscribe query: " + msg);
         }
         int ncols = PQnfields(r);
-        if (sub.columns.empty()) {
-            sub.columns.reserve(static_cast<size_t>(ncols));
-            for (int i = 0; i < ncols; ++i) {
-                const char* name = PQfname(r, i);
-                sub.columns.push_back(name ? name : "");
-            }
+        // The names of this answer, not of the first one.
+        result.columns.reserve(static_cast<size_t>(ncols));
+        for (int i = 0; i < ncols; ++i) {
+            const char* name = PQfname(r, i);
+            result.columns.push_back(name ? name : "");
         }
-        result.columns = sub.columns;
         std::uint64_t h = detail::kFnv64Offset;
         int nt = PQntuples(r);
         for (int i = 0; i < nt; ++i) {
@@ -10210,8 +10392,11 @@ struct QueryWatch::Impl {
 #endif
 #endif
 
-    // Evaluate a subscription query. Returns the result and its hash.
-    std::pair<QueryResult, std::uint64_t> evaluate_query(Subscription& sub) {
+    // Evaluate a subscription query with the statement and column names
+    // of one analysis of it. Returns the result and its hash.
+    std::pair<QueryResult, std::uint64_t> evaluate_query(
+            const Subscription& sub, sqlite3_stmt* stmt,
+            const std::vector<std::string>& columns) const {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
         if (pg) return evaluate_query_pg(sub);
@@ -10219,27 +10404,27 @@ struct QueryWatch::Impl {
 #endif
         QueryResult result;
         result.id = sub.id;
-        result.columns = sub.columns;
+        result.columns = columns;
 
         // The column names are part of the answer: after ALTER TABLE the
         // same rows under other names are another result.
         std::uint64_t h = detail::kFnv64Offset;
-        for (const auto& name : sub.columns) {
+        for (const auto& name : columns) {
             detail::hash_value(h, Value{name});
         }
-        sqlite3_reset(sub.stmt.get());
-        int ncols = static_cast<int>(sub.columns.size());
+        sqlite3_reset(stmt);
+        int ncols = static_cast<int>(columns.size());
         // SQLPIPE_EVAL_STEP_CHECK: a step that fails throws, so a partial
         // result is never returned, and the caller leaves result_hash
         // unchanged because the hash is stored after this returns.
-        while (detail::step_row(sub.stmt.get(), ErrorCode::QueryFailed,
+        while (detail::step_row(stmt, ErrorCode::QueryFailed,
                                 "subscription query: ")) {
             detail::fnv64_byte(h, 0xFF);  // row separator
             std::vector<Value> row;
             row.reserve(static_cast<std::size_t>(ncols));
             for (int i = 0; i < ncols; ++i) {
                 row.push_back(detail::to_value(
-                    sqlite3_column_value(sub.stmt.get(), i)));
+                    sqlite3_column_value(stmt, i)));
                 detail::hash_value(h, row.back());
             }
             result.rows.push_back(std::move(row));
@@ -10247,36 +10432,80 @@ struct QueryWatch::Impl {
         return {std::move(result), h};
     }
 
+    /// A notify, whole or not at all: see "A notify happens whole or not
+    /// at all" above.
     std::vector<QueryResult> evaluate_invalidated(
             const std::set<std::string>& affected,
             const Changeset* changeset = nullptr) {
         const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
-        ReadSnapshot snapshot(versioned ? db : nullptr);
+        ReadTransaction reading(versioned ? db : nullptr, stranded);
+        try {
+            reading.begin();
+            Staged staged = stage(affected, changeset, versioned, reading.owned);
+            reading.end();
+            return publish(std::move(staged));
+        } catch (...) {
+            // What was staged is gone with the try block: no analysis was
+            // installed and nothing was published.
+            reading.abandon();
+            for (const auto& [id, sub] : subscriptions) pending.insert(id);
+            if (!stranded) throw;
+            std::string why = "unknown error";
+            try {
+                throw;
+            } catch (const std::exception& e) {
+                why = e.what();
+            } catch (...) {
+            }
+            throw Error(ErrorCode::QueryFailed,
+                        why + " (and the read transaction could not be ended; the "
+                        "next notify ends it)");
+        }
+    }
+
+    /// Everything a notify does that can fail. It is const, and so is
+    /// all it calls: the compiler refuses a write to the subscriptions,
+    /// to what is owed or to the schema held from anywhere in it.
+    Staged stage(const std::set<std::string>& affected, const Changeset* changeset,
+                 bool versioned, bool owned) const {
         for (int attempt = 0;; ++attempt) {
-            std::optional<SchemaCookie> generation;
-            bool reanalysed = false;
+            Staged staged;
             if (versioned) {
-                generation = schema_cookie();
+                staged.generation = schema_cookie();
+                bool current = analysed_under == staged.generation;
+                std::optional<std::uint64_t> text;
+                if (current && unsettled) {
+                    text = schema_text();
+                    current = *text == *unsettled;
+                }
                 const bool elsewhere = std::any_of(
                     subscriptions.begin(), subscriptions.end(),
                     [](const auto& entry) { return entry.second.elsewhere; });
-                if (analysed_under != generation || elsewhere) {
-                    reanalyse();
-                    reanalysed = true;
+                if (!current || elsewhere) stage_analysis(staged);
+                // A schema read in the caller's transaction may yet be
+                // rolled back; one read in ours is committed.
+                if (owned) {
+                    staged.unsettled.reset();
+                } else if (!current) {
+                    staged.unsettled = text ? *text : schema_text();
+                } else {
+                    staged.unsettled = unsettled;
                 }
             }
-            owe(affected, reanalysed ? nullptr : changeset, reanalysed);
-
-            std::vector<QueryResult> results;
-            std::vector<std::pair<SubscriptionId, std::uint64_t>> hashes;
-            for (auto id : pending) {
+            const auto owed = owed_now(affected, staged.reanalysed ? nullptr : changeset,
+                                       staged.reanalysed);
+            for (auto id : owed) {
                 auto it = subscriptions.find(id);
                 if (it == subscriptions.end()) continue;
-                auto& sub = it->second;
+                const auto& sub = it->second;
+                const Analysed* fresh =
+                    staged.reanalysed ? &staged.analysis.at(id) : nullptr;
 
-                auto [result, hash] = evaluate_query(sub);
+                auto [result, hash] = evaluate_query(
+                    sub, fresh ? fresh->stmt.get() : sub.stmt.get(),
+                    fresh ? fresh->columns : sub.columns);
                 if (hash == sub.result_hash) continue;
-                hashes.emplace_back(id, hash);
+                Staged::Told told{id, hash, result.columns, std::nullopt};
                 if (sub.deltas) {
                     if (sub.result_hash != 0 && sub.delivered_columns != result.columns) {
                         // Rows of another shape are other rows: every one
@@ -10286,12 +10515,15 @@ struct QueryWatch::Impl {
                         all.added = result.rows;
                         result.delta = std::move(all);
                     } else {
-                        result.delta = diff_rows(sub.last_rows, result.rows, sub.key);
+                        result.delta = diff_rows(sub.last_rows, result.rows,
+                                                 fresh ? fresh->key : sub.key);
                     }
+                    told.rows = result.rows;
                 }
-                results.push_back(std::move(result));
+                staged.told.push_back(std::move(told));
+                staged.results.push_back(std::move(result));
             }
-            if (generation && schema_cookie() != *generation) {
+            if (staged.generation && schema_cookie() != *staged.generation) {
                 // Another connection changed the schema while this read
                 // it. Nothing is published; everything owed stays owed.
                 if (attempt == kSchemaRetries) {
@@ -10300,53 +10532,74 @@ struct QueryWatch::Impl {
                 }
                 continue;
             }
-            // Publish only after the whole batch succeeds, and the schema
-            // generation with it. A step error throws before this, so
-            // every subscription owed a delivery is still owed it and the
-            // next notify repairs it.
-            for (const auto& [id, hash] : hashes) subscriptions.at(id).result_hash = hash;
-            for (const auto& result : results) {
-                auto& sub = subscriptions.at(result.id);
-                if (sub.deltas) sub.last_rows = result.rows;
-                sub.delivered_columns = result.columns;
-            }
-            if (generation) analysed_under = std::move(generation);
-            pending.clear();
-            return results;
+            return staged;
         }
     }
 
-    /// Add to `pending` the subscriptions this notify invalidates.
-    void owe(const std::set<std::string>& affected, const Changeset* changeset,
-             bool all) {
+    /// Move a staged notify in. Moves and nothing else, so that it cannot
+    /// fail part way: every id here was a subscription when stage() read
+    /// it, and nothing has run since.
+    std::vector<QueryResult> publish(Staged&& staged) noexcept {
+        if (staged.reanalysed) {
+            schema = std::move(staged.schema);
+            for (auto& [id, a] : staged.analysis) {
+                if (auto it = subscriptions.find(id); it != subscriptions.end()) {
+                    adopt(it->second, std::move(a));
+                }
+            }
+            table_subs = std::move(staged.table_subs);
+            prog_index = std::move(staged.prog_index);
+        }
+        for (auto& told : staged.told) {
+            auto it = subscriptions.find(told.id);
+            if (it == subscriptions.end()) continue;
+            auto& sub = it->second;
+            sub.result_hash = told.hash;
+            sub.delivered_columns = std::move(told.columns);
+            if (told.rows) sub.last_rows = std::move(*told.rows);
+        }
+        if (staged.generation) {
+            analysed_under = std::move(staged.generation);
+            unsettled = staged.unsettled;
+        }
+        pending.clear();
+        return std::move(staged.results);
+    }
+
+    /// The subscriptions this notify must evaluate: those already owed
+    /// and those it invalidates.
+    std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
+                                      const Changeset* changeset, bool all) const {
+        std::set<SubscriptionId> owed = pending;
         if (all) {
-            for (const auto& [id, _] : subscriptions) pending.insert(id);
-            return;
+            for (const auto& [id, _] : subscriptions) owed.insert(id);
+            return owed;
         }
         // A subscription known by no table is evaluated at every notify.
         for (const auto& [id, sub] : subscriptions) {
-            if (sub.tables.empty()) pending.insert(id);
+            if (sub.tables.empty()) owed.insert(id);
         }
         if (changeset && !changeset->empty() && !prog_index.empty()) {
             // VM evaluation: iterate changeset once, run compiled
             // programs for each subscription.
             auto ids = detail::evaluate_changeset(db, *changeset, prog_index, table_subs);
-            pending.insert(ids.begin(), ids.end());
-            return;
+            owed.insert(ids.begin(), ids.end());
+            return owed;
         }
         // No changeset or no predicates — table-level invalidation.
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
         if (pg && affected.empty()) {
-            for (const auto& [id, _] : subscriptions) pending.insert(id);
-            return;
+            for (const auto& [id, _] : subscriptions) owed.insert(id);
+            return owed;
         }
 #endif
 #endif
         for (const auto& table : affected) {
             auto it = table_subs.find(table);
-            if (it != table_subs.end()) pending.insert(it->second.begin(), it->second.end());
+            if (it != table_subs.end()) owed.insert(it->second.begin(), it->second.end());
         }
+        return owed;
     }
 };
 
@@ -10534,11 +10787,28 @@ SubscriptionId QueryWatch::subscribe(const std::string& sql,
     }
 #endif
 #endif
-    // With no subscription yet, this one's analysis is all there is to
-    // keep current. With others, a schema that changed since they were
-    // analysed is theirs to find at the next notify.
-    if (impl_->subscriptions.empty()) impl_->analysed_under = impl_->schema_cookie();
-    auto analysed = impl_->analyse(sql, params, options.key);
+    // Everything that can fail comes first, so a subscribe that throws
+    // has changed nothing.
+    auto generation = impl_->schema_cookie();
+    auto schema = detail::build_schema_map(impl_->db);
+    auto analysed = impl_->analyse(schema, sql, params, options.key);
+    // The installed analysis is held to be of one schema, the one
+    // `analysed_under` names, and this one is of the schema as it was
+    // when `generation` was read (if it has moved since, the next notify
+    // finds that as it finds any change). If the two differ, or the
+    // schema is read inside a transaction that may roll back and give
+    // its number to another, the analysis is of no one schema and the
+    // next notify makes it all again.
+    const bool in_transaction = sqlite3_get_autocommit(impl_->db) == 0;
+    if (impl_->subscriptions.empty() && !in_transaction) {
+        impl_->analysed_under = std::move(generation);
+        impl_->unsettled.reset();
+    } else if (impl_->subscriptions.empty() || impl_->unsettled ||
+               impl_->analysed_under != generation) {
+        impl_->analysed_under.reset();
+        impl_->unsettled.reset();
+    }
+    impl_->schema = std::move(schema);
     auto id = impl_->next_sub_id++;
 
     // Register with hash=0 (never evaluated). The next notify() will
@@ -10820,7 +11090,19 @@ bool detail::comparisons_are_necessary(const std::string& sql, const RANode* ra)
     return true;
 }
 
-Scope scope_of_query(sqlite3* db, const std::string& sql) {
+namespace detail {
+
+/// scope_of_query for a replica, which knows what it replicates: the
+/// tables its table_filter leaves it, or every table that can be. A
+/// scope names those and no other. A table of the replica's own that the
+/// query reads has no rows to ask the master for, and the master refuses
+/// a scope that names it; with the fallback for a function that may read
+/// anything taken from the whole database, one such table stopped the
+/// replica, or made subscribe throw for a table the filter had already
+/// left out (Astra review, 2026-12-15). `replicated` null: the caller
+/// has no replica, and the answer is of the whole database.
+Scope scope_of_query(sqlite3* db, const std::string& sql,
+                     const std::vector<std::string>* replicated) {
     // Every table SQLite reads to run the query, whatever its shape.
     const auto reads = detail::query_reads(db, sql);
     if (reads.rc != SQLITE_OK) {
@@ -10829,7 +11111,12 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     // A function that may read anything: every replicated table, whole.
     auto tables = reads.tables;
     if (!detail::functions_are_pure(db, reads)) {
-        for (auto& table : detail::get_tracked_tables(db)) tables.insert(std::move(table));
+        const auto all = replicated ? *replicated : detail::get_tracked_tables(db);
+        tables.insert(all.begin(), all.end());
+    }
+    if (replicated) {
+        const detail::NameSet ours(replicated->begin(), replicated->end());
+        std::erase_if(tables, [&](const auto& table) { return !ours.contains(table); });
     }
 
     // Narrow a table only when the query is one narrowing is for
@@ -10885,10 +11172,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         }
         if (keys != 1 || name.empty()) return {};
         // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
-        auto idx = detail::prepare(db,
-            "SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk'");
-        sqlite3_bind_text(idx.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-        return detail::step_row(idx.get()) ? std::string{} : name;
+        return detail::has_key_index(db, table) ? std::string{} : name;
     };
     auto reaches = [&](const std::string& from, const std::string& to) {
         detail::NameSet seen;
@@ -10937,6 +11221,12 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         scope.tables.push_back({table, {std::move(clause)}});
     }
     return scope;
+}
+
+} // namespace detail
+
+Scope scope_of_query(sqlite3* db, const std::string& sql) {
+    return detail::scope_of_query(db, sql, nullptr);
 }
 
 // ── Scopes as JSON ──────────────────────────────────────────────
@@ -11205,13 +11495,21 @@ struct Database::Impl {
         callbacks.erase(id);
     }
 
+    /// Hand each result to its subscriber. The watch already holds every
+    /// one of these as told, so a callback that throws must not cost the
+    /// others theirs: all are called, then the first failure is thrown.
     void dispatch(const std::vector<QueryResult>& results) {
+        std::exception_ptr failed;
         for (auto& r : results) {
             auto it = callbacks.find(r.id);
-            if (it != callbacks.end()) {
+            if (it == callbacks.end()) continue;
+            try {
                 it->second(r);
+            } catch (...) {
+                if (!failed) failed = std::current_exception();
             }
         }
+        if (failed) std::rethrow_exception(failed);
     }
 
     /// One foreign key, as sqldeep wants it: which columns of `from` refer
@@ -12062,9 +12360,26 @@ struct Replica::Impl {
 
     detail::SchemaGeneration schema_cookie() const { return detail::schema_generation(db); }
 
+    /// The scope of one query, over the tables this replica replicates.
+    Scope scope_of(const std::string& sql) const {
+        const auto replicated = detail::get_tracked_tables(db, filter());
+        return detail::scope_of_query(db, sql, &replicated);
+    }
+
+    /// A schema read inside a transaction may be rolled back, and SQLite
+    /// then gives the next one its number. So what is derived there is
+    /// held to be of no known schema, and is derived again.
+    void scopes_are_of(detail::SchemaGeneration generation) {
+        if (sqlite3_get_autocommit(db) == 0) scopes_derived_under.reset();
+        else scopes_derived_under = std::move(generation);
+    }
+
+    /// Throws with nothing changed.
     void derive_scope(SubscriptionId id, const std::string& sql) {
-        if (subscription_scopes.empty()) scopes_derived_under = schema_cookie();
-        subscription_scopes[id] = scope_of_query(db, sql);
+        auto generation = schema_cookie();
+        auto derived = scope_of(sql);
+        if (subscription_scopes.empty()) scopes_are_of(std::move(generation));
+        subscription_scopes[id] = std::move(derived);
         subscription_queries[id] = sql;
     }
 
@@ -12073,18 +12388,18 @@ struct Replica::Impl {
     /// answer, while the subscription itself reports the failure at the
     /// next notify.
     void refresh_scopes() {
-        const auto now = schema_cookie();
+        auto now = schema_cookie();
         if (scopes_derived_under == now) return;
         for (const auto& [id, sql] : subscription_queries) {
             try {
-                subscription_scopes[id] = scope_of_query(db, sql);
+                subscription_scopes[id] = scope_of(sql);
             } catch (const Error&) {
                 for (auto& table : subscription_scopes[id].tables) {
                     table.any_of = {ScopeClause{}};
                 }
             }
         }
-        scopes_derived_under = now;
+        scopes_are_of(std::move(now));
     }
     /// Remote sequence last supplied by the master. Empty until known.
     std::optional<Seq> observed_remote_seq;
@@ -13334,11 +13649,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 }
 
 SubscriptionId Replica::subscribe(const std::string& sql) {
-    auto id = impl_->watch.subscribe(sql);
-    if (impl_->config.scope_from_subscriptions && impl_->db) {
-        impl_->derive_scope(id, sql);
-    }
-    return id;
+    return subscribe(sql, SubscribeOptions{});
 }
 
 SubscriptionId Replica::subscribe(const std::string& sql,
@@ -13347,7 +13658,14 @@ SubscriptionId Replica::subscribe(const std::string& sql,
     if (impl_->config.scope_from_subscriptions && impl_->db) {
         // A bound parameter's value is not in the text, so such a query
         // gets its tables whole.
-        impl_->derive_scope(id, sql);
+        try {
+            impl_->derive_scope(id, sql);
+        } catch (...) {
+            // A subscription with no scope would be evaluated over rows
+            // nobody asked the master for. It is registered or it is not.
+            impl_->watch.unsubscribe(id);
+            throw;
+        }
     }
     return id;
 }

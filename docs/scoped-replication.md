@@ -180,7 +180,7 @@ chunked, carries the rows.
 | | How |
 |---|---|
 | The replica | `Replica::set_scope(scope)`, then `converge()` |
-| The replica's subscriptions | `ReplicaConfig::scope_from_subscriptions`: each `converge()` asks for the union of `scope_of_query` over the queries subscribed then |
+| The replica's subscriptions | `ReplicaConfig::scope_from_subscriptions`: each `converge()` asks for the union of `scope_of_query` over the queries subscribed then, naming only tables the replica replicates (its `table_filter`, if it has one) |
 | The server, as an upper bound | `MasterViewConfig::limit`: whatever the replica asks for is ANDed with it, and a follow in the request reads the limited parent |
 | The server alone | `MasterViewConfig::fixed`: the replica's own scope is ignored |
 

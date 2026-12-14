@@ -680,11 +680,12 @@ with literals (`=`, `<`, `IN (...)`, `BETWEEN`, `IS NULL`, joined by
 `USING`, an outer join, a self-join, an order with ties) is
 re-evaluated on every change to a table it reads; an index on the
 compared column keeps that cheap. A query that calls an application's
-function, or one like `random()`, is evaluated at every change to any
-table. When the schema changes under a subscription it is rebuilt and
-delivered again; a query the new schema cannot run throws `QueryFailed`
-rather than going quiet, and a notification that fails leaves every
-delivery it owed still owed.
+function, one like `random()`, or a date or time function, is evaluated
+at every notification. When the schema changes under a subscription it
+is rebuilt and delivered again; a query the new schema cannot run throws
+`QueryFailed` rather than going quiet. A notification that fails for any
+reason delivers nothing, leaves no transaction open, and leaves every
+subscription owed an evaluation at the next one.
 
 ### Prediction API
 
