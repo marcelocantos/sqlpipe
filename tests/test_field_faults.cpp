@@ -126,3 +126,51 @@ TEST_CASE("field faults: a sparse rowid costs what its rows cost") {
     CHECK(converge(master, replica).empty());
     CHECK(rdb.text("SELECT v FROM t WHERE id = 4503599627370496") == "moved");
 }
+
+// Fault 3. Class: a diff applied in an order whose intermediate states
+// break a constraint the final state keeps. Jevons keyed topics by list
+// position with UNIQUE(id); retiring one moved every later id to another
+// row, the diff inserted before it deleted, and SQLite reported the
+// collision as SQLITE_MISUSE ("not an error"). Rule: a diff first removes
+// every row it deletes or rewrites, then inserts; a constraint the master's
+// rows really break is reported with the table and the key.
+TEST_CASE("field faults: a diff that moves a unique value between rows applies") {
+    DB mdb, rdb;
+    const char* schema = "CREATE TABLE topics (pk INTEGER PRIMARY KEY, id TEXT UNIQUE)";
+    mdb.exec(schema);
+    rdb.exec(schema);
+
+    SUBCASE("a row retired from the middle") {
+        rdb.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+        mdb.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'c')");
+    }
+    SUBCASE("two rows swap their values") {
+        rdb.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'b')");
+        mdb.exec("INSERT INTO topics VALUES (1, 'b'), (2, 'a')");
+    }
+    Master master(mdb.db);
+    Replica replica(rdb.db);
+    CHECK(converge(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    for (auto* sql : {"SELECT group_concat(pk || id, ',') FROM (SELECT * FROM topics ORDER BY pk)"}) {
+        CHECK(rdb.text(sql) == mdb.text(sql));
+    }
+}
+
+TEST_CASE("field faults: a constraint the master's rows break is reported with its table and key") {
+    DB mdb, rdb;
+    // A column CHECK is outside the schema fingerprint, so the two sides
+    // agree on the schema and disagree on what a row may hold.
+    mdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    rdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT CHECK (v != 'bad'))");
+    mdb.exec("INSERT INTO t VALUES (1, 'good'), (5, 'bad')");
+    Master master(mdb.db);
+    Replica replica(rdb.db);
+    auto err = converge(master, replica);
+    INFO(err);
+    CHECK(err.find("not an error") == std::string::npos);
+    CHECK(err.find("'t'") != std::string::npos);
+    CHECK(err.find("5") != std::string::npos);
+    CHECK(err.find("CHECK constraint failed") != std::string::npos);
+    CHECK(replica.state() == Replica::State::Error);
+}

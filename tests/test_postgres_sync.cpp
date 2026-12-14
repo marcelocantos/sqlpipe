@@ -398,6 +398,36 @@ TEST_CASE("postgres: a sparse key costs what its rows cost") {
     CHECK(replica_db.count("items") == 3);
 }
 
+// A diff that moves a UNIQUE value between rows: the deletes and the old
+// rows go first (tests/test_field_faults.cpp has the SQLite side).
+TEST_CASE("postgres: a diff that moves a unique value between rows applies") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    const char* topics = "CREATE TABLE topics (pk BIGINT PRIMARY KEY, id TEXT UNIQUE)";
+    for (int swap = 0; swap < 2; ++swap) {
+        CAPTURE(swap);
+        Pg master_db("sqlpipe_m");
+        Pg replica_db("sqlpipe_r");
+        master_db.exec(topics);
+        replica_db.exec(topics);
+        if (swap) {
+            replica_db.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'b')");
+            master_db.exec("INSERT INTO topics VALUES (1, 'b'), (2, 'a')");
+        } else {
+            replica_db.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+            master_db.exec("INSERT INTO topics VALUES (1, 'a'), (2, 'c')");
+        }
+        Master master(master_db.conn);
+        Replica replica(replica_db.conn);
+        handshake(master, replica);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica_db.scalar("SELECT string_agg(pk || id, ',' ORDER BY pk) FROM topics") ==
+              master_db.scalar("SELECT string_agg(pk || id, ',' ORDER BY pk) FROM topics"));
+    }
+}
+
 TEST_CASE("postgres already-in-sync reconnect (T34.3)") {
     if (!server_ready()) {
         MESSAGE("no Postgres server — skipped");

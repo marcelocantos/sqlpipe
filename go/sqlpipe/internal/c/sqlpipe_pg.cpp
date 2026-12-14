@@ -981,8 +981,10 @@ struct PgReplicaState {
         try {
             pg_exec(pg, "SET CONSTRAINTS ALL DEFERRED");
             pg_exec(pg, "SET LOCAL session_replication_role = replica");
-            for (const auto& op : ops)
-                apply_pg_op(pg, op, config, tables);
+            // Every row the diff deletes or rewrites goes before any row
+            // goes in, as in the SQLite engine: an insert that ran first
+            // could collide on a UNIQUE value the diff is moving between
+            // rows, a state the master never had.
             for (const auto& td : m.deletes) {
                 auto* tbl = find_table(tables, td.table);
                 std::string pk = tbl ? tbl->pk : "id";
@@ -990,6 +992,22 @@ struct PgReplicaState {
                     pg_exec(pg, "DELETE FROM " + pg_quote_id(td.table) +
                                     " WHERE " + pg_quote_id(pk) + " = " +
                                     std::to_string(rid));
+            }
+            for (const auto& op : ops) {
+                if (op.op != OpType::Insert) continue;
+                auto* tbl = find_table(tables, op.table);
+                pg_exec(pg, "DELETE FROM " + pg_quote_id(op.table) + " WHERE " +
+                                pg_quote_id(tbl ? tbl->pk : "id") + " = " +
+                                std::to_string(op.pk));
+            }
+            for (const auto& op : ops) {
+                try {
+                    apply_pg_op(pg, op, config, tables);
+                } catch (const Error& e) {
+                    throw Error(e.code(), "diff row of table '" + op.table +
+                                              "' with key " + std::to_string(op.pk) +
+                                              " refused: " + e.what());
+                }
             }
             if (!m.partial) pg_write_seq(pg, m.seq, config.seq_key);
             pg_exec(pg, "COMMIT");
