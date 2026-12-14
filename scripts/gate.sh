@@ -47,6 +47,7 @@ need() {
 
 python3 scripts/check-docs.py
 python3 scripts/check-principles.py
+python3 scripts/check-code.py
 
 # Needs the real npm: the tests ask it how it resolves each call's settings.
 if need npm-publish node npm; then

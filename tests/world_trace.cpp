@@ -419,6 +419,7 @@ struct World {
         for (int r = 0; r < kReplicas; ++r) {
             if (rng() % 8 == 0) {
                 ++adv["misses"];
+                alarm[r] = true;  // its link is down, and the application sees that
                 who += " (r" + std::to_string(r + 1) + " not connected)";
                 continue;
             }
@@ -445,6 +446,8 @@ struct World {
         fresh.clear();
         unnoticed = false;
         round_ghost.clear();
+        // Every replica's link drops with the process.
+        for (int r = 0; r < kReplicas; ++r) alarm[r] = true;
         const Rows rows = rows_of(mdb);
         for (Seq s = before + 1; s <= master->current_seq(); ++s) hist[s] = rows;
         record("the master restarts");
@@ -494,6 +497,10 @@ struct World {
     }
 
     void lose(const std::string& key) {
+        // A transport that keeps order loses a message only by dropping the
+        // link, and the application sees that (Sync.tla, LinkOf).
+        const Flight& f = net.at(key);
+        alarm[f.to < 0 ? f.from : f.to] = true;
         net.erase(key);
         ++adv["losses"];
         record("lose " + key);

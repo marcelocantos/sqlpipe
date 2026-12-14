@@ -19,10 +19,10 @@ ReplicaClaimedSeq(v) == (IF v.dirty THEN (0 - 1) ELSE v.seq)
 
 ReplicaEvents == {"start", "call_hello", "call_converge", "call_reset", "recv_hello", "recv_need_buckets", "recv_diff_ready", "recv_changeset", "recv_held", "recv_error", "recv_other"}
 
-ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch_in_round", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
+ReplicaTransitions == {"started", "hello_called", "converge_called", "reset_called", "hello_wrong_version", "hello_fast_reconnect", "hello_begin_round", "hello_unexpected", "need_stale", "need_already_satisfied", "need_unexpected", "need_untracked_table", "need_all_match", "need_rows", "diff_stale", "diff_below_seq_in_round", "diff_below_seq", "diff_partial_out_of_round", "diff_unexpected", "diff_partial", "diff_complete", "changeset_duplicate", "changeset_gap", "changeset_apply", "changeset_early", "held_stale", "held_apply", "held_gap", "held_later", "error_stale", "error_resync", "error_resync_not_syncing", "error_schema_changed", "error_schema_mismatch_in_round", "error_schema_mismatch", "error_version_refused_hello", "error_version_refused_round", "error_fatal", "unexpected_message"}
 
-ReplicaApplyDiffOutcomes == {"ok", "refused", "failed"}
-ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "failed"}
+ReplicaApplyDiffOutcomes == {"ok", "refused", "rejected", "failed"}
+ReplicaApplyPartialDiffOutcomes == {"ok", "refused", "rejected", "failed"}
 ReplicaApplyChangesetOutcomes == {"ok", "refused", "failed"}
 ReplicaClearRowsOutcomes == {"ok", "failed"}
 ReplicaResolveSchemaOutcomes == {"resolved", "unresolved"}
@@ -92,13 +92,15 @@ ReplicaStep(state, v, event, msg, fx) ==
                  [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>]
             [] fx.apply_partial_diff = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>]
-            [] fx.apply_partial_diff = "failed" ->
+            [] fx.apply_partial_diff = "rejected" ->
                  IF ~(v.cleared) THEN
                    (CASE fx.clear_rows = "ok" ->
                           [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE, !.cleared = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff", "clear_rows">>]
                      [] fx.clear_rows = "failed" ->
                           [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff", "clear_rows">>])
                  ELSE
+                 [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>]
+            [] fx.apply_partial_diff = "failed" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_partial", ran |-> <<"apply_partial_diff">>])
         ELSE
         IF state \in {"DiffRows", "DiffBuckets", "Live"} THEN
@@ -106,13 +108,15 @@ ReplicaStep(state, v, event, msg, fx) ==
                  [next |-> "Live", vars |-> [v EXCEPT !.seq = msg.seq, !.round_open = FALSE, !.dirty = FALSE, !.cleared = FALSE, !.unpaired = (IF ((state /= "DiffRows") /\ (msg.round = 0)) THEN (v.unpaired + 1) ELSE v.unpaired)], cmds |-> <<"send_ack_msg", "release_held">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
             [] fx.apply_diff = "refused" ->
                  [next |-> state, vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
-            [] fx.apply_diff = "failed" ->
+            [] fx.apply_diff = "rejected" ->
                  IF ~(v.cleared) THEN
                    (CASE fx.clear_rows = "ok" ->
                           [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE, !.cleared = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "diff_complete", ran |-> <<"apply_diff", "clear_rows">>]
                      [] fx.clear_rows = "failed" ->
                           [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff", "clear_rows">>])
                  ELSE
+                 [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>]
+            [] fx.apply_diff = "failed" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"rethrow">>, transition |-> "diff_complete", ran |-> <<"apply_diff">>])
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "none", ran |-> <<>>]
@@ -143,6 +147,9 @@ ReplicaStep(state, v, event, msg, fx) ==
                  [next |-> state, vars |-> v, cmds |-> <<"forget_held", "rethrow">>, transition |-> "held_apply", ran |-> <<"apply_changeset">>]
             [] fx.apply_changeset = "failed" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<"forget_held", "rethrow">>, transition |-> "held_apply", ran |-> <<"apply_changeset">>])
+        ELSE
+        IF state \in {"Live"} /\ (msg.seq > (v.seq + 1)) THEN
+          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "held_gap", ran |-> <<>>]
         ELSE
         [next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "held_later", ran |-> <<>>]
     [] event = "recv_error" ->

@@ -286,4 +286,33 @@ check_mutant early-changeset-dropped-two-replicas SyncLive2 "$never_converges" \
 check_mutant cleared-without-dirty SyncFaults "$live_broken" \
     ReplicaMachine '!.dirty = TRUE, !.cleared = TRUE' '!.cleared = TRUE'
 
-echo "tlc: 19 configurations passed; 22 mutants failed as they must"
+# An executor that sends before it installs the step's state: a send that
+# throws after a diff failed and the tables were cleared leaves the
+# replica claiming its old sequence over empty tables, and the master
+# answers it from its queue (LiveMatchesHistory); and a changeset gap whose
+# round cannot send leaves the replica Live with the changeset held
+# (LiveHoldsNothing). Whichever TLC's workers reach first (Astra review,
+# 2026-12-14).
+check_mutant dispatch-sends-before-installing SyncFaults "$rows_broken" \
+    Sync 'InstallsBeforeSending == TRUE' 'InstallsBeforeSending == FALSE'
+
+# A replica that keeps a changeset held past a gap when it goes Live, and
+# waits for a live changeset to report the gap: a quiet master never
+# sends one (Astra review, 2026-12-14).
+check_mutant held-gap-waits SyncLive "Error: Invariant LiveHoldsNothing is violated." \
+    ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "held_gap"' \
+                   '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "held_gap"'
+
+# A replica that empties its tables for any failed diff, not only for a
+# row its tables refuse (Astra review, 2026-12-14).
+check_mutant clears-for-any-failure SyncFaults "rows cleared for a failure no row caused" \
+    ReplicaMachine '[] fx.apply_diff = "rejected" ->' '[] fx.apply_diff \in {"rejected", "failed"} ->'
+
+# An application that does not see its link drop when the master
+# restarts: nothing tells it that a Live replica is behind. The liveness
+# runs hold only because the README's contract (reset and converge on a
+# disconnect) is in the model.
+check_mutant restart-unseen SyncLiveRestart "$never_converges" \
+    Sync "r_alarm' = [r \in Replicas |-> TRUE]" "r_alarm' = r_alarm"
+
+echo "tlc: 19 configurations passed; 26 mutants failed as they must"

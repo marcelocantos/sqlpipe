@@ -136,14 +136,18 @@ externs:
 # Database operations whose outcome picks the branch.
 effects:
   apply_diff:
-    outcomes: [ok, refused, failed]
+    outcomes: [ok, refused, rejected, failed]
     desc: >-
       Apply a complete diff, store its sequence and clear the record of a
       partial diff, in one transaction.
       refused: it names a table this replica does not take from the sender;
-      nothing changed. failed: the apply itself failed and was rolled back.
+      nothing changed. rejected: the replica's tables refused one of its
+      rows (a constraint), and the apply was rolled back. failed: anything
+      else went wrong (I/O, an interrupt, a commit hook, an application
+      callback) and the apply was rolled back; it says nothing about the
+      rows.
   apply_partial_diff:
-    outcomes: [ok, refused, failed]
+    outcomes: [ok, refused, rejected, failed]
     desc: >-
       Apply part of a diff and record, in the same transaction, that the
       rows have moved. The stored sequence does not move.
@@ -157,7 +161,8 @@ effects:
       transaction, that the rows no longer correspond to the stored
       sequence. A replica holds only the master's facts, so a diff from
       empty brings back everything. failed: the delete failed and was
-      rolled back, or the engine cannot record it (Postgres).
+      rolled back, it would leave a local table's foreign key without its
+      row, or the engine cannot record it (Postgres).
   resolve_schema:
     outcomes: [resolved, unresolved]
     desc: >-
@@ -368,7 +373,7 @@ transitions:
         emits: [send_bucket_hashes]
         log: {level: Info, text: 'partial diff applied, starting next round'}
       refused: {to: same, emits: [rethrow]}
-      failed:
+      rejected:
         - guard: '!cleared'
           effect: clear_rows
           outcomes:
@@ -378,6 +383,7 @@ transitions:
               emits: [send_bucket_hashes]
             failed: {to: Error, emits: [rethrow]}
         - {to: Error, emits: [rethrow]}
+      failed: {to: Error, emits: [rethrow]}
     desc: >-
       The rows are committed; the sequence is not adopted, so a replica
       interrupted here is simply behind and the next round continues from
@@ -399,7 +405,7 @@ transitions:
         emits: [send_ack_msg, release_held]
         log: {level: Info, text: 'diff applied, entering live'}
       refused: {to: same, emits: [rethrow]}
-      failed:
+      rejected:
         - guard: '!cleared'
           effect: clear_rows
           outcomes:
@@ -409,12 +415,17 @@ transitions:
               emits: [send_bucket_hashes]
             failed: {to: Error, emits: [rethrow]}
         - {to: Error, emits: [rethrow]}
+      failed: {to: Error, emits: [rethrow]}
     desc: >-
       DiffRows means this round's NeedBuckets was already consumed. From
       DiffBuckets or Live the diff arrived first; without a round id the
       NeedBuckets that trails it is counted so it can be ignored. A diff
-      that fails is applied to no rows: the replicated tables are cleared
-      and a round starts from empty, once (see `cleared`).
+      whose rows the replica's tables refuse is applied to no rows: the
+      replicated tables are cleared and a round starts from empty, once
+      (see `cleared`). Any other failure stops the replica with its rows
+      as they were: emptying tables for an I/O error or an interrupt
+      destroyed rows for nothing, and what local tables hold against them
+      (Astra review, 2026-12-14).
 
   # ── ChangesetMsg ────────────────────────────────────────────────────
   - name: changeset_duplicate
@@ -482,13 +493,28 @@ transitions:
       refused: {to: same, emits: [forget_held, rethrow]}
       failed: {to: Error, emits: [forget_held, rethrow]}
 
+  - name: held_gap
+    on: recv_held
+    from: [Live]
+    guard: 'msg.seq > seq + 1'
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true'}
+    emits: [send_bucket_hashes]
+    log: {level: Info, text: 'a held changeset is past a gap; converging'}
+    desc: >-
+      The replica went Live with a changeset held past a gap. Waiting for
+      the next live changeset to report the gap waits forever when the
+      master stops writing, with the replica Live on old rows and nothing
+      that says so (Astra review, 2026-12-14; found again by TLC as
+      LiveHoldsNothing). A round brings the rows over at once. The
+      changeset stays held, so if the missing one was only late, nothing
+      is lost.
+
   - name: held_later
     on: recv_held
     from: '*'
     to: same
-    desc: >-
-      Not Live any more, or a later sequence with a gap before it: it stays
-      held. If the gap is real, the next live changeset reports it.
+    desc: Not Live any more; it stays held until the replica is.
 
   # ── ErrorMsg ────────────────────────────────────────────────────────
   - name: error_stale

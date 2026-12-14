@@ -37,10 +37,16 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   that no changeset carries when it restarts on a database a master has run
   on, when another connection commits, and when its schema changes. A Live
   replica that meets the gap holds the changeset and starts a round by itself
-  (up to v0.38.0 it threw `ProtocolError` and needed `converge()`).
-- A diff that fails to apply clears the replicated tables and starts a round
-  from empty, once, with a warning; it no longer leaves the replica in Error
-  on the first failure.
+  (up to v0.39.0 it threw `ProtocolError` and needed `converge()`). A
+  changeset held past a gap when the replica goes Live starts a round too,
+  rather than waiting for the next live changeset.
+- A diff whose rows the replica's tables refuse (a constraint, or a foreign
+  key left without its row) clears the replicated tables and starts a round
+  from empty, once, with a warning. Any other failure (I/O, an interrupt, a
+  commit hook, a callback) leaves Error with the rows as they were, and so
+  does a clear that would leave a local table's foreign key without its row.
+- A table with a column named `rowid` that is not its INTEGER PRIMARY KEY is
+  refused (`UnsupportedTable`): the column hides the rowid sqlpipe uses.
 - `flush()` can return `ErrorMsg` entries among its messages, ahead of the
   changesets: `SchemaMismatch` when the master's schema changed, and
   `ResyncNeeded` when another connection committed. A Live replica that

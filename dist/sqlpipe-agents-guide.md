@@ -145,9 +145,10 @@ HandleResult r = replica.handle_message(incoming);
 replica.current_seq();
 replica.schema_version();
 replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (or Error)
-// A failed changeset apply leaves Error. A failed diff clears the replicated
-// tables and starts a round from empty, once; a second failure leaves Error.
-// A sequence gap holds the changeset and starts a round (not an error).
+// A failed changeset apply leaves Error. A diff whose rows the tables refuse
+// (a constraint) clears the replicated tables and starts a round from empty,
+// once; a second refusal, or any other failure, leaves Error with the rows
+// as they were. A sequence gap holds the changeset and starts a round.
 
 // Preferred reconnect: converge() — no HelloMsg required
 auto buckets = replica.converge();             // vector<OutMessage> (BucketHashesMsg)

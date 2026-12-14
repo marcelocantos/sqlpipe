@@ -469,14 +469,15 @@ const Cell kReplicaCells[] = {
     // Apply-failure omitted for Init, Handshake, and Error (both entry
     // points): the handlers reject those phases before apply. See
     // apply_fail_unreachable.
-    // A diff that fails clears the replicated tables and starts a round
-    // from empty, once (machines/replica.yaml, `cleared`); a changeset
-    // that fails still stops the replica.
-    {"DiffBuckets/apply-fail/single", St::DiffBuckets, Event::ApplyFail, false, St::DiffBuckets, kNone, kNone, false},
-    {"DiffRows/apply-fail/single", St::DiffRows, Event::ApplyFail, false, St::DiffBuckets, kNone, kNone, false},
+    // The cells' patchset is malformed: a failure that says nothing about
+    // the rows, so the replica stops with them as they were. Only rows its
+    // tables refuse clear them and start a round from empty
+    // (machines/replica.yaml, `rejected`; test_field_faults.cpp).
+    {"DiffBuckets/apply-fail/single", St::DiffBuckets, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
+    {"DiffRows/apply-fail/single", St::DiffRows, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
     {"Live/apply-fail/single", St::Live, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
-    {"DiffBuckets/apply-fail/batch", St::DiffBuckets, Event::ApplyFail, true, St::DiffBuckets, kNone, kNone, false},
-    {"DiffRows/apply-fail/batch", St::DiffRows, Event::ApplyFail, true, St::DiffBuckets, kNone, kNone, false},
+    {"DiffBuckets/apply-fail/batch", St::DiffBuckets, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
+    {"DiffRows/apply-fail/batch", St::DiffRows, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
     {"Live/apply-fail/batch", St::Live, Event::ApplyFail, true, St::Error, kNone, Ec::SqliteError, false},
 };
 

@@ -174,6 +174,19 @@ inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
     }
 }
 
+// One step of a query that reads rows: true for a row, false at the end.
+// Anything else throws. A step that fails (an interrupt, I/O, a busy
+// database) is never the end of the rows: a scan that stops there reads as
+// a table that ends there, and a hash over it says rows are missing that
+// are not, or a stored sequence reads as 0 (Astra review, 2026-12-14).
+// Every read of rows goes through here; scripts/check-code.py keeps it so.
+inline bool step_row(sqlite3_stmt* stmt) {
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) return true;
+    if (rc == SQLITE_DONE) return false;
+    throw Error(ErrorCode::SqliteError, sqlite3_errmsg(sqlite3_db_handle(stmt)));
+}
+
 } // namespace sqlpipe::detail
 
 // ── session_guard.h ─────────────────────────────────────────────
@@ -1014,8 +1027,7 @@ Seq read_seq(sqlite3* db, const std::string& key) {
         "SELECT value FROM _sqlpipe_meta WHERE key=?");
     sqlite3_bind_text(stmt.get(), 1, key.c_str(),
                       static_cast<int>(key.size()), SQLITE_TRANSIENT);
-    int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_ROW) {
+    if (detail::step_row(stmt.get())) {
         return sqlite3_column_int64(stmt.get(), 0);
     }
     return 0;
@@ -1173,7 +1185,7 @@ std::vector<std::string> get_tracked_tables(
         "ORDER BY name");
 
     std::vector<std::string> tables;
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    while (detail::step_row(stmt.get())) {
         std::string name(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
 
@@ -1191,11 +1203,17 @@ std::vector<std::string> get_tracked_tables(
         sqlite3_bind_text(pk_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
         int pk_count = 0;
         std::string pk_type;
-        while (sqlite3_step(pk_stmt.get()) == SQLITE_ROW) {
-            if (sqlite3_column_int(pk_stmt.get(), 5) > 0) {  // pk column
+        bool rowid_column = false;  // a column named rowid that is not the key
+        while (detail::step_row(pk_stmt.get())) {
+            const bool is_pk = sqlite3_column_int(pk_stmt.get(), 5) > 0;
+            if (is_pk) {
                 ++pk_count;
                 const unsigned char* t = sqlite3_column_text(pk_stmt.get(), 2);
                 pk_type = t ? reinterpret_cast<const char*>(t) : "";
+            }
+            const unsigned char* col = sqlite3_column_text(pk_stmt.get(), 1);
+            if (!is_pk && col && sqlite3_stricmp(reinterpret_cast<const char*>(col), "rowid") == 0) {
+                rowid_column = true;
             }
         }
 
@@ -1236,14 +1254,14 @@ std::vector<std::string> get_tracked_tables(
         auto idx_stmt = prepare(db,
             "SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'");
         sqlite3_bind_text(idx_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(idx_stmt.get()) == SQLITE_ROW) {
+        while (detail::step_row(idx_stmt.get())) {
             const auto* idx_name = sqlite3_column_text(idx_stmt.get(), 0);
             if (!idx_name) continue;
             auto info = prepare(db,
                 "SELECT desc FROM pragma_index_xinfo(?1) WHERE key != 0");
             sqlite3_bind_text(info.get(), 1,
                 reinterpret_cast<const char*>(idx_name), -1, SQLITE_TRANSIENT);
-            while (sqlite3_step(info.get()) == SQLITE_ROW) {
+            while (detail::step_row(info.get())) {
                 if (sqlite3_column_int(info.get(), 0) != 0) {
                     throw Error(ErrorCode::WithoutRowidTable,
                                 "table '" + name + "' primary key is not an "
@@ -1251,6 +1269,17 @@ std::vector<std::string> get_tracked_tables(
                                 "keys are not supported)");
                 }
             }
+        }
+
+        // A column named rowid hides the rowid: `SELECT rowid` reads the
+        // column, and every hash, delete and seek by rowid reads the wrong
+        // thing (Astra review, 2026-12-14). Unless it is the key itself,
+        // which is then the rowid.
+        if (rowid_column) {
+            throw Error(ErrorCode::UnsupportedTable,
+                        "table '" + name + "' has a column named rowid that is "
+                        "not its INTEGER PRIMARY KEY; it hides the rowid sqlpipe "
+                        "identifies rows by (rename the column)");
         }
 
         tables.push_back(std::move(name));
@@ -1311,7 +1340,7 @@ void reconcile_schema_hash(sqlite3* db) {
             return;  // never migrated by sqlift: nothing recorded to reconcile
         }
         StmtGuard stmt(raw);
-        if (sqlite3_step(stmt.get()) != SQLITE_ROW) return;
+        if (!detail::step_row(stmt.get())) return;
         auto* text = sqlite3_column_text(stmt.get(), 0);
         if (!text) return;
         stored = reinterpret_cast<const char*>(text);
@@ -1373,7 +1402,7 @@ std::string get_adoptable_schema_sql(
         "AND name NOT LIKE '\\_sqlpipe\\_%' ESCAPE '\\' "
         "AND name NOT LIKE '\\_sqlift\\_%' ESCAPE '\\' ORDER BY rowid");
     std::string sql;
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    while (detail::step_row(stmt.get())) {
         auto text = [&](int col) {
             auto* t = sqlite3_column_text(stmt.get(), col);
             return std::string(t ? reinterpret_cast<const char*>(t) : "");
@@ -1492,8 +1521,7 @@ std::string get_table_create_sql(sqlite3* db, const std::string& table) {
         "SELECT sql FROM sqlite_master WHERE type='table' AND name=?");
     sqlite3_bind_text(stmt.get(), 1, table.c_str(),
                       static_cast<int>(table.size()), SQLITE_TRANSIENT);
-    int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_ROW) {
+    if (detail::step_row(stmt.get())) {
         return reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
     }
     throw Error(ErrorCode::SqliteError,
@@ -1686,7 +1714,7 @@ std::vector<RowHashInfo> compute_row_hashes(
     int ncols = sqlite3_column_count(stmt.get());
 
     std::vector<RowHashInfo> result;
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    while (detail::step_row(stmt.get())) {
         std::int64_t rowid = sqlite3_column_int64(stmt.get(), 0);
         // Hash columns 1..ncols-1 (skip the rowid column at position 0).
         std::uint64_t h = kFnv64Offset;
@@ -1747,6 +1775,16 @@ std::vector<RowHashInfo> compute_row_hashes(
     }
     return result;
 }
+
+// A diff the replica's tables refuse: a row breaks one of their constraints,
+// or the rows as a whole leave a foreign key without its parent. The only
+// failure that says the rows are at fault, and so the only one for which a
+// replica empties its tables and starts again from nothing. Anything else
+// (I/O, an interrupt, a commit hook, an application callback) is a plain
+// Error and leaves the rows as they were (Astra review, 2026-12-14).
+struct RowsRejected : Error {
+    using Error::Error;
+};
 
 // Disable trigger programs, including DELETE and RAISE bodies, without
 // replacing the caller's authorizer. Since SQLite 3.35 this setting leaves
@@ -1838,7 +1876,7 @@ std::vector<BucketInfo> compute_table_buckets(
     std::vector<BucketInfo> buckets;
     sqlite3_stmt* seek = first.get();
     for (;;) {
-        if (sqlite3_step(seek) != SQLITE_ROW ||
+        if (!detail::step_row(seek) ||
             sqlite3_column_type(seek, 0) == SQLITE_NULL) {
             break;  // no row past the last bucket
         }
@@ -1995,7 +2033,7 @@ private:
 
     static std::int64_t pragma_int(sqlite3* db, const char* sql) {
         auto stmt = prepare(db, sql);
-        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        if (!detail::step_row(stmt.get())) {
             throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         return sqlite3_column_int64(stmt.get(), 0);
@@ -2219,7 +2257,7 @@ private:
         auto& cols = columns_[table];
         auto stmt = prepare(db_, "SELECT cid, name FROM pragma_table_info(?1)");
         sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        while (detail::step_row(stmt.get())) {
             cols[reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1))] =
                 sqlite3_column_int(stmt.get(), 0);
         }
@@ -2494,7 +2532,7 @@ bool row_in_scope(sqlite3* db, const ScopeSql& scope,
                       " WHERE rowid = ? AND (" + it->second + ")";
     auto stmt = prepare(db, sql.c_str());
     sqlite3_bind_int64(stmt.get(), 1, rowid);
-    return sqlite3_step(stmt.get()) == SQLITE_ROW;
+    return detail::step_row(stmt.get());
 }
 
 /// A row that follows a parent moves in or out of scope when the parent
@@ -2519,7 +2557,7 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
                 for (auto parent_row : parent_rows) {
                     sqlite3_reset(stmt.get());
                     sqlite3_bind_int64(stmt.get(), 1, parent_row);
-                    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    while (detail::step_row(stmt.get())) {
                         auto rid = sqlite3_column_int64(stmt.get(), 0);
                         if (!rows[table].insert(rid).second) continue;
                         if (++added > max_rows) return false;
@@ -2788,7 +2826,7 @@ class FingerprintCache {
 public:
     const SchemaVersion& get(sqlite3* db, const std::set<std::string>* filter) {
         auto stmt = prepare(db, "PRAGMA schema_version");
-        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        if (!detail::step_row(stmt.get())) {
             throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         const std::int64_t now = sqlite3_column_int64(stmt.get(), 0);
@@ -4227,6 +4265,7 @@ enum class ReplicaTransition : std::uint8_t {
     changeset_early,
     held_stale,
     held_apply,
+    held_gap,
     held_later,
     error_stale,
     error_resync,
@@ -4270,6 +4309,7 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::changeset_early: return "changeset_early";
     case ReplicaTransition::held_stale: return "held_stale";
     case ReplicaTransition::held_apply: return "held_apply";
+    case ReplicaTransition::held_gap: return "held_gap";
     case ReplicaTransition::held_later: return "held_later";
     case ReplicaTransition::error_stale: return "error_stale";
     case ReplicaTransition::error_resync: return "error_resync";
@@ -4346,13 +4386,16 @@ struct ReplicaInput {
 
 /// Apply a complete diff, store its sequence and clear the record of a
 /// partial diff, in one transaction. refused: it names a table this replica
-/// does not take from the sender; nothing changed. failed: the apply itself
-/// failed and was rolled back.
-enum class ReplicaApplyDiffOutcome : std::uint8_t { ok, refused, failed };
+/// does not take from the sender; nothing changed. rejected: the replica's
+/// tables refused one of its rows (a constraint), and the apply was rolled
+/// back. failed: anything else went wrong (I/O, an interrupt, a commit
+/// hook, an application callback) and the apply was rolled back; it says
+/// nothing about the rows.
+enum class ReplicaApplyDiffOutcome : std::uint8_t { ok, refused, rejected, failed };
 
 /// Apply part of a diff and record, in the same transaction, that the rows
 /// have moved. The stored sequence does not move.
-enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, failed };
+enum class ReplicaApplyPartialDiffOutcome : std::uint8_t { ok, refused, rejected, failed };
 
 /// Apply a live changeset and store its sequence, in one transaction.
 enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
@@ -4360,8 +4403,9 @@ enum class ReplicaApplyChangesetOutcome : std::uint8_t { ok, refused, failed };
 /// Delete every row of the replicated tables and record, in the same
 /// transaction, that the rows no longer correspond to the stored sequence.
 /// A replica holds only the master's facts, so a diff from empty brings
-/// back everything. failed: the delete failed and was rolled back, or the
-/// engine cannot record it (Postgres).
+/// back everything. failed: the delete failed and was rolled back, it would
+/// leave a local table's foreign key without its row, or the engine cannot
+/// record it (Postgres).
 enum class ReplicaClearRowsOutcome : std::uint8_t { ok, failed };
 
 /// Decide a SchemaMismatch: ask on_schema_mismatch if the application set
@@ -4580,7 +4624,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     return step;
                 }
                 break;
-            case ReplicaApplyPartialDiffOutcome::failed:
+            case ReplicaApplyPartialDiffOutcome::rejected:
                 if (!(v.cleared)) {
                     switch (fx.clear_rows()) {
                     case ReplicaClearRowsOutcome::ok:
@@ -4605,6 +4649,14 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                         break;
                     }
                 }
+                {
+                    step.transition = ReplicaTransition::diff_partial;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case ReplicaApplyPartialDiffOutcome::failed:
                 {
                     step.transition = ReplicaTransition::diff_partial;
                     step.next = S::Error;
@@ -4639,7 +4691,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     return step;
                 }
                 break;
-            case ReplicaApplyDiffOutcome::failed:
+            case ReplicaApplyDiffOutcome::rejected:
                 if (!(v.cleared)) {
                     switch (fx.clear_rows()) {
                     case ReplicaClearRowsOutcome::ok:
@@ -4664,6 +4716,14 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                         break;
                     }
                 }
+                {
+                    step.transition = ReplicaTransition::diff_complete;
+                    step.next = S::Error;
+                    step.cmds.push_back({ReplicaCmdKind::rethrow});
+                    return step;
+                }
+                break;
+            case ReplicaApplyDiffOutcome::failed:
                 {
                     step.transition = ReplicaTransition::diff_complete;
                     step.next = S::Error;
@@ -4762,6 +4822,16 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 }
                 break;
             }
+        }
+        if ((state == S::Live) && (msg.seq > (v.seq + 1))) {
+            step.transition = ReplicaTransition::held_gap;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "a held changeset is past a gap; converging";
+            return step;
         }
         {
             step.transition = ReplicaTransition::held_later;
@@ -4955,6 +5025,7 @@ inline const char* outcome_name(ReplicaApplyDiffOutcome o) {
     switch (o) {
     case ReplicaApplyDiffOutcome::ok: return "ok";
     case ReplicaApplyDiffOutcome::refused: return "refused";
+    case ReplicaApplyDiffOutcome::rejected: return "rejected";
     case ReplicaApplyDiffOutcome::failed: return "failed";
     }
     return "?";
@@ -4964,6 +5035,7 @@ inline const char* outcome_name(ReplicaApplyPartialDiffOutcome o) {
     switch (o) {
     case ReplicaApplyPartialDiffOutcome::ok: return "ok";
     case ReplicaApplyPartialDiffOutcome::refused: return "refused";
+    case ReplicaApplyPartialDiffOutcome::rejected: return "rejected";
     case ReplicaApplyPartialDiffOutcome::failed: return "failed";
     }
     return "?";
@@ -5322,7 +5394,7 @@ struct Master::Impl {
 
     std::int64_t data_version() {
         auto stmt = detail::prepare(db, "PRAGMA data_version");
-        if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+        if (!detail::step_row(stmt.get())) {
             throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         return sqlite3_column_int64(stmt.get(), 0);
@@ -5547,7 +5619,7 @@ struct Master::Impl {
         std::string sql = "SELECT 1 FROM " + detail::quote_ident(table) + " WHERE rowid = ?";
         auto stmt = detail::prepare(db, sql.c_str());
         sqlite3_bind_int64(stmt.get(), 1, rowid);
-        return sqlite3_step(stmt.get()) == SQLITE_ROW;
+        return detail::step_row(stmt.get());
     }
 
     // ── Session ─────────────────────────────────────────────────────
@@ -6539,13 +6611,13 @@ SchemaMap build_schema_map(sqlite3* db) {
     auto stmt = prepare(db,
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name NOT LIKE '_sqlpipe_%' AND name NOT LIKE 'sqlite_%'");
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    while (detail::step_row(stmt.get())) {
         std::string table(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
         auto col_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
         sqlite3_bind_text(col_stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
         TableSchema cols;
-        while (sqlite3_step(col_stmt.get()) == SQLITE_ROW) {
+        while (detail::step_row(col_stmt.get())) {
             int idx = sqlite3_column_int(col_stmt.get(), 0);
             const char* name = reinterpret_cast<const char*>(
                 sqlite3_column_text(col_stmt.get(), 1));
@@ -8250,7 +8322,7 @@ LoadedRow load_update_row(sqlite3* db, const std::string& table,
     sqlite3_bind_int64(stmt, 1, rowid);
 
     row.new_values.resize(static_cast<size_t>(ncol));
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (detail::step_row(stmt)) {
         for (int i = 0; i < ncol; ++i) {
             row.new_values[static_cast<size_t>(i)] =
                 sqlite3_value_to_value(sqlite3_column_value(stmt, i));
@@ -9422,7 +9494,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
         std::string name;
         int keys = 0;
-        while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        while (detail::step_row(stmt.get())) {
             ++keys;
             auto* type = sqlite3_column_text(stmt.get(), 1);
             if (type && std::string(reinterpret_cast<const char*>(type)) == "INTEGER") {
@@ -9434,7 +9506,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
         auto idx = detail::prepare(db,
             "SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk'");
         sqlite3_bind_text(idx.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-        return sqlite3_step(idx.get()) == SQLITE_ROW ? std::string{} : name;
+        return detail::step_row(idx.get()) ? std::string{} : name;
     };
     auto reaches = [&](const std::string& from, const std::string& to) {
         std::set<std::string> seen;
@@ -9773,7 +9845,7 @@ struct Database::Impl {
         int version = 0;
         {
             auto stmt = detail::prepare(db, "PRAGMA schema_version");
-            if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+            if (detail::step_row(stmt.get())) {
                 version = sqlite3_column_int(stmt.get(), 0);
             }
         }
@@ -9784,13 +9856,13 @@ struct Database::Impl {
             auto tables = detail::prepare(db,
                 "SELECT name FROM sqlite_master WHERE type = 'table' "
                 "AND name NOT LIKE 'sqlite_%'");
-            while (sqlite3_step(tables.get()) == SQLITE_ROW) {
+            while (detail::step_row(tables.get())) {
                 std::string table = reinterpret_cast<const char*>(
                     sqlite3_column_text(tables.get(), 0));
                 auto info = detail::prepare(db,
                     ("PRAGMA table_info(" + detail::quote_ident(table) + ")").c_str());
                 auto& cols = columns[table];
-                while (sqlite3_step(info.get()) == SQLITE_ROW) {
+                while (detail::step_row(info.get())) {
                     cols.insert(reinterpret_cast<const char*>(
                         sqlite3_column_text(info.get(), 1)));
                 }
@@ -9803,7 +9875,7 @@ struct Database::Impl {
             auto fks = detail::prepare(db,
                 ("PRAGMA foreign_key_list(" + detail::quote_ident(table) + ")").c_str());
             std::map<int, JoinKey> by_id;
-            while (sqlite3_step(fks.get()) == SQLITE_ROW) {
+            while (detail::step_row(fks.get())) {
                 auto text = [&](int col) {
                     auto* t = sqlite3_column_text(fks.get(), col);
                     return std::string(t ? reinterpret_cast<const char*>(t) : "");
@@ -10624,7 +10696,10 @@ struct Replica::Impl {
     /// The transition the last dispatch took, for tests and tracing.
     machine::ReplicaTransition last_transition = machine::ReplicaTransition::none;
     /// Changesets that arrived before the replica was Live, by sequence.
-    std::map<Seq, Changeset> held;
+    /// The whole message is kept: a scoped one's deletes and its patchset
+    /// flag are as much the changeset as its blob (Astra review,
+    /// 2026-12-14: holding only the blob lost a scoped delete).
+    std::map<Seq, ChangesetMsg> held;
     /// A master far ahead of a replica that never goes Live must not grow
     /// this without limit; past it, new arrivals are dropped and the gap
     /// they leave is found by the next changeset or converge.
@@ -10683,7 +10758,7 @@ struct Replica::Impl {
             std::to_string(vars.unpaired) + ",\"cleared\":" +
             (vars.cleared ? "true" : "false") + ",\"held\":[";
         bool first = true;
-        for (const auto& [seq, data] : held) {
+        for (const auto& [seq, held_msg] : held) {
             out += (first ? "" : ",") + std::to_string(seq);
             first = false;
         }
@@ -10839,7 +10914,7 @@ struct Replica::Impl {
                 auto info = detail::prepare(db,
                     "SELECT name FROM pragma_table_info(?1) ORDER BY cid");
                 sqlite3_bind_text(info.get(), 1, name, -1, SQLITE_TRANSIENT);
-                while (sqlite3_step(info.get()) == SQLITE_ROW) {
+                while (detail::step_row(info.get())) {
                     names.emplace_back(reinterpret_cast<const char*>(
                         sqlite3_column_text(info.get(), 0)));
                 }
@@ -10869,7 +10944,7 @@ struct Replica::Impl {
 
     /// The error for a diff row this replica's tables would not take. The
     /// row is inserted again, alone, to get SQLite's own reason for it.
-    Error diff_row_refused(const ChangeEvent& row, int conflict_type) {
+    detail::RowsRejected diff_row_refused(const ChangeEvent& row, int conflict_type) {
         std::string key;
         for (std::size_t c = 0; c < row.pk_flags.size() && c < row.new_values.size(); ++c) {
             if (!row.pk_flags[c]) continue;
@@ -10898,9 +10973,9 @@ struct Replica::Impl {
         }
         SQLPIPE_LOG(config.on_log, LogLevel::Error,
                     "diff row of table '{}' with key {} refused: {}", row.table, key, reason);
-        return Error(ErrorCode::SqliteError,
-                     "diff row of table '" + row.table + "' with key " + key +
-                     " refused: " + reason);
+        return detail::RowsRejected(ErrorCode::SqliteError,
+                                    "diff row of table '" + row.table + "' with key " + key +
+                                    " refused: " + reason);
     }
 
     /// The patchset and deletes of a diff, in one transaction. A complete
@@ -10913,7 +10988,7 @@ struct Replica::Impl {
         // Save and disable foreign keys.
         auto fk_stmt = detail::prepare(db, "PRAGMA foreign_keys");
         bool fk_was_on = false;
-        if (sqlite3_step(fk_stmt.get()) == SQLITE_ROW) {
+        if (detail::step_row(fk_stmt.get())) {
             fk_was_on = sqlite3_column_int(fk_stmt.get(), 0) != 0;
         }
         fk_stmt = detail::StmtGuard{};
@@ -10958,7 +11033,7 @@ struct Replica::Impl {
                 // Query the row before deleting to collect change events.
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
                 sqlite3_bind_int64(sel_stmt.get(), 1, rid);
-                if (sqlite3_step(sel_stmt.get()) == SQLITE_ROW) {
+                if (detail::step_row(sel_stmt.get())) {
                     ChangeEvent ev;
                     ev.table = td.table;
                     ev.op = OpType::Delete;
@@ -11038,7 +11113,8 @@ struct Replica::Impl {
             auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
             int rc = sqlite3_step(check.get());
             if (rc == SQLITE_ROW) {
-                throw Error(ErrorCode::SqliteError, "diff violates a foreign key constraint");
+                throw detail::RowsRejected(ErrorCode::SqliteError,
+                                           "diff violates a foreign key constraint");
             }
             if (rc != SQLITE_DONE) {
                 throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
@@ -11065,7 +11141,7 @@ struct Replica::Impl {
     std::vector<ChangeEvent> clear_replicated_rows() {
         std::vector<ChangeEvent> events;
         auto fk_stmt = detail::prepare(db, "PRAGMA foreign_keys");
-        bool fk_was_on = sqlite3_step(fk_stmt.get()) == SQLITE_ROW &&
+        bool fk_was_on = detail::step_row(fk_stmt.get()) &&
                          sqlite3_column_int(fk_stmt.get(), 0) != 0;
         fk_stmt = detail::StmtGuard{};
         bool committed = false;
@@ -11087,7 +11163,7 @@ struct Replica::Impl {
             auto columns = detail::writable_columns(db, table);
             auto rows = detail::prepare(db, ("SELECT " + columns.names + " FROM " +
                                              detail::quote_ident(table)).c_str());
-            while (sqlite3_step(rows.get()) == SQLITE_ROW) {
+            while (detail::step_row(rows.get())) {
                 ChangeEvent ev;
                 ev.table = table;
                 ev.op = OpType::Delete;
@@ -11100,6 +11176,27 @@ struct Replica::Impl {
             }
             rows = detail::StmtGuard{};
             detail::exec(db, ("DELETE FROM " + detail::quote_ident(table)).c_str());
+        }
+        // Foreign keys are off for the deletes, so no ON DELETE action
+        // runs. A row of a table this replica does not replicate that
+        // refers to a replicated row would be left without it: refuse
+        // instead, and roll back (Astra review, 2026-12-14).
+        if (fk_was_on) {
+            auto replicated = tracked_set();
+            auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
+            int rc;
+            while ((rc = sqlite3_step(check.get())) == SQLITE_ROW) {
+                std::string child = reinterpret_cast<const char*>(
+                    sqlite3_column_text(check.get(), 0));
+                std::string parent = reinterpret_cast<const char*>(
+                    sqlite3_column_text(check.get(), 2));
+                if (replicated.contains(parent)) {
+                    throw Error(ErrorCode::SqliteError,
+                                "clearing the replicated tables would leave rows of '" +
+                                child + "' without their parent in '" + parent + "'");
+                }
+            }
+            if (rc != SQLITE_DONE) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         detail::write_seq(db, 1, dirty_key());
         detail::exec(db, "COMMIT");
@@ -11134,7 +11231,9 @@ struct Replica::Impl {
 
         // The check runs first and changes nothing, so a refused message
         // leaves the replica where it was; a failure after it has rolled
-        // back and stops the replica.
+        // back. Rows the replica's tables refuse are `rejected` where the
+        // effect has that outcome (a diff); every other failure is
+        // `failed`, and stops the replica.
         template <class Outcome, class Check, class Apply>
         Outcome guarded(Check check, Apply apply) {
             try {
@@ -11145,6 +11244,10 @@ struct Replica::Impl {
             }
             try {
                 events = apply();
+            } catch (const detail::RowsRejected&) {
+                error = std::current_exception();
+                if constexpr (requires { Outcome::rejected; }) return Outcome::rejected;
+                else return Outcome::failed;
             } catch (...) {
                 error = std::current_exception();
                 return Outcome::failed;
@@ -11202,9 +11305,9 @@ struct Replica::Impl {
                 [&] { return self.apply_changeset_rows(m.data, m.seq); });
         }
 
-        /// A diff failed (the error is kept for `rethrow`): empty the
-        /// replicated tables so the next round sends everything. Said
-        /// once, as a warning, with the reason.
+        /// The replica's tables refused a diff's rows (the error is kept
+        /// for `rethrow`): empty them so the next round sends everything.
+        /// Said once, as a warning, with the reason.
         machine::ReplicaClearRowsOutcome clear_rows() {
             std::string why = "unknown error";
             try {
@@ -11422,15 +11525,22 @@ struct Replica::Impl {
     }
 
     /// Step the machine on one event and carry out what it decides. The new
-    /// state is committed only after the commands have run, so a command
-    /// that throws (a hash query failing, say) leaves the session where it
-    /// was.
+    /// state is installed before any command runs. The step's effects have
+    /// committed by then, and the state says what they did: a command that
+    /// throws (a hash query failing, a progress callback) must not leave
+    /// the session claiming what the database no longer holds (Astra
+    /// review, 2026-12-14: a send that threw after the tables were cleared
+    /// left the replica claiming its old sequence over empty tables).
     HandleResult dispatch(machine::ReplicaEvent event,
                           const machine::ReplicaInput& in,
                           const Message* msg) {
         using K = machine::ReplicaCmdKind;
         Fx fx{*this, msg, {}, {}};
         auto step = machine::replica_step_traced(state, vars, event, in, fx);
+        const Seq seq_before = vars.seq;
+        state = step.next;
+        vars = step.vars;
+        last_transition = step.transition;
 
         HandleResult out;
         out.changes = std::move(fx.events);
@@ -11465,7 +11575,7 @@ struct Replica::Impl {
                 break;
             case K::reply_stale_diff: {
                 auto detail = "DiffReady sequence " + std::to_string(in.seq) +
-                    " is below replica sequence " + std::to_string(vars.seq) +
+                    " is below replica sequence " + std::to_string(seq_before) +
                     "; master history may have been restored or replaced";
                 SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", detail);
                 out.messages.push_back(tagged(Message{ErrorMsg{
@@ -11475,7 +11585,7 @@ struct Replica::Impl {
             case K::hold_changeset: {
                 const auto& m = std::get<ChangesetMsg>(*msg);
                 if (held.size() < kMaxHeldChangesets || held.contains(m.seq)) {
-                    held[m.seq] = m.data;
+                    held[m.seq] = m;
                 }
                 break;
             }
@@ -11494,9 +11604,6 @@ struct Replica::Impl {
             }
         }
 
-        state = step.next;
-        vars = step.vars;
-        last_transition = step.transition;
         if (step.log) {
             SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, vars.seq);
         }
@@ -11506,11 +11613,11 @@ struct Replica::Impl {
             // In sequence order, so each one that applies makes the next
             // one current. The machine says which apply and which stay.
             std::vector<Seq> seqs;
-            for (const auto& [seq, data] : held) seqs.push_back(seq);
+            for (const auto& [seq, held_msg] : held) seqs.push_back(seq);
             for (Seq seq : seqs) {
                 auto it = held.find(seq);
                 if (it == held.end()) continue;
-                const Message released{ChangesetMsg{seq, it->second}};
+                const Message released{it->second};
                 machine::ReplicaInput held_in;
                 held_in.seq = seq;
                 auto more = dispatch(machine::ReplicaEvent::recv_held, held_in, &released);

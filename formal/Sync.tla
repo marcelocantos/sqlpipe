@@ -96,7 +96,8 @@ VARIABLES
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
     r_held,        \* per replica: changesets held until it is Live
-    r_alarm,       \* per replica: a call threw since its last converge()
+    r_alarm,       \* per replica: since its last converge(), a call threw
+                   \* or its link dropped
     r_schema,      \* per replica: its schema
     net,           \* messages in flight
     adv            \* what the adversary has spent, by kind
@@ -321,13 +322,17 @@ Flush ==
         /\ m_untrusted' = IF marking THEN base ELSE m_untrusted
         /\ m_qfloor' = IF marking THEN base ELSE m_qfloor
         /\ m_escaped' = IF marking THEN {} ELSE m_escaped
+        \* A replica misses a broadcast only while its link is down, and
+        \* the application sees the link drop.
+        /\ r_alarm' = [r \in Replicas |-> r_alarm[r] \/ r \notin sent]
         /\ net' = net
              \cup {ChangesetMsg(r, q, cs) : r \in sent, q \in sending}
              \cup (IF m_unnoticed
                    THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})
              \cup (IF SchemaChanged
                    THEN {ErrorToReplica(r, 0, "schema") : r \in sent} ELSE {})
-    /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, m_schema, rvars>>
+    /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, m_schema, r_state, r_vars,
+                   r_rows, r_used, r_held, r_schema>>
 
 \* The master process stops and starts again on the same database. What
 \* the capture session had recorded is lost with it: those rows stay as
@@ -335,7 +340,9 @@ Flush ==
 \* mark. The replay queue, the changesets given a sequence and not yet
 \* sent, and every open round are lost too. Nothing is assumed of the
 \* replicas or of the messages in flight: a transport may reconnect by
-\* itself and deliver either side's old messages.
+\* itself and deliver either side's old messages. Every replica's link
+\* drops with the process, and its application sees that (the README's
+\* contract: on a disconnect the caller calls reset() and converges).
 MasterRestart ==
     /\ adv.restarts < MaxRestarts
     /\ Spend("restarts")
@@ -351,7 +358,9 @@ MasterRestart ==
     /\ m_untrusted' = Mark(m_seq)
     /\ m_unnoticed' = FALSE
     /\ m_cached' = m_schema
-    /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, rvars, net>>
+    /\ r_alarm' = [r \in Replicas |-> TRUE]
+    /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, r_state, r_vars, r_rows,
+                   r_used, r_held, r_schema, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -475,7 +484,9 @@ MasterRecv(m, rest, base) ==
 \* `resolve` how a schema mismatch is decided.
 ReplicaFx(r, outcome, resolve) ==
     [apply_diff |-> outcome, apply_partial_diff |-> outcome,
-     apply_changeset |-> outcome, resolve_schema |-> resolve,
+     \* A changeset has no "rejected": ReplicaRecv drops that choice.
+     apply_changeset |-> IF outcome = "rejected" THEN "failed" ELSE outcome,
+     resolve_schema |-> resolve,
      \* Clearing the tables after a failed diff succeeds here (see the header).
      clear_rows |-> "ok",
      fresh_round |-> RoundId(r, r_used[r] + 1),
@@ -513,15 +524,22 @@ Applies(step) ==
 \* later one would stay too. (A held changeset's apply does not fail here.)
 \* One made under another schema is applied in name only: the sequence
 \* moves and no row does, the worst a replica's tables can make of it.
+\* A held changeset that shows a gap may start a round instead; the pass
+\* ends there too, and the record says so (`starts`).
 RECURSIVE Released(_, _, _, _, _)
 Released(r, st, v, rows, held) ==
-    IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
+    IF held = {} THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
+                       starts |-> FALSE]
     ELSE
       LET h == CHOOSE x \in held : \A y \in held : x.seq <= y.seq
           step == ReplicaStep(st, v, "recv_held", ReplicaInput(h),
                               ReplicaFx(r, "ok", "unresolved"))
-      IN IF ~Has(step.cmds, "forget_held")
-         THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held]
+      IN IF Has(step.cmds, "send_bucket_hashes")
+         THEN [state |-> step.next, vars |-> step.vars, rows |-> rows,
+               held |-> held, starts |-> TRUE]
+         ELSE IF ~Has(step.cmds, "forget_held")
+         THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
+               starts |-> FALSE]
          ELSE Released(r, step.next, step.vars,
                        IF Applies(step) /\ h.schema = r_schema[r]
                        THEN (rows \cup h.adds) \ h.dels ELSE rows,
@@ -532,7 +550,15 @@ Released(r, st, v, rows, held) ==
 \* nothing, and one that fails is rolled back. `got` is what of the
 \* message's rows the replica's tables took (see Takes). `resolve` is how
 \* a schema mismatch was decided, if the step asked.
-ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
+\*
+\* `interrupted`: the step's effects committed (they are transactions of
+\* their own), and then building what it sends threw, so nothing is sent
+\* and the call throws. The executor installs the step's state and
+\* variables before it builds any message (InstallsBeforeSending), so
+\* they hold what the effects committed.
+InstallsBeforeSending == TRUE
+
+ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
     LET applied == Applies(step) /\ outcome = "ok"
         \* A diff that failed was rolled back; clear_rows then empties the
         \* tables, in a transaction that also stores `dirty`.
@@ -548,16 +574,19 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
                  THEN r_held[r] \cup {[m EXCEPT !.type = "Held"]}
                  ELSE IF Has(step.cmds, "drop_held") THEN {}
                  ELSE r_held[r]
-        after == IF Has(step.cmds, "release_held")
+        after == IF Has(step.cmds, "release_held") /\ ~interrupted
                  THEN Released(r, step.next, step.vars, rows0, held0)
                  ELSE [state |-> step.next, vars |-> step.vars,
-                       rows |-> rows0, held |-> held0]
+                       rows |-> rows0, held |-> held0, starts |-> FALSE]
         rows == after.rows
-        starts == Has(step.cmds, "send_bucket_hashes")
+        starts == Has(step.cmds, "send_bucket_hashes") \/ after.starts
+        sends == ~interrupted
     IN
     /\ starts => r_used[r] < MaxRounds
-    /\ r_state' = [r_state EXCEPT ![r] = after.state]
-    /\ r_vars' = [r_vars EXCEPT ![r] = after.vars]
+    /\ r_state' = [r_state EXCEPT ![r] =
+                      IF interrupted /\ ~InstallsBeforeSending THEN @ ELSE after.state]
+    /\ r_vars' = [r_vars EXCEPT ![r] =
+                      IF interrupted /\ ~InstallsBeforeSending THEN @ ELSE after.vars]
     /\ r_rows' = [r_rows EXCEPT ![r] = rows]
     /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
     /\ r_held' = [r_held EXCEPT ![r] = after.held]
@@ -565,16 +594,18 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest) ==
     \* handle_message throws when an effect is refused or fails and the
     \* replica does not recover by itself. The application then knows.
     /\ r_alarm' = [r_alarm EXCEPT ![r] =
-                      IF starts THEN FALSE
+                      IF interrupted THEN TRUE
+                      ELSE IF starts THEN FALSE
                       ELSE @ \/ Has(step.cmds, "rethrow")]
     /\ net' = rest
-         \cup (IF starts
-               THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars),
+         \cup (IF starts /\ sends
+               THEN {BucketsMsg(r, after.vars.round, ReplicaClaimedSeq(after.vars),
                                 rows, schema)}
                ELSE {})
-         \cup (IF Has(step.cmds, "send_row_hashes")
+         \cup (IF Has(step.cmds, "send_row_hashes") /\ sends
                THEN {RowsMsg(r, step.vars.round, m.need, rows \cap m.need)} ELSE {})
-         \cup (IF Has(step.cmds, "reply_error") \/ Has(step.cmds, "reply_stale_diff")
+         \cup (IF (Has(step.cmds, "reply_error") \/ Has(step.cmds, "reply_stale_diff"))
+                  /\ sends
                THEN {ErrorToMaster(r)} ELSE {})
 
 \* What a replica's tables take of the rows a message carries. Rows read
@@ -593,20 +624,38 @@ Resolves(r, m) ==
     IF m.type = "Error" /\ (m.schema = r_schema[r] \/ Adopt)
     THEN "resolved" ELSE "unresolved"
 
+\* Only a row the replica's tables refuse is a reason to empty them. Any
+\* other failure (I/O, an interrupt, a commit hook, an application
+\* callback) says nothing about the rows, and emptying the tables for it
+\* destroys them for nothing, with what local tables hold against them
+\* (Astra review, 2026-12-14). Checked on every step a replica takes.
+ClearsOnlyForARejectedRow(step, outcome) ==
+    (\E i \in DOMAIN step.ran : step.ran[i] = "clear_rows") => outcome = "rejected"
+
 \* An apply effect ends ok, or, as a fault, is refused (the message names
-\* a table this replica does not take) or fails (the apply threw).
+\* a table this replica does not take), is rejected (the replica's tables
+\* refuse one of a diff's rows) or fails (anything else went wrong).
 ReplicaRecv(m, rest, base) ==
     /\ m.to \in Replicas
     /\ \E outcome \in {"ok"} \cup (IF adv.faults < MaxFaults
-                                   THEN {"refused", "failed"} ELSE {}),
+                                   THEN {"refused", "rejected", "failed"} ELSE {}),
+          interrupted \in {FALSE} \cup (IF adv.faults < MaxFaults THEN {TRUE} ELSE {}),
           got \in Takes(m.to, m) :
         LET r == m.to
             step == ReplicaStep(r_state[r], r_vars[r], ReplicaEvent(m),
                                 ReplicaInput(m), ReplicaFx(r, outcome, Resolves(r, m)))
         IN /\ outcome /= "ok" => Applies(step)
-           /\ adv' = IF outcome = "ok" THEN base
-                     ELSE [base EXCEPT !.faults = @ + 1]
-           /\ ReplicaCommit(r, step, outcome, Resolves(r, m), m, got, rest)
+           /\ outcome = "rejected" =>
+                \E i \in DOMAIN step.ran : step.ran[i] \in {"apply_diff", "apply_partial_diff"}
+           /\ Assert(ClearsOnlyForARejectedRow(step, outcome),
+                     <<"rows cleared for a failure no row caused", step, outcome>>)
+           \* Only a step that sends hashes can be interrupted computing them.
+           /\ interrupted => (Has(step.cmds, "send_bucket_hashes") \/
+                              Has(step.cmds, "send_row_hashes"))
+           /\ LET cost == (IF outcome = "ok" THEN 0 ELSE 1) + (IF interrupted THEN 1 ELSE 0)
+              IN /\ base.faults + cost <= MaxFaults
+                 /\ adv' = [base EXCEPT !.faults = @ + cost]
+           /\ ReplicaCommit(r, step, outcome, Resolves(r, m), m, got, rest, interrupted)
     /\ UNCHANGED mvars
 
 \* A replica that holds the master's rows at the master's sequence.
@@ -627,21 +676,22 @@ NoRows == [adds |-> {}, dels |-> {}]
 \* The application calls converge(). When it calls is the configuration's:
 \*   "any"          at any moment;
 \*   "idle"         whenever nothing of the replica's is in flight;
-\*   "out_of_sync"  on a timeout, by an application that somehow knows the
-\*                  replica is behind: nothing of the replica's is in
-\*                  flight, the master has flushed, and they differ;
 \*   "aware"        on a timeout, by an application that sees only what
-\*                  the replica tells it: it is not Live, or a call threw.
+\*                  the replica tells it: it is not Live, a call threw, or
+\*                  its link dropped. Nothing tells it that a Live replica
+\*                  is behind, so the replica must not be (Astra review,
+\*                  2026-12-14: an earlier "out_of_sync" mode let the model
+\*                  call converge() on knowing that, and hid a replica Live
+\*                  on old rows with the gap held).
 Converge(r) ==
     /\ r_used[r] < MaxRounds
     /\ CASE ConvergeWhen = "any" -> TRUE
          [] ConvergeWhen = "idle" -> Quiet(r)
-         [] ConvergeWhen = "out_of_sync" -> Quiet(r) /\ Flushed /\ ~InSync(r)
          [] ConvergeWhen = "aware" ->
                 Quiet(r) /\ Flushed /\ (r_state[r] /= "Live" \/ r_alarm[r])
     /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_converge",
                                ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
-       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net)
+       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net, FALSE)
     /\ UNCHANGED <<mvars, adv>>
 
 \* The application calls reset(): the link went down. Messages of the old
@@ -651,7 +701,7 @@ Reset(r) ==
     /\ Spend("resets")
     /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_reset",
                                ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
-       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net)
+       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net, FALSE)
     /\ UNCHANGED mvars
 
 \* The replica process stops and starts again on the same database. It
@@ -679,11 +729,16 @@ Duplicate(m) ==
     /\ LET spent == [adv EXCEPT !.dups = @ + 1]
        IN MasterRecv(m, net, spent) \/ ReplicaRecv(m, net, spent)
 
+\* A transport that keeps order (TCP, a WebSocket) loses a message only by
+\* dropping the link, and the application sees the link drop.
+LinkOf(m) == IF m.to = MasterId THEN m.from ELSE m.to
+
 Lose(m) ==
     /\ adv.losses < MaxLosses
     /\ Spend("losses")
     /\ net' = net \ {m}
-    /\ UNCHANGED <<mvars, rvars>>
+    /\ r_alarm' = [r_alarm EXCEPT ![LinkOf(m)] = TRUE]
+    /\ UNCHANGED <<mvars, r_state, r_vars, r_rows, r_used, r_held, r_schema>>
 
 Next ==
     \/ \E x \in Rows : Write(x) \/ ForeignWrite(x)
@@ -732,10 +787,12 @@ SettledAgrees ==
 SeqWithinMaster ==
     \A r \in Replicas : r_vars[r].seq <= m_seq
 
-\* A Live replica is not sitting on a held changeset it could apply.
-NoHeldReady ==
-    \A r \in Replicas :
-        r_state[r] = "Live" => \A h \in r_held[r] : h.seq > r_vars[r].seq + 1
+\* A Live replica holds no changeset: one it could apply it has applied,
+\* and one past a gap has sent it into a round. A changeset held past a
+\* gap while the replica sits Live waits for one that may never come
+\* (Astra review, 2026-12-14; this replaces NoHeldReady, which allowed it).
+LiveHoldsNothing ==
+    \A r \in Replicas : r_state[r] = "Live" => r_held[r] = {}
 
 \* A replica's sequence never goes backwards.
 SeqNeverBackwards ==

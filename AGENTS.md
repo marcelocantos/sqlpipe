@@ -266,16 +266,21 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **The model.** `formal/Sync.tla` is the TLA+ counterpart of the
   executor: it wraps the generated `ReplicaStep`/`MasterStep` operators
   with a network that loses, duplicates and reorders, and tables as row
-  sets. Beyond the network, its adversary fails effects, calls
-  `reset()`, restarts the replica and the master, commits from another
-  connection, changes the master's schema (under either policy) and
-  keeps a replica off a broadcast. `scripts/run-tlc.sh`
+  sets. Beyond the network, its adversary fails effects, interrupts a
+  step after its effects commit and before it sends, calls `reset()`,
+  restarts the replica and the master, commits from another connection,
+  changes the master's schema (under either policy) and keeps a replica
+  off a broadcast. The liveness runs give the application only what a
+  real one sees: the replica's state, a call that threw, and a dropped
+  link (a lost message or a missed broadcast). Never let the model's
+  application know that a Live replica is behind. `scripts/run-tlc.sh`
   checks `LiveMatchesHistory` (a Live replica holds exactly the master's
   rows as of the sequence it claims), `SettledAgrees` (a Live replica at
   the master's sequence with nothing in flight holds the master's rows,
-  however they changed), `ErrorKeepsRows`, `NoHeldReady` and
-  `EventuallyConverged` (every replica ends in sync once the adversary
-  has spent its budget), and pairs them with mutants that must fail. When you change
+  however they changed), `ErrorKeepsRows`, `LiveHoldsNothing`,
+  `ClearsOnlyForARejectedRow` and `EventuallyConverged` (every replica
+  ends in sync once the adversary has spent its budget), and pairs them
+  with mutants that must fail. When you change
   a definition, run it; when you add an effect, command, input or extern,
   give it its meaning in `Sync.tla` too. What the model leaves out is
   listed at the top of that file: do not cite a green run for those.
@@ -576,6 +581,7 @@ Add new tests to the file matching the component:
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
+- `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
