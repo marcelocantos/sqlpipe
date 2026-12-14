@@ -510,24 +510,23 @@ TEST_CASE("fault-suite: query failure is not an unchanged result, and repair del
     CHECK(watch.subscription_count() == 1);
 
     db.exec("UPDATE t SET v = 0 WHERE id = 2");
-    auto deliveries = 0;
     for (int i = 0; i < 2; ++i) {
-        try {
-            auto ignored = watch.notify({"t"});
-            deliveries += static_cast<int>(ignored.size());
-            FAIL("evaluation must not succeed");
-        } catch (const Error& e) {
-            CHECK(e.code() == ErrorCode::QueryFailed);
-        }
+        CHECK(watch.notify({"t"}).empty());
+        REQUIRE(watch.failures().size() == 1);
+        CHECK(watch.failures().front().id == id);
+        CHECK(watch.failures().front().message.find("bad") != std::string::npos);
     }
-    CHECK(deliveries == 0);
     CHECK(watch.subscription_count() == 1);
+    CHECK(watch.notify({"other"}).empty());
+    CHECK(watch.failures().empty());
 
-    // The failed evaluation must not move the last successful hash. Restoring
-    // the previous rows is an unchanged result, so notify publishes nothing.
+    // The diagnostic invalidates the hash, so repairing the data can
+    // publish the same rows as before the failure.
     db.exec("UPDATE t SET v = 1 WHERE id = 2");
     auto restored = watch.notify({"t"});
-    CHECK(restored.empty());
+    REQUIRE(restored.size() == 1);
+    CHECK(restored.front().id == id);
+    expect_query(restored.front(), db.db, sql);
 
     db.exec("UPDATE t SET v = 2 WHERE id = 2");
     auto repaired = watch.notify({"t"});
@@ -536,23 +535,19 @@ TEST_CASE("fault-suite: query failure is not an unchanged result, and repair del
     expect_query(repaired[0], db.db, sql);
     CHECK(std::get<std::int64_t>(repaired[0].rows[1][1]) == 2);
 
-    // Initial sqlite3_step failure. The subscription stays registered, and
-    // the failed attempt does not drop the pending initial delivery: a
-    // later notify that names no table still publishes the repaired rows.
+    // An initial query error keeps the raw watch subscription registered.
+    // Its first successful result arrives on its own table's invalidation.
     QueryWatch initial(db.db);
     db.exec("INSERT INTO t VALUES (3, 0)");
     const char* initial_sql = "SELECT id, boom(v) FROM t WHERE id = 3";
     auto initial_id = initial.subscribe(initial_sql);
-    try {
-        auto ignored = initial.notify({"t"});
-        (void)ignored;
-        FAIL("initial evaluation must not succeed");
-    } catch (const Error& e) {
-        CHECK(e.code() == ErrorCode::QueryFailed);
-    }
+    CHECK(initial.notify({"t"}).empty());
+    REQUIRE(initial.failures().size() == 1);
+    CHECK(initial.failures().front().id == initial_id);
     CHECK(initial.subscription_count() == 1);
     db.exec("UPDATE t SET v = 3 WHERE id = 3");
-    auto initial_ok = initial.notify({});
+    CHECK(initial.notify({}).empty());
+    auto initial_ok = initial.notify({"t"});
     REQUIRE(initial_ok.size() == 1);
     CHECK(initial_ok[0].id == initial_id);
     expect_query(initial_ok[0], db.db, initial_sql);
