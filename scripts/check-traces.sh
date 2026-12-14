@@ -168,3 +168,8 @@ reject_fault round-reads-master-session \
 # A restarted master that takes no sequence number.
 reject_fault restart-without-mark \
     'if (detail::read_seq(db, started_key()) != 0) {' 'if (false) {'
+
+# A replica that keeps what it holds when a round starts: the model's
+# replica begins every round holding nothing (drop_held), and a changeset
+# kept across one is read as a second gap when the round is answered.
+reject_fault round-keeps-held 'case K::drop_held:' 'case K::drop_held: break;'

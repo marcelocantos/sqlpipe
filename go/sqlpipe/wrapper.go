@@ -218,7 +218,14 @@ ORDER BY name`
 	defer C.sqlite3_finalize(stmt)
 
 	var b strings.Builder
-	for C.sqlite3_step(stmt) == C.SQLITE_ROW {
+	for {
+		more, err := stepRow(db, stmt)
+		if err != nil {
+			return "", err
+		}
+		if !more {
+			break
+		}
 		p := C.sqlite3_column_text(stmt, 0)
 		if p == nil {
 			continue
@@ -349,11 +356,8 @@ func (d *Database) Exec(sql string, args ...any) error {
 	if err := bindArgs(d.db, stmt, args); err != nil {
 		return err
 	}
-	rc := C.sqlite3_step(stmt)
-	if rc != C.SQLITE_DONE && rc != C.SQLITE_ROW {
-		return d.sqliteErr()
-	}
-	return nil
+	_, err = stepRow(d.db, stmt)
+	return err
 }
 
 // Query executes a SQL query and returns the full result set in memory.
@@ -385,7 +389,7 @@ func (d *Database) Query(sql string, args ...any) (QueryResult, error) {
 	if err := bindArgs(d.db, stmt, args); err != nil {
 		return QueryResult{}, err
 	}
-	return stmtToQueryResult(stmt), nil
+	return stmtToQueryResult(d.db, stmt)
 }
 
 // Rows executes a SQL query and returns an iterator over the result rows.
@@ -419,12 +423,12 @@ func (d *Database) Rows(sql string, args ...any) iter.Seq[*Row] {
 		}
 		ncols := int(C.sqlite3_column_count(stmt))
 		for {
-			rc := C.sqlite3_step(stmt)
-			if rc == C.SQLITE_DONE {
+			more, err := stepRow(d.db, stmt)
+			if err != nil {
+				yield(&Row{err: err})
 				return
 			}
-			if rc != C.SQLITE_ROW {
-				yield(&Row{err: d.sqliteErr()})
+			if !more {
 				return
 			}
 			if !yield(&Row{stmt: stmt, ncols: ncols}) {
@@ -653,7 +657,22 @@ func bindArgs(db *C.sqlite3, stmt *C.sqlite3_stmt, args []any) error {
 	return nil
 }
 
-func stmtToQueryResult(stmt *C.sqlite3_stmt) QueryResult {
+// stepRow advances stmt: true for a row, false at the end of the rows, and
+// an error for anything else. It is the only call of sqlite3_step in this
+// package, and scripts/check-code.py refuses another: a step that fails is
+// never the end of the rows, so no caller can hand back part of a result
+// as the whole of it.
+func stepRow(db *C.sqlite3, stmt *C.sqlite3_stmt) (bool, error) {
+	switch C.sqlite3_step(stmt) {
+	case C.SQLITE_ROW:
+		return true, nil
+	case C.SQLITE_DONE:
+		return false, nil
+	}
+	return false, &Error{Code: ErrSqlite, Msg: C.GoString(C.sqlite3_errmsg(db))}
+}
+
+func stmtToQueryResult(db *C.sqlite3, stmt *C.sqlite3_stmt) (QueryResult, error) {
 	ncols := int(C.sqlite3_column_count(stmt))
 	columns := make([]string, ncols)
 	for i := range ncols {
@@ -664,11 +683,11 @@ func stmtToQueryResult(stmt *C.sqlite3_stmt) QueryResult {
 	}
 	var rows [][]Value
 	for {
-		rc := C.sqlite3_step(stmt)
-		if rc == C.SQLITE_DONE {
-			break
+		more, err := stepRow(db, stmt)
+		if err != nil {
+			return QueryResult{}, err
 		}
-		if rc != C.SQLITE_ROW {
+		if !more {
 			break
 		}
 		row := make([]Value, ncols)
@@ -695,7 +714,7 @@ func stmtToQueryResult(stmt *C.sqlite3_stmt) QueryResult {
 		}
 		rows = append(rows, row)
 	}
-	return QueryResult{Columns: columns, Rows: rows}
+	return QueryResult{Columns: columns, Rows: rows}, nil
 }
 
 // ── Error conversion ────────────────────────────────────────────

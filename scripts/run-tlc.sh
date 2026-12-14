@@ -183,6 +183,7 @@ check_passes SyncLiveForeign
 check_passes SyncLiveFaults
 check_passes SyncLiveRestart
 check_passes SyncLiveSchema
+check_passes SyncLiveOrdered
 
 live_broken="Error: Invariant LiveMatchesHistory is violated."
 # LiveMatchesHistory or SettledAgrees, whichever TLC's workers reach first.
@@ -262,12 +263,12 @@ check_mutant queue-replayed-across-schema SyncSchema "$rows_broken" \
 # A master that does not announce its change of schema: a Live replica has
 # no reason to converge.
 check_mutant schema-change-unannounced SyncLiveSchema "$never_converges" \
-    Sync 'THEN {ErrorToReplica(r, 0, "schema") : r \in sent} ELSE {})' 'THEN {} ELSE {})'
+    Sync '(IF SchemaChanged THEN <<ErrorToReplica(r, 0, "schema")>> ELSE <<>>)' '<<>>'
 
 # A master that does not tell its replicas of another connection's commit:
 # a Live replica has no reason to converge and never gets the rows.
 check_mutant foreign-commit-unannounced SyncLiveForeign "$never_converges" \
-    Sync 'THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})' 'THEN {} ELSE {})'
+    Sync '\o (IF m_unnoticed THEN <<ErrorToReplica(r, 0, "resync")>> ELSE <<>>)' ''
 
 # A replica that drops a changeset arriving before it is Live: a transport
 # that keeps delivering the replayed changeset first keeps it behind.
@@ -300,7 +301,7 @@ check_mutant dispatch-sends-before-installing SyncFaults "$rows_broken" \
 # waits for a live changeset to report the gap: a quiet master never
 # sends one (Astra review, 2026-12-14).
 check_mutant held-gap-waits SyncLive "Error: Invariant LiveHoldsNothing is violated." \
-    ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"send_bucket_hashes">>, transition |-> "held_gap"' \
+    ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "held_gap"' \
                    '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "held_gap"'
 
 # A replica that empties its tables for any failed diff, not only for a
@@ -315,4 +316,36 @@ check_mutant clears-for-any-failure SyncFaults "rows cleared for a failure no ro
 check_mutant restart-unseen SyncLiveRestart "$never_converges" \
     Sync "r_alarm' = [r \in Replicas |-> TRUE]" "r_alarm' = r_alarm"
 
-echo "tlc: 19 configurations passed; 26 mutants failed as they must"
+# A replica that keeps what it holds when a held changeset starts a round.
+# A changeset past a gap is kept across the round the gap starts. The
+# replay's empty diff arrives ahead of the changesets that fill the gap,
+# so what was kept still reads as a gap and a second round starts: two
+# rounds and two replays for every gap (Gemini review, 2026-12-14). The
+# second round still converges, so only the rule itself can catch it.
+check_mutant round-keeps-what-is-held SyncLiveOrdered \
+    "a round started with changesets still held" \
+    ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "changeset_gap"' \
+                   'cmds |-> <<"hold_changeset", "send_bucket_hashes">>, transition |-> "changeset_gap"'
+
+# The replica as it was at 8493b55: a changeset past a gap is held and
+# kept across the round it starts, and a full buffer turns an arrival
+# away. The buffer fills with changesets past the gap and refuses the one
+# that fills it, in every round: the replica never catches up (Gemini
+# review, 2026-12-14; a master with changeset_queue_size above 64). With
+# room for every changeset in flight the same replica does catch up, in
+# two rounds, which is why this needed the buffer's bound in the model.
+check_mutant full-buffer-turns-away-the-gap SyncLiveOrdered "$never_converges" \
+    ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "held_gap"' \
+                   'cmds |-> <<"send_bucket_hashes">>, transition |-> "held_gap"' \
+    ReplicaMachine 'cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "changeset_gap"' \
+                   'cmds |-> <<"hold_changeset", "send_bucket_hashes">>, transition |-> "changeset_gap"' \
+    Sync 'SheddingHighest == TRUE' 'SheddingHighest == FALSE' \
+    Sync '/\ Assert(RoundStartsHoldingNothing(step),' '/\ Assert(TRUE,'
+
+# The order is what the run above rests on. A transport that delivers in
+# any order can hand a replica with room for one changeset the higher of
+# two and then the lower, in every round it has.
+check_mutant bounded-buffer-any-order SyncLiveOrdered "$never_converges" \
+    Sync 'IF ~Ordered \/ m.type = "NeedBuckets" THEN TRUE' 'IF TRUE THEN TRUE'
+
+echo "tlc: 20 configurations passed; 29 mutants failed as they must"

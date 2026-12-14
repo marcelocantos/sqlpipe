@@ -29,7 +29,20 @@
               adversary, leaves a copy behind; the adversary may also drop
               one. Reordering is free, between any two messages: more than
               a transport that keeps Delivery::Reliable messages in order
-              would do.
+              would do. Under the constant Ordered the network is that
+              transport instead: what the master sends a replica reaches it
+              in the order sent, except NeedBuckets (Delivery::BestEffort),
+              which still arrives whenever it likes.
+   Held       A replica keeps at most MaxHeld early changesets, as the code
+              keeps kMaxHeldChangesets, and sheds the highest when one more
+              arrives (Hold). Where the bound can bite, no replica catches
+              up against free reordering with a fixed number of rounds: a
+              bounded buffer needs as many retries as the transport has
+              ways to reorder. So the liveness runs under free reordering
+              set MaxHeld where it cannot bite (as many as there are
+              writes), and the run where it does is under Ordered
+              (SyncLiveOrdered.cfg), the transport the header documents.
+              The safety runs let it bite under free reordering.
 
  What the adversary may do besides, each bounded by a constant:
 
@@ -72,6 +85,10 @@ CONSTANTS
     Adopt,         \* TRUE: replicas migrate to the master's schema
                    \* (SchemaPolicy::Adopt). FALSE: they refuse a mismatch.
     QueueLen,      \* changesets the master's replay queue retains
+    MaxHeld,       \* early changesets a replica keeps (kMaxHeldChangesets)
+    Ordered,       \* TRUE: what the master sends a replica arrives in the
+                   \* order sent (Delivery::Reliable on a stream). FALSE:
+                   \* in any order.
     ConvergeWhen,  \* when the application calls converge(): see Converge
     StartEmpty     \* TRUE: replicas start with no rows. FALSE: with any rows.
 
@@ -92,6 +109,7 @@ VARIABLES
     m_escaped_ever, \* rows that ever did
     m_schema,      \* the master's schema, as a version number
     m_cached,      \* the schema as of the master's last flush
+    m_ord,         \* per replica: ordered messages sent to it (Ordered only)
     r_state, r_vars,   \* per replica: the Replica machine's state and vars
     r_rows,        \* per replica: its table
     r_used,        \* per replica: rounds started
@@ -104,7 +122,7 @@ VARIABLES
 
 mvars == <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds,
            m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
-           m_escaped_ever, m_schema, m_cached>>
+           m_escaped_ever, m_schema, m_cached, m_ord>>
 rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_alarm, r_schema>>
 vars == <<mvars, rvars, net, adv>>
 
@@ -155,6 +173,49 @@ ErrorToMaster(r) == [type |-> "Error", to |-> MasterId, from |-> r]
 ErrorToReplica(r, round, code) ==
     [type |-> "Error", to |-> r, round |-> round, code |-> code,
      schema |-> IF code = "schema" THEN m_schema ELSE 0]
+
+\* The order of what the master sends one replica. Under Ordered each
+\* message of a batch takes the next number on that replica's link, and a
+\* replica is given the lowest-numbered message first (ReplicaRecv). A
+\* NeedBuckets is BestEffort: it takes no number and arrives whenever it
+\* likes. Without Ordered nothing is numbered.
+Stamped(r, batch) ==
+    {IF Ordered THEN batch[i] @@ [ord |-> m_ord[r] + i] ELSE batch[i] :
+        i \in DOMAIN batch}
+Sent(r, batch) == IF Ordered THEN m_ord[r] + Len(batch) ELSE m_ord[r]
+
+\* A set of sequence numbers, lowest first.
+Ascending(S) ==
+    CHOOSE f \in [1..Cardinality(S) -> S] :
+        \A i, j \in 1..Cardinality(S) : i < j => f[i] < f[j]
+Changesets(r, seqs, cs) ==
+    [i \in 1..Cardinality(seqs) |-> ChangesetMsg(r, Ascending(seqs)[i], cs)]
+
+\* Its turn has come: nothing the master sent this replica earlier is
+\* still on the way.
+InTurn(m) ==
+    IF ~Ordered \/ m.type = "NeedBuckets" THEN TRUE
+    ELSE \A n \in net :
+             IF n.to = m.to /\ n.type /= "NeedBuckets" THEN n.ord >= m.ord ELSE TRUE
+
+\* A held changeset is the message that carried it, without its place on
+\* the link.
+HeldOf(m) == [type |-> "Held", to |-> m.to, seq |-> m.seq, adds |-> m.adds,
+              dels |-> m.dels, schema |-> m.schema]
+
+\* hold_changeset: the replica keeps the changeset until it is Live. It
+\* has room for MaxHeld. When one more arrives it sheds the highest: the
+\* lowest are the ones it can apply next, and a higher one is found again
+\* by the gap it leaves (Gemini review, 2026-12-14: refusing the arrival
+\* instead kept a buffer of changesets past a gap and refused the one that
+\* filled it, round after round).
+SheddingHighest == TRUE
+Hold(held, m) ==
+    LET all == held \cup {HeldOf(m)}
+    IN IF Cardinality({h.seq : h \in all}) <= MaxHeld THEN all
+       ELSE IF SheddingHighest
+       THEN all \ {CHOOSE h \in all : \A o \in all : o.seq <= h.seq}
+       ELSE held
 
 ----
 \* The master's capture session. It remembers, for each row written
@@ -215,6 +276,7 @@ Init ==
     /\ m_escaped_ever = {}
     /\ m_schema = 0
     /\ m_cached = 0
+    /\ m_ord = [r \in Replicas |-> 0]
     /\ r_state = [r \in Replicas |-> ReplicaInitialState]
     /\ r_vars = [r \in Replicas |-> ReplicaInitialVars]
     /\ r_rows \in [Replicas -> IF StartEmpty THEN {{}} ELSE SUBSET Rows]
@@ -247,7 +309,7 @@ Write(x) ==
                             THEN @ ELSE @ \cup {x}]]
     /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_qfloor,
                    m_untrusted, m_unnoticed, m_escaped, m_escaped_ever,
-                   m_schema, m_cached, rvars, net, adv>>
+                   m_schema, m_cached, m_ord, rvars, net, adv>>
 
 \* Another connection commits to the master's database. The capture
 \* session belongs to the master's connection and records nothing; the
@@ -261,7 +323,7 @@ ForeignWrite(x) ==
     /\ m_escaped_ever' = m_escaped_ever \cup {x}
     /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
                    m_rounds, m_writes, m_qfloor, m_untrusted, m_schema,
-                   m_cached, rvars, net>>
+                   m_cached, m_ord, rvars, net>>
 
 \* The master's schema changes (ALTER TABLE, say). Nothing else happens
 \* until the master next looks: at a flush, or when a round's message
@@ -272,7 +334,7 @@ SchemaChange ==
     /\ m_schema' = m_schema + 1
     /\ UNCHANGED <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
                    m_rounds, m_writes, m_qfloor, m_untrusted, m_unnoticed,
-                   m_escaped, m_escaped_ever, m_cached, rvars, net>>
+                   m_escaped, m_escaped_ever, m_cached, m_ord, rvars, net>>
 
 \* Rows have changed with no changeset to carry the change. The master
 \* takes the next sequence number and gives it to no changeset (a mark).
@@ -306,6 +368,11 @@ Flush ==
                                          schema |-> m_schema])
                   ELSE m_cs
             sending == IF Closing THEN m_withheld \cup {last} ELSE m_withheld
+            \* What one connected replica is sent, in this order.
+            batch(r) ==
+                (IF SchemaChanged THEN <<ErrorToReplica(r, 0, "schema")>> ELSE <<>>)
+                \o (IF m_unnoticed THEN <<ErrorToReplica(r, 0, "resync")>> ELSE <<>>)
+                \o Changesets(r, sending, cs)
         IN
         /\ adv.misses + missed <= MaxMisses
         /\ adv' = [adv EXCEPT !.misses = @ + missed]
@@ -325,12 +392,9 @@ Flush ==
         \* A replica misses a broadcast only while its link is down, and
         \* the application sees the link drop.
         /\ r_alarm' = [r \in Replicas |-> r_alarm[r] \/ r \notin sent]
-        /\ net' = net
-             \cup {ChangesetMsg(r, q, cs) : r \in sent, q \in sending}
-             \cup (IF m_unnoticed
-                   THEN {ErrorToReplica(r, 0, "resync") : r \in sent} ELSE {})
-             \cup (IF SchemaChanged
-                   THEN {ErrorToReplica(r, 0, "schema") : r \in sent} ELSE {})
+        /\ net' = net \cup UNION {Stamped(r, batch(r)) : r \in sent}
+        /\ m_ord' = [r \in Replicas |->
+                        IF r \in sent THEN Sent(r, batch(r)) ELSE m_ord[r]]
     /\ UNCHANGED <<m_rows, m_writes, m_escaped_ever, m_schema, r_state, r_vars,
                    r_rows, r_used, r_held, r_schema>>
 
@@ -359,8 +423,8 @@ MasterRestart ==
     /\ m_unnoticed' = FALSE
     /\ m_cached' = m_schema
     /\ r_alarm' = [r \in Replicas |-> TRUE]
-    /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, r_state, r_vars, r_rows,
-                   r_used, r_held, r_schema, net>>
+    /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, m_ord, r_state, r_vars,
+                   r_rows, r_used, r_held, r_schema, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -393,21 +457,25 @@ MasterBuckets(m, rest, base) ==
     IN
     /\ IF Has(step.cmds, "restart_session")
        THEN CloseSession(committed) ELSE KeepSession(committed)
-    /\ net' = rest \cup
-         (IF Has(step.cmds, "send_replay")
-          THEN {NeedMsg(m.from, id, {}), DiffMsg(m.from, id, m.seq, {}, {}, FALSE)}
-               \* A mark is a sequence with no changeset: there is none to send.
-               \cup {ChangesetMsg(m.from, s, m_cs) :
-                        s \in ((m.seq + 1)..m_seq) \cap DOMAIN m_cs}
-          ELSE {})
-         \cup (IF Has(step.cmds, "send_all_match")
-               THEN {NeedMsg(m.from, id, {}),
-                     DiffMsg(m.from, id, SeqAfterClose, {}, {}, FALSE)}
-               ELSE {})
-         \cup (IF Has(step.cmds, "send_need_buckets")
-               THEN {NeedMsg(m.from, id, need)} ELSE {})
-         \cup (IF Has(step.cmds, "reply_schema_mismatch")
-               THEN {ErrorToReplica(m.from, id, "schema")} ELSE {})
+    /\ LET \* The empty diff first, then the queued changesets, lowest
+           \* first. A mark is a sequence with no changeset: there is none
+           \* to send.
+           batch ==
+               (IF Has(step.cmds, "send_replay")
+                THEN <<DiffMsg(m.from, id, m.seq, {}, {}, FALSE)>>
+                     \o Changesets(m.from, ((m.seq + 1)..m_seq) \cap DOMAIN m_cs, m_cs)
+                ELSE <<>>)
+               \o (IF Has(step.cmds, "send_all_match")
+                   THEN <<DiffMsg(m.from, id, SeqAfterClose, {}, {}, FALSE)>>
+                   ELSE <<>>)
+               \o (IF Has(step.cmds, "reply_schema_mismatch")
+                   THEN <<ErrorToReplica(m.from, id, "schema")>> ELSE <<>>)
+       IN /\ net' = rest \cup Stamped(m.from, batch)
+               \cup (IF Has(step.cmds, "send_replay") \/ Has(step.cmds, "send_all_match")
+                     THEN {NeedMsg(m.from, id, {})} ELSE {})
+               \cup (IF Has(step.cmds, "send_need_buckets")
+                     THEN {NeedMsg(m.from, id, need)} ELSE {})
+          /\ m_ord' = [m_ord EXCEPT ![m.from] = Sent(m.from, batch)]
     /\ adv' = base
 
 \* The build's outcome: complete; partial when there is enough to split;
@@ -445,16 +513,18 @@ MasterRows(m, rest, base) ==
         /\ adv' = IF outcome = "failed" THEN [base EXCEPT !.faults = @ + 1] ELSE base
         /\ IF Has(step.cmds, "restart_session")
            THEN CloseSession(committed) ELSE KeepSession(committed)
-        /\ net' = rest \cup
-             (IF Has(step.cmds, "send_diff")
-              THEN {DiffMsg(m.from, id, SeqAfterClose, adds, dels, FALSE)} ELSE {})
-             \cup (IF Has(step.cmds, "send_partial_diff")
-                   THEN {DiffMsg(m.from, id, m_seq, adds \cap part, dels \cap part, TRUE)}
-                   ELSE {})
-             \cup (IF Has(step.cmds, "reply_error")
-                   THEN {ErrorToReplica(m.from, id, "fatal")} ELSE {})
-             \cup (IF Has(step.cmds, "reply_schema_mismatch")
-                   THEN {ErrorToReplica(m.from, id, "schema")} ELSE {})
+        /\ LET batch ==
+                   (IF Has(step.cmds, "send_diff")
+                    THEN <<DiffMsg(m.from, id, SeqAfterClose, adds, dels, FALSE)>> ELSE <<>>)
+                   \o (IF Has(step.cmds, "send_partial_diff")
+                       THEN <<DiffMsg(m.from, id, m_seq, adds \cap part, dels \cap part, TRUE)>>
+                       ELSE <<>>)
+                   \o (IF Has(step.cmds, "reply_error")
+                       THEN <<ErrorToReplica(m.from, id, "fatal")>> ELSE <<>>)
+                   \o (IF Has(step.cmds, "reply_schema_mismatch")
+                       THEN <<ErrorToReplica(m.from, id, "schema")>> ELSE <<>>)
+           IN /\ net' = rest \cup Stamped(m.from, batch)
+              /\ m_ord' = [m_ord EXCEPT ![m.from] = Sent(m.from, batch)]
 
 \* A replica's ErrorMsg: a report that it refused something.
 MasterOther(m, rest, base) ==
@@ -464,8 +534,10 @@ MasterOther(m, rest, base) ==
                master_seq |-> m_seq, replayable |-> FALSE, chunking |-> TRUE]
         step == MasterStep(rd.state, rd.vars, "recv_error", MasterNoInput, fx)
     IN
-    /\ net' = rest \cup (IF Has(step.cmds, "reply_error")
-                         THEN {ErrorToReplica(m.from, 0, "fatal")} ELSE {})
+    /\ LET batch == IF Has(step.cmds, "reply_error")
+                    THEN <<ErrorToReplica(m.from, 0, "fatal")>> ELSE <<>>
+       IN /\ net' = rest \cup Stamped(m.from, batch)
+          /\ m_ord' = [m_ord EXCEPT ![m.from] = Sent(m.from, batch)]
     /\ adv' = base
     /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds>>
 
@@ -524,7 +596,7 @@ Applies(step) ==
 \* later one would stay too. (A held changeset's apply does not fail here.)
 \* One made under another schema is applied in name only: the sequence
 \* moves and no row does, the worst a replica's tables can make of it.
-\* A held changeset that shows a gap may start a round instead; the pass
+\* A held changeset that shows a gap starts a round instead; the pass
 \* ends there too, and the record says so (`starts`).
 RECURSIVE Released(_, _, _, _, _)
 Released(r, st, v, rows, held) ==
@@ -536,7 +608,8 @@ Released(r, st, v, rows, held) ==
                               ReplicaFx(r, "ok", "unresolved"))
       IN IF Has(step.cmds, "send_bucket_hashes")
          THEN [state |-> step.next, vars |-> step.vars, rows |-> rows,
-               held |-> held, starts |-> TRUE]
+               held |-> IF Has(step.cmds, "drop_held") THEN {} ELSE held,
+               starts |-> TRUE]
          ELSE IF ~Has(step.cmds, "forget_held")
          THEN [state |-> st, vars |-> v, rows |-> rows, held |-> held,
                starts |-> FALSE]
@@ -555,8 +628,23 @@ Released(r, st, v, rows, held) ==
 \* their own), and then building what it sends threw, so nothing is sent
 \* and the call throws. The executor installs the step's state and
 \* variables before it builds any message (InstallsBeforeSending), so
-\* they hold what the effects committed.
+\* they hold what the effects committed. The hashes a step sends may be
+\* its own, or those of the round a released changeset starts: by then
+\* the changesets released before it are applied, and they stay applied.
 InstallsBeforeSending == TRUE
+
+\* A round answers for everything before it. The master builds its answer
+\* after the replica asked, so the answer covers every changeset the
+\* replica had been sent by then: a diff reaches at least their sequence,
+\* and a replay sends them again. What the replica holds when it starts a
+\* round is therefore dropped. Kept, it reads as a gap the moment the
+\* replay's empty diff arrives, ahead of the changesets that fill it, and
+\* the replica starts the round again (Gemini review, 2026-12-14: two
+\* rounds for every gap, and no end to them once the buffer was full).
+\* Checked on every step a replica takes.
+RoundStartsHoldingNothing(step) ==
+    Has(step.cmds, "send_bucket_hashes") =>
+        (Has(step.cmds, "drop_held") /\ ~Has(step.cmds, "hold_changeset"))
 
 ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
     LET applied == Applies(step) /\ outcome = "ok"
@@ -570,11 +658,10 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
         schema == IF (\E i \in DOMAIN step.ran : step.ran[i] = "resolve_schema")
                      /\ resolve = "resolved"
                   THEN m.schema ELSE r_schema[r]
-        held0 == IF Has(step.cmds, "hold_changeset")
-                 THEN r_held[r] \cup {[m EXCEPT !.type = "Held"]}
+        held0 == IF Has(step.cmds, "hold_changeset") THEN Hold(r_held[r], m)
                  ELSE IF Has(step.cmds, "drop_held") THEN {}
                  ELSE r_held[r]
-        after == IF Has(step.cmds, "release_held") /\ ~interrupted
+        after == IF Has(step.cmds, "release_held")
                  THEN Released(r, step.next, step.vars, rows0, held0)
                  ELSE [state |-> step.next, vars |-> step.vars,
                        rows |-> rows0, held |-> held0, starts |-> FALSE]
@@ -582,6 +669,10 @@ ReplicaCommit(r, step, outcome, resolve, m, got, rest, interrupted) ==
         starts == Has(step.cmds, "send_bucket_hashes") \/ after.starts
         sends == ~interrupted
     IN
+    /\ Assert(RoundStartsHoldingNothing(step),
+              <<"a round started with changesets still held", step>>)
+    \* Only a step that sends hashes can be interrupted computing them.
+    /\ interrupted => (starts \/ Has(step.cmds, "send_row_hashes"))
     /\ starts => r_used[r] < MaxRounds
     /\ r_state' = [r_state EXCEPT ![r] =
                       IF interrupted /\ ~InstallsBeforeSending THEN @ ELSE after.state]
@@ -637,6 +728,7 @@ ClearsOnlyForARejectedRow(step, outcome) ==
 \* refuse one of a diff's rows) or fails (anything else went wrong).
 ReplicaRecv(m, rest, base) ==
     /\ m.to \in Replicas
+    /\ InTurn(m)
     /\ \E outcome \in {"ok"} \cup (IF adv.faults < MaxFaults
                                    THEN {"refused", "rejected", "failed"} ELSE {}),
           interrupted \in {FALSE} \cup (IF adv.faults < MaxFaults THEN {TRUE} ELSE {}),
@@ -649,9 +741,6 @@ ReplicaRecv(m, rest, base) ==
                 \E i \in DOMAIN step.ran : step.ran[i] \in {"apply_diff", "apply_partial_diff"}
            /\ Assert(ClearsOnlyForARejectedRow(step, outcome),
                      <<"rows cleared for a failure no row caused", step, outcome>>)
-           \* Only a step that sends hashes can be interrupted computing them.
-           /\ interrupted => (Has(step.cmds, "send_bucket_hashes") \/
-                              Has(step.cmds, "send_row_hashes"))
            /\ LET cost == (IF outcome = "ok" THEN 0 ELSE 1) + (IF interrupted THEN 1 ELSE 0)
               IN /\ base.faults + cost <= MaxFaults
                  /\ adv' = [base EXCEPT !.faults = @ + cost]
@@ -689,10 +778,14 @@ Converge(r) ==
          [] ConvergeWhen = "idle" -> Quiet(r)
          [] ConvergeWhen = "aware" ->
                 Quiet(r) /\ Flushed /\ (r_state[r] /= "Live" \/ r_alarm[r])
-    /\ LET step == ReplicaStep(r_state[r], r_vars[r], "call_converge",
-                               ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
-       IN ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net, FALSE)
-    /\ UNCHANGED <<mvars, adv>>
+    \* converge() throws when its hashes cannot be computed: the round is
+    \* open, nothing was sent, and the application knows.
+    /\ \E interrupted \in {FALSE} \cup (IF adv.faults < MaxFaults THEN {TRUE} ELSE {}) :
+        LET step == ReplicaStep(r_state[r], r_vars[r], "call_converge",
+                                ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
+        IN /\ adv' = [adv EXCEPT !.faults = @ + (IF interrupted THEN 1 ELSE 0)]
+           /\ ReplicaCommit(r, step, "ok", "unresolved", NoMessage, NoRows, net, interrupted)
+    /\ UNCHANGED mvars
 
 \* The application calls reset(): the link went down. Messages of the old
 \* link may still arrive.

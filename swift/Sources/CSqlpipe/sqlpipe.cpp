@@ -166,6 +166,14 @@ inline StmtGuard prepare_single(sqlite3* db, const std::string& sql) {
     return stmt;
 }
 
+// ── Stepping a statement ────────────────────────────────────────
+//
+// sqlite3_step is called in step_done and step_row and nowhere else in
+// sqlpipe's own code. scripts/check-code.py refuses the name anywhere
+// outside these two bodies, whatever the code around it looks like: a
+// rule that listed the wrong shapes missed the ones nobody had thought of
+// (Gemini review, 2026-12-14).
+
 /// Step a statement expecting SQLITE_DONE, or throw.
 inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
     int rc = sqlite3_step(stmt);
@@ -175,16 +183,77 @@ inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
 }
 
 // One step of a query that reads rows: true for a row, false at the end.
-// Anything else throws. A step that fails (an interrupt, I/O, a busy
-// database) is never the end of the rows: a scan that stops there reads as
-// a table that ends there, and a hash over it says rows are missing that
-// are not, or a stored sequence reads as 0 (Astra review, 2026-12-14).
-// Every read of rows goes through here; scripts/check-code.py keeps it so.
-inline bool step_row(sqlite3_stmt* stmt) {
+// Anything else throws `code`, with `what` ahead of SQLite's message. A
+// step that fails (an interrupt, I/O, a busy database) is never the end
+// of the rows: a scan that stops there reads as a table that ends there,
+// and a hash over it says rows are missing that are not, or a stored
+// sequence reads as 0 (Astra review, 2026-12-14).
+inline bool step_row(sqlite3_stmt* stmt, ErrorCode code = ErrorCode::SqliteError,
+                     const char* what = "") {
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) return true;
     if (rc == SQLITE_DONE) return false;
-    throw Error(ErrorCode::SqliteError, sqlite3_errmsg(sqlite3_db_handle(stmt)));
+    throw Error(code, std::string(what) + sqlite3_errmsg(sqlite3_db_handle(stmt)));
+}
+
+// ── Names ───────────────────────────────────────────────────────
+//
+// SQLite matches the name of a table or a column without regard to the
+// case of its ASCII letters, and to nothing else: Users, users and USERS
+// are one table, and É and é are two. Nor does a database keep one
+// spelling of a name. sqlite_master.name is the table as it was created,
+// but a foreign key names its parent as its REFERENCES clause spelled it
+// (PRAGMA foreign_key_list and foreign_key_check report that spelling), a
+// trigger's tbl_name is as CREATE TRIGGER spelled it, and a table filter,
+// a scope and an ownership pattern spell names as their author did.
+// Compared byte for byte, two spellings of one table are two tables: the
+// guard that keeps a clear from orphaning local rows missed a parent
+// whose REFERENCES clause used another case (Gemini review, 2026-12-14).
+//
+// So a name from any of those sources is compared with same_name, or
+// looked up in a NameSet or NameMap, and never with == or in a plain
+// std::set. The reads of the catalogue that return such names are in the
+// helpers further down (table_columns, foreign_keys,
+// foreign_key_violation), and scripts/check-code.py keeps them there.
+//
+// Postgres differs: a quoted identifier keeps its case, and "Users" and
+// "users" are two tables. A set of Postgres names is made with
+// NameLess{.exact = true}.
+
+/// SQLite's order on names: byte order with A-Z folded to a-z.
+inline int compare_names(std::string_view a, std::string_view b) {
+    auto fold = [](char c) {
+        return static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+    };
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        if (fold(a[i]) != fold(b[i])) return fold(a[i]) < fold(b[i]) ? -1 : 1;
+    }
+    return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
+}
+
+/// Whether two spellings name one table, or one column, to SQLite.
+inline bool same_name(std::string_view a, std::string_view b) {
+    return compare_names(a, b) == 0;
+}
+
+struct NameLess {
+    using is_transparent = void;
+    bool exact = false;  ///< Postgres: names that differ by case differ.
+    bool operator()(std::string_view a, std::string_view b) const {
+        return exact ? a < b : compare_names(a, b) < 0;
+    }
+};
+
+/// Names, each held in the spelling it was first added with. `find`
+/// gives that spelling for any spelling of the same name.
+using NameSet = std::set<std::string, NameLess>;
+template <typename V>
+using NameMap = std::map<std::string, V, NameLess>;
+
+/// The names a caller listed (a table filter), to look tables up in.
+inline NameSet name_set(const std::set<std::string>& names, bool exact = false) {
+    return NameSet(names.begin(), names.end(), NameLess{exact});
 }
 
 } // namespace sqlpipe::detail
@@ -244,10 +313,54 @@ SchemaVersion compute_schema_fingerprint(
     sqlite3* db, const std::set<std::string>* filter = nullptr);
 SchemaVersion compute_schema_fingerprint_pg(const sqlift_exec& ex);
 
-/// Get all user table names (excludes _sqlpipe_* and sqlite_* tables).
+/// One column of a table.
+struct TableColumn {
+    std::string name;
+    std::string type;        ///< As declared.
+    int  pk = 0;             ///< 1-based place in the primary key; 0 outside it.
+    /// Computed from other columns (or hidden): no INSERT names it and no
+    /// changeset carries it.
+    bool generated = false;
+    /// Its place among the columns a changeset carries, which is also its
+    /// place in an INSERT with no column list; -1 for a generated column.
+    int  position = -1;
+};
+
+/// Every column of a table of the main database, in declared order,
+/// generated columns included. The one read of a table's columns: PRAGMA
+/// table_info leaves generated columns out, and a check made over it does
+/// not see them (Gemini review, 2026-12-14: a generated column named
+/// rowid passed the check for columns that hide the rowid).
+std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table);
+
+/// One column pair of a foreign key of a table. `parent` and `to` are
+/// spelled as the REFERENCES clause spelled them, which need not be the
+/// parent's own spelling; `to` is empty when the clause names no column
+/// (the parent's primary key).
+struct ForeignKeyColumn {
+    int         id = 0;  ///< Which of the table's foreign keys.
+    std::string parent;
+    std::string from;
+    std::string to;
+};
+std::vector<ForeignKeyColumn> foreign_keys(sqlite3* db, const std::string& table);
+
+/// Rows of `child` that refer to a row `parent` does not have. `parent`
+/// is spelled as the REFERENCES clause spelled it.
+struct ForeignKeyViolation {
+    std::string child;
+    std::string parent;
+};
+/// The first violation in the main database that `counts`, if any.
+std::optional<ForeignKeyViolation> foreign_key_violation(
+    sqlite3* db, const std::function<bool(const ForeignKeyViolation&)>& counts);
+
+/// Get all user table names (excludes _sqlpipe_* and sqlite_* tables),
+/// each as the database spells it.
 /// Only includes tables with explicit PRIMARY KEYs.
 /// Rejects WITHOUT ROWID tables.
-/// If filter is non-null, only include tables in the filter.
+/// If filter is non-null, only include tables it names, in any spelling
+/// SQLite takes for the same table.
 std::vector<std::string> get_tracked_tables(
     sqlite3* db, const std::set<std::string>* filter = nullptr,
     const LogCallback* on_log = nullptr);
@@ -344,7 +457,7 @@ std::vector<ChangeEvent> collect_events(const Changeset& data);
 /// `allowed`. A sender may only change the tables this side replicates
 /// from it; sqlite3changeset_apply itself applies to any table it finds.
 void require_tables(const Changeset& data,
-                    const std::set<std::string>& allowed,
+                    const NameSet& allowed,
                     const char* what);
 
 /// Build a ChangeEvent from a changeset iterator at its current position.
@@ -1173,9 +1286,70 @@ bool is_without_rowid(sqlite3* db, const std::string& table) {
     return rc != SQLITE_OK;
 }
 
+std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
+    // hidden: 0 for an ordinary column, 2 and 3 for a generated one
+    // (virtual and stored), 1 for a hidden column of a virtual table.
+    auto stmt = prepare(db,
+        "SELECT name, type, pk, hidden FROM pragma_table_xinfo(?1, 'main') ORDER BY cid");
+    if (sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    std::vector<TableColumn> columns;
+    int carried = 0;
+    while (step_row(stmt.get())) {
+        auto text = [&](int col) {
+            auto* s = sqlite3_column_text(stmt.get(), col);
+            return std::string(s ? reinterpret_cast<const char*>(s) : "");
+        };
+        TableColumn c;
+        c.name = text(0);
+        c.type = text(1);
+        c.pk = sqlite3_column_int(stmt.get(), 2);
+        c.generated = sqlite3_column_int(stmt.get(), 3) != 0;
+        if (!c.generated) c.position = carried++;
+        columns.push_back(std::move(c));
+    }
+    return columns;
+}
+
+std::vector<ForeignKeyColumn> foreign_keys(sqlite3* db, const std::string& table) {
+    auto stmt = prepare(db,
+        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, 'main') "
+        "ORDER BY id, seq");
+    if (sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    }
+    std::vector<ForeignKeyColumn> keys;
+    while (step_row(stmt.get())) {
+        auto text = [&](int col) {
+            auto* s = sqlite3_column_text(stmt.get(), col);
+            return std::string(s ? reinterpret_cast<const char*>(s) : "");
+        };
+        keys.push_back({sqlite3_column_int(stmt.get(), 0), text(1), text(2), text(3)});
+    }
+    return keys;
+}
+
+std::optional<ForeignKeyViolation> foreign_key_violation(
+        sqlite3* db, const std::function<bool(const ForeignKeyViolation&)>& counts) {
+    // One row for each row that lacks its parent: the child table, the
+    // row, the parent as the REFERENCES clause spelled it, the key.
+    auto check = prepare(db, "PRAGMA main.foreign_key_check");
+    while (step_row(check.get())) {
+        auto text = [&](int col) {
+            auto* s = sqlite3_column_text(check.get(), col);
+            return std::string(s ? reinterpret_cast<const char*>(s) : "");
+        };
+        ForeignKeyViolation v{text(0), text(2)};
+        if (counts(v)) return v;
+    }
+    return std::nullopt;
+}
+
 std::vector<std::string> get_tracked_tables(
         sqlite3* db, const std::set<std::string>* filter,
         const LogCallback* on_log) {
+    const NameSet wanted = filter ? name_set(*filter) : NameSet{};
     auto stmt = prepare(db,
         "SELECT name FROM sqlite_master "
         "WHERE type='table' "
@@ -1190,29 +1364,23 @@ std::vector<std::string> get_tracked_tables(
             sqlite3_column_text(stmt.get(), 0)));
 
         // Skip tables not in the filter (if provided).
-        if (filter && filter->find(name) == filter->end()) {
+        if (filter && !wanted.contains(name)) {
             continue;
         }
 
         // Inspect the primary key. Diff sync identifies rows by rowid, which
         // is only stable across databases when the PK is a single INTEGER
-        // PRIMARY KEY (a rowid alias). PRAGMA table_info column 5 is the
-        // 1-based PK position (0 = not part of the PK); column 2 is the
-        // declared type.
-        auto pk_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
-        sqlite3_bind_text(pk_stmt.get(), 1, name.c_str(), -1, SQLITE_TRANSIENT);
+        // PRIMARY KEY (a rowid alias).
         int pk_count = 0;
         std::string pk_type;
         bool rowid_column = false;  // a column named rowid that is not the key
-        while (detail::step_row(pk_stmt.get())) {
-            const bool is_pk = sqlite3_column_int(pk_stmt.get(), 5) > 0;
-            if (is_pk) {
+        for (const auto& column : table_columns(db, name)) {
+            if (column.pk > 0) {
                 ++pk_count;
-                const unsigned char* t = sqlite3_column_text(pk_stmt.get(), 2);
-                pk_type = t ? reinterpret_cast<const char*>(t) : "";
-            }
-            const unsigned char* col = sqlite3_column_text(pk_stmt.get(), 1);
-            if (!is_pk && col && sqlite3_stricmp(reinterpret_cast<const char*>(col), "rowid") == 0) {
+                pk_type = column.type;
+            } else if (same_name(column.name, "rowid")) {
+                // Generated columns too: one named rowid hides the rowid
+                // as an ordinary one does.
                 rowid_column = true;
             }
         }
@@ -1387,13 +1555,15 @@ void reconcile_schema_hash(sqlite3* db) {
     StmtGuard update(raw);
     sqlite3_bind_text(update.get(), 1, full.c_str(),
                       static_cast<int>(full.size()), SQLITE_TRANSIENT);
-    sqlite3_step(update.get());
+    step_done(db, update.get());
 }
 
 std::string get_adoptable_schema_sql(
         sqlite3* db, const std::set<std::string>* filter) {
     auto tables = get_tracked_tables(db, filter);
-    const std::set<std::string> tracked(tables.begin(), tables.end());
+    // tbl_name is the table as the statement spelled it: for a trigger,
+    // as CREATE TRIGGER did.
+    const NameSet tracked(tables.begin(), tables.end());
     // sqlite_master keeps creation order, which is an order the statements
     // can be replayed in.
     auto stmt = prepare(db,
@@ -1458,7 +1628,8 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
     // Views span tables, so under a filter they are left alone too.
     auto restrict_to = [&](nlohmann::json& schema) {
         if (!filter) return;
-        auto keep = [&](const std::string& table) { return filter->contains(table); };
+        const NameSet wanted = name_set(*filter);
+        auto keep = [&](const std::string& table) { return wanted.contains(table); };
         if (schema.contains("tables") && schema["tables"].is_object()) {
             auto& tables = schema["tables"];
             for (auto it = tables.begin(); it != tables.end();) {
@@ -1668,31 +1839,19 @@ struct WritableColumns {
 };
 
 WritableColumns writable_columns(sqlite3* db, const std::string& table) {
-    auto stmt = prepare(db,
-        "SELECT name, pk FROM pragma_table_info(?1, 'main') ORDER BY cid");
-    int rc = sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-    if (rc != SQLITE_OK) {
-        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-    }
     WritableColumns columns;
-    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+    for (const auto& column : table_columns(db, table)) {
+        if (column.generated) continue;
         if (!columns.names.empty()) {
             columns.names += ", ";
             columns.definitions += ", ";
         }
-        const auto* column = sqlite3_column_text(stmt.get(), 0);
-        if (!column) {
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-        }
-        auto name = quote_ident(reinterpret_cast<const char*>(column));
+        auto name = quote_ident(column.name);
         columns.names += name;
         columns.definitions += name;
-        if (sqlite3_column_int(stmt.get(), 1) != 0) {
+        if (column.pk != 0) {
             columns.definitions += " INTEGER PRIMARY KEY";
         }
-    }
-    if (rc != SQLITE_DONE) {
-        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
     }
     if (columns.names.empty()) {
         throw Error(ErrorCode::SqliteError, "table '" + table + "' has no writable columns");
@@ -1796,15 +1955,11 @@ struct IgnoreTriggerWrites {
     explicit IgnoreTriggerWrites(sqlite3* db_) : db(db_) {
         auto stmt = prepare(db,
             "SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' LIMIT 1");
-        int rc = sqlite3_step(stmt.get());
-        if (rc == SQLITE_ROW) {
+        if (step_row(stmt.get())) {
             throw Error(ErrorCode::InvalidState,
                         "replication apply does not support TEMP triggers");
         }
-        if (rc != SQLITE_DONE) {
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-        }
-        rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &was_enabled);
+        int rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &was_enabled);
         if (rc == SQLITE_OK) {
             rc = sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, nullptr);
         }
@@ -2208,15 +2363,18 @@ private:
 // name in it is checked against this database and quoted, and each value
 // is written out as a literal. What comes out is a predicate per table.
 
-/// A scope turned into SQL for one database.
+/// A scope turned into SQL for one database. A scope spells names as its
+/// author did; here every table and column is in this database's
+/// spelling.
 struct ScopeSql {
     /// Table → predicate over its rows. A table that is absent has no rows
     /// in scope.
-    std::map<std::string, std::string> where;
+    NameMap<std::string> where;
     /// Parent table → the (table, column) pairs whose scope follows it.
-    std::map<std::string, std::set<std::pair<std::string, std::string>>> followers;
-    /// Table → positions of the columns its own predicate reads.
-    std::map<std::string, std::set<int>> reads;
+    NameMap<std::set<std::pair<std::string, std::string>>> followers;
+    /// Table → positions, in a changeset, of the columns its own
+    /// predicate reads.
+    NameMap<std::set<int>> reads;
 };
 
 /// Compiles `requested`, narrowed to `limit`, against the tables in
@@ -2251,28 +2409,34 @@ private:
         throw Error(ErrorCode::ProtocolError, what);
     }
 
-    const std::map<std::string, int>& columns(const std::string& table) {
+    /// Column → its place in a changeset, or -1 for a generated column.
+    const NameMap<int>& columns(const std::string& table) {
         auto it = columns_.find(table);
         if (it != columns_.end()) return it->second;
         auto& cols = columns_[table];
-        auto stmt = prepare(db_, "SELECT cid, name FROM pragma_table_info(?1)");
-        sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
-        while (detail::step_row(stmt.get())) {
-            cols[reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1))] =
-                sqlite3_column_int(stmt.get(), 0);
-        }
+        for (const auto& c : table_columns(db_, table)) cols[c.name] = c.position;
         return cols;
     }
 
-    /// The quoted column, after checking the table has it.
-    std::string column(const std::string& table, const std::string& name) {
+    /// The column as the table spells it, after checking the table has it.
+    const std::string& column_name(const std::string& table, const std::string& name) {
         const auto& cols = columns(table);
         auto it = cols.find(name);
         if (it == cols.end()) {
             fail("scope names a column " + table + " does not have: " + name);
         }
+        if (it->second < 0) {
+            // No changeset carries it, so a write that moves a row into
+            // or out of scope could not be seen.
+            fail("scope names a generated column of " + table + ": " + name);
+        }
         out_.reads[table].insert(it->second);
-        return quote_ident(name);
+        return it->first;
+    }
+
+    /// The same, quoted.
+    std::string column(const std::string& table, const std::string& name) {
+        return quote_ident(column_name(table, name));
     }
 
     static std::string literal(const Value& value) {
@@ -2346,7 +2510,7 @@ private:
         bool listed = false;
         std::string any;
         for (const auto& t : scope.tables) {
-            if (t.table != table) continue;
+            if (!same_name(t.table, table)) continue;
             listed = true;
             for (const auto& clause : t.any_of) {
                 std::string all;
@@ -2356,14 +2520,16 @@ private:
                 };
                 for (const auto& tm : clause.terms) add(term(table, tm));
                 for (const auto& f : clause.follows) {
-                    auto col = column(table, f.column);
-                    if (!tracked_.contains(f.parent)) {
+                    const std::string& name = column_name(table, f.column);
+                    auto found = tracked_.find(f.parent);
+                    if (found == tracked_.end()) {
                         fail("scope follows a table that is not replicated: " + f.parent);
                     }
-                    out_.followers[f.parent].insert({table, f.column});
-                    auto pw = parent(f.parent);
-                    add(pw ? col + " IN (SELECT rowid FROM " + quote_ident(f.parent) +
-                                 " WHERE " + *pw + ")"
+                    const std::string& followed = *found;
+                    out_.followers[followed].insert({table, name});
+                    auto pw = parent(followed);
+                    add(pw ? quote_ident(name) + " IN (SELECT rowid FROM " +
+                                 quote_ident(followed) + " WHERE " + *pw + ")"
                            : std::string("0"));
                 }
                 if (!any.empty()) any += " OR ";
@@ -2378,8 +2544,8 @@ private:
     /// still being worked out.
     template <typename Compute>
     std::optional<std::string> memo(
-            std::map<std::string, std::optional<std::string>>& done,
-            std::set<std::string>& busy, const std::string& table, Compute compute) {
+            NameMap<std::optional<std::string>>& done,
+            NameSet& busy, const std::string& table, Compute compute) {
         if (auto it = done.find(table); it != done.end()) return it->second;
         if (!busy.insert(table).second) {
             fail("scope follows form a cycle through " + table);
@@ -2413,12 +2579,12 @@ private:
     }
 
     sqlite3* db_;
-    std::set<std::string> tracked_;
+    NameSet tracked_;  ///< As the database spells them.
     const Scope* limit_;
     const Scope* requested_;
-    std::map<std::string, std::map<std::string, int>> columns_;
-    std::map<std::string, std::optional<std::string>> limit_done_, done_;
-    std::set<std::string> limit_busy_, busy_;
+    NameMap<NameMap<int>> columns_;
+    NameMap<std::optional<std::string>> limit_done_, done_;
+    NameSet limit_busy_, busy_;
     ScopeSql out_;
 };
 
@@ -2788,7 +2954,7 @@ std::vector<ChangeEvent> collect_events(const Changeset& data) {
 }
 
 void require_tables(const Changeset& data,
-                    const std::set<std::string>& allowed,
+                    const NameSet& allowed,
                     const char* what) {
     if (data.empty()) return;
     sqlite3_changeset_iter* iter = nullptr;
@@ -2807,7 +2973,9 @@ void require_tables(const Changeset& data,
         sqlite3changeset_op(iter, &table, &ncol, &op, &indirect);
         if (table == last) continue;
         last = table;
-        if (!table || !allowed.contains(table)) refused = table ? table : "";
+        if (!table || !allowed.contains(std::string_view(table))) {
+            refused = table ? table : "";
+        }
     }
     sqlite3changeset_finalize(iter);
     if (refused) {
@@ -4423,10 +4591,10 @@ enum class ReplicaCmdKind : std::uint8_t {
     note_remote_seq,  ///< record the sequence the master reported
     reply_error,  ///< send ErrorMsg to the master
     reply_stale_diff,  ///< send ErrorMsg: the DiffReady sequence is below this replica's
-    hold_changeset,  ///< keep the changeset until the replica is Live (bounded; the newest is dropped when full)
+    hold_changeset,  ///< keep the changeset until the replica is Live (bounded; the highest is shed when full)
     release_held,  ///< step each held changeset, in sequence order, as recv_held
     forget_held,  ///< drop the held changeset this step was about
-    drop_held,  ///< drop every held changeset
+    drop_held,  ///< drop every held changeset (a round answers for everything before it, so every round starts with this)
     rethrow,  ///< rethrow the error the effect reported
 };
 
@@ -4482,6 +4650,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::DiffBuckets;
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             return step;
         }
@@ -4521,6 +4690,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             return step;
         }
@@ -4611,6 +4781,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
                     step.vars.dirty = true;
+                    step.cmds.push_back({ReplicaCmdKind::drop_held});
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
                     step.log = "partial diff applied, starting next round";
@@ -4635,6 +4806,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                             step.vars.round_open = true;
                             step.vars.dirty = true;
                             step.vars.cleared = true;
+                            step.cmds.push_back({ReplicaCmdKind::drop_held});
                             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                             return step;
                         }
@@ -4702,6 +4874,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                             step.vars.round_open = true;
                             step.vars.dirty = true;
                             step.vars.cleared = true;
+                            step.cmds.push_back({ReplicaCmdKind::drop_held});
                             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                             return step;
                         }
@@ -4745,7 +4918,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::DiffBuckets;
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
-            step.cmds.push_back({ReplicaCmdKind::hold_changeset});
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             step.log_level = LogLevel::Info;
             step.log = "a changeset skipped a sequence number (the master restarted, or one was lost); converging";
@@ -4828,6 +5001,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::DiffBuckets;
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             step.log_level = LogLevel::Info;
             step.log = "a held changeset is past a gap; converging";
@@ -4850,6 +5024,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::DiffBuckets;
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             step.log_level = LogLevel::Info;
             step.log = "the master reports rows changed outside its change capture; converging";
@@ -4869,6 +5044,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::DiffBuckets;
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
+                    step.cmds.push_back({ReplicaCmdKind::drop_held});
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
                     step.log = "the master changed its schema; adopted, converging";
@@ -4894,6 +5070,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::DiffBuckets;
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
+                    step.cmds.push_back({ReplicaCmdKind::drop_held});
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
                     step.log = "schema mismatch resolved; converging";
@@ -4949,6 +5126,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.vars.wire_version = kBaseProtocolVersion;
             step.vars.round = 0;
             step.vars.round_open = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             step.log_level = LogLevel::Info;
             step.log = "master refused the offered protocol version; offering the base version";
@@ -5856,7 +6034,7 @@ struct Master::Impl {
         // The bucket hashes came from the tables present now, which can
         // include one created since tracked_tables was scanned.
         const auto live_tables = detail::get_tracked_tables(self.db, self.filter());
-        const std::set<std::string> known(live_tables.begin(), live_tables.end());
+        const detail::NameSet known(live_tables.begin(), live_tables.end());
         for (const auto& [table, ranges] : table_ranges) {
             if (!known.contains(table)) {
                 return Build::untracked;
@@ -6602,8 +6780,9 @@ struct ColumnInfo {
 /// Per-table schema: column name → index.
 using TableSchema = std::vector<ColumnInfo>;
 
-/// Database schema: table name → columns.
-using SchemaMap = std::unordered_map<std::string, TableSchema>;
+/// Database schema: table name → columns. A query spells a table as its
+/// author did, so the lookup takes any spelling.
+using SchemaMap = NameMap<TableSchema>;
 
 /// Build a schema map from the database.
 SchemaMap build_schema_map(sqlite3* db) {
@@ -6614,14 +6793,11 @@ SchemaMap build_schema_map(sqlite3* db) {
     while (detail::step_row(stmt.get())) {
         std::string table(reinterpret_cast<const char*>(
             sqlite3_column_text(stmt.get(), 0)));
-        auto col_stmt = prepare(db, "SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_info(?1)");
-        sqlite3_bind_text(col_stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
+        // The index is the column's place in a changeset, which carries
+        // no generated column.
         TableSchema cols;
-        while (detail::step_row(col_stmt.get())) {
-            int idx = sqlite3_column_int(col_stmt.get(), 0);
-            const char* name = reinterpret_cast<const char*>(
-                sqlite3_column_text(col_stmt.get(), 1));
-            cols.push_back({name ? name : "", idx});
+        for (const auto& column : table_columns(db, table)) {
+            if (!column.generated) cols.push_back({column.name, column.position});
         }
         schema[table] = std::move(cols);
     }
@@ -6634,7 +6810,7 @@ int column_index(const SchemaMap& schema, const std::string& table,
     auto it = schema.find(table);
     if (it == schema.end()) return -1;
     for (const auto& ci : it->second) {
-        if (ci.name == column) return ci.index;
+        if (same_name(ci.name, column)) return ci.index;
     }
     return -1;
 }
@@ -6805,7 +6981,7 @@ std::string resolve_unqualified_column(
         auto it = schema.find(table);
         if (it == schema.end()) continue;
         for (const auto& ci : it->second) {
-            if (ci.name == column) {
+            if (same_name(ci.name, column)) {
                 if (!found.empty() && found != table) return {};  // ambiguous
                 found = table;
             }
@@ -7329,7 +7505,7 @@ void extract_natural_equalities(
     // Find columns present in both tables.
     for (const auto& lci : lit->second) {
         for (const auto& rci : rit->second) {
-            if (lci.name == rci.name) {
+            if (same_name(lci.name, rci.name)) {
                 out.push_back({lt, lci.name, lci.index,
                                rt, rci.name, rci.index});
             }
@@ -8941,8 +9117,11 @@ struct QueryWatch::Impl {
         std::uint64_t h = detail::kFnv64Offset;
         sqlite3_reset(sub.stmt.get());
         int ncols = static_cast<int>(sub.columns.size());
-        int rc;
-        while ((rc = sqlite3_step(sub.stmt.get())) == SQLITE_ROW) {
+        // SQLPIPE_EVAL_STEP_CHECK: a step that fails throws, so a partial
+        // result is never returned, and the caller leaves result_hash
+        // unchanged because the hash is stored after this returns.
+        while (detail::step_row(sub.stmt.get(), ErrorCode::QueryFailed,
+                                "subscription query: ")) {
             detail::fnv64_byte(h, 0xFF);  // row separator
             std::vector<Value> row;
             row.reserve(static_cast<std::size_t>(ncols));
@@ -8952,14 +9131,6 @@ struct QueryWatch::Impl {
                 detail::hash_value(h, row.back());
             }
             result.rows.push_back(std::move(row));
-        }
-        if (rc != SQLITE_DONE) {
-            // SQLPIPE_EVAL_STEP_CHECK: do not return a partial result.
-            // The caller leaves result_hash unchanged because this throws
-            // before the hash is stored.
-            throw Error(ErrorCode::QueryFailed,
-                        std::string("subscription query: ") +
-                        sqlite3_errmsg(db));
         }
         return {std::move(result), h};
     }
@@ -9209,7 +9380,7 @@ std::size_t QueryWatch::subscription_count() const {
 
 namespace {
 
-QueryResult run_query(sqlite3* db, sqlite3_stmt* stmt) {
+QueryResult run_query(sqlite3_stmt* stmt) {
     int ncols = sqlite3_column_count(stmt);
 
     QueryResult result;
@@ -9220,13 +9391,7 @@ QueryResult run_query(sqlite3* db, sqlite3_stmt* stmt) {
         result.columns.push_back(name ? name : "");
     }
 
-    while (true) {
-        int rc = sqlite3_step(stmt);
-        if (rc == SQLITE_DONE) break;
-        if (rc != SQLITE_ROW) {
-            throw Error(ErrorCode::QueryFailed,
-                        std::string("query: ") + sqlite3_errmsg(db));
-        }
+    while (detail::step_row(stmt, ErrorCode::QueryFailed, "query: ")) {
         std::vector<Value> row;
         row.reserve(static_cast<std::size_t>(ncols));
         for (int i = 0; i < ncols; ++i) {
@@ -9241,14 +9406,14 @@ QueryResult run_query(sqlite3* db, sqlite3_stmt* stmt) {
 
 QueryResult query(sqlite3* db, const std::string& sql) {
     auto stmt = detail::prepare(db, sql.c_str());
-    return run_query(db, stmt.get());
+    return run_query(stmt.get());
 }
 
 QueryResult query(sqlite3* db, const std::string& sql,
                   const std::vector<Value>& params) {
     auto stmt = detail::prepare_single(db, sql);
     detail::bind_values(db, stmt.get(), params);
-    return run_query(db, stmt.get());
+    return run_query(stmt.get());
 }
 
 // ── Scope of a query ────────────────────────────────────────────
@@ -9489,17 +9654,13 @@ Scope scope_of_query(sqlite3* db, const std::string& sql) {
     // the rows that name a parent row in scope. Worth saying when the
     // parent is narrowed, and only while the follows form no cycle.
     auto rowid_alias = [&](const std::string& table) -> std::string {
-        auto stmt = detail::prepare(db,
-            "SELECT name, upper(type) FROM pragma_table_info(?1) WHERE pk > 0");
-        sqlite3_bind_text(stmt.get(), 1, table.c_str(), -1, SQLITE_TRANSIENT);
         std::string name;
         int keys = 0;
-        while (detail::step_row(stmt.get())) {
+        for (const auto& column : detail::table_columns(db, table)) {
+            if (column.pk == 0) continue;
             ++keys;
-            auto* type = sqlite3_column_text(stmt.get(), 1);
-            if (type && std::string(reinterpret_cast<const char*>(type)) == "INTEGER") {
-                name = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
-            }
+            // SQLite reads a type's keywords as it reads names.
+            if (detail::same_name(column.type, "INTEGER")) name = column.name;
         }
         if (keys != 1 || name.empty()) return {};
         // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
@@ -9851,7 +10012,8 @@ struct Database::Impl {
         }
         if (version == join_keys_version) return;
 
-        std::map<std::string, std::set<std::string>> columns;  // table -> columns
+        // table -> columns, both as the database spells them
+        detail::NameMap<detail::NameSet> columns;
         {
             auto tables = detail::prepare(db,
                 "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -9859,34 +10021,35 @@ struct Database::Impl {
             while (detail::step_row(tables.get())) {
                 std::string table = reinterpret_cast<const char*>(
                     sqlite3_column_text(tables.get(), 0));
-                auto info = detail::prepare(db,
-                    ("PRAGMA table_info(" + detail::quote_ident(table) + ")").c_str());
                 auto& cols = columns[table];
-                while (detail::step_row(info.get())) {
-                    cols.insert(reinterpret_cast<const char*>(
-                        sqlite3_column_text(info.get(), 1)));
+                for (const auto& column : detail::table_columns(db, table)) {
+                    if (!column.generated) cols.insert(column.name);
                 }
             }
         }
 
-        // Declared keys, grouped by (child, parent).
+        // Declared keys, grouped by (child, parent). A key names its
+        // parent and the parent's columns as its REFERENCES clause spelled
+        // them; here they are in the parent's own spelling, so the keys of
+        // one pair of tables group together whatever case each used.
         std::map<std::pair<std::string, std::string>, std::vector<JoinKey>> declared;
         for (const auto& [table, cols] : columns) {
-            auto fks = detail::prepare(db,
-                ("PRAGMA foreign_key_list(" + detail::quote_ident(table) + ")").c_str());
             std::map<int, JoinKey> by_id;
-            while (detail::step_row(fks.get())) {
-                auto text = [&](int col) {
-                    auto* t = sqlite3_column_text(fks.get(), col);
-                    return std::string(t ? reinterpret_cast<const char*>(t) : "");
-                };
-                auto& key = by_id[sqlite3_column_int(fks.get(), 0)];
+            for (const auto& fk : detail::foreign_keys(db, table)) {
+                auto& key = by_id[fk.id];
                 key.from = table;
-                key.to = text(2);
+                key.to = fk.parent;
+                std::string to = fk.to;
+                if (auto parent = columns.find(fk.parent); parent != columns.end()) {
+                    key.to = parent->first;
+                    if (auto col = parent->second.find(to); col != parent->second.end()) {
+                        to = *col;
+                    }
+                }
                 // An FK that names no parent column refers to its primary
                 // key; SQLite reports the column as NULL. sqldeep needs a
                 // name, so such a key is left to the convention.
-                key.columns.emplace_back(text(3), text(4));
+                key.columns.emplace_back(fk.from, std::move(to));
             }
             for (auto& [id, key] : by_id) {
                 bool named = true;
@@ -10307,11 +10470,7 @@ void Database::exec(const std::string& sql) {
         rest = tail;
         if (!raw) continue;  // whitespace or comment only
         detail::StmtGuard stmt(raw);
-        int rc;
-        while ((rc = sqlite3_step(raw)) == SQLITE_ROW) {}
-        if (rc != SQLITE_DONE) {
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(impl_->db));
-        }
+        while (detail::step_row(raw)) {}
     }
 
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
@@ -10330,11 +10489,7 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
     impl_->dirty_tables.clear();
     auto stmt = detail::prepare_single(impl_->db, tsql);
     detail::bind_values(impl_->db, stmt.get(), params);
-    int rc;
-    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {}
-    if (rc != SQLITE_DONE) {
-        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(impl_->db));
-    }
+    while (detail::step_row(stmt.get())) {}
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
         auto results = impl_->watch.notify(impl_->dirty_tables);
         impl_->dispatch(results);
@@ -10701,9 +10856,15 @@ struct Replica::Impl {
     /// 2026-12-14: holding only the blob lost a scoped delete).
     std::map<Seq, ChangesetMsg> held;
     /// A master far ahead of a replica that never goes Live must not grow
-    /// this without limit; past it, new arrivals are dropped and the gap
-    /// they leave is found by the next changeset or converge.
+    /// this without limit. When one more arrives the highest is shed: the
+    /// lowest are the ones that apply next, and a higher one is found
+    /// again by the gap it leaves or by the next round, which answers for
+    /// everything before it (Hold in formal/Sync.tla). Turning the arrival
+    /// away instead kept a buffer of changesets past a gap and refused the
+    /// one that filled it, round after round (Gemini review, 2026-12-14).
     static constexpr std::size_t kMaxHeldChangesets = 64;
+    /// Said once each time the buffer fills, not for every changeset shed.
+    bool held_full_logged = false;
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
         : db(db_), config(std::move(cfg)), watch(db_) {
@@ -10780,8 +10941,10 @@ struct Replica::Impl {
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
 
-    std::set<std::string> tracked_set() {
-        if (pg) return pg->tracked();
+    /// The tables this replica takes from the master, to look a name from
+    /// a message or from the catalogue up in.
+    detail::NameSet tracked_set() {
+        if (pg) return detail::name_set(pg->tracked(), /*exact=*/true);
         auto tracked = detail::get_tracked_tables(db, filter());
         return {tracked.begin(), tracked.end()};
     }
@@ -10910,13 +11073,11 @@ struct Replica::Impl {
                 int npk = 0;
                 sqlite3changeset_pk(raw, &is_pk, &npk);
                 key_columns.clear();
+                // A patchset numbers the columns it carries, which are
+                // the ones that are not generated.
                 std::vector<std::string> names;
-                auto info = detail::prepare(db,
-                    "SELECT name FROM pragma_table_info(?1) ORDER BY cid");
-                sqlite3_bind_text(info.get(), 1, name, -1, SQLITE_TRANSIENT);
-                while (detail::step_row(info.get())) {
-                    names.emplace_back(reinterpret_cast<const char*>(
-                        sqlite3_column_text(info.get(), 0)));
+                for (const auto& column : detail::table_columns(db, table)) {
+                    if (!column.generated) names.push_back(column.name);
                 }
                 std::string where;
                 for (int c = 0; c < npk && c < static_cast<int>(names.size()); ++c) {
@@ -10953,14 +11114,25 @@ struct Replica::Impl {
         std::string reason;
         if (conflict_type == SQLITE_CHANGESET_CONSTRAINT ||
             conflict_type == SQLITE_CHANGESET_CONFLICT) {
-            std::string marks;
-            for (std::size_t c = 0; c < row.new_values.size(); ++c) marks += c ? ", ?" : "?";
             sqlite3_exec(db, "SAVEPOINT sqlpipe_diff_reason", nullptr, nullptr, nullptr);
             try {
-                auto ins = detail::prepare(db, ("INSERT INTO " + detail::quote_ident(row.table) +
-                                                " VALUES (" + marks + ")").c_str());
-                detail::bind_values(db, ins.get(), row.new_values);
-                if (sqlite3_step(ins.get()) != SQLITE_DONE) reason = sqlite3_errmsg(db);
+                // The row's values are those of the columns a patchset
+                // carries, in order. They are named, so that the reason
+                // is never about the shape of this insert.
+                std::string names, marks;
+                std::size_t carried = 0;
+                for (const auto& column : detail::table_columns(db, row.table)) {
+                    if (column.generated) continue;
+                    names += (carried ? ", " : "") + detail::quote_ident(column.name);
+                    marks += carried ? ", ?" : "?";
+                    ++carried;
+                }
+                if (carried == row.new_values.size()) {
+                    auto ins = detail::prepare(db, ("INSERT INTO " + detail::quote_ident(row.table) +
+                                                    " (" + names + ") VALUES (" + marks + ")").c_str());
+                    detail::bind_values(db, ins.get(), row.new_values);
+                    detail::step_done(db, ins.get());
+                }
             } catch (const Error& e) {
                 reason = e.what();
             }
@@ -11109,15 +11281,22 @@ struct Replica::Impl {
         // arrive in a later round, and the last round checks them all.
         // Nor does a replica that holds part of the database have every
         // parent its rows refer to.
+        //
+        // Only a violation that involves a replicated table is the diff's.
+        // The diff wrote nothing else, so rows of two of this database's
+        // own tables that disagree did so before it, and are no reason to
+        // refuse the master's rows, still less to clear them (Gemini
+        // review, 2026-12-14).
         if (fk_was_on && !m.partial && !m.scoped) {
-            auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
-            int rc = sqlite3_step(check.get());
-            if (rc == SQLITE_ROW) {
-                throw detail::RowsRejected(ErrorCode::SqliteError,
-                                           "diff violates a foreign key constraint");
-            }
-            if (rc != SQLITE_DONE) {
-                throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+            const auto replicated = tracked_set();
+            auto broken = detail::foreign_key_violation(db, [&](const auto& v) {
+                return replicated.contains(v.child) || replicated.contains(v.parent);
+            });
+            if (broken) {
+                throw detail::RowsRejected(
+                    ErrorCode::SqliteError,
+                    "diff violates a foreign key constraint: rows of '" + broken->child +
+                    "' lack their parent in '" + broken->parent + "'");
             }
         }
 
@@ -11181,22 +11360,19 @@ struct Replica::Impl {
         // runs. A row of a table this replica does not replicate that
         // refers to a replicated row would be left without it: refuse
         // instead, and roll back (Astra review, 2026-12-14).
+        // The parent is named as the REFERENCES clause spelled it, which
+        // the set matches in any case (Gemini review, 2026-12-14).
         if (fk_was_on) {
-            auto replicated = tracked_set();
-            auto check = detail::prepare(db, "PRAGMA main.foreign_key_check");
-            int rc;
-            while ((rc = sqlite3_step(check.get())) == SQLITE_ROW) {
-                std::string child = reinterpret_cast<const char*>(
-                    sqlite3_column_text(check.get(), 0));
-                std::string parent = reinterpret_cast<const char*>(
-                    sqlite3_column_text(check.get(), 2));
-                if (replicated.contains(parent)) {
-                    throw Error(ErrorCode::SqliteError,
-                                "clearing the replicated tables would leave rows of '" +
-                                child + "' without their parent in '" + parent + "'");
-                }
+            const auto replicated = tracked_set();
+            auto orphaned = detail::foreign_key_violation(db, [&](const auto& v) {
+                return replicated.contains(v.parent);
+            });
+            if (orphaned) {
+                throw Error(ErrorCode::SqliteError,
+                            "clearing the replicated tables would leave rows of '" +
+                            orphaned->child + "' without their parent in '" +
+                            orphaned->parent + "'");
             }
-            if (rc != SQLITE_DONE) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         detail::write_seq(db, 1, dirty_key());
         detail::exec(db, "COMMIT");
@@ -11584,8 +11760,18 @@ struct Replica::Impl {
             }
             case K::hold_changeset: {
                 const auto& m = std::get<ChangesetMsg>(*msg);
-                if (held.size() < kMaxHeldChangesets || held.contains(m.seq)) {
-                    held[m.seq] = m;
+                held[m.seq] = m;
+                if (held.size() > kMaxHeldChangesets) {
+                    const Seq shed = std::prev(held.end())->first;
+                    held.erase(std::prev(held.end()));
+                    if (!held_full_logged) {
+                        held_full_logged = true;
+                        SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                                    "holding {} changesets that arrived before this replica "
+                                    "is Live; shedding the highest (seq {}), which the next "
+                                    "round or the gap it leaves brings back",
+                                    held.size(), shed);
+                    }
                 }
                 break;
             }
@@ -11594,9 +11780,11 @@ struct Replica::Impl {
                 break;
             case K::forget_held:
                 held.erase(in.seq);
+                if (held.empty()) held_full_logged = false;
                 break;
             case K::drop_held:
                 held.clear();
+                held_full_logged = false;
                 break;
             case K::rethrow:
                 raise = fx.error;
@@ -11745,7 +11933,9 @@ HandleResult Replica::handle_message(const Message& msg) {
             // Just entered Live (e.g., diff sync found no differences).
             // Force-evaluate all subscriptions so clients that subscribed
             // before sync get current data.
-            result.subscriptions = impl_->watch.notify(impl_->tracked_set());
+            const auto tracked = impl_->tracked_set();
+            result.subscriptions = impl_->watch.notify(
+                std::set<std::string>(tracked.begin(), tracked.end()));
         }
     }
 
@@ -12164,7 +12354,10 @@ struct Peer::Impl {
         std::set<std::string> resolved;
         for (const auto& pattern : config.owned_tables) {
             for (const auto& table : all) {
-                if (sqlite3_strglob(pattern.c_str(), table.c_str()) == 0) {
+                // A glob is matched by case; a pattern that is a table's
+                // name owns that table however it spells it.
+                if (detail::same_name(pattern, table) ||
+                    sqlite3_strglob(pattern.c_str(), table.c_str()) == 0) {
                     resolved.insert(table);
                 }
             }
@@ -12213,6 +12406,16 @@ struct Peer::Impl {
         replica = std::make_unique<Replica>(db, rc);
     }
 
+    /// Postgres names differ by case; SQLite's do not.
+    bool names_exact() const {
+#ifdef SQLPIPE_HAVE_POSTGRES
+#ifndef EMSCRIPTEN
+        if (pg) return true;
+#endif
+#endif
+        return false;
+    }
+
     std::set<std::string> complement_tables(
             const std::set<std::string>& subset) {
         std::vector<std::string> all;
@@ -12229,9 +12432,12 @@ struct Peer::Impl {
 #endif
             all = detail::get_tracked_tables(db);
         }
+        // table_filter spells tables as its author did, and `subset` as
+        // this database or the other side does.
+        const auto taken = detail::name_set(subset, names_exact());
         std::set<std::string> result;
         for (auto& t : all) {
-            if (subset.find(t) == subset.end()) {
+            if (!taken.contains(t)) {
                 result.insert(std::move(t));
             }
         }
@@ -12262,8 +12468,10 @@ struct Peer::Impl {
             if (hello.owned_tables.empty()) return O::no_tables;
             // The other side may not claim a table outside our table_filter.
             if (self.config.table_filter) {
+                const auto allowed =
+                    detail::name_set(*self.config.table_filter, self.names_exact());
                 for (const auto& t : hello.owned_tables) {
-                    if (!self.config.table_filter->contains(t)) {
+                    if (!allowed.contains(t)) {
                         outside_table = t;
                         return O::outside_filter;
                     }

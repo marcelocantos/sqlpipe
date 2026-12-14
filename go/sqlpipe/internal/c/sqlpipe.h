@@ -1022,7 +1022,10 @@ struct HashStats {
 
 struct MasterConfig {
     /// If set, only track these tables. nullopt = track all.
-    /// An empty set means track nothing.
+    /// An empty set means track nothing. A name matches a table as SQLite
+    /// matches it, whatever the case of its ASCII letters; that holds for
+    /// every table_filter, for PeerConfig::owned_tables and for the tables
+    /// and columns a Scope names. Postgres names match exactly.
     std::optional<std::set<std::string>> table_filter;
 
     /// Meta-table key for storing the sequence number.

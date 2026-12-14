@@ -221,8 +221,9 @@ TEST_CASE("review faults: a scoped delete held during a diff is applied, gap or 
 }
 
 // Two changesets held past a gap when the replica goes Live: the first
-// starts the round, and the second stays held through it (held_later).
-TEST_CASE("review faults: changesets held past a gap start one round and are kept through it") {
+// starts the round, and the round's answer brings both back. Neither is
+// kept through it (tests/test_confirming_review.cpp has why).
+TEST_CASE("review faults: changesets held past a gap start one round") {
     DB mdb, rdb;
     mdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
     rdb.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");

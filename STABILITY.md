@@ -36,10 +36,13 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
 - A master's sequence is no longer a count of changesets. It takes a number
   that no changeset carries when it restarts on a database a master has run
   on, when another connection commits, and when its schema changes. A Live
-  replica that meets the gap holds the changeset and starts a round by itself
-  (up to v0.39.0 it threw `ProtocolError` and needed `converge()`). A
-  changeset held past a gap when the replica goes Live starts a round too,
-  rather than waiting for the next live changeset.
+  replica that meets the gap starts a round by itself (up to v0.39.0 it
+  threw `ProtocolError` and needed `converge()`). The changeset that showed
+  the gap is not kept: the round's answer brings it back. A changeset held
+  past a gap when the replica goes Live starts a round too, rather than
+  waiting for the next live changeset. Every round starts with nothing
+  held, and a replica holding 64 changesets sheds the highest when another
+  arrives.
 - A diff whose rows the replica's tables refuse (a constraint, or a foreign
   key left without its row) clears the replicated tables and starts a round
   from empty, once, with a warning. Any other failure (I/O, an interrupt, a
@@ -47,6 +50,17 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   does a clear that would leave a local table's foreign key without its row.
 - A table with a column named `rowid` that is not its INTEGER PRIMARY KEY is
   refused (`UnsupportedTable`): the column hides the rowid sqlpipe uses.
+  A generated column counts.
+- `table_filter`, `owned_tables` and a `Scope` name a table, and a scope a
+  column, in any case SQLite takes for the same name. A filter that named
+  `users` for a table created as `Users` used to leave it out without a
+  word.
+- A complete diff is refused for a foreign key violation only when a
+  replicated table is involved; rows of two of the application's own
+  tables that already disagreed no longer clear the replicated ones.
+- Go: `Database.Query` with arguments, and `Database.Migrate`, return the
+  error of a step that fails; `Query` used to return the rows read so far.
+  Swift: `query` returns nil for it.
 - `flush()` can return `ErrorMsg` entries among its messages, ahead of the
   changesets: `SchemaMismatch` when the master's schema changed, and
   `ResyncNeeded` when another connection committed. A Live replica that

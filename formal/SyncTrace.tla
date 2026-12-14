@@ -41,6 +41,7 @@ TraceInit ==
         /\ m_untrusted = s.m_untrusted /\ m_unnoticed = s.m_unnoticed
         /\ m_escaped = s.m_escaped /\ m_escaped_ever = s.m_escaped_ever
         /\ m_schema = s.m_schema /\ m_cached = s.m_cached /\ r_schema = s.r_schema
+        /\ m_ord = s.m_ord
         /\ r_state = s.r_state /\ r_vars = s.r_vars /\ r_rows = s.r_rows
         /\ r_used = s.r_used /\ r_held = s.r_held /\ r_alarm = s.r_alarm
         /\ net = s.net /\ adv = s.adv
@@ -54,6 +55,7 @@ Reaches(s) ==
     /\ m_untrusted' = s.m_untrusted /\ m_unnoticed' = s.m_unnoticed
     /\ m_escaped' = s.m_escaped /\ m_escaped_ever' = s.m_escaped_ever
     /\ m_schema' = s.m_schema /\ m_cached' = s.m_cached /\ r_schema' = s.r_schema
+    /\ m_ord' = s.m_ord
     /\ r_state' = s.r_state /\ r_vars' = s.r_vars /\ r_rows' = s.r_rows
     /\ r_used' = s.r_used /\ r_held' = s.r_held /\ r_alarm' = s.r_alarm
     /\ net' = s.net /\ adv' = s.adv

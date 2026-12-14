@@ -5,6 +5,14 @@
 
 MasterUncovered == {}
 PeerUncovered == {}
-ReplicaUncovered == {}
+
+\* held_later: a released changeset finds the replica no longer Live.
+\* Nothing the executor does leads there now. The one step that leaves
+\* Live during a release and carries on (held_gap) drops every held
+\* changeset, since the round it starts answers for them; an apply that
+\* fails or is refused throws, which ends the release. The transition
+\* stays so that a released changeset has a defined step if either ever
+\* changes, and this line fails the day the suite takes it.
+ReplicaUncovered == {"held_later"}
 
 ====

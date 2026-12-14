@@ -369,7 +369,19 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   when it becomes Live. The master's replay answer sends an empty diff
   followed by queued changesets, and a transport may deliver them out of
   order. A replica does not report it, and a master only logs an
-  `ErrorMsg` from a replica.
+  `ErrorMsg` from a replica. Two rules keep the buffer from standing in
+  the way of the round it waits for. A round answers for everything
+  before it, so every step that starts one drops what is held (`drop_held`
+  beside every `send_bucket_hashes` in machines/replica.yaml; Sync.tla
+  asserts it as `RoundStartsHoldingNothing`), and a changeset that shows a
+  gap is not kept either. A full buffer sheds its highest changeset, never
+  the arrival: the lowest are the ones that apply next. One lost changeset
+  on a link that delivers in order costs one round and one replay; a
+  master that writes while that round is open can cost one more. Sync.tla
+  has the bound (`MaxHeld`) and a transport that keeps the master's order
+  (`Ordered`); `SyncLiveOrdered.cfg` is where the bound bites, and under
+  free reordering a bounded buffer cannot promise to catch up in a fixed
+  number of rounds, which mutant `bounded-buffer-any-order` shows.
 - **Claimed sequence.** After a partial diff a replica's rows have moved
   without its sequence, so its Hello and BucketHashes report -1 until a
   complete diff lands (`dirty` in machines/replica.yaml). The flag is
@@ -582,6 +594,7 @@ Add new tests to the file matching the component:
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
+- `test_confirming_review.cpp` — faults the Gemini confirming review found in it (2026-12-14): rounds and replays per gap, the bounded hold buffer, names in any case, generated columns, local foreign keys
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
 
@@ -604,6 +617,21 @@ skipped. Security scans are declared in `hygiene.yaml`.
 
 - Log with `SQLPIPE_LOG` / `LogCallback`, using the callback configured by the caller.
 - Tracked tables: single `INTEGER PRIMARY KEY` rowid alias.
+- A statement is stepped by `detail::step_row` or `detail::step_done`
+  (`stepRow` in the Go and Swift wrappers), and by nothing else.
+- A table or column name is compared with `detail::same_name` or looked up
+  in a `detail::NameSet` / `NameMap`, never with `==` or a plain
+  `std::set`: SQLite takes `Users` and `USERS` for one table, and a
+  filter, a scope, a REFERENCES clause and a trigger each spell a name
+  their own way. Postgres names are exact (`NameLess{.exact = true}`).
+- A table's columns are read with `detail::table_columns` (generated
+  columns included, with each column's place in a changeset), and its
+  foreign keys with `detail::foreign_keys` and
+  `detail::foreign_key_violation`.
+- `scripts/check-code.py` holds the last three as allowlists: the names
+  `sqlite3_step`, `table_info`, `table_xinfo`, `foreign_key_list`,
+  `foreign_key_check` and `tbl_name` may appear only in the bodies of the
+  helpers named there. It tests itself on every run.
 - Apache 2.0 with SPDX headers on source files.
 - Agent-facing C++ API: `dist/sqlpipe-agents-guide.md`.
 - Stability catalogue: `STABILITY.md` (must match `dist/sqlpipe.h`).

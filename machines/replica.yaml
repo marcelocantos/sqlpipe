@@ -180,10 +180,10 @@ commands:
   note_remote_seq: {desc: record the sequence the master reported}
   reply_error: {args: [code, text], desc: send ErrorMsg to the master}
   reply_stale_diff: {desc: 'send ErrorMsg: the DiffReady sequence is below this replica''s'}
-  hold_changeset: {desc: 'keep the changeset until the replica is Live (bounded; the newest is dropped when full)'}
+  hold_changeset: {desc: 'keep the changeset until the replica is Live (bounded; the highest is shed when full)'}
   release_held: {desc: 'step each held changeset, in sequence order, as recv_held'}
   forget_held: {desc: 'drop the held changeset this step was about'}
-  drop_held: {desc: drop every held changeset}
+  drop_held: {desc: 'drop every held changeset (a round answers for everything before it, so every round starts with this)'}
   rethrow: {desc: rethrow the error the effect reported}
 
 events:
@@ -222,8 +222,14 @@ transitions:
     from: '*'
     to: DiffBuckets
     updates: {round: begin_round(), round_open: 'true'}
-    emits: [send_bucket_hashes]
-    desc: converge() starts a round from any state, Live included.
+    emits: [drop_held, send_bucket_hashes]
+    desc: >-
+      converge() starts a round from any state, Live included. A round
+      answers for everything before it: the master builds its answer after
+      this replica asked, so a diff reaches at least the sequence of every
+      changeset it had been sent by then, and a replay sends them again.
+      What is held is dropped, here and wherever a round starts
+      (RoundStartsHoldingNothing, formal/Sync.tla).
 
   - name: reset_called
     on: call_reset
@@ -260,7 +266,7 @@ transitions:
     from: [Handshake]
     to: DiffBuckets
     updates: {round: begin_round(), round_open: 'true'}
-    emits: [note_remote_seq, send_bucket_hashes]
+    emits: [note_remote_seq, drop_held, send_bucket_hashes]
 
   - name: hello_unexpected
     on: recv_hello
@@ -370,7 +376,7 @@ transitions:
       ok:
         to: DiffBuckets
         updates: {round: begin_round(), round_open: 'true', dirty: 'true'}
-        emits: [send_bucket_hashes]
+        emits: [drop_held, send_bucket_hashes]
         log: {level: Info, text: 'partial diff applied, starting next round'}
       refused: {to: same, emits: [rethrow]}
       rejected:
@@ -380,7 +386,7 @@ transitions:
             ok:
               to: DiffBuckets
               updates: {round: begin_round(), round_open: 'true', dirty: 'true', cleared: 'true'}
-              emits: [send_bucket_hashes]
+              emits: [drop_held, send_bucket_hashes]
             failed: {to: Error, emits: [rethrow]}
         - {to: Error, emits: [rethrow]}
       failed: {to: Error, emits: [rethrow]}
@@ -412,7 +418,7 @@ transitions:
             ok:
               to: DiffBuckets
               updates: {round: begin_round(), round_open: 'true', dirty: 'true', cleared: 'true'}
-              emits: [send_bucket_hashes]
+              emits: [drop_held, send_bucket_hashes]
             failed: {to: Error, emits: [rethrow]}
         - {to: Error, emits: [rethrow]}
       failed: {to: Error, emits: [rethrow]}
@@ -442,15 +448,18 @@ transitions:
     guard: 'msg.seq != seq + 1'
     to: DiffBuckets
     updates: {round: begin_round(), round_open: 'true'}
-    emits: [hold_changeset, send_bucket_hashes]
+    emits: [drop_held, send_bucket_hashes]
     log: {level: Info, text: 'a changeset skipped a sequence number (the master restarted, or one was lost); converging'}
     desc: >-
       This replica cannot continue the master's history by changesets: the
       one it needs was lost, or never existed (a restarted master's first
       sequence is a mark, which no changeset carries). Either way a round
       brings the rows over, and it is not a failure (Jevons, 2026-12-14:
-      every service restart was logged as a refusal). The changeset is
-      held, so if the missing one was only late, nothing is lost.
+      every service restart was logged as a refusal). The changeset is not
+      kept: the round's answer covers it. Held, it sat past the gap when
+      the replay's empty diff arrived, ahead of the changesets that fill
+      the gap, and sent the replica into a second round for every gap
+      (Gemini review, 2026-12-14).
 
   - name: changeset_apply
     on: recv_changeset
@@ -499,22 +508,26 @@ transitions:
     guard: 'msg.seq > seq + 1'
     to: DiffBuckets
     updates: {round: begin_round(), round_open: 'true'}
-    emits: [send_bucket_hashes]
+    emits: [drop_held, send_bucket_hashes]
     log: {level: Info, text: 'a held changeset is past a gap; converging'}
     desc: >-
       The replica went Live with a changeset held past a gap. Waiting for
       the next live changeset to report the gap waits forever when the
       master stops writing, with the replica Live on old rows and nothing
       that says so (Astra review, 2026-12-14; found again by TLC as
-      LiveHoldsNothing). A round brings the rows over at once. The
-      changeset stays held, so if the missing one was only late, nothing
-      is lost.
+      LiveHoldsNothing). A round brings the rows over at once, and answers
+      for what was held, which is dropped: kept, it filled the buffer and
+      turned away the changesets that would have closed the gap, round
+      after round (Gemini review, 2026-12-14).
 
   - name: held_later
     on: recv_held
     from: '*'
     to: same
-    desc: Not Live any more; it stays held until the replica is.
+    desc: >-
+      Not Live any more. Nothing reaches here while every step that leaves
+      Live from a release drops what is held or throws; it is what a
+      released changeset does if one ever does not.
 
   # ── ErrorMsg ────────────────────────────────────────────────────────
   - name: error_stale
@@ -530,7 +543,7 @@ transitions:
     guard: msg.resync_needed
     to: DiffBuckets
     updates: {round: begin_round(), round_open: 'true'}
-    emits: [send_bucket_hashes]
+    emits: [drop_held, send_bucket_hashes]
     log: {level: Info, text: 'the master reports rows changed outside its change capture; converging'}
     desc: >-
       Not a failure. Another connection committed to the master's database,
@@ -558,7 +571,7 @@ transitions:
       resolved:
         to: DiffBuckets
         updates: {round: begin_round(), round_open: 'true'}
-        emits: [send_bucket_hashes]
+        emits: [drop_held, send_bucket_hashes]
         log: {level: Info, text: 'the master changed its schema; adopted, converging'}
       unresolved:
         to: Error
@@ -580,7 +593,7 @@ transitions:
       resolved:
         to: DiffBuckets
         updates: {round: begin_round(), round_open: 'true'}
-        emits: [send_bucket_hashes]
+        emits: [drop_held, send_bucket_hashes]
         log: {level: Info, text: 'schema mismatch resolved; converging'}
       unresolved:
         to: Error
@@ -620,7 +633,7 @@ transitions:
     guard: 'msg.version_refusal && wire_version != base_version'
     to: DiffBuckets
     updates: {wire_version: base_version, round: '0', round_open: 'true'}
-    emits: [send_bucket_hashes]
+    emits: [drop_held, send_bucket_hashes]
     log: {level: Info, text: master refused the offered protocol version; offering the base version}
 
   - name: error_fatal

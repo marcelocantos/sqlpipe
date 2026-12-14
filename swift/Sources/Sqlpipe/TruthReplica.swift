@@ -137,7 +137,10 @@ public final class TruthReplica: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         var results: [[String: Any]] = []
         let colCount = sqlite3_column_count(stmt)
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            // A step that fails is not the end of the rows.
+            guard let more = stepRow(stmt) else { return nil }
+            if !more { break }
             var row: [String: Any] = [:]
             for i in 0..<colCount {
                 let name = String(cString: sqlite3_column_name(stmt, i))

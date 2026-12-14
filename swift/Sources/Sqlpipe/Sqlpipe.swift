@@ -43,6 +43,19 @@ public enum PeerState: UInt8, Sendable {
 
 // MARK: - Errors
 
+/// One step of a statement that reads rows: true for a row, false at the
+/// end of the rows, nil when the step failed. The only call of
+/// sqlite3_step in this package, and scripts/check-code.py refuses
+/// another: a step that fails is never the end of the rows, so no caller
+/// can hand back part of a result as the whole of it.
+func stepRow(_ stmt: OpaquePointer?) -> Bool? {
+    switch sqlite3_step(stmt) {
+    case SQLITE_ROW: return true
+    case SQLITE_DONE: return false
+    default: return nil
+    }
+}
+
 public enum SqlpipeError: LocalizedError, Sendable {
     case openFailed(String)
     case peerCreateFailed(String)
@@ -283,7 +296,10 @@ public final class SyncPeer: @unchecked Sendable {
         var results: [[String: Any]] = []
         let colCount = sqlite3_column_count(stmt)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            // A step that fails is not the end of the rows.
+            guard let more = stepRow(stmt) else { return nil }
+            if !more { break }
             var row: [String: Any] = [:]
             for i in 0..<colCount {
                 let name = String(cString: sqlite3_column_name(stmt, i))
