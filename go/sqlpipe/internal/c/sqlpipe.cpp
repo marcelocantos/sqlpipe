@@ -174,10 +174,15 @@ inline StmtGuard prepare_single(sqlite3* db, const std::string& sql) {
 // rule that listed the wrong shapes missed the ones nobody had thought of
 // (Gemini review, 2026-12-14).
 
-/// Step a statement expecting SQLITE_DONE, or throw.
+/// Step a statement expecting SQLITE_DONE. Cleanup paths check the
+/// status directly so that they can run without allocating an exception.
+inline int step_done(sqlite3_stmt* stmt) noexcept {
+    const int rc = sqlite3_step(stmt);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
 inline void step_done(sqlite3* db, sqlite3_stmt* stmt) {
-    int rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
+    if (step_done(stmt) != SQLITE_OK) {
         throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
     }
 }
@@ -10209,6 +10214,7 @@ struct QueryWatch::Impl {
         char open_sql[sizeof("SAVEPOINT ") + kNameSize];
         char commit_sql[sizeof("RELEASE ") + kNameSize];
         char rollback_sql[sizeof("ROLLBACK TO ") + kNameSize];
+        detail::StmtGuard open_stmt, commit_stmt;
 
         ReadTransaction() {
             char savepoint[kNameSize];
@@ -10219,22 +10225,41 @@ struct QueryWatch::Impl {
             sqlite3_snprintf(sizeof(rollback_sql), rollback_sql, "ROLLBACK TO %s", savepoint);
         }
 
-        static void checked(sqlite3* db, const char* sql, const char* doing) {
-            if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK) return;
+        // Use SQLite's reprepare on schema changes. Reset on every exit,
+        // including an interrupted SAVEPOINT or RELEASE.
+        static int run(sqlite3* db, const char* sql, detail::StmtGuard& cached) noexcept {
+            if (!cached.get()) {
+                sqlite3_stmt* raw = nullptr;
+                const auto rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
+                cached = detail::StmtGuard(raw);
+                if (rc != SQLITE_OK) return rc;
+            }
+            const auto rc = detail::step_done(cached.get());
+            const auto reset = sqlite3_reset(cached.get());
+            return rc == SQLITE_OK ? reset : rc;
+        }
+
+        static void checked(sqlite3* db, const char* sql, detail::StmtGuard& stmt,
+                            const char* doing) {
+            if (run(db, sql, stmt) == SQLITE_OK) return;
             throw Error(ErrorCode::QueryFailed,
                         std::string("subscriptions: ") + doing + ": " + sqlite3_errmsg(db));
         }
-        void begin(sqlite3* db) const { checked(db, open_sql, "starting a read transaction"); }
-        void end(sqlite3* db) const {
-            checked(db, commit_sql, "committing the read transaction");
+        void begin(sqlite3* db) { checked(db, open_sql, open_stmt, "starting a read transaction"); }
+        void end(sqlite3* db) {
+            checked(db, commit_sql, commit_stmt, "committing the read transaction");
         }
-        bool abandon(sqlite3* db) const noexcept {
+        bool abandon(sqlite3* db) noexcept {
             // SQLite ends a transaction itself after some errors.
             if (sqlite3_get_autocommit(db) != 0) return true;
             if (sqlite3_exec(db, rollback_sql, nullptr, nullptr, nullptr) == SQLITE_OK) {
-                sqlite3_exec(db, commit_sql, nullptr, nullptr, nullptr);
+                run(db, commit_sql, commit_stmt);
             }
             return sqlite3_get_autocommit(db) != 0;
+        }
+        void clear() noexcept {
+            open_stmt = {};
+            commit_stmt = {};
         }
     } reading;
     /// How often a notify starts over because the schema moved while it
@@ -10379,6 +10404,7 @@ struct QueryWatch::Impl {
         }
         pending.erase(id);
         subscriptions.erase(it);
+        if (subscriptions.empty()) reading.clear();
     }
 
     void register_subscription(Subscription sub, const detail::SchemaMap* latest) {
@@ -11587,7 +11613,7 @@ struct Database::Impl {
 #endif
 
     ~Impl() {
-        if (owns_db && db) sqlite3_close(db);
+        if (owns_db && db) sqlite3_close_v2(db);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
         if (owns_pg && pg) PQfinish(pg);

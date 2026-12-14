@@ -225,7 +225,10 @@ TEST_CASE("seventh review: recovery never ends a replacement application transac
         sqlite3_progress_handler(a.db, 0, nullptr, nullptr);
         sqlite3_trace_v2(a.db, 0, nullptr, nullptr);
         CHECK(threw == interrupt);
-        if (empty) watch.unsubscribe(id);
+        if (empty) {
+            watch.unsubscribe(id);
+            CHECK(sqlite3_next_stmt(a.db, nullptr) == nullptr);
+        }
         if (sqlite3_get_autocommit(a.db) == 0) {
             if (empty) CHECK_THROWS_AS(watch.notify({}), Error);
             a.exec("ROLLBACK");
@@ -914,6 +917,7 @@ struct World {
         bool attached = false;  // a second database, and a subscription that reads it
         bool unread = false;    // or none that does: its schema is still asked for
         bool changesets = false;  // notify with the changeset of the rows changed
+        bool cold = false;        // first notify also prepares the transaction statements
     };
     Options options;
     std::optional<TempDir> dir;
@@ -975,7 +979,7 @@ struct World {
         if (options.attached && !options.unread) {
             subscribe("SELECT v FROM other.x", false);             // analysed every notify
         }
-        told.take(watch->notify({"t", "u"}));
+        if (!options.cold) told.take(watch->notify({"t", "u"}));
     }
 
     ~World() {
@@ -1408,6 +1412,8 @@ TEST_CASE("seventh oracle: notify and its retry withstand allocation failures") 
             inject_each({.files = true, .attached = true, .unread = true}, step, kind, inventory);
         }
         inject_each({.files = true, .attached = true, .changesets = true},
+                    Step::Rows, kind, inventory);
+        inject_each({.files = true, .attached = true, .unread = true, .cold = true},
                     Step::Rows, kind, inventory);
     }
     CHECK(inventory.cpp_points > 0);
