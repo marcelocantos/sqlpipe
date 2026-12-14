@@ -48,6 +48,10 @@ need() {
 python3 scripts/check-docs.py
 python3 scripts/check-principles.py
 
+echo "→ npm publish path: nothing ambient reaches the registry"
+python3 scripts/tests/test_publish_npm.py
+echo "✓ npm publish path"
+
 echo "→ session machines generated from machines/*.yaml"
 (cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)
 
@@ -119,13 +123,15 @@ if need wasm emcc node; then
     cv wasm
     (
         cd web
-        if [ ! -x node_modules/.bin/tsc ]; then npm ci; fi
+        if [ ! -x node_modules/.bin/tsc ]; then npm ci --ignore-scripts; fi
         npm audit --audit-level=high
         ./node_modules/.bin/tsc
         node test-ffi.mjs
         node dist/test/smoke.test.js
     )
     ./scripts/check-npm-package.sh
+    echo "→ npm publish, real build, stand-in registry"
+    SQLPIPE_PUBLISH_E2E=1 python3 scripts/tests/test_publish_npm.py RealBuild
     echo "✓ wasm"
     ran wasm
 fi

@@ -121,27 +121,42 @@ git push origin go/sqlpipe/v<VERSION>
 Required for `go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v<VERSION>`
 (subdirectory modules need path-prefixed tags).
 
-After the GitHub release exists and `git fetch --tags` has run, publish
-the npm package while HEAD is still that exact tag. This is part of the
-release, and a failure here fails the release:
+The npm package is part of the release, in two steps. A failure in
+either fails the release:
 
 ```sh
-make publish-npm
-# VERSION must equal the tag; omit it to use the tag.
-make publish-npm VERSION=<VERSION>
+make publish-npm-preflight VERSION=<VERSION>  # before `gh release create`
+make publish-npm VERSION=<VERSION>            # after it
 ```
 
-`scripts/publish-npm.sh` takes the version from
-`git describe --tags --exact-match HEAD` (leading `v` removed). It
-refuses a dirty tree, an untagged HEAD, or a `web/package.json` or
-`dist/sqlpipe.h` `SQLPIPE_VERSION` that disagrees with that tag. It
-then rebuilds `web/dist` from scratch and runs `npm publish` for
-`@marcelocantos/sqlpipe`. The token is the macOS keychain item
-`sqlpipe-npm-publish` (account `marcelocantos`), limited to that
-package. The script never writes the token to a file and never exports
-it. It exits non-zero when the keychain item is missing or `npm publish`
-fails. A registry version string equal to the tag is success, so a
-retry after a partial release does not publish again.
+`VERSION` has no leading `v` and must be given on the command line.
+The `/release` skill does not run these yet; run them at those two points.
+
+`scripts/publish-npm.py` holds to one rule: nothing ambient reaches the
+registry. It builds `@marcelocantos/sqlpipe` in a fresh checkout of the
+commit that origin's tag `v<VERSION>` names, with tools that are handed a
+short allowed list of environment variables and with npm reading only the
+configuration the script writes. The environment (`NPM_CONFIG_*`, `GIT_*`,
+`NODE_OPTIONS`), local tags, and the working tree with its ignored build
+output therefore cannot change what is published or where it goes. A dirty
+working tree neither blocks a publish nor leaks into one. It trusts `PATH`,
+`HOME`, itself, and this checkout's `origin` remote.
+
+The tarball that `scripts/check-npm-package.sh` installed and ran is the
+file that is published. Success is the registry listing the version, read
+back after `npm publish`; a registry that already lists it is success too,
+so a retry after a partial release does not publish again. The preflight
+checks the tip of origin's default branch, which is what the release will
+tag: its version strings, the tools, and the keychain item.
+
+The token is the macOS keychain item `sqlpipe-npm-publish` (account
+`marcelocantos`), limited to that package. It is read after the package
+has been built and checked, given to `npm publish` alone, and never
+written to a file, an argument or the output.
+
+`scripts/tests/test_publish_npm.py` holds each of these as a test and runs
+in the gate: against stand-in tools always, and against the real build
+(stand-in registry only) in the wasm stage.
 
 Releases go through the `/release` skill; do not hand-roll.
 

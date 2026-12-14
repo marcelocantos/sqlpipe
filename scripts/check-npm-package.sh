@@ -6,23 +6,43 @@
 # project, and run a program that imports it by name. Catches a package
 # that works in the repository only because of files outside it.
 #
+# Usage: scripts/check-npm-package.sh [directory]
+# Given a directory, the tarball that passed is left there.
+# scripts/publish-npm.py publishes that file, so what ships is what ran.
+#
 # Needs `cv wasm` and web/node_modules/.bin/tsc to have run
 # (scripts/gate.sh does both). Copies LICENSE and NOTICE in first;
 # both names are gitignored under web/.
 set -euo pipefail
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [directory to leave the tarball in]" >&2
+    exit 2
+fi
+keep="${1:-}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# npm and node get this environment and this configuration, whatever the
+# caller has set: no lifecycle scripts, no NPM_CONFIG_*, no NODE_OPTIONS.
+clean() { env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" "$@"; }
+printf 'registry=https://registry.npmjs.org/\n' > "$work/npmrc"
+npm_flags=(--ignore-scripts --userconfig "$work/npmrc" --globalconfig /dev/null)
+
+# Remove first: either name could be a stale link to somewhere else.
+rm -f "$root/web/LICENSE" "$root/web/NOTICE"
 cp "$root/LICENSE" "$root/web/LICENSE"
 cp "$root/NOTICE" "$root/web/NOTICE"
-(cd "$root/web" && npm pack --silent --pack-destination "$work" >/dev/null)
+(cd "$root/web" && clean npm pack --silent "${npm_flags[@]}" \
+    --pack-destination "$work" >/dev/null)
 tarball="$(ls "$work"/marcelocantos-sqlpipe-*.tgz)"
 
+listing="$work/listing"
+tar -tzf "$tarball" > "$listing"
 for required in package/LICENSE package/NOTICE \
                 package/dist/index.js package/dist/index.d.ts \
                 package/dist/sqlpipe.mjs package/dist/sqlpipe.wasm; do
-    if ! tar -tzf "$tarball" | grep -qx "$required"; then
+    if ! grep -qx "$required" "$listing"; then
         echo "error: the npm package lacks ${required#package/}" >&2
         exit 1
     fi
@@ -31,12 +51,16 @@ done
 mkdir "$work/app"
 cd "$work/app"
 printf '{"name":"app","private":true,"type":"module"}\n' >package.json
-npm install --silent --no-audit --no-fund --offline "$tarball"
+clean npm install --silent --no-audit --no-fund --offline "${npm_flags[@]}" "$tarball"
 cp "$root/web/test-package.mjs" "$root/web/quickstart.mjs" .
-node test-package.mjs
+clean node test-package.mjs
 # The README's quick start, as a user would run it.
-if ! node quickstart.mjs | grep -q "hello"; then
+if ! clean node quickstart.mjs | grep -q "hello"; then
     echo "error: web/quickstart.mjs did not print the replicated row" >&2
     exit 1
 fi
 echo "quick start: ok"
+
+if [ -n "$keep" ]; then
+    cp "$tarball" "$keep/"
+fi

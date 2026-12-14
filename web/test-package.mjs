@@ -5,9 +5,15 @@
 // installed the packed tarball. It imports the package by name, so it
 // passes only if the tarball carries everything createSqlpipe() loads.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createSqlpipe, ReplicaState } from '@marcelocantos/sqlpipe';
 
 const sp = await createSqlpipe();
+// A stale Wasm object linked into a newer package would say otherwise.
+const installed = JSON.parse(readFileSync(
+  new URL('./node_modules/@marcelocantos/sqlpipe/package.json', import.meta.url), 'utf8'));
+assert.equal(sp.version, installed.version,
+  'the Wasm module and package.json disagree about the version');
 const masterDb = sp.openDatabase(':memory:');
 const replicaDb = sp.openDatabase(':memory:');
 const schema = 'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)';

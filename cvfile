@@ -115,7 +115,7 @@ web/dist/sqlpipe.mjs: $wasm_objs
 build/wasm/sqlpipe_wapi.o: web/sqlpipe_wapi.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
     em++ -std=c++23 $wasm_cxxflags $incflags -c $input -o $target
 
-build/wasm/sqldeep_wapi.o: web/sqldeep_wapi.cpp
+build/wasm/sqldeep_wapi.o: web/sqldeep_wapi.cpp dist/sqlpipe.h
     em++ -std=c++23 $wasm_cxxflags $incflags -c $input -o $target
 
 build/wasm/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h

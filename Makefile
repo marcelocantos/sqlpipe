@@ -3,7 +3,7 @@
 # is an optional extra OS check.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
-.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm
+.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm publish-npm-preflight
 
 gate:
 	/bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
@@ -47,9 +47,26 @@ security:
 	cd go/sqlpipe && GOWORK=off govulncheck ./...
 	cd web && npm audit --audit-level=high
 
-# /release runs this after the GitHub release, the Go module tag, and
-# git fetch --tags, while HEAD is that exact tag. A non-zero status
-# fails the release. The token stays in the keychain.
-# VERSION, when set, must be that tag without the leading v.
+# A release runs publish-npm-preflight before the GitHub release is
+# created and publish-npm after. Neither reads this working tree: see
+# scripts/publish-npm.py. A non-zero status fails the release.
+#
+# VERSION is the release version without the leading v. It must be given
+# on the command line, so a VERSION left in the environment cannot pick
+# the release. The recipe hands it over as the shell's $VERSION, not as
+# make text, so nothing in it is run by the shell.
+npm_usage = @echo "usage: make $@ VERSION=<x.y.z>  (on the command line, no leading v)" >&2; exit 2
+
 publish-npm:
-	./scripts/publish-npm.sh $(VERSION)
+ifeq ($(origin VERSION),command line)
+	python3 -I scripts/publish-npm.py "$$VERSION"
+else
+	$(npm_usage)
+endif
+
+publish-npm-preflight:
+ifeq ($(origin VERSION),command line)
+	python3 -I scripts/publish-npm.py --preflight "$$VERSION"
+else
+	$(npm_usage)
+endif
