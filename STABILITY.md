@@ -328,15 +328,15 @@ Eligible: 2027-04-12.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.39.0. Items annotated with stability assessments.
+Snapshot as of v0.40.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.39.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.40.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
-| `SQLPIPE_VERSION_MINOR` | `39` | **Stable** |
+| `SQLPIPE_VERSION_MINOR` | `40` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
 | `SQLDEEP_VERSION` | `"0.23.0"` | **Stable** (bundled) |
 | `SQLIFT_VERSION` | `"0.19.0"` | **Stable** (bundled) |
