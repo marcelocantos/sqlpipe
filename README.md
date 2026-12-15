@@ -679,11 +679,11 @@ with literals (`=`, `<`, `IN (...)`, `BETWEEN`, `IS NULL`, joined by
 `GROUP BY`, any function or expression, a view, a subquery, a compound,
 `USING`, an outer join, a self-join, an order with ties) is
 re-evaluated on every change to a table it reads; an index on the
-compared column keeps that cheap. A query that calls an application's
-function, one like `random()`, or a date or time function, is evaluated
-at every notification. When the schema changes under a subscription it
-is rebuilt and delivered again; a query the new schema cannot run throws
-`QueryFailed`. A batch-wide failure publishes no results and owes every
+compared column keeps that cheap. A healthy query that calls an
+application's function, one like `random()`, or a date or time function
+is evaluated at every notification. A schema change rebuilds subscriptions
+and delivers their results again. A query the new schema cannot run
+throws `QueryFailed`. A batch-wide failure publishes no results and owes every
 subscription an evaluation at the next notify. The watch closes its own
 read statements even while the caller's progress handler keeps cancelling.
 Clear the fault and call `notify({})` to retry. SQLite itself can roll back
@@ -882,10 +882,11 @@ loss of best-effort bucket hashes recovered by `converge()`, reliable
 changeset reorder rejected without applying, nested-subquery and
 scalar-subquery invalidation, a scalar override after the replication
 peer objects are destroyed (`fault-suite: scalar override after peer
-closure matches a direct query`), query prepare and `sqlite3_step`
-failure (`ErrorCode::QueryFailed`, no partial result, result hash and
-pending initial delivery left in place, repair delivers), slow-consumer
-coalescing, cancellation, database close, and explicit peer resubscribe.
+closure matches a direct query`), query prepare failure
+(`ErrorCode::QueryFailed`) and query-local `sqlite3_step` failure
+(diagnostic without partial rows, hash invalidated, repair delivers even
+if the original rows are restored), slow-consumer coalescing, cancellation,
+database close, and explicit peer resubscribe.
 Expected rows come from a replay of the committed write log. Expected
 payloads come from a direct query.
 

@@ -190,6 +190,7 @@ sqlpipe_error sqlpipe_replica_hello(sqlpipe_replica* r, sqlpipe_buf* out);
 
 // Returns encoded HandleResult:
 //   [u32 msg_count][msgs...][u32 change_count][changes...][u32 sub_count][subs...]
+// Query errors append [u32 failure_count][(u64 subscription_id, string message)...].
 sqlpipe_error sqlpipe_replica_handle_message(
     sqlpipe_replica* r,
     const uint8_t* msg_data, size_t msg_len,
@@ -270,12 +271,13 @@ void sqlpipe_peer_free(sqlpipe_peer* p);
 sqlpipe_error sqlpipe_peer_start(sqlpipe_peer* p, sqlpipe_buf* out);
 sqlpipe_error sqlpipe_peer_flush(sqlpipe_peer* p, sqlpipe_buf* out);
 
-// Subscribe to a query on the peer's replica side. Returns encoded QueryResult.
+// Subscribe to a query on the peer's replica side. Returns the subscription ID.
 sqlpipe_error sqlpipe_peer_subscribe(sqlpipe_peer* p, const char* sql, uint64_t* out);
 sqlpipe_error sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id);
 
 // Returns encoded PeerHandleResult:
-//   [u32 msg_count][pmsgs...][u32 change_count][changes...]
+//   [u32 msg_count][pmsgs...][u32 change_count][changes...][u32 sub_count][subs...]
+// Query errors append the same optional trailer as HandleResult.
 sqlpipe_error sqlpipe_peer_handle_message(
     sqlpipe_peer* p,
     const uint8_t* msg_data, size_t msg_len,
@@ -297,7 +299,8 @@ sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out);
 void sqlpipe_query_watch_free(sqlpipe_query_watch* watch);
 sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* watch, const char* sql, sqlpipe_buf* out);
 sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
-// Encoded [u32 count][QueryResult...]. Only changed results are returned.
+// Encoded [u32 count][QueryResult...] for delivered results, followed by the
+// same optional query error trailer as HandleResult.
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 
 // ── Database utilities ──────────────────────────────────────────

@@ -590,9 +590,9 @@ namespace sqlpipe {
 /// Standalone query subscription engine for a single sqlite3* handle.
 ///
 /// Monitors registered SQL queries and detects when their results change.
-/// Result-change detection uses FNV-1a hashing — queries are only reported
-/// as changed when the actual result set differs, not on every call to
-/// notify().
+/// Result-change detection uses FNV-1a hashing to suppress repeat results.
+/// The first successful result after a query failure is delivered even if
+/// it matches the last good result.
 ///
 /// Usage:
 ///   QueryWatch w(db);
@@ -603,15 +603,16 @@ namespace sqlpipe {
 /// Delivery is synchronous backpressure. `notify` evaluates and returns
 /// before the caller continues, and the watch keeps no queue of pending
 /// payloads (structural bound: zero buffered results). A slow consumer
-/// stalls the caller; it does not accumulate results. Unchanged hashes
-/// are omitted. Latest-state delivery may therefore skip intermediate
+/// stalls the caller; it does not accumulate results. Latest-state
+/// delivery may therefore skip intermediate
 /// results when the caller applies a burst and notifies once
 /// (`Replica::handle_messages` does that). This is not exactly-once
 /// event delivery.
 ///
-/// Evaluation failure (typically `ErrorCode::QueryFailed`) publishes nothing,
-/// and does not advance the last successful result hash. The next
-/// `notify` retries. An empty vector means "unchanged", never "failed".
+/// A query-local failure is available in failures() alongside any healthy
+/// results. An empty result vector can accompany query diagnostics.
+/// A batch-wide failure throws without publishing and leaves every
+/// subscription owed an evaluation.
 ///
 /// Does NOT own the sqlite3* handle.
 class QueryWatch {
@@ -647,10 +648,11 @@ public:
     void unsubscribe(SubscriptionId id);
 
     /// Re-evaluate subscriptions that depend on any of the given tables.
-    /// Returns results only for subscriptions whose output actually changed.
+    /// Returns initial, changed, and recovered results.
     ///
     /// An error reading one query's rows is reported in failures().
-    /// Healthy results publish with that error after the read commits.
+    /// Healthy results publish with that error after the watch closes any
+    /// read statements it opened to pin the snapshot.
     /// The failed query is retried on invalidation of its tables or schema.
     /// A batch-wide failure (for example, a locked file, interrupt, allocation
     /// failure, or invalid schema) throws, resets statements and owes every

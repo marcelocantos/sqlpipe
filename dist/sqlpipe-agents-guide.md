@@ -189,9 +189,14 @@ transport disconnects and stalls; the core has no timeout.
 
 `subscription_count()` reports active registrations on Database,
 QueryWatch, Replica, and Peer. Delivery is synchronous and may coalesce
-intermediate results into the latest state. QueryWatch evaluation errors
-throw `QueryFailed`, publish nothing, and preserve retry state. Repair the
-query/data and notify again; an empty result vector means unchanged.
+intermediate results into the latest state. Query-local errors appear in
+`QueryWatch::failures()` or the Replica or Peer handle result's
+`subscription_failures` alongside healthy results. When the failed
+query's tables or schema change, its first successful result is delivered
+even if the rows match its last good result. A batch-wide fault throws
+without publishing and owes every subscription an evaluation. The watch
+closes its own SQLite read statements even under held cancellation.
+Clear the fault and call `notify({})` on the watch to retry.
 
 ### Optional Postgres integration
 
