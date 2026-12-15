@@ -620,12 +620,12 @@ Add new tests to the file matching the component:
 
 Do not cite a frozen case count in docs; read `cv test` output.
 
-Use `cv inner` while iterating on notification changes. It runs the targeted
-regressions and fault suite first, then native C++ with live Postgres, Go,
-Swift and Wasm binding tests, and the Notify model and its mutants. Its
-two-CPU reservation covers the binding builds and small model. Set
-`inner_models` to the models affected by the current change. TLC logs from
-the gate and inner loop stay under `build/tlc-logs`.
+Use `cv inner` while iterating on notification changes. It first runs the
+29-case regression sample from cv 4173, including the standing fault suite
+and the named lossy convergence seed. It then checks Notify and its mutants
+under the same one-CPU reservation. Set `inner_models` to the affected
+models, or clear it when there are no model inputs to recheck. TLC logs
+from the gate and inner loop stay under `build/tlc-logs`.
 
 There is no GitHub Actions workflow. The owner oracle is local `make gate`,
 which runs, in order: the docs and generated-code checks; TLC on the

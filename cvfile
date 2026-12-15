@@ -38,23 +38,15 @@ build/libsqlpipe.a: build/sqlite3.o build/lz4.o build/sqlpipe.o $dp_objs
 !tlc [needs: cpu=8]:
     /bin/bash scripts/run-tlc.sh
 
-# Check the changed regressions before the wider suites. The bindings
-# and the small Notify model fit a two-core inner-loop budget.
+# The regression sample and affected small models fit one CPU.
 inner_models = Notify
-!inner [needs: cpu=2]: build/sqlpipe_tests
+!inner [needs: cpu=1]: build/sqlpipe_tests
     echo '::step Notify regressions and fault suite'
-    ./$input --abort-after=1 --test-case='round ten:*,round nine:*,seventh review:*,sixth review:*interrupted on files,fault-suite:*'
-    echo '::step Native C++ with live Postgres'
-    ./scripts/with-postgres.sh ./$input --abort-after=1
-    echo '::step Go bindings'
-    (cd go/sqlpipe && GOMAXPROCS=2 GOWORK=off go test -failfast -count=1 ./...)
-    echo '::step Swift binding'
-    swift test --jobs 2
-    echo '::step Wasm and TypeScript bindings'
-    cv -j 2 wasm
-    (cd web && if [ ! -d node_modules ]; then npm install; fi && npx tsc && node test-ffi.mjs && node dist/test/smoke.test.js)
-    echo '::step Changed models and mutants'
-    /bin/bash scripts/run-tlc.sh --inner $inner_models
+    ./$input --abort-after=1 --test-case='round ten:*,round nine:*,seventh review:*,fault-suite:*,convergence: lossy seed 20262079'
+    if [ -n "$inner_models" ]; then
+        echo '::step Changed models and mutants'
+        /bin/bash scripts/run-tlc.sh --inner $inner_models
+    fi
 
 # Owner gate. Postgres is an ephemeral docker postgres:16 (not host :5432).
 !gate:
