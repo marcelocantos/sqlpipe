@@ -1,12 +1,12 @@
 # Copyright 2026 The sqlpipe Authors
 # SPDX-License-Identifier: Apache-2.0
 #
-# QueryWatch and Database share this lifecycle. The executor uses a named
-# outermost SQLite savepoint as the transaction's identity, stages into a
-# private value, and serializes callback dispatch.
+# QueryWatch and Database share this lifecycle. Only active evaluation
+# can hold a watch-owned SQLite read snapshot. Both success and failure
+# release the read statements before returning to Idle or dispatching.
 name: Notify
 initial: Idle
-states: [Idle, Registering, RegisteringDuringDispatch, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded]
+states: [Idle, Registering, RegisteringDuringDispatch, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering]
 reject_unhandled: true
 inline_commands: true
 
@@ -16,12 +16,11 @@ vars:
 
 input:
   acquire: {type: bool, desc: SQLite is in autocommit and a read transaction is needed}
-  autocommit: {type: bool, desc: SQLite is in autocommit after explicit recovery}
 
 commands:
-  acquire_read: {desc: start the watch's own named read transaction}
-  commit_read: {desc: release the watch's outermost savepoint}
-  abort_read: {desc: attempt cleanup using the watch's savepoint name}
+  acquire_read: {desc: pin the read snapshot with watch-owned statements}
+  release_read: {desc: close every watch-owned read statement before publishing}
+  discard_read: {desc: finalize every watch-owned read statement without stepping SQL}
   record_query_failure: {desc: stage a failure for this query while continuing the batch}
   defer_notify: {desc: combine these invalidations with the follow-up reading after dispatch}
   evaluate_deferred: {desc: evaluate the combined invalidations now that dispatch has finished}
@@ -34,9 +33,9 @@ events:
   write: {desc: an application write through Database}
   request_notify: {desc: Database was asked to notify}
   evaluate: {desc: start a watch evaluation}
-  acquired: {desc: opening the named read transaction succeeded}
+  acquired: {desc: pinning the read snapshot succeeded}
   staged: {desc: the new analysis and results are staged}
-  ended: {desc: the watch's read transaction committed}
+  ended: {desc: the watch's read statements are closed}
   published: {desc: publication installed all staged state}
   dispatch: {desc: start the Database callback batch}
   dispatched: {desc: the callback batch was attempted in order}
@@ -44,8 +43,6 @@ events:
   callback_failed: {desc: one callback threw while consuming its result}
   fault: {desc: fallible work for the whole batch failed}
   recovered: {desc: no watch read transaction remains to be cleaned up}
-  cleanup_failed: {desc: SQLite refused cleanup of the watch's read transaction}
-  restore: {desc: check for autocommit after failed cleanup}
 
 transitions:
   - {name: start_registration, on: register_query, from: [Idle], to: Registering}
@@ -58,9 +55,9 @@ transitions:
     to: Dispatching
     updates: {deferred: 'true'}
   - {name: fail_registration_during_dispatch, on: registration_failed, from: [RegisteringDuringDispatch], to: Dispatching}
-  - {name: remove, on: remove_query, from: [Idle, Stranded], to: same}
-  - {name: accept_write, on: write, from: [Idle, Dispatching, Stranded], to: same}
-  - {name: accept_notify, on: request_notify, from: [Idle, Stranded], to: same}
+  - {name: remove, on: remove_query, from: [Idle], to: same}
+  - {name: accept_write, on: write, from: [Idle, Dispatching], to: same}
+  - {name: accept_notify, on: request_notify, from: [Idle], to: same}
   - name: defer
     on: request_notify
     from: [Dispatching]
@@ -78,7 +75,7 @@ transitions:
   - {name: stage_owned, on: acquired, from: [Acquiring], to: StagingOwned}
   - {name: stage_query_failure, on: query_failed, from: [Staging, StagingOwned], to: same, emits: [record_query_failure]}
   - {name: finish_staging, on: staged, from: [Staging], to: Publishing}
-  - {name: end_read, on: staged, from: [StagingOwned], to: Ending, emits: [commit_read]}
+  - {name: end_read, on: staged, from: [StagingOwned], to: Ending, emits: [release_read]}
   - {name: finish_read, on: ended, from: [Ending], to: Publishing}
   - {name: finish_publication, on: published, from: [Publishing], to: Idle, updates: {owe_all: 'false'}}
   - {name: start_dispatch, on: dispatch, from: [Idle], to: Dispatching}
@@ -96,7 +93,7 @@ transitions:
     from: [Acquiring, StagingOwned, Ending]
     to: Recovering
     updates: {owe_all: 'true'}
-    emits: [abort_read]
+    emits: [discard_read]
   - name: fail_without_read
     on: fault
     from: [Staging]
@@ -105,5 +102,3 @@ transitions:
   - {name: report_callback_failure, on: callback_failed, from: [Dispatching], to: same}
   - {name: fail_dispatch, on: fault, from: [Dispatching], to: same, updates: {owe_all: 'true'}}
   - {name: finish_recovery, on: recovered, from: [Recovering], to: Idle}
-  - {name: strand, on: cleanup_failed, from: [Recovering], to: Stranded}
-  - {name: restore, on: restore, from: [Stranded], guard: msg.autocommit, to: Idle}

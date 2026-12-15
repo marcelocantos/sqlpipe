@@ -10,13 +10,13 @@
 // each was told) one piece at a time, between steps that can fail. The
 // rule (QueryWatch::Impl::evaluate_invalidated in dist/sqlpipe.cpp): a
 // notify stages everything, ends its read transaction and checks that,
-// and only then publishes; a failure anywhere publishes nothing, rolls
-// the read transaction back and leaves every subscription owed.
+// and only then publishes; a batch failure releases the snapshot and
+// leaves every subscription owed.
 //
 // The oracle replays the same operation from the same fixture for every
 // fault. The progress handler, statement trace, SQL function and allocator
 // hooks count the fault sites on the operation itself. A failed run also
-// inventories its cleanup and, separately, the next notify's recovery.
+// inventories the next notify's recovery.
 // Principles: docs/principles.md.
 #include <doctest.h>
 #include <sqlpipe.h>
@@ -208,58 +208,6 @@ std::int64_t value(const QueryResult& result) {
     return std::get<std::int64_t>(result.rows.at(0).at(0));
 }
 
-bool is_commit(const char* sql) {
-    return std::strcmp(sql, "COMMIT") == 0 || std::strncmp(sql, "RELEASE ", 8) == 0;
-}
-
-TEST_CASE("seventh review: recovery never ends a replacement application transaction") {
-    for (bool empty : {false, true}) {
-        CAPTURE(empty);
-        DB a;
-        a.exec(kSetup);
-        QueryWatch watch(a.db);
-        const auto id = watch.subscribe(kLookup);
-        watch.notify({"t"});
-        a.exec("UPDATE t SET v = 2");
-        bool interrupt = false;
-        sqlite3_trace_v2(a.db, SQLITE_TRACE_STMT, [](unsigned, void* p, void*, void* sql) {
-            if (is_commit(static_cast<const char*>(sql))) *static_cast<bool*>(p) = true;
-            return 0;
-        }, &interrupt);
-        sqlite3_progress_handler(a.db, 1, [](void* p) -> int {
-            return *static_cast<bool*>(p);
-        }, &interrupt);
-        bool threw = false;
-        try {
-            watch.notify({"t"});
-        } catch (const Error&) {
-            threw = true;
-        }
-        sqlite3_progress_handler(a.db, 0, nullptr, nullptr);
-        sqlite3_trace_v2(a.db, 0, nullptr, nullptr);
-        CHECK(threw == interrupt);
-        if (empty) {
-            watch.unsubscribe(id);
-            CHECK(sqlite3_next_stmt(a.db, nullptr) == nullptr);
-        }
-        if (sqlite3_get_autocommit(a.db) == 0) {
-            if (empty) CHECK_THROWS_AS(watch.notify({}), Error);
-            a.exec("ROLLBACK");
-        }
-        a.exec("BEGIN; UPDATE t SET v = 3");
-        try {
-            watch.notify({"t"});
-        } catch (const Error& e) {
-            CHECK(std::string(e.what()).find("restore autocommit") != std::string::npos);
-        }
-        CHECK(sqlite3_get_autocommit(a.db) == 0);
-        CHECK(value(query(a.db, kLookup)) == 3);
-        CHECK(a.tries("ROLLBACK"));
-        CHECK(value(query(a.db, kLookup)) == 2);
-        CHECK_NOTHROW(watch.notify({}));
-    }
-}
-
 TEST_CASE("seventh review: SQL that replaces the read transaction keeps its own transaction") {
     DB db;
     db.exec(kSetup);
@@ -270,10 +218,10 @@ TEST_CASE("seventh review: SQL that replaces the read transaction keeps its own 
             auto& c = *static_cast<Context*>(sqlite3_user_data(result));
             if (c.armed) {
                 c.armed = false;
-                if (sqlite3_get_autocommit(c.db.db) == 0) {
-                    c.rc = sqlite3_exec(c.db.db, "ROLLBACK; BEGIN; UPDATE t SET v = 3",
-                                        nullptr, nullptr, nullptr);
-                }
+                const char* sql = sqlite3_get_autocommit(c.db.db)
+                    ? "BEGIN; UPDATE t SET v = 3"
+                    : "ROLLBACK; BEGIN; UPDATE t SET v = 3";
+                c.rc = sqlite3_exec(c.db.db, sql, nullptr, nullptr, nullptr);
             }
             sqlite3_result_int(result, 1);
         }, nullptr, nullptr) == SQLITE_OK);
@@ -286,13 +234,9 @@ TEST_CASE("seventh review: SQL that replaces the read transaction keeps its own 
     } catch (const Error&) {
     }
     CHECK(context.rc == SQLITE_OK);
-    // v0.39.0 did not start a read transaction, so the function did not
-    // replace one. On versions that do, the function's write remains
-    // private and the application can roll it back.
-    if (sqlite3_get_autocommit(db.db) == 0) {
-        CHECK(value(query(db.db, kLookup)) == 3);
-        CHECK(db.tries("ROLLBACK"));
-    }
+    REQUIRE(sqlite3_get_autocommit(db.db) == 0);
+    CHECK(value(query(db.db, kLookup)) == 3);
+    CHECK(db.tries("ROLLBACK"));
     CHECK(value(query(db.db, kLookup)) == 1);
     CHECK_NOTHROW(watch.notify({}));
 }
@@ -524,10 +468,62 @@ TEST_CASE("round nine: a deferred initial evaluation that fails removes its regi
         CHECK_THROWS_AS(db.exec("UPDATE t SET v = 2"), Error);
         CHECK(seen == 2);
         CHECK(db.subscription_count() == 2);
+        REQUIRE(rejected);
+        const auto cause = rejected->failure();
+        REQUIRE(cause);
+        CHECK_THROWS_WITH(std::rethrow_exception(cause),
+                          batch_failure ? "subscription query: interrupted"
+                                        : "subscription query: initial query failed");
         CHECK(std::string_view(database_notify_state(db)) == "Idle");
         CHECK_NOTHROW(db.exec("UPDATE t SET v = 3"));
         CHECK(seen == 3);
     }
+}
+
+TEST_CASE("round ten: Database preserves query and callback exceptions from one batch") {
+    Database db(":memory:");
+    db.exec(kSetup);
+    auto bad = db.subscribe("SELECT abs(v) FROM u", [](const QueryResult&) {});
+    auto callback = db.subscribe(kLookup, [](const QueryResult& r) {
+        if (value(r) == 2) throw std::runtime_error("callback error");
+    });
+    try {
+        db.exec("BEGIN; UPDATE t SET v = 2; UPDATE u SET v = -9223372036854775808; COMMIT");
+        FAIL("the batch had two failures");
+    } catch (const NotificationError& e) {
+        REQUIRE(e.failures().size() == 2);
+        CHECK(e.failures()[0].cause == bad.failure());
+        CHECK(e.failures()[1].cause == callback.failure());
+        CHECK_THROWS_WITH(std::rethrow_exception(e.failures()[0].cause), "subscription query: integer overflow");
+        CHECK_THROWS_WITH(std::rethrow_exception(e.failures()[1].cause), "callback error");
+    }
+    std::int64_t seen = 0;
+    auto healthy = db.subscribe("SELECT v FROM t", [&](const QueryResult& r) { seen = value(r); });
+    CHECK(seen == 2);
+    CHECK(bad.failure());
+    db.exec("UPDATE u SET v = 3");
+    CHECK_FALSE(bad.failure());
+}
+
+TEST_CASE("round ten: registration publishes owed work without throwing for a failing neighbour") {
+    Database db(":memory:");
+    db.exec(kSetup);
+    auto bad = db.subscribe("SELECT abs(v) FROM u", [](const QueryResult&) {});
+    CHECK_THROWS_AS(db.exec("UPDATE u SET v = -9223372036854775808"), Error);
+    const auto original = bad.failure();
+    REQUIRE(original);
+
+    // A schema change genuinely owes an evaluation to the failing
+    // neighbour. Report its fresh error to that handle.
+    REQUIRE(sqlite3_exec(db.handle(), "ALTER TABLE u ADD COLUMN note", nullptr, nullptr, nullptr)
+            == SQLITE_OK);
+    std::int64_t seen = 0;
+    auto healthy = db.subscribe(kLookup, [&](const QueryResult& r) { seen = value(r); });
+    CHECK(seen == 1);
+    CHECK(db.subscription_count() == 2);
+    REQUIRE(bad.failure());
+    CHECK(bad.failure() != original);
+    CHECK_FALSE(healthy.failure());
 }
 
 TEST_CASE("round nine: replica delivers healthy subscriptions when another query fails") {
@@ -569,93 +565,98 @@ TEST_CASE("round nine: replica delivers healthy subscriptions when another query
     apply("UPDATE u SET doc = '{\"a\":7}'", false, false, false);
 }
 
-// ── Finding 1: a COMMIT that did not happen ─────────────────────
-
-TEST_CASE("sixth review: a notify whose COMMIT is interrupted leaves no transaction") {
-    // The reviewer's reproduction: two connections to one WAL database;
-    // the notify's own COMMIT is interrupted; the other connection then
-    // writes. The subscriber read the old snapshot from then on.
-    for (bool evaluation_fails : {false, true}) {
-        CAPTURE(evaluation_fails);
+TEST_CASE("round ten: held cancellation releases every watch read pin") {
+    for (bool wal : {false, true}) {
+        CAPTURE(wal);
         TempDir dir;
-        DB a(dir.path / "wal.db"), b(dir.path / "wal.db");
-        a.exec("PRAGMA journal_mode=WAL; "
-               "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES(1, 1)");
+        DB a(dir.path / "main.db"), writer(dir.path / "main.db");
+        DB other(dir.path / "other.db");
+        a.exec(wal ? "PRAGMA journal_mode=WAL" : "PRAGMA journal_mode=DELETE");
+        a.exec(kSetup);
+        other.exec(wal ? "PRAGMA journal_mode=WAL" : "PRAGMA journal_mode=DELETE");
+        other.exec("CREATE TABLE aux_data(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO aux_data VALUES(1, 1)");
+        a.exec("ATTACH '" + (dir.path / "other.db").string() + "' AS aux");
         QueryWatch watch(a.db);
-        const auto plain = watch.subscribe("SELECT v FROM t WHERE id = 1");
-        const auto failing = watch.subscribe("SELECT abs(v) FROM t");
+        const auto id = watch.subscribe(kLookup);
+        const auto aux = watch.subscribe("SELECT v FROM aux.aux_data");
         Told told;
-        told.take(watch.notify({"t"}));
+        told.take(watch.notify({"t", "aux_data"}));
+        a.exec("UPDATE t SET v = 2");
 
-        a.exec(evaluation_fails ? "UPDATE t SET v = -9223372036854775808" : "UPDATE t SET v = 2");
-        struct CommitFault { bool interrupt = false; bool fired = false; bool cleaning = false; } commit;
-        sqlite3_trace_v2(a.db, SQLITE_TRACE_STMT,
-            [](unsigned, void* p, void*, void* sql) {
-                auto& fault = *static_cast<CommitFault*>(p);
-                auto* text = static_cast<const char*>(sql);
-                fault.cleaning = fault.cleaning || std::string_view(text).starts_with("ROLLBACK TO ");
-                fault.interrupt = !fault.cleaning && !fault.fired && is_commit(text);
-                fault.fired = fault.fired || fault.interrupt;
-                return 0;
-            }, &commit);
-        sqlite3_progress_handler(a.db, 1,
-            [](void* p) -> int { return static_cast<CommitFault*>(p)->interrupt; }, &commit);
-        // The interrupted COMMIT is reported, whatever else failed.
+        struct Cancel {
+            bool reading = false;
+            int calls = 0;
+            int controls = 0;
+        } cancel;
+        sqlite3_trace_v2(a.db, SQLITE_TRACE_STMT, [](unsigned, void* p, void*, void* sql) {
+            auto& c = *static_cast<Cancel*>(p);
+            const std::string_view statement(static_cast<const char*>(sql));
+            if (statement == kLookup) c.reading = true;
+            if (statement.starts_with("ROLLBACK") || statement.starts_with("RELEASE") ||
+                statement.starts_with("COMMIT") || statement.starts_with("SAVEPOINT")) ++c.controls;
+            return 0;
+        }, &cancel);
+        sqlite3_progress_handler(a.db, 1, [](void* p) -> int {
+            auto& c = *static_cast<Cancel*>(p);
+            return c.reading && ++c.calls >= 6;
+        }, &cancel);
         CHECK_THROWS_AS(told.take(watch.notify({"t"})), Error);
-        sqlite3_trace_v2(a.db, 0, nullptr, nullptr);
-        sqlite3_progress_handler(a.db, 0, nullptr, nullptr);
+        CHECK(cancel.calls >= 6);
+        CHECK(std::string_view(query_watch_state(watch)) == "Idle");
         CHECK(sqlite3_get_autocommit(a.db) == 1);
+        CHECK(sqlite3_txn_state(a.db, "main") == SQLITE_TXN_NONE);
+        CHECK(sqlite3_txn_state(a.db, "aux") == SQLITE_TXN_NONE);
+        CHECK(value(told.last.at(id)) == 1);
+        CHECK(writer.tries("UPDATE t SET v = 3"));
+        CHECK(other.tries("UPDATE aux_data SET v = 4"));
+        const int calls = cancel.calls;
+        CHECK(sqlite3_exec(a.db, "SELECT count(*) FROM t", nullptr, nullptr, nullptr) == SQLITE_INTERRUPT);
+        CHECK(cancel.calls > calls);
+        CHECK(cancel.controls == 0);
 
-        watch.unsubscribe(failing);
-        b.exec("UPDATE t SET v = 3");
-        told.take(watch.notify({"t"}));
-        CHECK(sqlite3_get_autocommit(a.db) == 1);
-        CHECK(told.last.at(plain).rows == query(b.db, "SELECT v FROM t WHERE id = 1").rows);
-        // In a rollback journal the leaked reading locked writers out.
-        CHECK(b.tries("UPDATE t SET v = 4"));
+        sqlite3_progress_handler(a.db, 0, nullptr, nullptr);
+        sqlite3_trace_v2(a.db, 0, nullptr, nullptr);
+        told.take(watch.notify({}));
+        CHECK(value(told.last.at(id)) == 3);
+        CHECK(value(told.last.at(aux)) == 4);
     }
 }
 
-TEST_CASE("sixth review: a read transaction that cannot be ended requires explicit recovery") {
-    // An interrupt that goes on, as a cancel flag does, stops the
-    // rollback too. The watch waits for the caller to restore autocommit.
-    DB a;
-    a.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES(1, 1)");
-    QueryWatch watch(a.db);
-    const auto id = watch.subscribe("SELECT v FROM t WHERE id = 1");
-    Told told;
-    told.take(watch.notify({"t"}));
-    a.exec("UPDATE t SET v = 2");
+TEST_CASE("round ten: WAL readers retain one snapshot across a query-local fault") {
+    TempDir dir;
+    DB reader(dir.path / "db"), writer(dir.path / "db");
+    reader.exec("PRAGMA journal_mode=WAL");
+    reader.exec(kSetup);
+    struct Fault { DB& writer; bool armed = false; bool wrote = false; } fault{writer};
+    REQUIRE(sqlite3_create_function(reader.db, "advance_writer", 0, SQLITE_UTF8, &fault,
+        [](sqlite3_context* result, int, sqlite3_value**) {
+            auto& f = *static_cast<Fault*>(sqlite3_user_data(result));
+            if (f.armed) {
+                f.wrote = f.writer.tries("UPDATE t SET v=3");
+                sqlite3_result_error(result, "deliberate query-local failure", -1);
+            } else {
+                sqlite3_result_int(result, 1);
+            }
+        }, nullptr, nullptr) == SQLITE_OK);
+    QueryWatch watch(reader.db);
+    const auto first = watch.subscribe(kLookup);
+    const auto failing = watch.subscribe("SELECT advance_writer() FROM u");
+    const auto last = watch.subscribe(kLookup);
+    watch.notify({"t", "u"});
 
-    struct Cancel { bool armed = false; bool on = false; } cancel;
-    sqlite3_trace_v2(a.db, SQLITE_TRACE_STMT,
-        [](unsigned, void* p, void*, void* sql) {
-            auto& c = *static_cast<Cancel*>(p);
-            if (c.armed && is_commit(static_cast<const char*>(sql))) c.on = true;
-            return 0;
-        }, &cancel);
-    sqlite3_progress_handler(a.db, 1,
-        [](void* p) -> int { return static_cast<Cancel*>(p)->on ? 1 : 0; }, &cancel);
-    cancel.armed = true;
-    std::string error;
-    try {
-        told.take(watch.notify({"t"}));
-    } catch (const Error& e) {
-        error = e.what();
-    }
-    cancel = {};
-    CAPTURE(error);
-    CHECK(error.find("could not be ended") != std::string::npos);
-    CHECK(sqlite3_get_autocommit(a.db) == 0);
-
-    CHECK_THROWS_AS(watch.notify({}), Error);
-    a.exec("ROLLBACK; UPDATE t SET v = 3");
-    told.take(watch.notify({"t"}));
-    CHECK(sqlite3_get_autocommit(a.db) == 1);
-    CHECK(told.last.at(id).rows == query(a.db, "SELECT v FROM t WHERE id = 1").rows);
-    CHECK(std::get<std::int64_t>(told.last.at(id).rows.at(0).at(0)) == 3);
-    sqlite3_trace_v2(a.db, 0, nullptr, nullptr);
-    sqlite3_progress_handler(a.db, 0, nullptr, nullptr);
+    writer.exec("UPDATE t SET v=2");
+    fault.armed = true;
+    const auto batch = watch.notify({"t", "u"});
+    REQUIRE(fault.wrote);
+    REQUIRE(batch.size() == 2);
+    CHECK(batch[0].id == first);
+    CHECK(batch[1].id == last);
+    CHECK(value(batch[0]) == 2);
+    CHECK(value(batch[1]) == 2);
+    REQUIRE(watch.failures().size() == 1);
+    CHECK(watch.failures().front().id == failing);
+    CHECK(sqlite3_txn_state(reader.db, "main") == SQLITE_TXN_NONE);
+    CHECK(value(watch.notify({"t"}).back()) == 3);
 }
 
 // ── Finding 2: a rebuild installed, then rolled back ────────────
@@ -935,18 +936,14 @@ struct Probe {
         Cpp,
         Sqlite,
     };
-    struct Fault { Kind kind = Kind::None; long at = -1; long in_cleanup = -1; };
+    struct Fault { Kind kind = Kind::None; long at = -1; };
     Kind kind = Kind::None;
     long at = -1;
-    long in_cleanup = -1;
 
     bool active = false;
     long steps = 0;
     long calls = 0;
-    long cleanup_steps = 0;
     long rollbacks = 0;
-    bool cleaning = false;
-    bool second_fired = false;
     AllocationProbe allocations;
     std::vector<std::string> statements;   // each statement started, in order
     bool fired = false;
@@ -958,10 +955,6 @@ struct Probe {
         auto& probe = *static_cast<Probe*>(p);
         if (!probe.active) return 0;
         const long step = probe.steps++;
-        if (probe.cleaning && probe.cleanup_steps++ == probe.in_cleanup) {
-            probe.second_fired = true;
-            return 1;
-        }
         const bool stop = (probe.kind == Kind::Interrupt && step == probe.at) ||
                           (probe.kind == Kind::Cancel && step >= probe.at);
         if (stop && !probe.fired) {
@@ -976,10 +969,6 @@ struct Probe {
         Uninstrumented uninstrumented;
         const long index = static_cast<long>(probe.statements.size());
         auto text = std::string_view(static_cast<const char*>(sql));
-        if (text.starts_with("ROLLBACK TO _sqlpipe_notify_")) probe.cleaning = true;
-        if (text.starts_with("SAVEPOINT _sqlpipe_notify_")) text = "BEGIN";
-        if (text.starts_with("RELEASE _sqlpipe_notify_")) text = "COMMIT";
-        if (text.starts_with("ROLLBACK TO _sqlpipe_notify_")) text = "ROLLBACK TO";
         probe.statements.emplace_back(text);
         if ((probe.kind == Kind::LockMain || probe.kind == Kind::LockOther) &&
             index == probe.at) {
@@ -1006,10 +995,8 @@ struct Probe {
     void arm(Fault fault) {
         kind = fault.kind;
         at = fault.at;
-        in_cleanup = fault.in_cleanup;
         active = true;
-        steps = calls = cleanup_steps = rollbacks = 0;
-        cleaning = second_fired = false;
+        steps = calls = rollbacks = 0;
         statements.clear();
         fired = locked = false;
         fired_in = -1;
@@ -1136,8 +1123,8 @@ struct World {
     }
 
     struct Reading {
-        long steps, calls, cpp, sqlite, statements, cleanup_steps, rollbacks, transaction_statements;
-        bool fired, second_fired, threw;
+        long steps, calls, cpp, sqlite, statements, rollbacks, transaction_statements;
+        bool fired, threw;
         std::string failed_in;
     };
 
@@ -1160,8 +1147,7 @@ struct World {
         }
         probe.disarm();
         const std::string_view state = query_watch_state(*watch);
-        REQUIRE((state == "Idle" || (threw && state == "Stranded" &&
-                                      sqlite3_get_autocommit(a->db) == 0)));
+        REQUIRE(state == "Idle");
         told.take(std::move(results));
         const auto controls = std::count_if(probe.statements.begin(), probe.statements.end(),
             [](const auto& sql) {
@@ -1170,8 +1156,8 @@ struct World {
             });
         return {
             probe.steps, probe.calls, probe.allocations.cpp, probe.allocations.sqlite,
-            static_cast<long>(probe.statements.size()), probe.cleanup_steps, probe.rollbacks, controls,
-            probe.fired || probe.allocations.fired, probe.second_fired, threw,
+            static_cast<long>(probe.statements.size()), probe.rollbacks, controls,
+            probe.fired || probe.allocations.fired, threw,
             probe.fired_in >= 0 ? probe.statements.at(probe.fired_in) : "<before statement>",
         };
     }
@@ -1254,16 +1240,10 @@ struct World {
                 out.wrong = "the application's transaction has unexpected rows";
                 return out;
             }
-        } else if (sqlite3_get_autocommit(a->db) == 0) {
-            if (!out.first.threw ||
-                (first.kind != Probe::Kind::Cancel && !out.first.second_fired)) {
-                out.wrong = "the notify left a transaction open without a cleanup fault";
-                return out;
-            }
-            if (!a->tries("ROLLBACK")) {
-                out.wrong = "the application could not restore autocommit";
-                return out;
-            }
+        } else if (sqlite3_get_autocommit(a->db) == 0 ||
+                   sqlite3_txn_state(a->db, nullptr) != SQLITE_TXN_NONE) {
+            out.wrong = "the notify left a transaction or read pin open";
+            return out;
         }
         // A notify that returned has told every subscription.
         if (!out.first.threw) {
@@ -1288,8 +1268,9 @@ struct World {
         // A notify that names nothing must repair whatever the first one
         // owed. On the second-fault pass, that exact retry is also probed.
         out.retry = attempt(retry, [&] { return watch->notify(none); });
-        if (sqlite3_get_autocommit(a->db) == 0) {
-            out.wrong = "the retry left a transaction open";
+        if (sqlite3_get_autocommit(a->db) == 0 ||
+            sqlite3_txn_state(a->db, nullptr) != SQLITE_TXN_NONE) {
+            out.wrong = "the retry left a transaction or read pin open";
             return out;
         }
         out.wrong = reset_check();
@@ -1347,15 +1328,12 @@ struct Inventory {
     long statement_points = 0, lock_faults = 0, lock_throws = 0;
     long cpp_points = 0, sqlite_points = 0, allocation_throws = 0;
     long sqlite_aborts = 0;
-    long cleanup_points = 0;
     std::map<std::string, long> failed_in;
     std::map<std::string, long> unreported_in;
 };
 
 // A fresh fixture gives the clean measurement and each replay the same
-// query, schema, dirty rows and (when used) changeset. A failed execution
-// exposes the cleanup path. Replay one failure per statement and cleanup
-// length for each fixture, interrupting every measured cleanup step.
+// query, schema, dirty rows and (when used) changeset.
 void inject_each(World::Options options, Step step, Probe::Kind kind, Inventory& inventory) {
     const std::string doing = name_of(step);
     CAPTURE(doing);
@@ -1374,7 +1352,6 @@ void inject_each(World::Options options, Step step, Probe::Kind kind, Inventory&
         case Probe::Kind::Sqlite: points = clean.first.sqlite; break;
         case Probe::Kind::None: FAIL("missing injection kind"); return;
     }
-    std::set<std::pair<std::string, long>> cleanup_paths;
     for (long at = locks ? -1 : 0; at < points; ++at) {
         const auto out = World(options).run(step, {kind, at});
         CAPTURE(at);
@@ -1387,16 +1364,6 @@ void inject_each(World::Options options, Step step, Probe::Kind kind, Inventory&
                 const auto statement = kind_of(out.first.failed_in);
                 ++inventory.failed_in[statement];
                 if (!out.first.threw) ++inventory.unreported_in[statement];
-                if (out.first.cleanup_steps &&
-                    cleanup_paths.emplace(statement, out.first.cleanup_steps).second) {
-                    for (long during = 0; during < out.first.cleanup_steps; ++during) {
-                        CAPTURE(during);
-                        const auto second = World(options).run(step, {kind, at, during});
-                        REQUIRE_MESSAGE(second.wrong.empty(), second.wrong);
-                        REQUIRE(second.first.second_fired);
-                        ++inventory.cleanup_points;
-                    }
-                }
                 break;
             }
             case Probe::Kind::Cancel:
@@ -1429,7 +1396,7 @@ void inject_each(World::Options options, Step step, Probe::Kind kind, Inventory&
 
 TEST_CASE("sixth review: a notify that fails loses nothing, at every step SQLite takes") {
     // Every virtual-machine step of a notify, interrupted: once, and as
-    // a cancel flag that stays up (which stops the ROLLBACK too).
+    // a cancel flag that stays up through cleanup.
     Inventory inventory;
     for (bool attached : {false, true}) {
         for (bool changesets : {false, true}) {
@@ -1456,7 +1423,7 @@ TEST_CASE("sixth review: a notify that fails loses nothing, at every step SQLite
         CAPTURE(statement);
         CHECK(statement == "SELECT 1");
     }
-    for (const char* statement : {"BEGIN", "COMMIT", "PRAGMA database_list",
+    for (const char* statement : {"PRAGMA database_list",
                                   "PRAGMA \"main\".schema_version", "PRAGMA main.table_list",
                                   "SELECT v FROM t WHERE id = 1", "SELECT * FROM t",
                                   "SELECT fault(v) FROM u", "SELECT v FROM other.x"}) {
@@ -1470,10 +1437,8 @@ TEST_CASE("sixth review: a notify that fails loses nothing, at every step SQLite
     for (const auto& [statement, faults] : inventory.unreported_in) {
         where += "\n  unreported: " + std::to_string(faults) + "  " + statement;
     }
-    CHECK(inventory.cleanup_points > 0);
     MESSAGE("interrupts injected: " << inventory.step_points << " single, "
-            << inventory.cancel_points << " held, and " << inventory.cleanup_points
-            << " second faults in cleanup; by the statement they fell in:" << where);
+            << inventory.cancel_points << " held; by the statement they fell in:" << where);
 }
 
 TEST_CASE("sixth review: a notify that fails loses nothing, at every call of a function") {
@@ -1525,9 +1490,8 @@ TEST_CASE("sixth review: a notify that fails loses nothing, interrupted on files
             inject_each({.files = true, .wal = wal, .attached = true}, Step::Rows, kind, inventory);
         }
     }
-    CHECK(inventory.failed_in["COMMIT"] > 0);
     MESSAGE("file interrupts: " << inventory.step_points << " single, " << inventory.cancel_points
-            << " held, and " << inventory.cleanup_points << " second faults in cleanup");
+            << " held through cleanup");
 }
 
 TEST_CASE("seventh oracle: notify and its retry withstand allocation failures") {

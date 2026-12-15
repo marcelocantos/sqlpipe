@@ -85,6 +85,7 @@ int sqldeep_register_sqlite(sqlite3* db);
 #define SQLIFT_VERSION_MINOR 19
 #define SQLIFT_VERSION_PATCH 0
 
+#include <exception>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -334,6 +335,13 @@ struct QueryResult {
 struct QueryFailure {
     SubscriptionId id;
     std::string message;
+    std::exception_ptr cause = {};
+};
+
+/// A query or callback that failed during a Database notification.
+struct SubscriptionNotificationFailure {
+    SubscriptionId id;
+    std::exception_ptr cause;
 };
 
 /// How to subscribe to a query.
@@ -440,6 +448,10 @@ public:
     Subscription(const Subscription&) = delete;
     Subscription& operator=(const Subscription&) = delete;
 
+    /// The latest query or callback failure, cleared by a successful delivery.
+    /// If deferred registration fails, the retired handle retains the cause.
+    std::exception_ptr failure() const noexcept;
+
 private:
     friend class Database;
     struct Impl;
@@ -521,7 +533,8 @@ public:
     /// automatically by exec(); call manually after Master/Replica/Peer
     /// operations that modify the database. A callback may write or
     /// notify again. Nested notifications are combined and evaluated after
-    /// the current batch. The outer call reports the first error.
+    /// the current batch. The outer call reports every failure (see
+    /// NotificationError).
     void notify(const std::set<std::string>& affected_tables);
 
     /// Evaluate all subscriptions.
@@ -641,15 +654,11 @@ public:
     /// The failed query is retried on invalidation of its tables or schema.
     /// A batch-wide failure (for example, a locked file, interrupt, allocation
     /// failure, or invalid schema) throws, resets statements and owes every
-    /// subscription another evaluation. It rolls back its own read transaction.
-    /// If SQLite also refuses cleanup, restore autocommit explicitly
-    /// (normally by clearing the cause and issuing ROLLBACK). The watch
-    /// refuses further notifications until it observes autocommit, including
-    /// when empty. It never issues COMMIT or ROLLBACK on an application
-    /// transaction. SQLite itself may roll back such a transaction on
-    /// certain errors, including SQLITE_NOMEM. After recovery,
-    /// `notify({})` evaluates everything owed.
-    /// Savepoint names beginning with `_sqlpipe_notify_` are reserved.
+    /// subscription another evaluation. It resets or finalizes its own
+    /// statements even while a progress handler keeps cancelling. It
+    /// issues no transaction-control SQL. SQLite itself may roll back an
+    /// application transaction on certain errors, including SQLITE_NOMEM.
+    /// After the fault clears, `notify({})` evaluates everything owed.
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables);
 
     /// Re-evaluate subscriptions with predicate-aware filtering.
@@ -711,6 +720,26 @@ public:
 
 private:
     ErrorCode code_;
+};
+
+/// Multiple failures from one Database notification, in occurrence order.
+/// A single failure keeps its original exception type.
+class NotificationError : public Error {
+public:
+    NotificationError(std::vector<SubscriptionNotificationFailure> failures,
+                      std::exception_ptr batch_failure)
+        : Error(ErrorCode::QueryFailed, "multiple subscription notification failures"),
+          failures_(std::move(failures)), batch_failure_(std::move(batch_failure)) {}
+
+    std::span<const SubscriptionNotificationFailure> failures() const noexcept {
+        return failures_;
+    }
+    /// A failure of the final evaluation itself, if any.
+    std::exception_ptr batch_failure() const noexcept { return batch_failure_; }
+
+private:
+    std::vector<SubscriptionNotificationFailure> failures_;
+    std::exception_ptr batch_failure_;
 };
 
 // ── The foreign boundary ────────────────────────────────────────────

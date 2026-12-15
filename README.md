@@ -683,14 +683,12 @@ compared column keeps that cheap. A query that calls an application's
 function, one like `random()`, or a date or time function, is evaluated
 at every notification. When the schema changes under a subscription it
 is rebuilt and delivered again; a query the new schema cannot run throws
-`QueryFailed` rather than going quiet. A failed evaluation publishes no
-results and owes every subscription an evaluation at the next notify.
-The watch resets its statements and rolls back only its own read
-transaction. If SQLite also refuses cleanup, restore autocommit
-explicitly, usually by clearing the cause and running `ROLLBACK`, then
-call `notify({})`. This applies even when no subscriptions remain.
-SQLite itself can roll back a caller's transaction on errors such as
-`SQLITE_NOMEM`. Check autocommit if notification fails inside one.
+`QueryFailed`. A batch-wide failure publishes no results and owes every
+subscription an evaluation at the next notify. The watch closes its own
+read statements even while the caller's progress handler keeps cancelling.
+Clear the fault and call `notify({})` to retry. SQLite itself can roll back
+a caller's transaction on errors such as `SQLITE_NOMEM`. Check autocommit
+if notification fails inside one.
 
 ### Prediction API
 
@@ -841,7 +839,7 @@ subscription alongside any healthy results. Read it from
 `subscription_failures`. The failed query is evaluated again when a known
 dependency or the schema changes. Its first successful result is delivered
 even if it matches the last good one. Batch-wide failures such as an
-interrupt or a failed read commit throw and leave every subscription owed.
+interrupt or a failed snapshot close throw and leave every subscription owed.
 
 `Replica::subscribe` registrations survive `Replica::reset()`. They do not
 survive `Peer::reset()`, which destroys the internal replica. After
@@ -853,8 +851,10 @@ registration whose first evaluation fails is removed. A callback can write
 or call `notify` again. The current batch is delivered first, then the
 combined nested notification is evaluated and delivered. This keeps
 snapshot and delta delivery in publication order even when a callback
-throws. The outer call reports the first error. A callback can register a
-subscription, whose initial evaluation joins the follow-up batch. Keep
+throws. The outer call reports all failures and uses `NotificationError`
+when there is more than one. A callback can register a subscription, whose
+initial evaluation joins the follow-up batch. A retired registration
+retains its cause through `Subscription::failure()`. Keep
 watch operations out of SQLite functions invoked during evaluation.
 Closing a `Database` drops its subscriptions.
 

@@ -3707,7 +3707,7 @@ MasterStep master_step_traced(MasterState state, const MasterVars& v, MasterEven
 
 // Notify session machine. Generated from machines/notify.yaml.
 
-enum class NotifyState : std::uint8_t { Idle, Registering, RegisteringDuringDispatch, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering, Stranded };
+enum class NotifyState : std::uint8_t { Idle, Registering, RegisteringDuringDispatch, Acquiring, Staging, StagingOwned, Ending, Publishing, Dispatching, Recovering };
 
 inline constexpr auto notify_initial_state = NotifyState::Idle;
 
@@ -3719,9 +3719,9 @@ enum class NotifyEvent : std::uint8_t {
     write,  ///< an application write through Database
     request_notify,  ///< Database was asked to notify
     evaluate,  ///< start a watch evaluation
-    acquired,  ///< opening the named read transaction succeeded
+    acquired,  ///< pinning the read snapshot succeeded
     staged,  ///< the new analysis and results are staged
-    ended,  ///< the watch's read transaction committed
+    ended,  ///< the watch's read statements are closed
     published,  ///< publication installed all staged state
     dispatch,  ///< start the Database callback batch
     dispatched,  ///< the callback batch was attempted in order
@@ -3729,8 +3729,6 @@ enum class NotifyEvent : std::uint8_t {
     callback_failed,  ///< one callback threw while consuming its result
     fault,  ///< fallible work for the whole batch failed
     recovered,  ///< no watch read transaction remains to be cleaned up
-    cleanup_failed,  ///< SQLite refused cleanup of the watch's read transaction
-    restore,  ///< check for autocommit after failed cleanup
 };
 
 /// Which transition a step took. `none` means the event had no
@@ -3763,8 +3761,6 @@ enum class NotifyTransition : std::uint8_t {
     report_callback_failure,
     fail_dispatch,
     finish_recovery,
-    strand,
-    restore,
 };
 
 inline const char* transition_name(NotifyTransition t) {
@@ -3796,8 +3792,6 @@ inline const char* transition_name(NotifyTransition t) {
     case NotifyTransition::report_callback_failure: return "report_callback_failure";
     case NotifyTransition::fail_dispatch: return "fail_dispatch";
     case NotifyTransition::finish_recovery: return "finish_recovery";
-    case NotifyTransition::strand: return "strand";
-    case NotifyTransition::restore: return "restore";
     }
     return "?";
 }
@@ -3813,13 +3807,12 @@ struct NotifyVars {
 /// Facts about an event that the Notify machine's guards read.
 struct NotifyInput {
     bool acquire{};  ///< SQLite is in autocommit and a read transaction is needed
-    bool autocommit{};  ///< SQLite is in autocommit after explicit recovery
 };
 
 enum class NotifyCmdKind : std::uint8_t {
-    acquire_read,  ///< start the watch's own named read transaction
-    commit_read,  ///< release the watch's outermost savepoint
-    abort_read,  ///< attempt cleanup using the watch's savepoint name
+    acquire_read,  ///< pin the read snapshot with watch-owned statements
+    release_read,  ///< close every watch-owned read statement before publishing
+    discard_read,  ///< finalize every watch-owned read statement without stepping SQL
     record_query_failure,  ///< stage a failure for this query while continuing the batch
     defer_notify,  ///< combine these invalidations with the follow-up reading after dispatch
     evaluate_deferred,  ///< evaluate the combined invalidations now that dispatch has finished
@@ -3891,19 +3884,19 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
         }
         break;
     case NotifyEvent::remove_query:
-        if (state == S::Idle || state == S::Stranded) {
+        if (state == S::Idle) {
             step.transition = NotifyTransition::remove;
             return step;
         }
         break;
     case NotifyEvent::write:
-        if (state == S::Idle || state == S::Dispatching || state == S::Stranded) {
+        if (state == S::Idle || state == S::Dispatching) {
             step.transition = NotifyTransition::accept_write;
             return step;
         }
         break;
     case NotifyEvent::request_notify:
-        if (state == S::Idle || state == S::Stranded) {
+        if (state == S::Idle) {
             step.transition = NotifyTransition::accept_notify;
             return step;
         }
@@ -3943,7 +3936,7 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
         if (state == S::StagingOwned) {
             step.transition = NotifyTransition::end_read;
             step.next = S::Ending;
-            step.cmds[step.cmd_count++] = {NotifyCmdKind::commit_read};
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::release_read};
             return step;
         }
         break;
@@ -4001,7 +3994,7 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
             step.transition = NotifyTransition::fail_read;
             step.next = S::Recovering;
             step.vars.owe_all = true;
-            step.cmds[step.cmd_count++] = {NotifyCmdKind::abort_read};
+            step.cmds[step.cmd_count++] = {NotifyCmdKind::discard_read};
             return step;
         }
         if (state == S::Staging) {
@@ -4023,20 +4016,6 @@ NotifyStep notify_step(NotifyState state, const NotifyVars& v, NotifyEvent event
             return step;
         }
         break;
-    case NotifyEvent::cleanup_failed:
-        if (state == S::Recovering) {
-            step.transition = NotifyTransition::strand;
-            step.next = S::Stranded;
-            return step;
-        }
-        break;
-    case NotifyEvent::restore:
-        if ((state == S::Stranded) && msg.autocommit) {
-            step.transition = NotifyTransition::restore;
-            step.next = S::Idle;
-            return step;
-        }
-        break;
     }
     return step;
 }
@@ -4053,7 +4032,6 @@ inline const char* notify_state_name(NotifyState s) {
     case NotifyState::Publishing: return "Publishing";
     case NotifyState::Dispatching: return "Dispatching";
     case NotifyState::Recovering: return "Recovering";
-    case NotifyState::Stranded: return "Stranded";
     }
     return "?";
 }
@@ -4077,8 +4055,6 @@ inline const char* event_name(NotifyEvent e) {
     case NotifyEvent::callback_failed: return "callback_failed";
     case NotifyEvent::fault: return "fault";
     case NotifyEvent::recovered: return "recovered";
-    case NotifyEvent::cleanup_failed: return "cleanup_failed";
-    case NotifyEvent::restore: return "restore";
     }
     return "?";
 }
@@ -4086,8 +4062,8 @@ inline const char* event_name(NotifyEvent e) {
 inline const char* cmd_name(NotifyCmdKind k) {
     switch (k) {
     case NotifyCmdKind::acquire_read: return "acquire_read";
-    case NotifyCmdKind::commit_read: return "commit_read";
-    case NotifyCmdKind::abort_read: return "abort_read";
+    case NotifyCmdKind::release_read: return "release_read";
+    case NotifyCmdKind::discard_read: return "discard_read";
     case NotifyCmdKind::record_query_failure: return "record_query_failure";
     case NotifyCmdKind::defer_notify: return "defer_notify";
     case NotifyCmdKind::evaluate_deferred: return "evaluate_deferred";
@@ -4120,7 +4096,6 @@ std::string notify_trace_record(NotifyState state, const NotifyVars& v, NotifyEv
     r += ", event |-> \""; r += event_name(event);
     r += "\", msg |-> [";
     r += "acquire |-> "; detail::trace_bool(r, msg.acquire);
-    r += ", autocommit |-> "; detail::trace_bool(r, msg.autocommit);
     r += "], fx |-> [";
     (void)fx;
     r += "key \\in {} |-> key";
@@ -7431,7 +7406,7 @@ struct SchemaMap : NameMap<TableSchema> {
 /// generation is stale under another.
 using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int>>;
 
-SchemaGeneration schema_generation(sqlite3* db) {
+SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers = nullptr) {
     SchemaGeneration generation;
     auto databases = prepare(db, "PRAGMA database_list");
     while (step_row(databases.get())) {
@@ -7441,9 +7416,18 @@ SchemaGeneration schema_generation(sqlite3* db) {
         };
         generation.emplace_back(text(1), text(2), 0);
     }
+    if (readers) readers->reserve(generation.size());
     for (auto& [name, file, version] : generation) {
         auto stmt = prepare(db, ("PRAGMA " + quote_ident(name) + ".schema_version").c_str());
-        if (step_row(stmt.get())) version = sqlite3_column_int(stmt.get(), 0);
+        const bool row = step_row(stmt.get());
+        if (row) version = sqlite3_column_int(stmt.get(), 0);
+        if (readers) {
+            if (!row || sqlite3_txn_state(db, name.c_str()) != SQLITE_TXN_READ) {
+                throw Error(ErrorCode::QueryFailed,
+                            "subscriptions: could not pin the read snapshot for " + name);
+            }
+            readers->push_back(std::move(stmt));
+        }
     }
     return generation;
 }
@@ -10498,10 +10482,6 @@ struct QueryWatch::Impl {
     machine::NotifyVars lifecycle;
 
     [[noreturn]] void refuse(Event event) const {
-        if (event == Event::restore) {
-            throw Error(ErrorCode::QueryFailed,
-                        "subscriptions: read transaction cleanup failed; restore autocommit before notifying");
-        }
         throw Error(ErrorCode::InvalidState,
                     std::string("query watch cannot ") + machine::event_name(event) +
                     " while " + machine::notify_state_name(state));
@@ -10524,17 +10504,10 @@ struct QueryWatch::Impl {
         return step.cmds.front().kind;
     }
 
-    void resume() {
-        if (state == State::Stranded) {
-            transition(Event::restore, {.autocommit = sqlite3_get_autocommit(db) != 0});
-        }
-    }
-
     struct Registration {
         Impl& watch;
         int exceptions = std::uncaught_exceptions();
         explicit Registration(Impl& watch) : watch(watch) {
-            watch.resume();
             watch.transition(Event::register_query);
         }
         ~Registration() {
@@ -10593,11 +10566,10 @@ struct QueryWatch::Impl {
     // state, and it does so in three steps.
     //   1. stage(): everything that can fail. It reads the subscriptions
     //      and writes only to a Staged value.
-    //   2. ReadTransaction::end(): the read transaction is ended and the
-    //      result checked.
+    //   2. ReadSnapshot::close(): release the read statements and check the result.
     //   3. publish(): the staged state is moved in. It cannot fail.
-    // A failure anywhere before 3 throws away what was staged, rolls the
-    // read transaction back, and marks every subscription owed, which is
+    // A failure anywhere before 3 throws away what was staged, releases the
+    // read snapshot, and marks every subscription owed, which is
     // never fewer than were owed before. The caller gets the error, and
     // the next notify, whatever tables it names, evaluates them all.
     // stage() is a const member, so that it writes none of this state is
@@ -10635,66 +10607,36 @@ struct QueryWatch::Impl {
         return h;
     }
 
-    /// The read transaction a notify runs in. A connection already in a
-    /// transaction keeps it: that one is then the reading, and it is the
-    /// caller's to end.
-    ///
-    /// A named outermost savepoint gives SQLite the identity of the
-    /// transaction to commit or roll back, even if a SQL function used
-    /// the handle during evaluation. RELEASE of that savepoint commits.
-    struct ReadTransaction {
-        static constexpr auto kNameSize = sizeof("_sqlpipe_notify_") + 2 * sizeof(void*) + 2;
-        char open_sql[sizeof("SAVEPOINT ") + kNameSize];
-        char commit_sql[sizeof("RELEASE ") + kNameSize];
-        char rollback_sql[sizeof("ROLLBACK TO ") + kNameSize];
-        detail::StmtGuard open_stmt, commit_stmt;
+    // Each schema-version statement opens a read transaction on its
+    // database. Keep the statement at SQLITE_ROW to pin that snapshot.
+    // Resetting or finalizing the statement does not step SQL, so a
+    // caller's held progress cancellation cannot stop us releasing it.
+    struct ReadSnapshot {
+        std::vector<detail::StmtGuard> readers;
+        SchemaCookie generation;
 
-        ReadTransaction() {
-            char savepoint[kNameSize];
-            sqlite3_snprintf(sizeof(savepoint), savepoint, "_sqlpipe_notify_%p",
-                             static_cast<void*>(this));
-            sqlite3_snprintf(sizeof(open_sql), open_sql, "SAVEPOINT %s", savepoint);
-            sqlite3_snprintf(sizeof(commit_sql), commit_sql, "RELEASE %s", savepoint);
-            sqlite3_snprintf(sizeof(rollback_sql), rollback_sql, "ROLLBACK TO %s", savepoint);
+        void open(sqlite3* db) {
+            generation = detail::schema_generation(db, &readers);
         }
 
-        // Use SQLite's reprepare on schema changes. Reset on every exit,
-        // including an interrupted SAVEPOINT or RELEASE.
-        static int run(sqlite3* db, const char* sql, detail::StmtGuard& cached) noexcept {
-            if (!cached.get()) {
-                sqlite3_stmt* raw = nullptr;
-                const auto rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
-                cached = detail::StmtGuard(raw);
-                if (rc != SQLITE_OK) return rc;
+        void discard() noexcept {
+            readers.clear();
+        }
+
+        void close() {
+            int error = SQLITE_OK;
+            for (const auto& reader : readers) {
+                const int rc = sqlite3_reset(reader.get());
+                if (error == SQLITE_OK) error = rc;
             }
-            const auto rc = detail::step_done(cached.get());
-            const auto reset = sqlite3_reset(cached.get());
-            return rc == SQLITE_OK ? reset : rc;
-        }
-
-        static void checked(sqlite3* db, const char* sql, detail::StmtGuard& stmt,
-                            const char* doing) {
-            if (run(db, sql, stmt) == SQLITE_OK) return;
-            throw Error(ErrorCode::QueryFailed,
-                        std::string("subscriptions: ") + doing + ": " + sqlite3_errmsg(db));
-        }
-        void begin(sqlite3* db) { checked(db, open_sql, open_stmt, "starting a read transaction"); }
-        void end(sqlite3* db) {
-            checked(db, commit_sql, commit_stmt, "committing the read transaction");
-        }
-        bool abandon(sqlite3* db) noexcept {
-            // SQLite ends a transaction itself after some errors.
-            if (sqlite3_get_autocommit(db) != 0) return true;
-            if (sqlite3_exec(db, rollback_sql, nullptr, nullptr, nullptr) == SQLITE_OK) {
-                run(db, commit_sql, commit_stmt);
+            discard();
+            if (error != SQLITE_OK) {
+                throw Error(ErrorCode::QueryFailed,
+                            std::string("subscriptions: releasing read snapshot: ") + sqlite3_errstr(error));
             }
-            return sqlite3_get_autocommit(db) != 0;
         }
-        void clear() noexcept {
-            open_stmt = {};
-            commit_stmt = {};
-        }
-    } reading;
+    };
+
     /// How often a notify starts over because the schema moved while it
     /// evaluated, before it says so instead.
     static constexpr int kSchemaRetries = 3;
@@ -10843,7 +10785,6 @@ struct QueryWatch::Impl {
         }
         pending.erase(id);
         subscriptions.erase(it);
-        if (subscriptions.empty()) reading.clear();
     }
 
     void register_subscription(Subscription sub, const detail::SchemaMap* latest) {
@@ -11017,44 +10958,46 @@ struct QueryWatch::Impl {
         return {std::move(result), h};
     }
 
+    enum class Invalidation { Tables, All, Registration };
+
     /// A notify, whole or not at all: see "A notify happens whole or not
     /// at all" above.
     std::vector<QueryResult> evaluate_invalidated(
             const std::set<std::string>& affected,
-            const Changeset* changeset = nullptr, bool all = false) {
-        resume();
+            const Changeset* changeset = nullptr,
+            Invalidation invalidation = Invalidation::Tables,
+            std::vector<SubscriptionNotificationFailure>* notifications = nullptr) {
         const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
         const bool acquire = versioned && sqlite3_get_autocommit(db) != 0;
         const auto start = transition(Event::evaluate, {.acquire = acquire});
         Staged staged;
+        ReadSnapshot snapshot;
         try {
+            // At most one diagnostic per subscription per reading. Reserve
+            // before evaluation so callback exceptions can be recorded
+            // without allocating or halting delivery of the current batch.
+            if (notifications) {
+                notifications->reserve(notifications->size() + subscriptions.size());
+            }
             if (start == Command::acquire_read) {
-                reading.begin(db);
+                snapshot.open(db);
                 transition(Event::acquired);
             }
-            const bool owned = state == State::StagingOwned;
-            staged = stage(affected, changeset, versioned, owned, all);
-            if (!owned && versioned && sqlite3_get_autocommit(db) != 0) {
-                // SQLite can abort a caller's transaction on its own.
+            staged = stage(affected, changeset, versioned, acquire ? &snapshot : nullptr, invalidation);
+            if (versioned && (sqlite3_get_autocommit(db) != 0) != acquire) {
+                // A SQL function can begin its own transaction. SQLite can
+                // also abort a caller's transaction on its own.
                 throw Error(ErrorCode::QueryFailed,
-                            "subscriptions: the application's transaction ended during evaluation");
+                            "subscriptions: the application's transaction changed during evaluation");
             }
-            if (transition(Event::staged) == Command::commit_read) {
-                reading.end(db);
-                if (sqlite3_get_autocommit(db) == 0) {
-                    throw Error(ErrorCode::QueryFailed,
-                                "subscriptions: releasing the read savepoint did not end its transaction");
-                }
+            if (transition(Event::staged) == Command::release_read) {
+                snapshot.close();
                 transition(Event::ended);
             }
         } catch (...) {
-            if (transition(Event::fault) != Command::abort_read || reading.abandon(db)) {
-                transition(Event::recovered);
-                throw;
-            }
-            transition(Event::cleanup_failed);
-            throw Error(ErrorCode::QueryFailed,
-                        "subscriptions: read transaction could not be ended; restore autocommit before notifying");
+            if (transition(Event::fault) == Command::discard_read) snapshot.discard();
+            transition(Event::recovered);
+            throw;
         }
         auto results = publish(std::move(staged));
         transition(Event::published);
@@ -11065,11 +11008,11 @@ struct QueryWatch::Impl {
     /// all it calls: the compiler refuses a write to the subscriptions,
     /// to what is owed or to the schema held from anywhere in it.
     Staged stage(const std::set<std::string>& affected, const Changeset* changeset,
-                 bool versioned, bool owned, bool all) const {
+                 bool versioned, ReadSnapshot* snapshot, Invalidation invalidation) const {
         for (int attempt = 0;; ++attempt) {
             Staged staged;
             if (versioned) {
-                staged.generation = schema_cookie();
+                staged.generation = snapshot ? std::move(snapshot->generation) : schema_cookie();
                 bool current = analysed_under == staged.generation;
                 std::optional<std::uint64_t> text;
                 if (current && unsettled) {
@@ -11083,7 +11026,7 @@ struct QueryWatch::Impl {
                 if (!current || elsewhere) stage_analysis(staged);
                 // A schema read in the caller's transaction may yet be
                 // rolled back; one read in ours is committed.
-                if (owned) {
+                if (snapshot) {
                     staged.unsettled.reset();
                 } else if (!current) {
                     staged.unsettled = text ? *text : schema_text();
@@ -11092,7 +11035,7 @@ struct QueryWatch::Impl {
                 }
             }
             const auto owed = owed_now(affected, staged.reanalysed ? nullptr : changeset,
-                                       all || staged.schema_changed, staged.reanalysed);
+                                       invalidation, staged.schema_changed, staged.reanalysed);
             for (auto id : owed) {
                 auto it = subscriptions.find(id);
                 if (it == subscriptions.end()) continue;
@@ -11115,7 +11058,7 @@ struct QueryWatch::Impl {
                         state, lifecycle, Event::query_failed, {}, *this);
                     if (step.cmd_count == 0 ||
                         step.cmds.front().kind != Command::record_query_failure) throw;
-                    staged.failures.push_back({id, e.what()});
+                    staged.failures.push_back({id, e.what(), std::current_exception()});
                     continue;
                 }
                 if (hash == sub.result_hash) continue;
@@ -11143,6 +11086,10 @@ struct QueryWatch::Impl {
                 if (attempt == kSchemaRetries) {
                     throw Error(ErrorCode::QueryFailed,
                                 "subscriptions: the schema changed during every evaluation");
+                }
+                if (snapshot) {
+                    snapshot->close();
+                    snapshot->open(db);
                 }
                 continue;
             }
@@ -11190,14 +11137,15 @@ struct QueryWatch::Impl {
     /// The subscriptions this notify must evaluate: those already owed
     /// and those it invalidates.
     std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
-                                      const Changeset* changeset, bool all,
-                                      bool reanalysed) const {
-        if (all || lifecycle.owe_all) {
+                                      const Changeset* changeset, Invalidation invalidation,
+                                      bool schema_changed, bool reanalysed) const {
+        if (invalidation == Invalidation::All || schema_changed || lifecycle.owe_all) {
             std::set<SubscriptionId> owed;
             for (const auto& [id, _] : subscriptions) owed.insert(id);
             return owed;
         }
         std::set<SubscriptionId> owed = pending;
+        if (invalidation == Invalidation::Registration) return owed;
         // Healthy queries with unbounded dependencies run on every
         // notify. Failed queries retry on a known dependency change,
         // bypassing predicate narrowing until they have recovered.
@@ -12101,13 +12049,16 @@ struct Database::Impl {
     QueryWatch                  watch;
     struct Subscriber {
         std::shared_ptr<SubscriptionCallback> callback;
+        std::shared_ptr<std::exception_ptr> failure;
         bool awaiting_initial = true;
     };
     std::map<SubscriptionId, Subscriber> callbacks;
     std::set<std::string>       dirty_tables;
     bool                        cancellations = false;
     bool                        deferred_all = false;
+    bool                        deferred_notification = false;
     std::set<std::string>       deferred_tables;
+    using Invalidation = QueryWatch::Impl::Invalidation;
     using Event = QueryWatch::Impl::Event;
     using Command = QueryWatch::Impl::Command;
 
@@ -12165,25 +12116,33 @@ struct Database::Impl {
         ~CancelOnExit() { db.clear_cancellations(); }
     };
 
-    std::vector<QueryResult> evaluate(const std::set<std::string>& tables, bool all) {
+    std::vector<QueryResult> evaluate(const std::set<std::string>& tables, Invalidation scope,
+                                      std::vector<SubscriptionNotificationFailure>& failures) {
         CancelOnExit guard{*this};
         try {
-            return watch.impl_->evaluate_invalidated(tables, nullptr, all);
+            return watch.impl_->evaluate_invalidated(tables, nullptr, scope, &failures);
         } catch (...) {
-            // No initial result was published for this batch. Retire its
-            // provisional registrations even if their handles escaped a callback.
+            // A failed first evaluation retires the registration. The
+            // exported handle can still tell its registrant what happened.
+            const auto cause = std::current_exception();
             for (auto it = callbacks.begin(); it != callbacks.end();) {
                 const auto id = it->first;
-                if (it->second.awaiting_initial) unsubscribe(id);
+                if (it->second.awaiting_initial) {
+                    *it->second.failure = cause;
+                    unsubscribe(id);
+                }
                 it = callbacks.upper_bound(id);
             }
             throw;
         }
     }
 
-    void notify(const std::set<std::string>& tables, bool all = false) {
+    void notify(const std::set<std::string>& tables,
+                Invalidation scope = Invalidation::Tables,
+                std::optional<SubscriptionId> registering = std::nullopt) {
         if (watch.impl_->transition(Event::request_notify) == Command::defer_notify) {
-            deferred_all = deferred_all || all;
+            deferred_notification = true;
+            deferred_all = deferred_all || scope == Invalidation::All;
             if (deferred_all) return;
             try {
                 deferred_tables.insert(tables.begin(), tables.end());
@@ -12194,16 +12153,25 @@ struct Database::Impl {
             return;
         }
 
-        auto results = evaluate(tables, all);
-        std::variant<std::monostate, QueryFailure, std::exception_ptr> failed;
+        std::vector<SubscriptionNotificationFailure> failures;
+        auto results = evaluate(tables, scope, failures);
+        std::exception_ptr batch_failure;
+        const auto record = [&](SubscriptionId id, const std::shared_ptr<std::exception_ptr>& slot,
+                                const std::exception_ptr& cause) {
+            *slot = cause;
+            // In synchronous registration, unrelated failures belong to
+            // their own handles. Ordinary notifications report all of them.
+            if (!registering || id == *registering || slot.use_count() == 1) {
+                failures.push_back({id, cause});
+            }
+        };
         for (;;) {
             watch.impl_->transition(Event::dispatch);
-            for (auto& failure : watch.impl_->failures) {
-                if (auto it = callbacks.find(failure.id);
-                    it != callbacks.end() && it->second.awaiting_initial) {
-                    unsubscribe(failure.id);
-                }
-                if (failed.index() == 0) failed = std::move(failure);
+            for (const auto& failure : watch.impl_->failures) {
+                const auto it = callbacks.find(failure.id);
+                if (it == callbacks.end() || !it->second.callback) continue;
+                record(failure.id, it->second.failure, failure.cause);
+                if (it->second.awaiting_initial) unsubscribe(failure.id);
             }
             for (const auto& r : results) {
                 const auto it = callbacks.find(r.id);
@@ -12213,9 +12181,10 @@ struct Database::Impl {
                 const bool initial = std::exchange(it->second.awaiting_initial, false);
                 try {
                     (*callback)(r);
+                    *it->second.failure = {};
                 } catch (...) {
+                    record(r.id, it->second.failure, std::current_exception());
                     if (initial) unsubscribe(r.id);
-                    if (failed.index() == 0) failed = std::current_exception();
                     watch.impl_->transition(Event::callback_failed);
                 }
             }
@@ -12223,24 +12192,25 @@ struct Database::Impl {
             clear_cancellations();
             if (followup != Command::evaluate_deferred) break;
 
-            // A later delta is made only after every recipient has had
-            // the earlier batch. Combine writes from the current dispatch
-            // into one follow-up reading.
-            const bool next_all = std::exchange(deferred_all, false);
+            const auto next_scope = std::exchange(deferred_all, false)
+                ? Invalidation::All
+                : deferred_notification ? Invalidation::Tables : Invalidation::Registration;
+            deferred_notification = false;
             std::set<std::string> next;
             next.swap(deferred_tables);
             try {
-                results = evaluate(next, next_all);
+                results = evaluate(next, next_scope, failures);
             } catch (...) {
-                if (failed.index() == 0) failed = std::current_exception();
+                batch_failure = std::current_exception();
                 break;
             }
         }
-        if (const auto* error = std::get_if<QueryFailure>(&failed)) {
-            throw Error(ErrorCode::QueryFailed, error->message);
-        }
-        if (const auto* error = std::get_if<std::exception_ptr>(&failed)) {
-            std::rethrow_exception(*error);
+        if (failures.empty()) {
+            if (batch_failure) std::rethrow_exception(batch_failure);
+        } else if (failures.size() == 1 && !batch_failure) {
+            std::rethrow_exception(failures.front().cause);
+        } else {
+            throw NotificationError(std::move(failures), std::move(batch_failure));
         }
     }
 
@@ -12396,6 +12366,7 @@ struct Database::Impl {
 
 struct Subscription::Impl {
     std::weak_ptr<Database::Impl> db_impl;
+    std::shared_ptr<std::exception_ptr> failure = std::make_shared<std::exception_ptr>();
     SubscriptionId id = 0;
 
     ~Impl() {
@@ -12405,6 +12376,10 @@ struct Subscription::Impl {
 
 Subscription::Subscription(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
+
+std::exception_ptr Subscription::failure() const noexcept {
+    return impl_ ? *impl_->failure : std::exception_ptr{};
+}
 
 Subscription::~Subscription() = default;
 
@@ -12822,7 +12797,7 @@ Subscription Database::subscribe(const std::string& sql,
         auto callback = std::make_shared<SubscriptionCallback>(std::move(cb));
         sub->id = impl_->watch.register_query(impl_->transpile(sql), std::move(options));
         try {
-            impl_->callbacks.emplace(sub->id, Impl::Subscriber{std::move(callback)});
+            impl_->callbacks.emplace(sub->id, Impl::Subscriber{std::move(callback), sub->failure});
         } catch (...) {
             // There is no callback slot yet for cancellation to find.
             impl_->watch.impl_->erase_subscription(sub->id);
@@ -12832,7 +12807,9 @@ Subscription Database::subscribe(const std::string& sql,
     }
     // The registration transition schedules an initial evaluation when
     // a batch is already dispatching. Otherwise run it synchronously.
-    if (impl_->watch.impl_->state == QueryWatch::Impl::State::Idle) notify();
+    if (impl_->watch.impl_->state == QueryWatch::Impl::State::Idle) {
+        impl_->notify({}, Impl::Invalidation::Registration, sub->id);
+    }
     return Subscription(std::move(sub));
 }
 
@@ -12841,7 +12818,7 @@ void Database::notify(const std::set<std::string>& affected_tables) {
 }
 
 void Database::notify() {
-    impl_->notify({}, true);
+    impl_->notify({}, Impl::Invalidation::All);
 }
 
 namespace {

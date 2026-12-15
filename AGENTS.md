@@ -686,13 +686,11 @@ skipped. Security scans are declared in `hygiene.yaml`.
   events with no transition. Evaluation excludes watch mutation.
   `RegisteringDuringDispatch` accepts a registration and defers its
   initial evaluation until after the current callback batch.
-  `stage()` and its helpers stay const and write only to `Staged`. After
-  staging, `ReadTransaction::end()` checks the release of the watch's
-  outermost savepoint, which commits it. Only then does the noexcept
-  `publish()` install the result. Recovery sets an allocation-free
-  owe-all flag and resets each statement. If savepoint cleanup fails,
-  `Stranded` waits for observed autocommit, regardless of subscription
-  count. A notification never ends a transaction it did not acquire.
+  `stage()` and its helpers stay const and write only to `Staged`.
+  Keep SQLite schema-version statements at their first row to pin the
+  reading. Reset or finalize those statements before leaving active
+  evaluation, even while cancellation is held. `publish()` remains
+  noexcept. The watch issues no transaction-control SQL.
   A batch-wide fault marks every subscription owed. A query-local
   failure stages a diagnostic and resets only that query's hash at
   publication. That query retries on invalidation of its known tables,
@@ -702,7 +700,8 @@ skipped. Security scans are declared in `hygiene.yaml`.
   application transaction, and a second connection's writes.
   `formal/Notify.tla` checks the generated step under fault and reentrancy
   schedules with two subscribers. The gate rejects seeded failures of
-  recovery, delivery order, transaction ownership and query isolation.
+  recovery, delivery order, transaction ownership, query isolation and
+  a watch-owned read pin left open after recovery.
 - A schema's number (`detail::schema_generation`) read inside a
   transaction the notify did not start is not a settled identity: a
   rolled-back change gives its number to the next. `unsettled` holds

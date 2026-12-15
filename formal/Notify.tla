@@ -7,14 +7,14 @@ CONSTANT MaxPublications
 VARIABLE x
 
 Subscribers == {1, 2}
-Facts(acquire, autocommit) == [acquire |-> acquire, autocommit |-> autocommit]
+Facts(acquire) == [acquire |-> acquire]
 Initial(ownedByApplication, brokenRows) ==
     [state |-> NotifyInitialState, v |-> NotifyInitialVars,
      owner |-> IF ownedByApplication THEN "application" ELSE "nobody",
      badRows |-> brokenRows, wanted |-> Subscribers, staged |-> {}, failed |-> {},
      generation |-> 0, batches |-> <<>>, delivered |-> [i \in Subscribers |-> 0],
      goodMissing |-> {}, requested |-> FALSE, runnable |-> TRUE, faults |-> 2,
-     ownershipViolation |-> FALSE, orderViolation |-> FALSE, blocked |-> FALSE]
+     cancelled |-> FALSE, ownershipViolation |-> FALSE, orderViolation |-> FALSE, blocked |-> FALSE]
 
 Init == \E app \in BOOLEAN, bad \in SUBSET Subscribers : x = Initial(app, bad)
 
@@ -25,53 +25,56 @@ OwnsRead == x.owner = "watch"
 \* lets a second evaluation run before the batch is drained.
 Cmds(t) == {t.cmds[i] : i \in DOMAIN t.cmds}
 
-Core(e, t) ==
+Core(t) ==
+    \* Finishing owned statements does not run a VM. The held cancel
+    \* flag in a fault schedule therefore cannot prevent discard_read.
     [x EXCEPT !.state = t.next, !.v = t.vars,
      !.owner = CASE "acquire_read" \in Cmds(t) -> "watch"
-                 [] e = "restore" \/ e = "ended" \/ (e = "recovered" /\ OwnsRead) -> "nobody"
+                 [] OwnsRead /\ Cmds(t) \cap {"release_read", "discard_read"} # {} -> "nobody"
                  [] OTHER -> @,
      !.ownershipViolation = @ \/
         (x.owner = "application" /\
-            \E cmd \in Cmds(t) : cmd \in {"commit_read", "abort_read"})]
+            \E cmd \in Cmds(t) : cmd \in {"release_read", "discard_read"})]
 
 Step(e, facts) == NotifyStep(x.state, x.v, e, facts, <<>>)
 Take(e, facts) ==
     LET t == Step(e, facts) IN
     /\ t.transition # "none"
-    /\ x' = Core(e, t)
-Plain(e) == Take(e, Facts(FALSE, FALSE))
+    /\ x' = Core(t)
+Plain(e) == Take(e, Facts(FALSE))
 
 Evaluate ==
     /\ x.state = "Idle"
     /\ x.runnable /\ x.wanted # {}
     /\ x.generation < MaxPublications
-    /\ LET facts == Facts(x.owner = "nobody", FALSE)
+    /\ LET facts == Facts(x.owner = "nobody")
            t == Step("evaluate", facts)
        IN /\ t.transition # "none"
-          /\ x' = [Core("evaluate", t) EXCEPT
+          /\ x' = [Core(t) EXCEPT
                     !.staged = IF x.v.owe_all THEN Subscribers ELSE x.wanted,
-                    !.failed = {}, !.wanted = {}, !.requested = FALSE, !.runnable = FALSE]
+                    !.failed = {}, !.wanted = {}, !.requested = FALSE, !.runnable = FALSE,
+                    !.cancelled = FALSE]
 
 FailQuery ==
     /\ x.state \in {"Staging", "StagingOwned"}
 
     /\ \E i \in (x.staged \cap x.badRows) \ x.failed :
-        LET t == Step("query_failed", Facts(FALSE, FALSE))
+        LET t == Step("query_failed", Facts(FALSE))
             local == "record_query_failure" \in Cmds(t)
-            fault == Step("fault", Facts(FALSE, FALSE))
+            fault == Step("fault", Facts(FALSE))
         IN IF local
-           THEN x' = [Core("query_failed", t) EXCEPT !.failed = @ \cup {i}]
+           THEN x' = [Core(t) EXCEPT !.failed = @ \cup {i}]
            ELSE /\ fault.transition # "none"
-                /\ x' = [Core("fault", fault) EXCEPT
+                /\ x' = [Core(fault) EXCEPT
                            !.blocked = @ \/ (x.staged \ x.badRows # {}),
                            !.staged = {}, !.wanted = {i}, !.runnable = TRUE]
 
 Publish ==
-    LET t == Step("published", Facts(FALSE, FALSE))
+    LET t == Step("published", Facts(FALSE))
         healthy == x.staged \ x.failed
         batch == [gen |-> x.generation + 1, remaining |-> healthy]
     IN /\ t.transition # "none"
-       /\ x' = [Core("published", t) EXCEPT
+       /\ x' = [Core(t) EXCEPT
                   !.generation = @ + 1, !.batches = <<batch>> \o @,
                   !.goodMissing = @ \cup {<<i, batch.gen>> : i \in healthy}]
 
@@ -88,9 +91,9 @@ Deliver ==
 Nested(e, affected) ==
     /\ x.generation < MaxPublications
     /\ ~x.requested
-    /\ LET t == Step(e, Facts(FALSE, FALSE))
+    /\ LET t == Step(e, Facts(FALSE))
        IN /\ t.transition # "none"
-          /\ x' = [Core(e, t) EXCEPT
+          /\ x' = [Core(t) EXCEPT
                      !.wanted = @ \cup affected, !.requested = TRUE,
                      !.runnable = @ \/ "evaluate_deferred" \in Cmds(t)]
 
@@ -98,9 +101,9 @@ FinishDispatch ==
     /\ x.state = "Dispatching"
     /\ Len(x.batches) > 0
     /\ Head(x.batches).remaining = {}
-    /\ LET t == Step("dispatched", Facts(FALSE, FALSE))
+    /\ LET t == Step("dispatched", Facts(FALSE))
        IN /\ t.transition # "none"
-          /\ x' = [Core("dispatched", t) EXCEPT
+          /\ x' = [Core(t) EXCEPT
                      !.batches = Tail(@),
                      !.runnable = @ \/ "evaluate_deferred" \in Cmds(t),
                      !.blocked = @ \/ (x.wanted # {} /\ ~x.runnable /\
@@ -110,11 +113,12 @@ FinishDispatch ==
 BatchFault ==
     /\ x.faults > 0
     /\ x.state \in {"Acquiring", "Staging", "StagingOwned", "Ending"}
-    /\ LET t == Step("fault", Facts(FALSE, FALSE))
+    /\ LET t == Step("fault", Facts(FALSE))
        IN /\ t.transition # "none"
-          /\ x' = [Core("fault", t) EXCEPT
+          /\ \E held \in BOOLEAN:
+              x' = [Core(t) EXCEPT
                      !.wanted = @ \cup x.staged, !.staged = {}, !.faults = @ - 1,
-                     !.runnable = TRUE]
+                     !.runnable = TRUE, !.cancelled = held]
 
 Next ==
     \/ Evaluate
@@ -138,14 +142,10 @@ Next ==
     \/ BatchFault
     \/ /\ x.state = "Dispatching" /\ x.faults > 0
        /\ \E event \in {"fault", "callback_failed"} :
-           LET t == Step(event, Facts(FALSE, FALSE))
+           LET t == Step(event, Facts(FALSE))
            IN /\ t.transition # "none"
-              /\ x' = [Core(event, t) EXCEPT !.faults = @ - 1]
+              /\ x' = [Core(t) EXCEPT !.faults = @ - 1]
     \/ Plain("recovered")
-    \/ /\ OwnsRead /\ Plain("cleanup_failed")
-    \* Explicit recovery can run only once the environment clears the
-    \* external cause and restored autocommit.
-    \/ Take("restore", Facts(FALSE, TRUE))
 
 Spec == Init /\ [][Next]_x /\ WF_x(Next)
 
@@ -153,8 +153,10 @@ ReturnsToIdle == (x.state # "Idle") ~> (x.state = "Idle")
 MonotoneDelivery == ~x.orderViolation
 OwnTransactionOnly == ~x.ownershipViolation
 IndependentDelivery == ~x.blocked
+NoOwnedReadAtRest ==
+    OwnsRead => x.state \in {"Acquiring", "StagingOwned", "Ending", "Recovering"}
 NoMutationWhileReading ==
     x.state \in {"Acquiring", "Staging", "StagingOwned", "Ending"} =>
         \A event \in {"register_query", "remove_query", "request_notify"} :
-            Step(event, Facts(FALSE, FALSE)).transition = "none"
+            Step(event, Facts(FALSE)).transition = "none"
 =============================================================================

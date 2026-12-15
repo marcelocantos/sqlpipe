@@ -185,42 +185,44 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
   scopes derived from subscriptions are derived again under the new
   schema, and a query that no longer prepares keeps its tables whole.
 - A batch-wide failure (a locked file, an interrupt, an allocation
-  failure, an unreadable schema or a failed read commit) aborts the
+  failure, an unreadable schema or a failed snapshot close) aborts the
   notification and owes every subscription another evaluation. Healthy
-  results and query-local errors publish together after the read commits.
+  results and query-local errors publish together after the snapshot closes.
   A query-local error leaves the subscriber's last good rows in place
   for deltas and resets its result hash. The failed query is evaluated
   again when a known dependency or the schema changes, on a whole-batch
   retry, or on an explicit full `Database::notify()`.
-- `QueryWatch::failures()` exposes query-local errors from its most recent
-  publication. Replica and Peer handle results carry those errors alongside
-  the healthy results, changes and replies. `Database` dispatches all
-  healthy results and reports the first error to the outer caller.
-- Database callbacks may write, notify again and register new subscriptions.
-  The initial evaluation of a new registration joins the follow-up batch, so
-  subscribers receive snapshots and deltas in publication order. Failed
-  initial evaluations remove their registrations. SQL functions invoked
-  during evaluation cannot register or notify. A handle destroyed during
-  evaluation or dispatch stops receiving callbacks immediately, with its
-  watch entry removed at the end of that phase.
-- A notification is one reading of the database. `QueryWatch::notify`
-  runs in one read transaction when the connection is not already in a
-  transaction, and asks for the schema again after evaluating, starting
-  over if it moved (three times, then `QueryFailed`). A delivery is
-  never one schema's column names over another's rows when a second
-  connection commits DDL in between. A rollback-journal database is
-  read-locked for the length of the notification. An outermost named
-  savepoint identifies the watch's transaction. Its release commits
-  before publication. Evaluation resets each statement even on failure.
-  On failure the watch rolls back to its own savepoint and releases it.
-  If cleanup also fails, the watch reports it and refuses notifications
-  until it observes autocommit, even with zero subscriptions. The caller
-  restores autocommit, normally by clearing the fault and running
-  `ROLLBACK`, then calls `notify({})` to deliver any changes owed. The
-  watch issues no transaction-control SQL for an application transaction.
-  SQLite can itself roll it back on certain errors, including
-  `SQLITE_NOMEM`. Check autocommit after such failures. Savepoint names
-  starting with `_sqlpipe_notify_` are reserved.
+- Query-local errors are data in a successful notification. Native
+  `QueryWatch::failures()` exposes them from the most recent publication.
+  Native `Replica::handle_message` and the Peer handle result return
+  `subscription_failures` alongside healthy results, changes and replies.
+  Go exposes `Failures()` on its watch and `SubscriptionFailures` in
+  handle results. Swift exposes `subscriptionFailures` in handle results.
+  The web binding exposes `QueryWatch.failures` and `subscriptionFailures`
+  on handle results. Batch-wide failures still throw or return an error
+  through the binding.
+- A SQLite function that returns a normal `sqlite3_result_error` is
+  query-local, even if the error is transient. Retry is driven by
+  invalidation of its known tables or schema, a whole-batch retry, or
+  an explicit full `Database::notify()`.
+- Database callbacks may write, notify again and register subscriptions.
+  Callback registration schedules its first evaluation after the current
+  batch. Registration evaluates pending or otherwise owed subscriptions.
+  An unrelated query failure goes to its own handle. A failed initial
+  evaluation retires the registration and leaves the cause on an exported
+  handle through `Subscription::failure()`. Ordinary Database notification
+  reports the original exception for one failure and `NotificationError`
+  for multiple failures. Healthy deliveries and deferred evaluation still
+  run. A destroyed handle stops receiving callbacks immediately.
+- A notification holds a coherent SQLite reading by keeping prepared read
+  statements open on the databases it reads. SQLite closes the implicit
+  read transaction when the last active statement finishes. The watch
+  checks snapshot closure before publishing. On failure it finalizes its
+  own read statements, even while the caller's progress handler keeps
+  cancelling. Clearing the fault and notifying again evaluates what is
+  owed. The watch issues no transaction-control SQL. A transaction started
+  by the caller stays theirs. SQLite itself can roll it back on certain
+  errors, including `SQLITE_NOMEM`.
 - A SQLite function run by the watch cannot register, unsubscribe, or
   notify the same watch while it is being evaluated. Such reentry fails
   with `InvalidState`.

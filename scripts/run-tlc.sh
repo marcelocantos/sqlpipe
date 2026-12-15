@@ -130,7 +130,10 @@ check_notify() {
                       'next |-> "Idle", vars |-> [v EXCEPT !.deferred = TRUE], cmds |-> <<"evaluate_deferred">>'
     check_mutant notify-ends-app-transaction Notify 'Error: Invariant OwnTransactionOnly is violated.' \
         NotifyMachine 'cmds |-> <<>>, transition |-> "fail_without_read"' \
-                      'cmds |-> <<"abort_read">>, transition |-> "fail_without_read"'
+                      'cmds |-> <<"discard_read">>, transition |-> "fail_without_read"'
+    check_mutant notify-retains-read-pin Notify 'Error: Invariant NoOwnedReadAtRest is violated.' \
+        NotifyMachine 'cmds |-> <<"discard_read">>, transition |-> "fail_read"' \
+                      'cmds |-> <<>>, transition |-> "fail_read"'
     check_mutant notify-mutates-while-reading Notify 'Error: Invariant NoMutationWhileReading is violated.' \
         Notify 'NotifyStep(x.state, x.v, e, facts, <<>>)' \
               'NotifyStep(IF x.state = "StagingOwned" /\ e = "register_query" THEN "Idle" ELSE x.state, x.v, e, facts, <<>>)'
