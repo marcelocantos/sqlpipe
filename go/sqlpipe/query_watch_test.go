@@ -251,24 +251,29 @@ func TestQueryWatchRuntimeErrorsPreserveRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(`UPDATE items SET value='{'`)
-	if _, err := w.Notify(); err == nil {
-		t.Fatal("malformed live JSON reported success")
-	}
-	// Removing the broken query makes the same captured commit deliverable;
-	// an earlier result in the failed batch must not have advanced its hash.
-	if err := w.Unsubscribe(broken.ID); err != nil {
-		t.Fatal(err)
-	}
 	results, err := w.Notify()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(results) != 1 || results[0].ID != first.ID || results[0].Rows[0][0] != "{" {
-		t.Fatalf("retry lost successful query result: %+v", results)
+	if failures := w.Failures(); len(failures) != 1 || failures[0].ID != broken.ID {
+		t.Fatalf("malformed live JSON did not report the failed subscription: %+v", failures)
 	}
-	exec(`UPDATE items SET value='{"x":2}'`)
-	if _, err := w.Subscribe(query); err != nil {
+	if len(results) != 1 || results[0].ID != first.ID || results[0].Rows[0][0] != "{" {
+		t.Fatalf("healthy query was not published with the diagnostic: %+v", results)
+	}
+
+	// Restore the same value as the last good result. The failed query's
+	// hash was invalidated, so it must be delivered again.
+	exec(`UPDATE items SET value='{"x":1}'`)
+	results, err = w.Notify()
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(results) != 2 || results[0].ID != first.ID || results[1].ID != broken.ID {
+		t.Fatalf("repair did not publish both queries: %+v", results)
+	}
+	if failures := w.Failures(); len(failures) != 0 {
+		t.Fatalf("repair left active failures: %+v", failures)
 	}
 }
 
