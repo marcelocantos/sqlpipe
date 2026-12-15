@@ -20,6 +20,20 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 formal="$root/formal"
 jar="$formal/tla2tools.jar"
 
+# Use the recipe's CPU budget in cv's admission queue, TLC, and the JVM.
+rule=tlc
+if [[ "${1:-}" == --inner ]]; then
+    rule=inner
+    shift
+fi
+workers="$(awk -v target="!$rule" '$1 == target' "$root/cvfile" |
+    sed -nE 's/.*\[needs:[^]]*[[:blank:]]cpu=([1-9][0-9]*)([[:blank:]][^]]*)?\].*/\1/p')"
+if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: cvfile needs a single integer cpu reservation for !$rule" >&2
+    exit 1
+fi
+echo "tlc: using $workers workers"
+
 # v1.7.4 is a final release whose asset does not change. Do not pin a
 # prerelease tag: those assets are rebuilt in place.
 jar_url="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
@@ -43,6 +57,10 @@ if [[ ! -f "$jar" ]] || [[ "$(sha256_of "$jar")" != "$jar_sha" ]]; then
     mv "$fetched" "$jar"
 fi
 
+mkdir -p "$root/build/tlc-logs"
+logs="$(mktemp -d "$root/build/tlc-logs/models.XXXXXX")"
+echo "tlc: logs in $logs"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -62,7 +80,8 @@ model_of() {
 # violation and for a crash alike), so the callers read the log.
 tlc() {
     local dir="$1" config="$2" log="$3"
-    if ! java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers auto \
+    if ! java -XX:+UseParallelGC "-XX:ActiveProcessorCount=$workers" \
+        -cp "$jar" tlc2.TLC -deadlock -workers "$workers" \
         -metadir "$work/states.$config.$$.$RANDOM" \
         -config "$dir/$config.cfg" "$dir/$(model_of "$config").tla" >"$log" 2>&1; then
         echo "TLC exited non-zero" >>"$log"
@@ -70,7 +89,7 @@ tlc() {
 }
 
 check_passes() {
-    local config="$1" log="$work/$1.log"
+    local config="$1" log="$logs/$1.log"
     tlc "$formal" "$config" "$log"
     if ! grep -q "Model checking completed. No error has been found" "$log"; then
         cat "$log" >&2
@@ -87,7 +106,7 @@ check_passes() {
 check_mutant() {
     local name="$1" config="$2" verdict="$3"
     shift 3
-    local dir="$work/$name" log="$work/$name.log"
+    local dir="$work/$name" log="$logs/$name.log"
     mkdir -p "$dir"
     cp "$formal"/Sync.tla "$formal"/ReplicaMachine.tla "$formal"/MasterMachine.tla \
         "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal"/*Any.tla \

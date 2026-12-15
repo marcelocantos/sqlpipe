@@ -61,7 +61,7 @@ echo "→ session machines generated from machines/*.yaml"
 (cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)
 
 echo "→ TLC: session machines model-checked, with mutants that must fail"
-/bin/bash scripts/run-tlc.sh
+cv tlc
 echo "✓ TLC"
 ran tlc
 

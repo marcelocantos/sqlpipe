@@ -33,6 +33,10 @@ jar="$formal/tla2tools.jar"
 [[ -f "$jar" ]] || { echo "error: $jar is missing; run scripts/run-tlc.sh once" >&2; exit 1; }
 [[ -x "$root/build/sqlpipe_tests" ]] || { echo "error: build/sqlpipe_tests is missing; run cv test" >&2; exit 1; }
 
+mkdir -p "$root/build/tlc-logs"
+logs="$(mktemp -d "$root/build/tlc-logs/traces.XXXXXX")"
+echo "traces: TLC logs in $logs"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -40,7 +44,8 @@ trap 'rm -rf "$work"' EXIT
 # for a crash alike, so the callers read the log. Its states go when it
 # ends: the log holds the verdict, and kept states fill the disk.
 run_tlc() {
-    (cd "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
+    ln -s "$logs/${1##*/}.log" "$1/tlc.log"
+    (cd "$1" && java -XX:+UseParallelGC -XX:ActiveProcessorCount=1 -cp "$jar" tlc2.TLC -workers 1 \
         -metadir "$1/states" -config "$2.cfg" "$2.tla" >"$1/tlc.log" 2>&1) || true
     rm -rf "$1/states"
 }
