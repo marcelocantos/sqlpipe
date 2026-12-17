@@ -1,7 +1,16 @@
 #!/bin/sh
 # Pre-push: verify the exact pushed tree passed the owner gate.
+# WIP backups under refs/backup/ are not releases and skip the check.
 set -e
 cd "$(git rev-parse --show-toplevel)"
+zero=0000000000000000000000000000000000000000
+tips=""
+while read -r _ local_sha remote_ref _; do
+    case "$remote_ref" in refs/backup/*) continue ;; esac
+    [ "$local_sha" = "$zero" ] && continue # Deleting a ref has no tree to check.
+    tips="$tips $local_sha"
+done
+[ -z "$tips" ] && exit 0
 attestation=$(git rev-parse --git-path gate-attestation)
 if [ ! -r "$attestation" ]; then
     echo "Run make gate on a clean tree before pushing." >&2
@@ -12,11 +21,7 @@ if [ "$dirty_count" != 0 ] || [ -z "$measured_at" ]; then
     echo "The gate did not attest a clean tree; commit and run make gate." >&2
     exit 1
 fi
-while read -r local_ref local_sha remote_ref remote_sha; do
-    case "$local_sha" in
-        *[!0]*) ;;
-        *) continue ;; # Deleting a ref has no tree to check.
-    esac
+for local_sha in $tips; do
     if [ "$(git rev-parse "$local_sha^{tree}")" != "$measured_tree" ]; then
         echo "The pushed tree differs from the gate attestation; run make gate." >&2
         exit 1
