@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(/cvfile)",
+      "Edit(/scripts/gate.sh)",
+      "Edit(/scripts/hooks/**)"
+    ]
+  }
+}
