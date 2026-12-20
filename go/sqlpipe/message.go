@@ -197,8 +197,12 @@ type PeerHandleResult struct {
 
 // MasterConfig configures a Master.
 type MasterConfig struct {
-	TableFilter        *TableFilter           // nil = track all tables.
-	SeqKey             string                 // Meta-table key (default "seq").
+	TableFilter *TableFilter // nil = track all tables.
+	// SeqKey names this outgoing channel (default "seq"). Each Master and
+	// Replica on one database needs its own: a key a live channel holds on
+	// the connection is refused, so a Master and a Replica on one database
+	// cannot both keep the default.
+	SeqKey             string
 	BucketSize         int64                  // Rows per bucket (default 1024).
 	ChangesetQueueSize uint64                 // Max queued changesets (default 64). 0 = use default.
 	OnProgress         ProgressCallback       // nil = no reporting.
@@ -221,9 +225,15 @@ const (
 
 // ReplicaConfig configures a Replica.
 type ReplicaConfig struct {
-	OnConflict       ConflictCallback       // nil = ConflictAbort.
-	TableFilter      *TableFilter           // nil = all tables.
-	SeqKey           string                 // Meta-table key (default "seq").
+	OnConflict ConflictCallback // nil = ConflictAbort.
+	// TableFilter names the tables this Replica writes; nil = all tables,
+	// now and later. A table is written by at most one Replica on a
+	// database: one that overlaps another live Replica's tables is refused,
+	// and a Replica with no filter is the only one on its database.
+	TableFilter *TableFilter
+	// SeqKey names this incoming channel (default "seq", a Master's default
+	// too). Each channel on one database needs its own.
+	SeqKey           string
 	BucketSize       int64                  // Rows per bucket (default 1024).
 	OnProgress       ProgressCallback       // nil = no reporting.
 	OnSchemaMismatch SchemaMismatchCallback // nil = default behaviour.

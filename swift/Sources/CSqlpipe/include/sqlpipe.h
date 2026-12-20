@@ -549,7 +549,9 @@ public:
     /// this Database's subscriptions, with no call to notify(). The
     /// Database must outlive it. A Master needs no counterpart: writes made
     /// through exec() already fire subscriptions, so use
-    /// `Master(db.handle(), config)`.
+    /// `Master(db.handle(), config)`. Each channel on the database needs its
+    /// own seq_key (MasterConfig::seq_key), and two Replicas may not write
+    /// one table (ReplicaConfig::table_filter).
     Replica replica();
     Replica replica(ReplicaConfig config);
     Peer peer(PeerConfig config);
@@ -1173,8 +1175,13 @@ struct MasterConfig {
     /// Meta-table key for storing the sequence number. It names this
     /// outgoing channel: a database carries any number of Masters and
     /// Replicas, each on its own seq_key. Masters may publish overlapping
-    /// tables, and a table a Replica brings in. A key already held by
-    /// another channel on the connection is refused (Error InvalidState).
+    /// tables, and a table a Replica brings in. A key held by a live
+    /// channel on the same connection is refused (Error InvalidState),
+    /// except by a Master with the same table_filter, which shares it (a
+    /// restart). The default "seq" is also a Replica's default, so a
+    /// Master and a Replica on one connection need a key of their own.
+    /// Keys are claimed on SQLite connections only; on the Postgres engine
+    /// nothing checks that two channels' keys differ.
     std::string seq_key = "seq";
 
     /// Rows per bucket for the diff protocol.
@@ -1223,6 +1230,19 @@ struct MasterConfig {
     /// commit notification and delivers tagged changeset messages automatically
     /// after each write transaction. No explicit flush() needed.
     /// nullptr = manual flush only (caller must call flush()).
+    /// Every auto-flushing Master on a connection hears every commit on it,
+    /// and delivers when the call that committed returns: its own exec(),
+    /// another Master's exec(), Database::exec(), or a Replica or Peer
+    /// applying a change. So on_flush may run inside those calls. A failure
+    /// in it is rethrown by an exec(); from a Replica's call it is logged
+    /// (on_log, Error) and the replica's result is still returned. A write
+    /// made on the handle directly goes out at the next of those calls on
+    /// the connection, or at flush().
+    /// SQLite keeps one commit hook per connection, and sqlpipe sets it
+    /// while any auto-flushing Master is on the connection. Its API does not
+    /// give the replaced hook's function, so a hook the application set
+    /// before is replaced (logged at Warn) and no longer runs; sqlpipe never
+    /// clears a hook, so one set afterwards stays (and silences auto-flush).
     FlushCallback on_flush = nullptr;
 
     /// Maximum number of recent changesets to retain for queue-based
@@ -1266,7 +1286,8 @@ public:
     Master& operator=(Master&&) noexcept;
 
     /// Execute SQL on the master's database. If on_flush is set, any
-    /// committed changes are automatically delivered via the callback.
+    /// committed changes are automatically delivered via the callback, as
+    /// are those of every other auto-flushing Master on the connection.
     void exec(const std::string& sql);
 
     /// Call after committing a write transaction. Extracts the changeset,
@@ -1360,14 +1381,19 @@ struct ReplicaConfig {
     /// A table is written by at most one Replica on a connection: one whose
     /// tables overlap another live Replica's is refused when it is made
     /// (Error InvalidState, naming the table and both seq_keys). A filter
-    /// claims the tables it names, existing or not; nullopt claims every
-    /// table there is when the Replica is made.
+    /// claims the tables it names, existing or not. nullopt claims every
+    /// table, including ones made later (it writes them too), so it is the
+    /// only Replica on its connection. A Peer's incoming side is a Replica
+    /// on "replica_seq" filtered to the remote peer's tables. SQLite only:
+    /// nothing is claimed on the Postgres engine.
     std::optional<std::set<std::string>> table_filter;
 
     /// Meta-table key for storing the sequence number. It names this
-    /// incoming channel; give each channel on a database its own. A Replica
-    /// made again on the same key and tables while the old one lives (a
-    /// reconnect) shares its claim.
+    /// incoming channel; give each channel on a database its own (the
+    /// default "seq" is a Master's default too). A Replica made again on
+    /// the same key and tables (names compared ignoring ASCII case) while
+    /// the old one lives (a reconnect) shares its claim, until the last of
+    /// them is gone.
     std::string seq_key = "seq";
 
     /// Rows per bucket for the diff protocol.

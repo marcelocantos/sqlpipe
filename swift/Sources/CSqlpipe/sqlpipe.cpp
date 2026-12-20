@@ -5975,67 +5975,178 @@ namespace sqlpipe {
 // one's diff deletes the other's rows). Masters only read, so any number
 // may publish a table, and a table one channel brings in may be published
 // by another (a relay). Two channels on one seq_key would overwrite each
-// other's sequence, so a key belongs to one channel. These are claimed
-// here, per connection, when the channel is made. The commit hook is per
+// other's sequence, so a key belongs to one channel. The commit hook is per
 // connection in SQLite, so every auto-flushing Master shares one.
+//
+// All of this is the connection's own state, attached to it with
+// sqlite3_set_clientdata: it ends when the connection closes, so a later
+// connection that SQLite happens to put at the same address starts clean.
+// Each channel holds its part (its claim, its place on the commit hook)
+// as a member of its Impl, so whatever destroys the Impl (the destructor,
+// a move-assignment over it, a constructor that throws after making it)
+// gives the part back. Claims are made on SQLite connections only: on the
+// Postgres engine nothing is claimed.
 namespace detail {
+
+/// An auto-flushing Master as the connection sees it. committed() runs
+/// inside SQLite's commit hook, with the channels mutex held, and only
+/// notes the commit; deliver() runs afterwards, outside any transaction.
+class AutoFlusher {
+public:
+    virtual ~AutoFlusher() = default;
+    virtual void committed() noexcept = 0;
+    /// A commit is waiting and this Master is not already delivering.
+    virtual bool due() const noexcept = 0;
+    /// Deliver what is waiting. Clears due() before anything can throw.
+    virtual void deliver() = 0;
+    /// Say that deliver() threw, for a caller that cannot rethrow.
+    virtual void report(std::exception_ptr) noexcept = 0;
+};
+
 namespace {
+
+/// Fold ASCII case, as SQLite matches names.
+std::string fold_name(std::string s) {
+    for (auto& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
 
 struct KeyHolder {
     bool master;
-    std::string tables;  // the channel's table_filter, written out ("*" = all)
+    std::string tables;  // the channel's table_filter, folded and written out ("*" = all)
     std::size_t holders; // live channels on this key (more than one in a restart)
 };
 
 struct ConnectionChannels {
     std::map<std::string, KeyHolder> keys;  // seq_key → the channel holding it
-    std::map<std::string, std::string> written;  // table → seq_key of its replica
-    std::vector<std::pair<int (*)(void*), void*>> commit_hooks;
-    bool empty() const {
-        return keys.empty() && written.empty() && commit_hooks.empty();
-    }
+    std::map<std::string, std::string> written;  // folded table → seq_key of its replica
+    /// The seq_key of a replica with no table_filter: it writes every
+    /// table there is or will be, so no other replica writes any.
+    std::optional<std::string> writes_all;
+    std::vector<AutoFlusher*> flushers;
 };
+
+using ChannelsPtr = std::shared_ptr<ConnectionChannels>;
+constexpr const char* kChannelsData = "sqlpipe.channels";
 
 std::mutex& channels_mutex() {
     static std::mutex m;
     return m;
 }
 
-std::map<sqlite3*, ConnectionChannels>& connection_channels() {
-    static std::map<sqlite3*, ConnectionChannels> channels;
-    return channels;
+void drop_channels(void* p) { delete static_cast<ChannelsPtr*>(p); }
+
+/// The connection's channel state, or null if it has none. The caller
+/// holds channels_mutex.
+ChannelsPtr find_channels(sqlite3* db) {
+    auto* p = static_cast<ChannelsPtr*>(sqlite3_get_clientdata(db, kChannelsData));
+    return p ? *p : nullptr;
 }
 
-int run_commit_hooks(void* ctx) {
-    auto* db = static_cast<sqlite3*>(ctx);
-    std::vector<std::pair<int (*)(void*), void*>> hooks;
-    {
-        std::lock_guard lock(channels_mutex());
-        auto it = connection_channels().find(db);
-        if (it != connection_channels().end()) hooks = it->second.commit_hooks;
+/// The connection's channel state, made on first use. The connection
+/// holds one reference and each channel another, so a channel destroyed
+/// after the connection closed still finds what it holds. The caller
+/// holds channels_mutex.
+ChannelsPtr channels_of(sqlite3* db) {
+    if (auto found = find_channels(db)) return found;
+    auto made = std::make_shared<ConnectionChannels>();
+    auto* holder = new ChannelsPtr(made);
+    // On failure SQLite has already called drop_channels on holder.
+    if (sqlite3_set_clientdata(db, kChannelsData, holder, &drop_channels) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError,
+                    "out of memory attaching channel state to the connection");
     }
-    int veto = 0;
-    for (auto& [fn, arg] : hooks) veto |= fn(arg);
-    return veto;
+    return made;
+}
+
+/// The connection's commit hook while any auto-flushing Master is on it.
+/// It stays installed after the last one goes (it then does nothing), so
+/// sqlpipe never clears a hook: one the application set after it is
+/// never removed. The context is the connection's own channel state,
+/// which lives as long as the connection, and so as long as the hook can
+/// fire.
+int on_commit(void* ctx) {
+    auto* ch = static_cast<ConnectionChannels*>(ctx);
+    std::lock_guard lock(channels_mutex());
+    for (auto* f : ch->flushers) f->committed();
+    return 0;
 }
 
 } // namespace
 
-void add_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
-    std::lock_guard lock(channels_mutex());
-    auto& hooks = connection_channels()[db].commit_hooks;
-    hooks.emplace_back(fn, arg);
-    if (hooks.size() == 1) sqlite3_commit_hook(db, &run_commit_hooks, db);
-}
+/// An auto-flushing Master's place on the connection's commit hook, for as
+/// long as it lives. SQLite keeps one hook per connection and its API
+/// returns only the replaced hook's argument, not its function, so the
+/// hook an application set before cannot be chained: it is replaced, and
+/// that is logged at Warn.
+class AutoFlushLink {
+public:
+    AutoFlushLink(sqlite3* db, AutoFlusher* flusher, const LogCallback& log)
+        : flusher_(flusher) {
+        void* replaced = nullptr;
+        {
+            std::lock_guard lock(channels_mutex());
+            ch_ = channels_of(db);
+            ch_->flushers.push_back(flusher);
+            replaced = sqlite3_commit_hook(db, &on_commit, ch_.get());
+        }
+        if (replaced && replaced != ch_.get()) {
+            SQLPIPE_LOG(log, LogLevel::Warn,
+                        "replaced the connection's commit hook to auto-flush; SQLite "
+                        "cannot chain the one it replaced, so it no longer runs");
+        }
+    }
+    ~AutoFlushLink() {
+        std::lock_guard lock(channels_mutex());
+        std::erase(ch_->flushers, flusher_);
+    }
+    AutoFlushLink(const AutoFlushLink&) = delete;
+    AutoFlushLink& operator=(const AutoFlushLink&) = delete;
 
-void remove_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
-    std::lock_guard lock(channels_mutex());
-    auto it = connection_channels().find(db);
-    if (it == connection_channels().end()) return;
-    auto& hooks = it->second.commit_hooks;
-    std::erase(hooks, std::pair<int (*)(void*), void*>{fn, arg});
-    if (hooks.empty()) sqlite3_commit_hook(db, nullptr, nullptr);
-    if (it->second.empty()) connection_channels().erase(it);
+private:
+    ChannelsPtr ch_;
+    AutoFlusher* flusher_;
+};
+
+/// After a commit on db, every auto-flushing Master on it delivers: a
+/// commit marks them all (on_commit), whichever channel or local write
+/// made it, and this delivers each one marked. Call it when control comes
+/// back from anything that may have committed; it does nothing inside a
+/// transaction. A Master's on_flush may write and commit again, which
+/// marks the others: the loop delivers until none is due. With rethrow
+/// the first on_flush failure is rethrown once every Master has had its
+/// turn; without, each is reported to its Master's log.
+void deliver_commits(sqlite3* db, bool rethrow) {
+    if (!db || !sqlite3_get_autocommit(db)) return;
+    ChannelsPtr ch;
+    {
+        std::lock_guard lock(channels_mutex());
+        ch = find_channels(db);
+    }
+    if (!ch) return;
+    std::exception_ptr first;
+    for (;;) {
+        AutoFlusher* next = nullptr;
+        {
+            std::lock_guard lock(channels_mutex());
+            for (auto* f : ch->flushers) {
+                if (f->due()) {
+                    next = f;
+                    break;
+                }
+            }
+        }
+        if (!next) break;
+        try {
+            next->deliver();
+        } catch (...) {
+            if (!rethrow) next->report(std::current_exception());
+            else if (!first) first = std::current_exception();
+        }
+    }
+    if (first) std::rethrow_exception(first);
 }
 
 /// A channel's hold on its seq_key and, for a replica, the tables it
@@ -6045,79 +6156,104 @@ void remove_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
 /// the claim lasts until the last of them is gone. The same key with
 /// another role or other tables is a second channel and is refused. A
 /// replica with a table_filter claims the tables it names, whether they
-/// exist yet or not; one without claims every table it tracks when made.
+/// exist yet or not; one without claims every table, now and later, as it
+/// writes every table it finds when it applies a change.
 class ChannelClaim {
 public:
     ChannelClaim(sqlite3* db, const std::string& key,
-                 const std::set<std::string>* filter,
-                 const std::vector<std::string>& tables, bool master)
-        : db_(db), key_(key) {
-        std::lock_guard lock(channels_mutex());
-        auto& ch = connection_channels()[db];
-        auto refuse = [&](const std::string& why) {
-            if (ch.empty()) connection_channels().erase(db);
-            throw Error(ErrorCode::InvalidState, why);
-        };
+                 const std::set<std::string>* filter, bool master)
+        : key_(key) {
+        // Everything that can fail runs before the state changes, and the
+        // change undoes itself if it fails part way.
+        std::vector<std::string> claimed;
+        if (filter) {
+            for (const auto& t : *filter) claimed.push_back(fold_name(t));
+            std::sort(claimed.begin(), claimed.end());
+            claimed.erase(std::unique(claimed.begin(), claimed.end()), claimed.end());
+        }
         std::string signature = "*";
         if (filter) {
             signature.clear();
-            for (const auto& t : *filter) signature += t + '\n';
+            for (const auto& t : claimed) signature += t + '\n';
         }
+        const bool all = !master && !filter;
+        std::lock_guard lock(channels_mutex());
+        ch_ = channels_of(db);
+        auto& ch = *ch_;
         auto k = ch.keys.find(key);
         if (k != ch.keys.end() &&
                 (k->second.master != master || k->second.tables != signature)) {
-            refuse(std::string("seq_key '") + key + "' is already used by another "
-                   "channel on this database (" +
-                   (k->second.master ? "an outgoing Master" : "an incoming Replica") +
-                   (k->second.tables == signature ? "" : " of other tables") +
-                   "); give each channel its own seq_key");
+            throw Error(ErrorCode::InvalidState,
+                std::string("seq_key '") + key + "' is already used by another "
+                "channel on this database (" +
+                (k->second.master ? "an outgoing Master" : "an incoming Replica") +
+                (k->second.tables == signature ? "" : " of other tables") +
+                "); give each channel its own seq_key");
         }
-        std::vector<std::string> claimed;
         if (!master) {
-            if (filter) claimed.assign(filter->begin(), filter->end());
-            else claimed = tables;
-            // Names match as SQLite matches them, ignoring ASCII case.
-            for (auto& t : claimed) {
-                for (auto& c : t) {
-                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            auto refuse = [&](const std::string& table, const std::string& other) {
+                throw Error(ErrorCode::InvalidState,
+                    "table '" + table + "' is already brought in by the incoming "
+                    "channel on seq_key '" + other + "'" +
+                    (other == ch.writes_all ? " (no table_filter: every table)" : "") +
+                    "; a table is written by at most one incoming channel "
+                    "(this one is on seq_key '" + key + "'" +
+                    (all ? ", with no table_filter: every table" : "") + ")");
+            };
+            if (ch.writes_all && *ch.writes_all != key) {
+                refuse(claimed.empty() ? std::string("*") : claimed.front(),
+                       *ch.writes_all);
+            }
+            if (all) {
+                for (const auto& [t, other] : ch.written) {
+                    if (other != key) refuse(t, other);
                 }
             }
             for (const auto& t : claimed) {
                 if (auto it = ch.written.find(t); it != ch.written.end() &&
                         it->second != key) {
-                    refuse("table '" + t + "' is already brought in by the incoming "
-                           "channel on seq_key '" + it->second +
-                           "'; a table is written by at most one incoming channel "
-                           "(this one is on seq_key '" + key + "')");
+                    refuse(t, it->second);
                 }
             }
         }
-        if (k == ch.keys.end()) ch.keys[key] = KeyHolder{master, signature, 1};
-        else ++k->second.holders;
-        for (const auto& t : claimed) ch.written[t] = key;
+        const bool new_key = k == ch.keys.end();
+        std::vector<std::string> added;
+        try {
+            if (new_key) ch.keys.emplace(key, KeyHolder{master, signature, 1});
+            else ++k->second.holders;
+            if (!master) {
+                for (const auto& t : claimed) {
+                    if (ch.written.emplace(t, key).second) added.push_back(t);
+                }
+                if (all) ch.writes_all = key;
+            }
+        } catch (...) {
+            for (const auto& t : added) ch.written.erase(t);
+            if (new_key) ch.keys.erase(key);
+            else --k->second.holders;
+            throw;
+        }
     }
     ~ChannelClaim() {
         std::lock_guard lock(channels_mutex());
-        auto it = connection_channels().find(db_);
-        if (it == connection_channels().end()) return;
-        auto& ch = it->second;
+        auto& ch = *ch_;
         auto k = ch.keys.find(key_);
         if (k == ch.keys.end() || --k->second.holders > 0) return;
         ch.keys.erase(k);
         std::erase_if(ch.written, [&](const auto& e) { return e.second == key_; });
-        if (ch.empty()) connection_channels().erase(it);
+        if (ch.writes_all == key_) ch.writes_all.reset();
     }
     ChannelClaim(const ChannelClaim&) = delete;
     ChannelClaim& operator=(const ChannelClaim&) = delete;
 
 private:
-    sqlite3* db_;
+    ChannelsPtr ch_;
     std::string key_;
 };
 
 } // namespace detail
 
-struct Master::Impl {
+struct Master::Impl : detail::AutoFlusher {
     /// This channel's seq_key (see ChannelClaim). Declared first, released last.
     std::optional<detail::ChannelClaim> claim;
     sqlite3*                 db = nullptr;
@@ -6248,12 +6384,27 @@ struct Master::Impl {
     bool flush_pending = false;
     bool in_auto_flush = false;
 
-    static int commit_hook_cb(void* ctx) {
-        auto* self = static_cast<Impl*>(ctx);
-        if (!self->in_auto_flush) {
-            self->flush_pending = true;
+    // ── detail::AutoFlusher: the connection's commit hook marks every
+    // auto-flushing Master, and detail::deliver_commits delivers them.
+    void committed() noexcept override {
+        if (!in_auto_flush) flush_pending = true;
+    }
+    bool due() const noexcept override { return flush_pending && !in_auto_flush; }
+    void deliver() override { auto_flush(); }
+    void report(std::exception_ptr e) noexcept override {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "on_flush threw after a commit by another channel: {}", x.what());
+        } catch (...) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "on_flush threw after a commit by another channel");
         }
-        return 0;
+    }
+
+    ~Impl() override {
+        if (probe_registered) detail::master_probes().erase(db);
     }
 
     // Close what the session has recorded as the next changeset, now:
@@ -6379,7 +6530,7 @@ struct Master::Impl {
 
     void init() {
         scan_tables();
-        claim.emplace(db, config.seq_key, filter(), tracked_tables, true);
+        claim.emplace(db, config.seq_key, filter(), true);
         detail::ensure_meta_table(db);
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
@@ -6397,10 +6548,11 @@ struct Master::Impl {
         }
 
         if (config.on_flush) {
-            detail::add_commit_hook(db, &Impl::commit_hook_cb, this);
+            flush_link.emplace(db, this, config.on_log);
         }
         if (detail::world_probes) {
             detail::master_probes()[db] = [this] { return probe(); };
+            probe_registered = true;
         }
 
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "master initialized at seq={}", seq);
@@ -7330,6 +7482,12 @@ struct Master::Impl {
         }
         return step_round(in.round, event, in, &msg);
     }
+
+    bool probe_registered = false;
+    /// This Master's place on the connection's commit hook, when it
+    /// auto-flushes. Declared last, so it is released first: no commit
+    /// reaches a Master part way through destruction.
+    std::optional<detail::AutoFlushLink> flush_link;
 };
 
 } // namespace sqlpipe
@@ -7366,14 +7524,10 @@ Master::Master(sqlite3* db, const MasterConfig& config)
     impl_->init();
 }
 
-Master::~Master() {
-    if (impl_ && impl_->db && impl_->config.on_flush) {
-        detail::remove_commit_hook(impl_->db, &Impl::commit_hook_cb, impl_.get());
-    }
-    if (impl_ && impl_->db && detail::world_probes) {
-        detail::master_probes().erase(impl_->db);
-    }
-}
+// Impl holds and releases everything this Master has on its connection, so
+// every way an Impl goes (here, a move-assignment over it, a constructor
+// that throws) releases it.
+Master::~Master() = default;
 Master::Master(Master&&) noexcept = default;
 Master& Master::operator=(Master&&) noexcept = default;
 
@@ -7387,14 +7541,12 @@ void Master::exec(const std::string& sql) {
         return;
     }
     detail::exec(impl_->db, sql.c_str());
-    // Auto-flush only after a real commit: flush_pending was set by the commit
-    // hook (which fires on COMMIT, not ROLLBACK), and the connection must be
-    // back in autocommit mode so we never flush uncommitted rows mid-transaction
-    // (F2).
-    if (impl_->config.on_flush && impl_->flush_pending &&
-        sqlite3_get_autocommit(impl_->db)) {
-        impl_->auto_flush();
-    }
+    // Auto-flush only after a real commit: the commit hook (which fires on
+    // COMMIT, not ROLLBACK) marked each auto-flushing Master on the
+    // connection, this one and any other, and deliver_commits does nothing
+    // until the connection is back in autocommit mode, so uncommitted rows
+    // are never flushed mid-transaction (F2).
+    detail::deliver_commits(impl_->db, /*rethrow=*/true);
 }
 
 std::vector<OutMessage> Master::flush() {
@@ -12863,7 +13015,8 @@ void Database::exec(const std::string& sql) {
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
         impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
-    }
+    }    // Every auto-flushing Master on the connection delivers what committed.
+    detail::deliver_commits(impl_->db, /*rethrow=*/true);
 }
 
 void Database::exec(const std::string& sql, const std::vector<Value>& params) {
@@ -12880,7 +13033,7 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
         impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
-    }
+    }    detail::deliver_commits(impl_->db, /*rethrow=*/true);
 }
 
 QueryResult Database::query(const std::string& sql,
@@ -13298,6 +13451,10 @@ struct Replica::Impl {
         }
         vars.wire_version = config.protocol_version;
     }
+    bool probe_registered = false;
+    ~Impl() {
+        if (probe_registered) detail::replica_probes().erase(db);
+    }
 #ifndef EMSCRIPTEN
 #ifdef SQLPIPE_HAVE_POSTGRES
     Impl(PGconn* conn, ReplicaConfig cfg)
@@ -13384,13 +13541,13 @@ struct Replica::Impl {
         // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
         // handle safely) is rejected at construction rather than mid-handshake
         // (F1), and claim them before writing anything.
-        claim.emplace(db, config.seq_key, filter(),
-                      detail::get_tracked_tables(db, filter(),
-                          config.on_log ? &config.on_log : nullptr),
-                      false);
+        detail::get_tracked_tables(db, filter(),
+            config.on_log ? &config.on_log : nullptr);
+        claim.emplace(db, config.seq_key, filter(), false);
         detail::ensure_meta_table(db);
         if (detail::world_probes) {
             detail::replica_probes()[db] = [this] { return probe(); };
+            probe_registered = true;
         }
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
@@ -14260,6 +14417,11 @@ struct Replica::Impl {
         if (step.log) {
             SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, vars.seq);
         }
+        // What this step committed goes out on every auto-flushing Master
+        // on the connection (a relay publishing what this channel brings
+        // in). Their failures go to their own logs: this replica's result
+        // must still reach its caller.
+        detail::deliver_commits(db, /*rethrow=*/false);
         if (raise) std::rethrow_exception(raise);
 
         if (release) {
@@ -14342,11 +14504,7 @@ Replica::Replica(sqlite3* db, ReplicaConfig config)
     impl_->init();
 }
 
-Replica::~Replica() {
-    if (impl_ && impl_->db && detail::world_probes) {
-        detail::replica_probes().erase(impl_->db);
-    }
-}
+Replica::~Replica() = default;
 Replica::Replica(Replica&&) noexcept = default;
 Replica& Replica::operator=(Replica&&) noexcept = default;
 

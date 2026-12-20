@@ -92,7 +92,10 @@ typedef void (*sqlpipe_flush_fn)(void* ctx, const uint8_t* data, size_t len);
 typedef struct {
     const char** table_filter;       // NULL = all tables.
     size_t       table_filter_count;
-    const char*  seq_key;            // NULL = "seq".
+    // NULL = "seq". Names this outgoing channel: each Master and Replica
+    // on one connection needs its own (a held key is refused, so a Master
+    // and a Replica cannot both keep the default).
+    const char*  seq_key;
     int64_t      bucket_size;        // 0 = default (1024).
     uint64_t     changeset_queue_size; // 0 = use default (64).
     sqlpipe_progress_fn         on_progress;
@@ -108,9 +111,11 @@ typedef struct {
 typedef struct {
     sqlpipe_conflict_fn         on_conflict;
     void*                       conflict_ctx;
+    // NULL = all tables, now and later. A table is written by at most one
+    // Replica on a connection; an overlapping one is refused.
     const char** table_filter;
     size_t       table_filter_count;
-    const char*  seq_key;
+    const char*  seq_key;            // NULL = "seq"; one key per channel.
     int64_t      bucket_size;
     sqlpipe_progress_fn         on_progress;
     void*                       progress_ctx;
@@ -171,7 +176,9 @@ sqlpipe_error sqlpipe_master_handle_message(
     sqlpipe_buf* out);
 
 // Execute SQL on the master's database. If on_flush is set, changes
-// are delivered via the callback automatically.
+// are delivered via the callback automatically. Every auto-flushing master
+// on the connection delivers after any commit on it, so on_flush may also
+// run inside another master's exec or a replica's handle_message.
 sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql);
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m);

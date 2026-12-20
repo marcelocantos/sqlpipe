@@ -73,9 +73,20 @@ auto patching = db.subscribe("SELECT id, val FROM t ORDER BY id", opts,
 
 // Replication on the same database. A Replica or Peer made by the
 // Database fires the Database's subscriptions whenever it applies changes.
-Master master(db.handle());              // local writes already fire them
-Replica replica = db.replica();          // or db.replica(config)
-Peer peer = db.peer(peer_config);
+// A database carries any number of channels, each on its own seq_key (the
+// default "seq" is both a Master's and a Replica's, so two on one database
+// throw), and a table is written by at most one incoming channel.
+MasterConfig out;
+out.seq_key = "out";                     // publishes t
+Master master(db.handle(), out);         // local writes already fire them
+ReplicaConfig in;
+in.seq_key = "in";
+in.table_filter = {"inbox"};             // brings in inbox, nothing else
+Replica replica = db.replica(in);
+// A Peer is two channels, on "master_seq" and "replica_seq"; its incoming
+// tables must not overlap another Replica's, so give it its own database
+// or tables:
+Peer peer = other_db.peer(peer_config);
 // Only a Replica or Peer you construct yourself on db.handle() needs:
 db.notify();           // scan all tracked tables
 db.notify({"t"});      // specific tables only
