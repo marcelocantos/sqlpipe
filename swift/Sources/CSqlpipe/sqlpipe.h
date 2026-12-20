@@ -511,8 +511,12 @@ public:
                       const std::vector<Value>& params) const;
 
     /// Subscribe to a query. The callback fires whenever the query's
-    /// result set changes — from local exec(), replication, or any
-    /// other source of writes to the underlying database.
+    /// result set changes — from local exec(), or from any channel made
+    /// through replica() or peer(), however many there are. A query may
+    /// read any mix of tables those channels bring in, tables Masters
+    /// publish and tables no channel touches. Writes made around this
+    /// Database (on handle() directly, or by a channel made on handle()
+    /// rather than through replica()/peer()) need notify().
     /// Callbacks run in publication order. Registration from a callback
     /// defers its initial evaluation until the current batch finishes.
     /// Otherwise the initial result is evaluated before this call returns.
@@ -1166,7 +1170,11 @@ struct MasterConfig {
     /// and columns a Scope names. Postgres names match exactly.
     std::optional<std::set<std::string>> table_filter;
 
-    /// Meta-table key for storing the sequence number.
+    /// Meta-table key for storing the sequence number. It names this
+    /// outgoing channel: a database carries any number of Masters and
+    /// Replicas, each on its own seq_key. Masters may publish overlapping
+    /// tables, and a table a Replica brings in. A key already held by
+    /// another channel on the connection is refused (Error InvalidState).
     std::string seq_key = "seq";
 
     /// Rows per bucket for the diff protocol.
@@ -1349,9 +1357,17 @@ struct ReplicaConfig {
 
     /// If set, only manage these tables during diff sync.
     /// nullopt = all tracked tables (default). Empty set = nothing.
+    /// A table is written by at most one Replica on a connection: one whose
+    /// tables overlap another live Replica's is refused when it is made
+    /// (Error InvalidState, naming the table and both seq_keys). A filter
+    /// claims the tables it names, existing or not; nullopt claims every
+    /// table there is when the Replica is made.
     std::optional<std::set<std::string>> table_filter;
 
-    /// Meta-table key for storing the sequence number.
+    /// Meta-table key for storing the sequence number. It names this
+    /// incoming channel; give each channel on a database its own. A Replica
+    /// made again on the same key and tables while the old one lives (a
+    /// reconnect) shares its claim.
     std::string seq_key = "seq";
 
     /// Rows per bucket for the diff protocol.
@@ -1477,6 +1493,12 @@ public:
     HandleResult handle_messages(std::span<const Message> msgs);
 
     /// Subscribe to a SQL query. Returns the subscription ID.
+    /// This subscription belongs to this channel: it is evaluated only
+    /// when this replica applies a change. For a query whose result also
+    /// depends on local writes or on other channels (tables other
+    /// Replicas bring in, tables Masters publish), subscribe on the
+    /// database instead: Database::subscribe, or QueryWatch over the
+    /// handle, which fire for a change from any channel or local write.
     /// The initial result and subsequent updates arrive via
     /// HandleResult::subscriptions — subscribe does not evaluate the query.
     /// Before Live state, evaluation is deferred until sync completes.
@@ -1715,6 +1737,9 @@ public:
 
     /// Subscribe to a SQL query on the replica side. Returns the
     /// subscription ID. Results arrive via PeerHandleResult::subscriptions.
+    /// It is evaluated only for changes from the remote peer and does not
+    /// survive reset(). For a query over this side's own tables too, or
+    /// over other channels, use Database::subscribe (with Database::peer).
     SubscriptionId subscribe(const std::string& sql);
 
     /// Remove a subscription.
@@ -1821,7 +1846,8 @@ public:
     /// Returns tagged response messages to send back to that sink.
     std::vector<OutMessage> handle_downstream(const Message& msg);
 
-    /// Subscribe to a query (on the replica side).
+    /// Subscribe to a query (on the replica side). Evaluated only for
+    /// upstream changes; see Replica::subscribe for the database-wide form.
     SubscriptionId subscribe(const std::string& sql);
 
     /// Remove a subscription.

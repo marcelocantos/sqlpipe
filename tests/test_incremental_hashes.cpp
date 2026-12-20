@@ -296,6 +296,8 @@ TEST_CASE("incremental hashes: what the tracker cannot see drops the cache") {
             d.exec("COMMIT");
             MasterConfig mc;
             mc.bucket_size = kBucket;
+            // Its own key: the replicas on this connection hold "seq".
+            mc.seq_key = "master_seq";
             Master master(d.db, mc);
             auto compare = [&] {
                 auto replies = master.handle_message(plain.converge()[0].msg);

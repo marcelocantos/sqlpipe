@@ -14,6 +14,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <format>
 #include <lz4.h>
@@ -5965,7 +5966,160 @@ struct PgReplicaState {
 // ── master.cpp ──────────────────────────────────────────────────
 namespace sqlpipe {
 
+// ── Channels on one connection ──────────────────────────────────
+//
+// One database carries any number of channels (T135, T151): each Master
+// is an outgoing channel and each Replica an incoming one, keyed by its
+// seq_key. The one rule between them: a table is written by at most one
+// incoming channel, because two replicas writing one table fight (each
+// one's diff deletes the other's rows). Masters only read, so any number
+// may publish a table, and a table one channel brings in may be published
+// by another (a relay). Two channels on one seq_key would overwrite each
+// other's sequence, so a key belongs to one channel. These are claimed
+// here, per connection, when the channel is made. The commit hook is per
+// connection in SQLite, so every auto-flushing Master shares one.
+namespace detail {
+namespace {
+
+struct KeyHolder {
+    bool master;
+    std::string tables;  // the channel's table_filter, written out ("*" = all)
+    std::size_t holders; // live channels on this key (more than one in a restart)
+};
+
+struct ConnectionChannels {
+    std::map<std::string, KeyHolder> keys;  // seq_key → the channel holding it
+    std::map<std::string, std::string> written;  // table → seq_key of its replica
+    std::vector<std::pair<int (*)(void*), void*>> commit_hooks;
+    bool empty() const {
+        return keys.empty() && written.empty() && commit_hooks.empty();
+    }
+};
+
+std::mutex& channels_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<sqlite3*, ConnectionChannels>& connection_channels() {
+    static std::map<sqlite3*, ConnectionChannels> channels;
+    return channels;
+}
+
+int run_commit_hooks(void* ctx) {
+    auto* db = static_cast<sqlite3*>(ctx);
+    std::vector<std::pair<int (*)(void*), void*>> hooks;
+    {
+        std::lock_guard lock(channels_mutex());
+        auto it = connection_channels().find(db);
+        if (it != connection_channels().end()) hooks = it->second.commit_hooks;
+    }
+    int veto = 0;
+    for (auto& [fn, arg] : hooks) veto |= fn(arg);
+    return veto;
+}
+
+} // namespace
+
+void add_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
+    std::lock_guard lock(channels_mutex());
+    auto& hooks = connection_channels()[db].commit_hooks;
+    hooks.emplace_back(fn, arg);
+    if (hooks.size() == 1) sqlite3_commit_hook(db, &run_commit_hooks, db);
+}
+
+void remove_commit_hook(sqlite3* db, int (*fn)(void*), void* arg) {
+    std::lock_guard lock(channels_mutex());
+    auto it = connection_channels().find(db);
+    if (it == connection_channels().end()) return;
+    auto& hooks = it->second.commit_hooks;
+    std::erase(hooks, std::pair<int (*)(void*), void*>{fn, arg});
+    if (hooks.empty()) sqlite3_commit_hook(db, nullptr, nullptr);
+    if (it->second.empty()) connection_channels().erase(it);
+}
+
+/// A channel's hold on its seq_key and, for a replica, the tables it
+/// writes, for as long as it lives. A new channel in the same role, on the
+/// same key and the same table_filter, shares the old one's claim: that is
+/// a restart (a replica made again to reconnect, as Peer::reset does), and
+/// the claim lasts until the last of them is gone. The same key with
+/// another role or other tables is a second channel and is refused. A
+/// replica with a table_filter claims the tables it names, whether they
+/// exist yet or not; one without claims every table it tracks when made.
+class ChannelClaim {
+public:
+    ChannelClaim(sqlite3* db, const std::string& key,
+                 const std::set<std::string>* filter,
+                 const std::vector<std::string>& tables, bool master)
+        : db_(db), key_(key) {
+        std::lock_guard lock(channels_mutex());
+        auto& ch = connection_channels()[db];
+        auto refuse = [&](const std::string& why) {
+            if (ch.empty()) connection_channels().erase(db);
+            throw Error(ErrorCode::InvalidState, why);
+        };
+        std::string signature = "*";
+        if (filter) {
+            signature.clear();
+            for (const auto& t : *filter) signature += t + '\n';
+        }
+        auto k = ch.keys.find(key);
+        if (k != ch.keys.end() &&
+                (k->second.master != master || k->second.tables != signature)) {
+            refuse(std::string("seq_key '") + key + "' is already used by another "
+                   "channel on this database (" +
+                   (k->second.master ? "an outgoing Master" : "an incoming Replica") +
+                   (k->second.tables == signature ? "" : " of other tables") +
+                   "); give each channel its own seq_key");
+        }
+        std::vector<std::string> claimed;
+        if (!master) {
+            if (filter) claimed.assign(filter->begin(), filter->end());
+            else claimed = tables;
+            // Names match as SQLite matches them, ignoring ASCII case.
+            for (auto& t : claimed) {
+                for (auto& c : t) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+            }
+            for (const auto& t : claimed) {
+                if (auto it = ch.written.find(t); it != ch.written.end() &&
+                        it->second != key) {
+                    refuse("table '" + t + "' is already brought in by the incoming "
+                           "channel on seq_key '" + it->second +
+                           "'; a table is written by at most one incoming channel "
+                           "(this one is on seq_key '" + key + "')");
+                }
+            }
+        }
+        if (k == ch.keys.end()) ch.keys[key] = KeyHolder{master, signature, 1};
+        else ++k->second.holders;
+        for (const auto& t : claimed) ch.written[t] = key;
+    }
+    ~ChannelClaim() {
+        std::lock_guard lock(channels_mutex());
+        auto it = connection_channels().find(db_);
+        if (it == connection_channels().end()) return;
+        auto& ch = it->second;
+        auto k = ch.keys.find(key_);
+        if (k == ch.keys.end() || --k->second.holders > 0) return;
+        ch.keys.erase(k);
+        std::erase_if(ch.written, [&](const auto& e) { return e.second == key_; });
+        if (ch.empty()) connection_channels().erase(it);
+    }
+    ChannelClaim(const ChannelClaim&) = delete;
+    ChannelClaim& operator=(const ChannelClaim&) = delete;
+
+private:
+    sqlite3* db_;
+    std::string key_;
+};
+
+} // namespace detail
+
 struct Master::Impl {
+    /// This channel's seq_key (see ChannelClaim). Declared first, released last.
+    std::optional<detail::ChannelClaim> claim;
     sqlite3*                 db = nullptr;
     /// Set when this master is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgMasterState> pg;
@@ -6224,10 +6378,11 @@ struct Master::Impl {
     }
 
     void init() {
+        scan_tables();
+        claim.emplace(db, config.seq_key, filter(), tracked_tables, true);
         detail::ensure_meta_table(db);
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
-        scan_tables();
         recreate_session();
         seen_data_version = data_version();
         // A master that ran on this database before may have stopped with
@@ -6242,7 +6397,7 @@ struct Master::Impl {
         }
 
         if (config.on_flush) {
-            sqlite3_commit_hook(db, &Impl::commit_hook_cb, this);
+            detail::add_commit_hook(db, &Impl::commit_hook_cb, this);
         }
         if (detail::world_probes) {
             detail::master_probes()[db] = [this] { return probe(); };
@@ -7213,7 +7368,7 @@ Master::Master(sqlite3* db, const MasterConfig& config)
 
 Master::~Master() {
     if (impl_ && impl_->db && impl_->config.on_flush) {
-        sqlite3_commit_hook(impl_->db, nullptr, nullptr);
+        detail::remove_commit_hook(impl_->db, &Impl::commit_hook_cb, impl_.get());
     }
     if (impl_ && impl_->db && detail::world_probes) {
         detail::master_probes().erase(impl_->db);
@@ -13022,6 +13177,8 @@ bool change_already_present(int conflict, sqlite3_changeset_iter* iter) {
 } // namespace
 
 struct Replica::Impl {
+    /// This channel's seq_key and tables (see ChannelClaim). Released last.
+    std::optional<detail::ChannelClaim> claim;
     sqlite3*       db = nullptr;
     /// Set when this replica is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgReplicaState> pg;
@@ -13223,17 +13380,19 @@ struct Replica::Impl {
     }
 
     void init() {
+        // Validate tracked tables up front so an unsupported table (WITHOUT
+        // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
+        // handle safely) is rejected at construction rather than mid-handshake
+        // (F1), and claim them before writing anything.
+        claim.emplace(db, config.seq_key, filter(),
+                      detail::get_tracked_tables(db, filter(),
+                          config.on_log ? &config.on_log : nullptr),
+                      false);
         detail::ensure_meta_table(db);
         if (detail::world_probes) {
             detail::replica_probes()[db] = [this] { return probe(); };
         }
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
-        // Validate tracked tables up front so an unsupported table (WITHOUT
-        // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
-        // handle safely) is rejected at construction rather than mid-handshake
-        // (F1).
-        detail::get_tracked_tables(db, filter(),
-            config.on_log ? &config.on_log : nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
 

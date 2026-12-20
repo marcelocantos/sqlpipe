@@ -28,7 +28,8 @@ func TestSchemaVersionReturnsALockedDatabaseAsAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	m, err := NewMaster(db, MasterConfig{})
+	// Its own key: the replica on this database holds "seq".
+	m, err := NewMaster(db, MasterConfig{SeqKey: "master_seq"})
 	if err != nil {
 		t.Fatal(err)
 	}
