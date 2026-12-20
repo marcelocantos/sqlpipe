@@ -39,6 +39,17 @@ for source in ("go/sqlpipe/transport/ws/example_test.go", "web/quickstart.mjs",
     body = textwrap.dedent("\n".join(lines[begin[0] + 1:end[0]]))
     if "```\n" + body + "\n```" not in re.sub(r"```[a-z]+\n", "```\n", readme):
         raise SystemExit(f"README.md: the quick start differs from {source}")
+# The agents guide's replication block is a test the gate compiles and runs.
+guide = (root / "dist/sqlpipe-agents-guide.md").read_text()
+lines = (root / "tests/test_channels.cpp").read_text().splitlines()
+begin = [i for i, l in enumerate(lines) if l.strip() == "// guide-replication:begin"]
+end = [i for i, l in enumerate(lines) if l.strip() == "// guide-replication:end"]
+if len(begin) != 1 or len(end) != 1 or end[0] <= begin[0]:
+    raise SystemExit("tests/test_channels.cpp: expected one guide-replication:begin/end pair")
+body = textwrap.dedent("\n".join(lines[begin[0] + 1:end[0]]))
+if "```cpp\n" + body + "\n```" not in guide:
+    raise SystemExit("dist/sqlpipe-agents-guide.md: the replication block differs "
+                     "from tests/test_channels.cpp")
 if (root / "docs/TODO.md").exists():
     raise SystemExit("Followable work belongs in bullseye")
 print("current docs and test catalogue: checked")

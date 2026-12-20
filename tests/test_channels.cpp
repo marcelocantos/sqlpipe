@@ -348,9 +348,13 @@ int app_commit_hook(void*) {
 }
 
 // Close db and open connections until SQLite gives one at the same
-// address (it usually does at once), so state a closed connection left
-// behind would be found again. Returns the new connection; reused says
-// whether the address repeated.
+// address, so state a closed connection left behind would be found again.
+// Returns the new connection; reused says whether the address repeated.
+// This is best-effort: the allocator decides, and under ASan (which holds
+// freed memory back) the address never repeats, so the check that uses it
+// then runs on a fresh address and proves nothing about reuse. The state
+// in question is the connection's own (sqlite3_set_clientdata), which a
+// new connection cannot inherit whatever its address.
 sqlite3* reopen_at_same_address(sqlite3* db, bool& reused) {
     sqlite3* const old = db;
     sqlite3_close(db);
@@ -368,7 +372,8 @@ sqlite3* reopen_at_same_address(sqlite3* db, bool& reused) {
     for (auto* s : spare) sqlite3_close(s);
     if (!reused) {
         sqlite3_open(":memory:", &next);
-        MESSAGE("SQLite did not reuse the connection's address; the reuse check did not run");
+        MESSAGE("best-effort reuse check skipped: the allocator gave the new "
+                "connection a different address (always so under ASan)");
     }
     return next;
 }
@@ -388,16 +393,19 @@ TEST_CASE("channels: a Master leaves nothing on its connection, however it goes"
     MasterConfig flushing = out("out_1", {"request"});
     flushing.on_flush = [&](const std::vector<OutMessage>&) { ++flushed; };
 
-    SUBCASE("a constructor that throws after joining the commit hook") {
+    SUBCASE("an on_log that throws at every line") {
+        // Logging never throws (SQLPIPE_LOG): the Master is made, and
+        // works, whatever its log sink does.
         MasterConfig failing = flushing;
-        failing.on_log = [](LogLevel, std::string_view m) {
-            if (m.find("master initialized") != std::string_view::npos) {
-                throw std::runtime_error("log sink down");
-            }
+        failing.on_log = [](LogLevel, std::string_view) {
+            throw std::runtime_error("log sink down");
         };
-        CHECK_THROWS_AS(Master(db, failing), std::runtime_error);
-        // Its key is free again.
-        Master again(db, flushing);
+        {
+            Master m(db, failing);
+            m.exec("INSERT INTO request VALUES (10, 'tea')");
+            CHECK(flushed == 1);
+        }
+        flushed = 0;
     }
 
     SUBCASE("a move-assignment over it") {
@@ -494,25 +502,180 @@ TEST_CASE("channels: a restart matches table names as SQLite does, ignoring case
 }
 
 TEST_CASE("channels: the agents guide's replication snippet runs") {
-    // dist/sqlpipe-agents-guide.md: a Master and a Replica on one Database,
-    // each on its own seq_key, the Replica naming the tables it brings in.
-    Database db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);\n"
-                            "CREATE TABLE inbox (id INTEGER PRIMARY KEY, body TEXT)");
-    MasterConfig out;
-    out.seq_key = "out";
-    Master master(db.handle(), out);
-    ReplicaConfig in;
-    in.seq_key = "in";
-    in.table_filter = {"inbox"};
-    Replica replica = db.replica(in);
-    // A Peer on another database, as the guide says.
-    Database other_db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
-    PeerConfig peer_config;
-    peer_config.owned_tables = {"t"};
-    Peer peer = other_db.peer(peer_config);
+    // dist/sqlpipe-agents-guide.md shows the lines between the markers,
+    // dedented, exactly (scripts/check-docs.py), so the guide's block
+    // compiles and runs as pasted.
+    {
+        // guide-replication:begin
+        Database db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);\n"
+                                "CREATE TABLE inbox (id INTEGER PRIMARY KEY, body TEXT)");
+        MasterConfig out;
+        out.seq_key = "out";
+        out.table_filter = {"t"};                // publishes t
+        Master master(db.handle(), out);         // local writes already fire them
+        ReplicaConfig in;
+        in.seq_key = "in";
+        in.table_filter = {"inbox"};             // brings in inbox, nothing else
+        Replica replica = db.replica(in);
+        // A Peer is two channels, on "master_seq" and "replica_seq"; its incoming
+        // tables must not overlap another Replica's, so give it its own database
+        // or tables:
+        Database other_db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+        PeerConfig peer_config;
+        peer_config.owned_tables = {"t"};
+        Peer peer = other_db.peer(peer_config);
+        // Only a Replica or Peer you construct yourself on db.handle() needs:
+        db.notify();           // scan all tracked tables
+        db.notify({"t"});      // specific tables only
+        // guide-replication:end
+        db.exec("INSERT INTO t VALUES (1, 'one')");
+        CHECK(master.flush().size() == 1);
+    }
 
     // The rule the snippet avoids: both on the default key.
     Database plain(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
     Master first(plain.handle());
     CHECK_THROWS_AS(plain.replica(), Error);
+}
+
+TEST_CASE("channels: a log sink that throws while the commit hook is replaced leaves nothing behind") {
+    // The Master joins the hook, then logs that it replaced the
+    // application's. Were that log line's exception let through, the
+    // constructor would unwind with the Master still on the hook, and
+    // the next commit would call it after it was freed.
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, kRequest, nullptr, nullptr, nullptr) == SQLITE_OK);
+    g_app_hook_calls = 0;
+    sqlite3_commit_hook(db, &app_commit_hook, &g_app_hook_calls);
+    int flushed = 0;
+    MasterConfig c = out("out_1", {"request"});
+    c.on_flush = [&](const std::vector<OutMessage>&) { ++flushed; };
+    c.on_log = [](LogLevel level, std::string_view) {
+        if (level == LogLevel::Warn) throw std::runtime_error("log sink down");
+    };
+    {
+        std::optional<Master> m;
+        CHECK_NOTHROW(m.emplace(db, c));
+        if (m) {
+            m->exec("INSERT INTO request VALUES (1, 'tea')");
+            CHECK(flushed == 1);
+        }
+    }
+    // The Master is gone: a commit on the handle reaches nothing of it.
+    REQUIRE(sqlite3_exec(db, "INSERT INTO request VALUES (2, 'cake')",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(flushed == 1);
+    sqlite3_close(db);
+}
+
+TEST_CASE("channels: a Master waits while another's on_flush holds a transaction open") {
+    // The first Master's on_flush opens a transaction and returns inside
+    // it. The second delivering there would write its sequence inside
+    // that transaction, and a ROLLBACK would take the sequence back while
+    // its changeset had gone out. It waits, and delivers once the
+    // transaction ends.
+    Database hub(":memory:", ddl({kRequest}));
+    int a_sent = 0, b_sent = 0;
+    bool opened = false;
+    MasterConfig ca = out("out_a", {"request"});
+    ca.on_flush = [&](const std::vector<OutMessage>& m) {
+        a_sent += static_cast<int>(m.size());
+        if (!opened) {
+            opened = true;
+            REQUIRE(sqlite3_exec(hub.handle(), "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+    };
+    MasterConfig cb = out("out_b", {"request"});
+    cb.on_flush = [&](const std::vector<OutMessage>& m) { b_sent += static_cast<int>(m.size()); };
+    Master a(hub.handle(), ca);
+    Master b(hub.handle(), cb);
+
+    hub.exec("INSERT INTO request VALUES (1, 'tea')");
+    CHECK(a_sent == 1);
+    CHECK(b_sent == 0);
+    CHECK(sqlite3_get_autocommit(hub.handle()) == 0);
+    hub.exec("ROLLBACK");
+    CHECK(b_sent == 1);
+
+    // What b sent is what its database records: a restart resumes there.
+    auto persisted = hub.query("SELECT value FROM _sqlpipe_meta WHERE key = 'out_b'");
+    REQUIRE(persisted.rows.size() == 1);
+    CHECK(text(persisted.rows[0][0]) == std::to_string(b.current_seq()));
+}
+
+TEST_CASE("channels: a replica's call returns when on_flush and on_log both throw") {
+    // A relay's on_flush fails after a commit the replica made; the
+    // failure goes to the relay's log, and the log sink throws too. The
+    // report path is noexcept: had the log's exception got out, the
+    // process would end.
+    Database src(":memory:", ddl({kAck}));
+    Master upstream(src.handle(), MasterConfig{});
+    Database hub(":memory:", ddl({kAck}));
+    Replica in_a = hub.replica(in("in_a", {"ack"}));
+    bool armed = false;
+    int errors_seen = 0;
+    MasterConfig relay_cfg = out("relay", {"ack"});
+    relay_cfg.on_flush = [&](const std::vector<OutMessage>&) {
+        if (armed) throw std::runtime_error("downstream gone");
+    };
+    relay_cfg.on_log = [&](LogLevel level, std::string_view) {
+        if (level == LogLevel::Error) {
+            ++errors_seen;
+            throw std::runtime_error("log sink down");
+        }
+    };
+    Master relay(hub.handle(), relay_cfg);
+    sync_handshake(upstream, in_a);
+    REQUIRE(in_a.state() == Replica::State::Live);
+
+    armed = true;
+    src.exec("INSERT INTO ack VALUES (1, 'done')");
+    CHECK_NOTHROW(deliver(upstream, in_a));
+    CHECK(errors_seen == 1);
+    CHECK(render(hub.query("SELECT id, status FROM ack")) == "1,done;");
+}
+
+TEST_CASE("channels: an on_conflict that throws rolls the apply back and reaches the caller") {
+    // on_conflict runs inside SQLite's changeset apply, which an
+    // exception must not cross: it is kept, the apply aborted and rolled
+    // back, and rethrown when SQLite has returned.
+    Database src(":memory:", ddl({kAck}));
+    Master upstream(src.handle(), MasterConfig{});
+    Database dst(":memory:", ddl({kAck}));
+    bool throwing = true;
+    ReplicaConfig rc;
+    rc.on_conflict = [&](ConflictType, const ChangeEvent&) {
+        if (throwing) throw std::runtime_error("resolver down");
+        return ConflictAction::Replace;
+    };
+    Replica r = dst.replica(rc);
+    sync_handshake(upstream, r);
+    REQUIRE(r.state() == Replica::State::Live);
+    const auto before = r.current_seq();
+    // An exception that crossed SQLite would leave the apply's statements
+    // unfinalized (and its savepoint and iterator), so the connection
+    // could not close cleanly.
+    auto open_statements = [&] {
+        int n = 0;
+        for (auto* s = sqlite3_next_stmt(dst.handle(), nullptr); s;
+             s = sqlite3_next_stmt(dst.handle(), s)) ++n;
+        return n;
+    };
+    const int statements_before = open_statements();
+
+    // A local row in the way of the incoming one.
+    dst.exec("INSERT INTO ack VALUES (1, 'mine')");
+    src.exec("INSERT INTO ack VALUES (2, 'two')");
+    src.exec("INSERT INTO ack VALUES (1, 'theirs')");
+    auto msgs = upstream.flush();
+    REQUIRE(!msgs.empty());
+    CHECK_THROWS_WITH_AS(r.handle_message(msgs[0].msg), "resolver down", std::runtime_error);
+    CHECK(r.current_seq() == before);
+    CHECK(render(dst.query("SELECT id, status FROM ack ORDER BY id")) == "1,mine;");
+    CHECK(sqlite3_get_autocommit(dst.handle()) != 0);
+    CHECK(open_statements() == statements_before);
+
+    // As any failed apply, it leaves the replica in Error, to be reset.
+    CHECK(r.state() == Replica::State::Error);
 }

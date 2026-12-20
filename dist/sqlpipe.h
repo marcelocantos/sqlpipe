@@ -279,7 +279,9 @@ enum class ConflictType : std::uint8_t {
     ForeignKey,  ///< A foreign key constraint would be violated.
 };
 
-/// Callback for conflict resolution on the replica side.
+/// Callback for conflict resolution on the replica side. It runs inside
+/// SQLite's changeset apply; if it throws, the apply is aborted and rolled
+/// back, and the exception reaches the caller once SQLite has returned.
 using ConflictCallback = std::function<ConflictAction(
     ConflictType type, const ChangeEvent& event)>;
 
@@ -404,6 +406,9 @@ enum class SchemaPolicy : std::uint8_t {
 using ChangesCallback = std::function<void(const std::set<std::string>& tables)>;
 
 /// Callback for library log output. If not set, logs are silently discarded.
+/// sqlpipe logs from places that cannot let an exception through, so
+/// anything it throws is caught and discarded: that line is lost, and the
+/// call that logged it carries on as if it had been written.
 using LogCallback = std::function<void(LogLevel level, std::string_view message)>;
 
 
@@ -1237,7 +1242,13 @@ struct MasterConfig {
     /// in it is rethrown by an exec(); from a Replica's call it is logged
     /// (on_log, Error) and the replica's result is still returned. A write
     /// made on the handle directly goes out at the next of those calls on
-    /// the connection, or at flush().
+    /// the connection, or at flush(). A write on_flush itself commits (an
+    /// exec inside it, on this Master or any other channel) does not call
+    /// this on_flush again from within itself: it rides out in this
+    /// Master's next changeset, sent at its next delivery (the next commit
+    /// on the connection) or flush(). If on_flush opens a transaction and
+    /// returns inside it, Masters on the connection not yet delivered wait
+    /// until it ends and deliver at the next of those calls.
     /// SQLite keeps one commit hook per connection, and sqlpipe sets it
     /// while any auto-flushing Master is on the connection. Its API does not
     /// give the replaced hook's function, so a hook the application set

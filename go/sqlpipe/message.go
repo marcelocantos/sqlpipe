@@ -208,7 +208,15 @@ type MasterConfig struct {
 	OnProgress         ProgressCallback       // nil = no reporting.
 	OnSchemaMismatch   SchemaMismatchCallback // nil = default behaviour.
 	OnLog              LogCallback            // nil = discard log output.
-	OnFlush            FlushCallback          // nil = manual flush only.
+	// OnFlush delivers this Master's changesets after each commit on its
+	// connection; nil = manual Flush only. It runs synchronously on the
+	// caller's stack, inside the call that committed: this Master's Exec,
+	// another Master's Exec, Database.Exec, or HandleMessage on a Replica
+	// or Peer on the same connection. When that call runs under a
+	// transport Link's OwnerLock, the lock is held: do not take it here,
+	// or the goroutine deadlocks. A write OnFlush makes through this
+	// Master goes out in its next changeset, not in a nested OnFlush.
+	OnFlush FlushCallback
 }
 
 // SchemaPolicy is what a replica does when its master's schema differs

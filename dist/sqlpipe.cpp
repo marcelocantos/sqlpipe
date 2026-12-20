@@ -25,8 +25,18 @@
 #include <unordered_set>
 
 // ── Logging macro ───────────────────────────────────────────────
+// Logging never throws. A log line is written from places that cannot
+// let an exception through: a destructor, a noexcept report, the middle
+// of joining the commit hook. So whatever the application's on_log (or
+// formatting the line) throws is discarded here, at every log site,
+// rather than guarded site by site. The line it would have written is
+// lost; there is nowhere else to say so.
 #define SQLPIPE_LOG(cb, level, ...) \
-    do { if (cb) (cb)(level, std::format(__VA_ARGS__)); } while(0)
+    do { \
+        if (cb) { \
+            try { (cb)(level, std::format(__VA_ARGS__)); } catch (...) {} \
+        } \
+    } while(0)
 
 // ── sqlite_util.h ───────────────────────────────────────────────
 namespace sqlpipe::detail {
@@ -6092,6 +6102,9 @@ public:
             ch_->flushers.push_back(flusher);
             replaced = sqlite3_commit_hook(db, &on_commit, ch_.get());
         }
+        // Nothing below may throw: flusher is on the list, and a throw out
+        // of a constructor runs no destructor to take it off. SQLPIPE_LOG
+        // never throws, whatever on_log does.
         if (replaced && replaced != ch_.get()) {
             SQLPIPE_LOG(log, LogLevel::Warn,
                         "replaced the connection's commit hook to auto-flush; SQLite "
@@ -6115,11 +6128,16 @@ private:
 /// made it, and this delivers each one marked. Call it when control comes
 /// back from anything that may have committed; it does nothing inside a
 /// transaction. A Master's on_flush may write and commit again, which
-/// marks the others: the loop delivers until none is due. With rethrow
-/// the first on_flush failure is rethrown once every Master has had its
-/// turn; without, each is reported to its Master's log.
+/// marks the others: the loop delivers until none is due. It may also
+/// open a transaction (BEGIN) and return inside it: the connection is
+/// checked again before each Master, and those not yet delivered stay due
+/// for the next call after that transaction ends, since a Master that
+/// delivered inside it would write its sequence there, to be lost with a
+/// ROLLBACK. With rethrow the first on_flush failure is rethrown once
+/// every Master has had its turn; without, each is reported to its
+/// Master's log.
 void deliver_commits(sqlite3* db, bool rethrow) {
-    if (!db || !sqlite3_get_autocommit(db)) return;
+    if (!db) return;
     ChannelsPtr ch;
     {
         std::lock_guard lock(channels_mutex());
@@ -6128,6 +6146,7 @@ void deliver_commits(sqlite3* db, bool rethrow) {
     if (!ch) return;
     std::exception_ptr first;
     for (;;) {
+        if (!sqlite3_get_autocommit(db)) break;
         AutoFlusher* next = nullptr;
         {
             std::lock_guard lock(channels_mutex());
@@ -13015,7 +13034,8 @@ void Database::exec(const std::string& sql) {
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
         impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
-    }    // Every auto-flushing Master on the connection delivers what committed.
+    }
+    // Every auto-flushing Master on the connection delivers what committed.
     detail::deliver_commits(impl_->db, /*rethrow=*/true);
 }
 
@@ -13033,7 +13053,8 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
     if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
         impl_->notify(impl_->dirty_tables);
         impl_->dirty_tables.clear();
-    }    detail::deliver_commits(impl_->db, /*rethrow=*/true);
+    }
+    detail::deliver_commits(impl_->db, /*rethrow=*/true);
 }
 
 QueryResult Database::query(const std::string& sql,
@@ -13593,43 +13614,60 @@ struct Replica::Impl {
         // Sessions include rows changed by FK actions. Replaying the actions
         // here can change a later entry's old values before it is checked.
         // NO ACTION suppresses that second execution, not FK validation.
+        //
+        // The conflict handler runs inside SQLite, which an exception must
+        // not cross: one from on_conflict (or from reading the row) is
+        // kept, the apply is aborted, and it is rethrown once SQLite has
+        // returned and the transaction guard can roll back.
+        struct ConflictContext {
+            ReplicaConfig* config;
+            std::exception_ptr failure;
+        } conflict_ctx{&config, {}};
         int rc = sqlite3changeset_apply_v2(
             db,
             static_cast<int>(data.size()),
             const_cast<void*>(static_cast<const void*>(data.data())),
             nullptr,
             [](void* ctx, int conflict_type, sqlite3_changeset_iter* iter)
-                -> int {
-                if (change_already_present(conflict_type, iter)) {
-                    return SQLITE_CHANGESET_OMIT;
-                }
-                auto* cfg = static_cast<ReplicaConfig*>(ctx);
-                if (!cfg->on_conflict) {
+                noexcept -> int {
+                auto& cc = *static_cast<ConflictContext*>(ctx);
+                if (cc.failure) return SQLITE_CHANGESET_ABORT;
+                try {
+                    if (change_already_present(conflict_type, iter)) {
+                        return SQLITE_CHANGESET_OMIT;
+                    }
+                    auto* cfg = cc.config;
+                    if (!cfg->on_conflict) {
+                        return SQLITE_CHANGESET_ABORT;
+                    }
+
+                    auto event = detail::extract_event(iter);
+
+                    ConflictType ct;
+                    switch (conflict_type) {
+                    case SQLITE_CHANGESET_DATA:        ct = ConflictType::Data; break;
+                    case SQLITE_CHANGESET_NOTFOUND:    ct = ConflictType::NotFound; break;
+                    case SQLITE_CHANGESET_CONFLICT:    ct = ConflictType::Conflict; break;
+                    case SQLITE_CHANGESET_CONSTRAINT:  ct = ConflictType::Constraint; break;
+                    case SQLITE_CHANGESET_FOREIGN_KEY: ct = ConflictType::ForeignKey; break;
+                    default:                           ct = ConflictType::Data; break;
+                    }
+
+                    auto action = cfg->on_conflict(ct, event);
+                    switch (action) {
+                    case ConflictAction::Omit:    return SQLITE_CHANGESET_OMIT;
+                    case ConflictAction::Replace: return SQLITE_CHANGESET_REPLACE;
+                    case ConflictAction::Abort:   return SQLITE_CHANGESET_ABORT;
+                    default:                      return SQLITE_CHANGESET_ABORT;
+                    }
+                } catch (...) {
+                    cc.failure = std::current_exception();
                     return SQLITE_CHANGESET_ABORT;
                 }
-
-                auto event = detail::extract_event(iter);
-
-                ConflictType ct;
-                switch (conflict_type) {
-                case SQLITE_CHANGESET_DATA:        ct = ConflictType::Data; break;
-                case SQLITE_CHANGESET_NOTFOUND:    ct = ConflictType::NotFound; break;
-                case SQLITE_CHANGESET_CONFLICT:    ct = ConflictType::Conflict; break;
-                case SQLITE_CHANGESET_CONSTRAINT:  ct = ConflictType::Constraint; break;
-                case SQLITE_CHANGESET_FOREIGN_KEY: ct = ConflictType::ForeignKey; break;
-                default:                           ct = ConflictType::Data; break;
-                }
-
-                auto action = cfg->on_conflict(ct, event);
-                switch (action) {
-                case ConflictAction::Omit:    return SQLITE_CHANGESET_OMIT;
-                case ConflictAction::Replace: return SQLITE_CHANGESET_REPLACE;
-                case ConflictAction::Abort:   return SQLITE_CHANGESET_ABORT;
-                default:                      return SQLITE_CHANGESET_ABORT;
-                }
             },
-            &config, nullptr, nullptr, SQLITE_CHANGESETAPPLY_FKNOACTION);
+            &conflict_ctx, nullptr, nullptr, SQLITE_CHANGESETAPPLY_FKNOACTION);
 
+        if (conflict_ctx.failure) std::rethrow_exception(conflict_ctx.failure);
         if (rc != SQLITE_OK) {
             throw Error(ErrorCode::SqliteError,
                         std::string("changeset_apply: ") + sqlite3_errmsg(db));

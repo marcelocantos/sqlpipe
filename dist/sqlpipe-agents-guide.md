@@ -71,13 +71,23 @@ auto patching = db.subscribe("SELECT id, val FROM t ORDER BY id", opts,
     for (auto& row : r.delta->removed) { /* delete */ }
 });
 
-// Replication on the same database. A Replica or Peer made by the
-// Database fires the Database's subscriptions whenever it applies changes.
-// A database carries any number of channels, each on its own seq_key (the
-// default "seq" is both a Master's and a Replica's, so two on one database
-// throw), and a table is written by at most one incoming channel.
+// Schema migration plan (static utility).
+auto plan = Database::migration("", "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+```
+
+Replication on the same database. A Replica or Peer made by the Database
+fires the Database's subscriptions whenever it applies changes. A database
+carries any number of channels, each on its own `seq_key` (the default
+`"seq"` is both a Master's and a Replica's, so two on one database throw),
+and a table is written by at most one incoming channel. This block compiles
+as it stands (the gate builds it, `tests/test_channels.cpp`):
+
+```cpp
+Database db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);\n"
+                        "CREATE TABLE inbox (id INTEGER PRIMARY KEY, body TEXT)");
 MasterConfig out;
-out.seq_key = "out";                     // publishes t
+out.seq_key = "out";
+out.table_filter = {"t"};                // publishes t
 Master master(db.handle(), out);         // local writes already fire them
 ReplicaConfig in;
 in.seq_key = "in";
@@ -86,13 +96,13 @@ Replica replica = db.replica(in);
 // A Peer is two channels, on "master_seq" and "replica_seq"; its incoming
 // tables must not overlap another Replica's, so give it its own database
 // or tables:
+Database other_db(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+PeerConfig peer_config;
+peer_config.owned_tables = {"t"};
 Peer peer = other_db.peer(peer_config);
 // Only a Replica or Peer you construct yourself on db.handle() needs:
 db.notify();           // scan all tracked tables
 db.notify({"t"});      // specific tables only
-
-// Schema migration plan (static utility).
-auto plan = Database::migration("", "CREATE TABLE t (id INTEGER PRIMARY KEY)");
 ```
 
 The schema DDL is declarative and covers tables, indexes, views and triggers.
