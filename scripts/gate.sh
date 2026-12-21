@@ -60,10 +60,28 @@ fi
 echo "→ session machines generated from machines/*.yaml"
 (cd tools/machgen && GOWORK=off go vet ./... && GOWORK=off go run . --root ../.. --check)
 
+# A TLC pass is reused when every byte it reads, and the tools it runs under,
+# are what they were when it passed (scripts/tlc_exec.py); the output names
+# each reuse and when it ran. SQLPIPE_GATE_FORCE=1 runs everything: use it
+# for a release (make gate-full).
+if [ -n "${SQLPIPE_GATE_FORCE:-}" ] && [ "$SQLPIPE_GATE_FORCE" != 0 ]; then
+    echo "· SQLPIPE_GATE_FORCE: no result is reused"
+fi
 echo "→ TLC: session machines model-checked, with mutants that must fail"
-cv tlc
-echo "✓ TLC"
+rm -f build/tlc-summary.tlc
+# A run that reuses everything needs no CPU, so it does not queue for the
+# rule's reservation; anything that has to run goes through cv.
+if /bin/bash scripts/run-tlc.sh --dry-run | grep -q 'dry run: 0 would run'; then
+    /bin/bash scripts/run-tlc.sh
+else
+    cv tlc
+fi
+tlc_reuse=$(head -1 build/tlc-summary.tlc)
+echo "✓ TLC ($tlc_reuse)"
 ran tlc
+echo "→ TLC result reuse: one byte of each kind of input re-runs what reads it"
+python3 scripts/tests/test_tlc_exec.py
+echo "✓ TLC result reuse"
 
 echo "→ generated wrapper lockstep"
 python3 scripts/sync-wrappers.py --check
@@ -78,8 +96,10 @@ echo "✓ cv test"
 ran cpp
 
 echo "→ recorded C++ steps and runs against the TLA+ models"
+rm -f build/tlc-summary.traces
 SQLPIPE_STEP_RECORDS="$step_records" /bin/bash scripts/check-traces.sh
-echo "✓ traces"
+traces_reuse=$(head -1 build/tlc-summary.traces)
+echo "✓ traces ($traces_reuse)"
 
 echo "→ cv test-sanitize (the same suite under ASan and UBSan)"
 cv test-sanitize
@@ -162,8 +182,13 @@ dirty_count=0
 if [ -n "$gate_dirty" ]; then
     dirty_count=$(printf '%s\n' "$gate_dirty" | wc -l | tr -d ' ')
 fi
-# Fields: tree, dirty count, time, suites that ran, suites skipped by name.
-printf '%s %s %s ran=%s skipped=%s\n' "$gate_tree" "$dirty_count" \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$suites_ran" "${suites_skipped:-none}" > "$record"
+# Fields: tree, dirty count, time, suites that ran, suites skipped by name,
+# and how much TLC work was run and how much reused (no spaces: the hook
+# reads the first three fields and ignores the rest). Reused means a result
+# recorded earlier for byte-identical inputs: forced=1 means none was.
+attest_reuse() { printf '%s' "$1" | sed 's/^rule=[a-z]* //; s/ elapsed=.*//; s/ /,/g'; }
+printf '%s %s %s ran=%s skipped=%s tlc=%s traces=%s\n' "$gate_tree" "$dirty_count" \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$suites_ran" "${suites_skipped:-none}" \
+    "$(attest_reuse "$tlc_reuse")" "$(attest_reuse "$traces_reuse")" > "$record"
 echo "gate: ran $suites_ran; skipped ${suites_skipped:-none}"
 mv "$record" "$attestation"

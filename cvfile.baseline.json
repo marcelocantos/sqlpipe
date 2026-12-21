@@ -1,0 +1,16 @@
+{
+  "rules": {
+    "tlc": {
+      "floor": "12m",
+      "reason": "Work not served by the result cache: about 190 core-minutes of TLC (22 configurations and 38 mutants over about 19M distinct states; the three liveness configurations are the bulk: SyncLive2 about 72 core-min, SyncLiveFaults about 42, because TLC evaluates the fairness conditions at about 4 ms per generated state). TLC's workers scale almost linearly here (SyncLiveForeign: 145 core-s on 1 worker, about 176 on 8), so across 16 cores that is about 12 min; the longest single check, SyncLive2, is about 4.5 min on 16 cores, so the sum of work and not the critical path sets the floor. No data to speak of (state files are tens of MB on disk), no sleeps or polling. The rule reserves cpu=8, so a cold run there takes about 24 min (measured 24m31s at 98% of 8 cores on a quiet machine); the floor is for the work, over the machine. Unchanged inputs are served from the result cache (scripts/tlc_exec.py) in under a second, and a change to one model re-runs only the checks that read it. Splitting a liveness model into disjoint machines would lower the floor but changes what is verified, and is not done.",
+      "volume": {
+        "measure": "TLC check (configuration or seeded mutant)",
+        "command": "grep -cE '^ *check_(passes|mutant) ' scripts/run-tlc.sh"
+      }
+    },
+    "gate": {
+      "floor": "3m",
+      "reason": "A lower bound from the pieces I measured, not a profile of the whole gate. With the TLC result cache warm (a full TLC run is the separate tlc rule, floor 12m) the gate's unavoidable work is: libFuzzer's 60 s smoke, which is a deliberate wall-clock budget (-max_total_time=60); the traces step, whose critical path is about 100 s (the largest recorded-run TLC check is one worker at 12 GB and cannot be split); the real npm publish build (about 50 s); and the reuse tests (15 real TLC runs on tiny synthetic models, about 20 s of work). Those can in principle overlap with the C++ build and test stages, which I did not profile on a quiet machine (542 doctest cases, run plain and under ASan/UBSan, plus Go, Swift, wasm and linux stages), so 3 minutes is the longest chain I can name, not a forecast. Known gap, not fixed here: scripts/gate.sh runs every stage one after another, so a full run keeps about 1 of 16 cores busy and takes far longer than the critical path; overlapping the independent stages (traces, sanitize, Go, Swift, wasm, linux) would be the cause to chase, but they share one ephemeral Postgres and that needs care, so it is outside the TLC-reuse change."
+    }
+  }
+}
