@@ -35,9 +35,9 @@ removal of per-channel subscriptions, the next minor after v0.41.0
 - **Per-channel subscriptions are removed.** There is one way to
   subscribe: on the database, through `Database::subscribe` or a
   `QueryWatch` over the handle. Nothing in a per-channel form is kept;
-  each use has a database-wide replacement. This is the one break in the
-  next minor; the Live-entry notification below changes behaviour
-  without breaking a call.
+  each use has a database-wide replacement. With it, a schema a replica
+  adopts becomes a change in the result (`OpType::Schema`, below), so one
+  rule says when to notify in every API.
 
   | Removed | Replace with |
   |---|---|
@@ -47,19 +47,40 @@ removal of per-channel subscriptions, the next minor after v0.41.0
   | C API `sqlpipe_replica_subscribe`, `_unsubscribe`, `sqlpipe_peer_subscribe`, `_unsubscribe`; field `scope_from_subscriptions` in `sqlpipe_replica_config` | `sqlpipe_query_watch_*` over the handle; `sqlpipe_replica_set_scope_queries` |
   | Wasm exports `sqlpipe_replica_subscribe`, `_unsubscribe`, `sqlpipe_peer_subscribe`, `_unsubscribe`; the `scope_from_subscriptions` positional argument of `sqlpipe_replica_new` | `QueryWatch` over the handle; `sqlpipe_replica_set_scope_queries` |
   | Go `Replica.Subscribe`, `Peer.Subscribe` and `Unsubscribe`; `HandleResult.Subscriptions`, `SubscriptionFailures`; `ReplicaConfig.ScopeFromSubscriptions` | `NewQueryWatch(db)`, `Subscribe`, then `Notify()` when `len(hr.Changes) > 0`; `Replica.SetScopeQueries` |
-  | Swift `SyncPeer.subscribe`, `unsubscribe`; `HandleResult.subscriptions`, `subscriptionFailures`; `TruthReplica.subscribe`, `scopeFromSubscriptions:` | `QueryWatch(peer:)` or `QueryWatch(replica:)` (new), `notify()` when `hasChanges`; `TruthReplica.setScopeQueries` |
+  | Swift `SyncPeer.subscribe`, `unsubscribe`; `HandleResult.subscriptions`, `subscriptionFailures`; `TruthReplica.subscribe`, `scopeFromSubscriptions:` | `QueryWatch(peer:)` or `QueryWatch(replica:)` (new), `notify()` when `hasChanges` (`SyncPeer`) or `TruthReplica.hasChanges(in: response)` (new); `TruthReplica.setScopeQueries` |
   | TypeScript `Replica.subscribe`, `Peer.subscribe` and `unsubscribe`; `subscriptions`, `subscriptionFailures` on handle results; the `scopeFromSubscriptions` option | `QueryWatch` over the handle, `notify(tables)` with the tables of `changes`; `Replica.setScopeQueries` |
 
   - The FFI `HandleResult` framing loses its subscription section and
     failure trailer: `[u32 msg_count][messages][u32 change_count][changes]`.
     A hand-written decoder over the C API must stop reading after the
     changes; `go/sqlpipe/testdata/handle-result.json` carries the new bytes.
-  - `ReplicaConfig::on_changes` now also fires when a replica reaches Live
-    with no row changed (it adopted a schema, or a diff found nothing to
-    fetch), with every table the replica tracks. The per-channel path
-    evaluated its queries on that entry; `Database::subscribe` did not, and
-    now does. A callback that assumed `changes` is never empty on that
-    path must tolerate it.
+  - **One rule says when to notify a watch: when the result's `changes` is
+    not empty.** A replica that adopts a schema (`SchemaPolicy::Adopt`, or an
+    `on_schema_mismatch` callback that alters the tables) writes no row, yet
+    `SELECT *` over the table returns another column. The result of the
+    message that did it now carries one `ChangeEvent` of the new
+    `OpType::Schema` (Go `OpSchema`, TypeScript `OpType.Schema`, op byte `4`)
+    for each table or view whose shape changed, with the table's name and no
+    values. It is reported once. What the application altered itself between
+    messages is not reported. A message that changed nothing, whatever state
+    it leaves the replica in (Live after a diff that found nothing, an
+    identical resync), has an empty `changes` and does not call
+    `ReplicaConfig::on_changes`, so a callback that converges again ends.
+    - Code that switches on `ChangeEvent::op` must handle `Schema` (no
+      values; `pk_flags`, `old_values` and `new_values` are empty). Code that
+      only tests `changes` for emptiness, as every migration above says,
+      needs no change. The buffer's framing is unchanged. A decoder shipped
+      with this release rejects an op it does not know (Go
+      `ErrProtocol`, TypeScript `Error`, Swift
+      `SqlpipeError.malformedResult`) instead of passing it on; a
+      hand-written decoder that indexes values by op fails on the empty
+      values of a `Schema` event.
+    - Swift readers of a result buffer throw `SqlpipeError.malformedResult`
+      on a short or malformed buffer; `readU32` and the others used to
+      return zeros past the end. `TruthReplica.hasChanges(in:)` (new) says
+      whether the response `handleMessage` returned has changes.
+    - `Replica::handle_messages` on the Postgres engine announced each
+      message and then the whole batch again; it announces each message once.
   - Swift gained `QueryWatch` and `SyncPeer.sqliteHandle`.
   - The Go, Swift and TypeScript Postgres engines have no database-wide
     subscribe (they never had a per-channel one that worked there beyond

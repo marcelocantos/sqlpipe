@@ -342,6 +342,42 @@ TEST_CASE("postgres live insert/update/delete (T34.3)") {
     CHECK(replica_db.count("items") == 0);
 }
 
+TEST_CASE("postgres: a batch announces each message's tables once") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kItems);
+    replica_db.exec(kItems);
+
+    Master master(master_db.conn);
+    std::size_t announced = 0;
+    ReplicaConfig config;
+    config.on_changes = [&](const std::set<std::string>& tables) {
+        ++announced;
+        CHECK(tables == std::set<std::string>{"items"});
+    };
+    Replica replica(replica_db.conn, config);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    announced = 0;
+
+    std::vector<Message> batch;
+    for (int id = 1; id <= 2; ++id) {
+        master.exec(("INSERT INTO items (id, name, qty) VALUES (" + std::to_string(id) +
+                     ", 'x', 1)").c_str());
+        for (const auto& out : master.flush()) batch.push_back(out.msg);
+    }
+    REQUIRE(batch.size() == 2);
+    auto result = replica.handle_messages(batch);
+    CHECK(result.changes.size() == 2);
+    // Once per message that changed rows: the batch is not announced again
+    // on top of them.
+    CHECK(announced == 2);
+}
+
 TEST_CASE("postgres diff sync after disconnect (T34.3)") {
     if (!server_ready()) {
         MESSAGE("no Postgres server — skipped");

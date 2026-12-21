@@ -174,7 +174,20 @@ public final class TruthReplica: @unchecked Sendable {
         return Data(bytes: buf.data, count: Int(buf.len))
     }
 
-    /// Handle master wire message. Returns response bytes (acks) to send back.
+    /// Whether the message that produced `response` (what `handleMessage`
+    /// returned) changed anything a query can see: rows applied, or a table
+    /// whose shape changed (a schema this replica adopted, which writes no
+    /// row). When true, call `QueryWatch.notify()`; when false there is
+    /// nothing to notify. Throws if `response` does not parse.
+    public static func hasChanges(in response: Data?) throws -> Bool {
+        guard let response, !response.isEmpty else { return false }
+        return try response.withUnsafeBytes { raw in
+            try decodeHandleResult(raw.bindMemory(to: UInt8.self)).changeCount > 0
+        }
+    }
+
+    /// Handle master wire message. Returns the encoded result: the messages
+    /// to send back and the changes applied (see `hasChanges(in:)`).
     @discardableResult
     public func handleMessage(_ data: Data) -> Data? {
         guard let replica, !data.isEmpty else { return nil }

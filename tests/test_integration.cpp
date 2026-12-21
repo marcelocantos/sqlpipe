@@ -722,7 +722,7 @@ TEST_CASE("query: invalid SQL throws") {
     CHECK_THROWS_AS(query(d.db, "SELECT * FROM nonexistent"), Error);
 }
 
-TEST_CASE("integration: subscriptions fire after diff sync with no changes") {
+TEST_CASE("integration: a watch made before an identical resync still fires on the next change") {
     DB master_db, replica_db;
     const char* schema = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)";
     master_db.exec(schema);
@@ -755,6 +755,8 @@ TEST_CASE("integration: subscriptions fire after diff sync with no changes") {
     // Use the handshake helper which drives the full exchange.
     sync_handshake(master2, replica2);
     CHECK(replica2.state() == Replica::State::Live);
+    // The resync changed nothing, so it fires nothing.
+    CHECK(watch.notify({}).empty());
 
     // Make a change and verify the subscription fires (proving it's
     // registered and active).

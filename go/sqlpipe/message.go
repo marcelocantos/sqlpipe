@@ -178,12 +178,19 @@ type QueryFailure struct {
 }
 
 // HandleResult is the return type for Replica.HandleMessage.
+//
+// Changes is what the call changed that a query can see: row changes
+// applied, and a table whose shape changed (OpSchema; a replica that adopts
+// a schema writes no row, but SELECT * over the table now returns another
+// column). Empty means nothing a query reads is different. The rule for a
+// QueryWatch is one line: call Notify when len(Changes) > 0.
 type HandleResult struct {
 	Messages []OutMessage
 	Changes  []ChangeEvent
 }
 
-// PeerHandleResult is the return type for Peer.HandleMessage.
+// PeerHandleResult is the return type for Peer.HandleMessage. Changes is
+// as for HandleResult.
 type PeerHandleResult struct {
 	Messages []PeerOutMessage
 	Changes  []ChangeEvent

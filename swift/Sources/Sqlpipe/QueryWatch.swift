@@ -8,8 +8,11 @@ import CSqlpipe
 /// every replication channel on it. This is the one way to subscribe.
 ///
 /// Make one over a `SyncPeer` or `TruthReplica`, `subscribe` to queries, and
-/// call `notify()` after a batch of writes or after `handleMessage` reports
-/// changes. One watch serves any number of subscriptions. Serialize access
+/// call `notify()` after a batch of writes and whenever a `handleMessage`
+/// result has changes (`SyncPeer`: `hasChanges`; `TruthReplica`:
+/// `TruthReplica.hasChanges(in:)`). That is the one rule: rows applied and a
+/// schema the replica adopted both count, and a message that changed nothing
+/// needs no call. One watch serves any number of subscriptions. Serialize access
 /// with every other use of the database. Tables must have explicit primary
 /// keys, as replication requires.
 public final class QueryWatch: @unchecked Sendable {
@@ -64,10 +67,7 @@ public final class QueryWatch: @unchecked Sendable {
         guard let data = buf.data, buf.len > 0 else { throw SqlpipeError.subscribeFailed("no initial result") }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
         var offset = 0
-        guard let result = decodeQueryResult(bytes, offset: &offset) else {
-            throw SqlpipeError.subscribeFailed("malformed initial result")
-        }
-        return result
+        return try decodeQueryResult(bytes, offset: &offset)
     }
 
     /// Remove a subscription.
@@ -77,10 +77,12 @@ public final class QueryWatch: @unchecked Sendable {
     }
 
     /// The subscriptions whose result changed since the last notification,
-    /// including by replication. Call after a complete local batch or after
-    /// replication reaches Live, never during incomplete sync. An open
-    /// transaction defers notification; rollbacks and same-value writes emit
-    /// nothing.
+    /// including by replication, and every subscription whose query reads a
+    /// table whose schema changed since. Call it after a complete local
+    /// batch, and after each `handleMessage` whose result `hasChanges` (rows
+    /// applied, or a table's shape changed). When `hasChanges` is false
+    /// there is nothing to notify. An open transaction defers notification;
+    /// rollbacks and same-value writes emit nothing.
     public func notify() throws -> [QueryResult] {
         guard let watch else { throw SqlpipeError.closed }
         var buf = sqlpipe_buf()
@@ -89,19 +91,17 @@ public final class QueryWatch: @unchecked Sendable {
         defer { sqlpipe_free_buf(buf) }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
         var offset = 0
-        let count = readU32(bytes, offset: &offset)
+        let count = try readU32(bytes, offset: &offset)
         var results: [QueryResult] = []
         for _ in 0..<count {
-            guard let result = decodeQueryResult(bytes, offset: &offset) else { break }
-            results.append(result)
+            results.append(try decodeQueryResult(bytes, offset: &offset))
         }
         var found: [QueryFailure] = []
-        if offset + 4 <= bytes.count {
-            let n = readU32(bytes, offset: &offset)
+        if offset < bytes.count {
+            let n = try readU32(bytes, offset: &offset)
             for _ in 0..<n {
-                guard offset + 12 <= bytes.count else { break }
-                let id = readU64(bytes, offset: &offset)
-                found.append(QueryFailure(id: id, message: readString(bytes, offset: &offset)))
+                let id = try readU64(bytes, offset: &offset)
+                found.append(QueryFailure(id: id, message: try readString(bytes, offset: &offset)))
             }
         }
         failures = found

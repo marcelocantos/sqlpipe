@@ -509,10 +509,18 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Query subscriptions**: one way, on the database. `Database::subscribe`
   returns an RAII `Subscription` and calls back at once; for a raw handle
   a `Replica`, `Peer` or `Relay` writes to, make a `QueryWatch` and call
-  `notify` when the handle result has changes. There is no per-channel
+  `notify` when the handle result's `changes` is not empty. That is the one
+  rule in every API (C++, C, Go, Swift, TypeScript), with no case for the
+  replica's state: `changes` holds rows applied and, once, a table whose
+  shape changed (`OpType::Schema`: a schema the replica adopted writes no
+  row, yet `SELECT *` returns another column). A message that changed
+  nothing has an empty `changes` and calls `on_changes` not at all, so a
+  callback that converges again ends. The replica reports a schema change by
+  comparing each tracked table's shape before and after the step
+  (`Replica::Impl::schema_changed`); what the application altered itself
+  between messages is read in silently first. There is no per-channel
   subscribe (removed after v0.41.0). A replica's scope comes from
-  `Replica::set_scope_queries`, not from subscriptions. `on_changes` also
-  fires on entry to Live with every tracked table when no row changed.
+  `Replica::set_scope_queries`, not from subscriptions.
 - **Prediction**: Replica-only SAVEPOINT sandbox
   (`begin_prediction` / `commit_prediction` / `end_prediction`).
   Not on Wasm.

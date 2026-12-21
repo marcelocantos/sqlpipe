@@ -1,5 +1,6 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cstdio>
 #include <doctest.h>
 #include <sqlpipe.h>
@@ -719,11 +720,104 @@ TEST_CASE("database and query watch subscriptions can deliver row deltas") {
     CHECK(watched[0].delta->changed.size() == 1);
 }
 
-TEST_CASE("database: a replica that adopts a schema fires subscriptions though no row changed") {
-    // The per-channel subscription used to be evaluated when its replica
-    // reached Live, whatever the messages carried. The Database's
-    // subscriptions are told the same: a replica that reaches Live without
-    // a row changing names every table it tracks.
+namespace {
+
+// Messages to the master, its replies to the replica, and the replica's
+// answers to the master, until nothing is left to send. Every change the
+// replica reported on the way is returned.
+std::vector<ChangeEvent> drive(Master& master, Replica& replica,
+                               std::vector<OutMessage> to_master) {
+    std::vector<ChangeEvent> changes;
+    for (int round = 0; round < 64 && !to_master.empty(); ++round) {
+        std::vector<OutMessage> next;
+        for (const auto& m : to_master) {
+            for (const auto& reply : master.handle_message(m.msg)) {
+                auto hr = replica.handle_message(reply.msg);
+                changes.insert(changes.end(), hr.changes.begin(), hr.changes.end());
+                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+    return changes;
+}
+
+// The handshake, then a round: a schema the replica adopts resets it to
+// Init, and the round brings it Live.
+std::vector<ChangeEvent> connect(Master& master, Replica& replica) {
+    auto changes = drive(master, replica, {replica.hello()});
+    auto more = drive(master, replica, replica.converge());
+    changes.insert(changes.end(), more.begin(), more.end());
+    return changes;
+}
+
+std::size_t schema_events(const std::vector<ChangeEvent>& changes, const std::string& table) {
+    return static_cast<std::size_t>(std::count_if(
+        changes.begin(), changes.end(), [&](const ChangeEvent& ev) {
+            return ev.op == OpType::Schema && ev.table == table;
+        }));
+}
+
+}  // namespace
+
+TEST_CASE("database: a schema the replica adopts is a change, reported once") {
+    // Adopting adds a column to t and writes no row, so `SELECT *` over t
+    // changes shape with nothing for a row change to say. The result says
+    // it instead, and the rule for a raw handle is the documented one:
+    // notify when the result's changes are not empty.
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    Master master(source.handle());
+    ReplicaConfig config;
+    config.schema_policy = SchemaPolicy::Adopt;
+    Replica replica(target.handle(), config);
+
+    QueryWatch watch(target.handle());
+    watch.subscribe("SELECT * FROM t");
+    watch.notify({});  // the initial result
+
+    // The documented pattern, literally: notify when changes is not empty.
+    std::vector<std::size_t> columns;
+    std::vector<ChangeEvent> all;
+    auto apply = [&](const Message& msg) {
+        auto hr = replica.handle_message(msg);
+        all.insert(all.end(), hr.changes.begin(), hr.changes.end());
+        if (!hr.changes.empty()) {
+            std::set<std::string> tables;
+            for (const auto& ev : hr.changes) tables.insert(ev.table);
+            for (const auto& r : watch.notify(tables)) columns.push_back(r.columns.size());
+        }
+        return hr.messages;
+    };
+    std::vector<OutMessage> to_master{replica.hello()};
+    bool converged = false;
+    for (int round = 0; round < 64 && !to_master.empty(); ++round) {
+        std::vector<OutMessage> next;
+        for (const auto& m : to_master) {
+            for (const auto& reply : master.handle_message(m.msg)) {
+                auto more = apply(reply.msg);
+                next.insert(next.end(), more.begin(), more.end());
+            }
+        }
+        to_master = std::move(next);
+        if (to_master.empty() && !converged) {
+            converged = true;  // adopting reset the replica to Init: a round
+            to_master = replica.converge();
+        }
+    }
+
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(columns == std::vector<std::size_t>{3});  // the new column, told once
+    CHECK(schema_events(all, "t") == 1);
+    CHECK(all.size() == 1);  // and nothing else: no row was written
+    for (const auto& ev : all) {
+        CHECK(ev.pk_flags.empty());
+        CHECK(ev.old_values.empty());
+        CHECK(ev.new_values.empty());
+    }
+}
+
+TEST_CASE("database: a replica that adopts a schema fires Database subscriptions") {
     Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
     Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
     Master master(source.handle());
@@ -736,17 +830,130 @@ TEST_CASE("database: a replica that adopts a schema fires subscriptions though n
                                 [&](const QueryResult& r) { columns.push_back(r.columns.size()); });
     REQUIRE(columns == std::vector<std::size_t>{2});
 
-    sync_handshake(master, replica);  // adopting resets the replica to Init
-    for (auto to_master = replica.converge(); !to_master.empty();) {
-        std::vector<OutMessage> next;
-        for (const auto& m : to_master) {
-            for (const auto& reply : master.handle_message(m.msg)) {
-                auto hr = replica.handle_message(reply.msg);
-                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
-            }
-        }
-        to_master = std::move(next);
-    }
+    const auto changes = connect(master, replica);
     CHECK(replica.state() == Replica::State::Live);
+    CHECK(schema_events(changes, "t") == 1);
     CHECK(columns == std::vector<std::size_t>{2, 3});
+}
+
+TEST_CASE("database: a schema the application alters in on_schema_mismatch is reported too") {
+    // The same fault by another road: the application, not the library,
+    // makes the replica's table match. What it did is as observable.
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    Master master(source.handle());
+    ReplicaConfig config;
+    config.on_schema_mismatch = [&](const SchemaVersion&, const SchemaVersion&,
+                                    const std::string&) {
+        target.exec("ALTER TABLE t ADD COLUMN b TEXT");
+        return true;
+    };
+    Replica replica = target.replica(config);
+    std::vector<std::size_t> columns;
+    auto sub = target.subscribe("SELECT * FROM t",
+                                [&](const QueryResult& r) { columns.push_back(r.columns.size()); });
+
+    const auto changes = connect(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(schema_events(changes, "t") == 1);
+    CHECK(columns == std::vector<std::size_t>{2, 3});
+}
+
+TEST_CASE("database: a schema the application changed itself is not reported by a round") {
+    // The application altered t before the round and the master agrees with
+    // it: the round changed nothing, so it reports nothing.
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    Master master(source.handle());
+    std::size_t told = 0;
+    ReplicaConfig config;
+    config.on_changes = [&](const std::set<std::string>&) { ++told; };
+    Replica replica(target.handle(), config);
+    target.exec("ALTER TABLE t ADD COLUMN b TEXT");
+
+    const auto changes = connect(master, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(changes.empty());
+    CHECK(told == 0);
+}
+
+TEST_CASE("database: a schema the application changed between messages is not a later message's") {
+    // Both sides grew a column while the replica was Live. The messages that
+    // follow report no schema change: the columns were the application's own
+    // doing, not what a message changed.
+    const char* before = "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)";
+    Database source(":memory:", before);
+    Database target(":memory:", before);
+    Master master(source.handle());
+    Replica replica(target.handle());
+    sync_handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    source.exec("ALTER TABLE t ADD COLUMN b TEXT");
+    target.exec("ALTER TABLE t ADD COLUMN b TEXT");
+    source.exec("INSERT INTO t VALUES (1, 'a', 'b')");
+    std::vector<ChangeEvent> changes;
+    for (const auto& out : master.flush()) {
+        auto hr = replica.handle_message(out.msg);
+        changes.insert(changes.end(), hr.changes.begin(), hr.changes.end());
+    }
+    CHECK(schema_events(changes, "t") == 0);
+}
+
+TEST_CASE("database: a resync that finds nothing reports nothing") {
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    source.exec("INSERT INTO t VALUES (1, 'one'), (2, 'two')");
+    Master master(source.handle());
+    std::size_t told = 0;
+    ReplicaConfig config;
+    config.on_changes = [&](const std::set<std::string>&) { ++told; };
+    Replica replica = target.replica(config);
+    std::size_t fired = 0;
+    auto sub = target.subscribe("SELECT * FROM t", [&](const QueryResult&) { ++fired; });
+    REQUIRE(fired == 1);  // the initial result
+
+    // The first round brings the rows.
+    CHECK(!connect(master, replica).empty());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(told >= 1);
+    CHECK(fired == 2);
+
+    // An identical resync, however often: Live every time, nothing said.
+    told = 0;
+    fired = 0;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(drive(master, replica, replica.converge()).empty());
+        CHECK(replica.state() == Replica::State::Live);
+    }
+    CHECK(told == 0);
+    CHECK(fired == 0);
+}
+
+TEST_CASE("database: an on_changes callback that converges the replica terminates") {
+    // A callback that responds to a change by converging again must see its
+    // own round end: a round that changed nothing calls nothing.
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+    source.exec("INSERT INTO t VALUES (1, 'one')");
+    Master master(source.handle());
+    bool reconverge = false;
+    std::size_t told = 0;
+    ReplicaConfig config;
+    config.on_changes = [&](const std::set<std::string>&) {
+        ++told;
+        reconverge = true;
+    };
+    Replica replica(target.handle(), config);
+
+    std::size_t rounds = 0;
+    drive(master, replica, {replica.hello()});
+    for (reconverge = true; reconverge && rounds < 16; ++rounds) {
+        reconverge = false;
+        drive(master, replica, replica.converge());
+    }
+    CHECK(rounds < 16);  // it ended: no round fed the next
+    CHECK(!reconverge);
+    CHECK(rounds <= 2);
+    CHECK(told == 1);  // the row, once
 }

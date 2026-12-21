@@ -889,6 +889,17 @@ func (d *decoder) u32() uint32 {
 	return v
 }
 func (d *decoder) i32() int32 { return int32(d.u32()) }
+
+// op reads a ChangeEvent's op. A byte this decoder does not know is an
+// error, not an event to pass on: a buffer from a newer library must not
+// be read as if its events meant what the old ones did.
+func (d *decoder) op() OpType {
+	b := OpType(d.u8())
+	if d.err == nil && !b.valid() {
+		d.err = errorf(ErrProtocol, "handle result: unknown change op %d", uint8(b))
+	}
+	return b
+}
 func (d *decoder) u64() uint64 {
 	if !d.need(8) {
 		return 0
@@ -957,7 +968,7 @@ func (d *decoder) value() Value {
 func decodeChangeEvent(data []byte) ChangeEvent {
 	d := &decoder{data: data}
 	table := d.str()
-	op := OpType(d.u8())
+	op := d.op()
 	ncols := d.u32()
 	pkFlags := make([]bool, ncols)
 	for i := uint32(0); i < ncols; i++ {
@@ -1053,7 +1064,7 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 	var changes []ChangeEvent
 	for i := uint32(0); i < changeCount; i++ {
 		table := d.str()
-		op := OpType(d.u8())
+		op := d.op()
 		ncols := d.u32()
 		pkFlags := make([]bool, ncols)
 		for j := uint32(0); j < ncols; j++ {
@@ -1115,7 +1126,7 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 	var changes []ChangeEvent
 	for i := uint32(0); i < changeCount; i++ {
 		table := d.str()
-		op := OpType(d.u8())
+		op := d.op()
 		ncols := d.u32()
 		pkFlags := make([]bool, ncols)
 		for j := uint32(0); j < ncols; j++ {
@@ -1440,8 +1451,8 @@ func (r *Replica) HandleMessage(msg Message) (HandleResult, error) {
 	return decodeHandleResult(buf)
 }
 
-// HandleMessages processes multiple messages, deferring subscription
-// evaluation until all are applied.
+// HandleMessages processes multiple messages and returns one result: the
+// messages to send and the changes of all of them, in order.
 func (r *Replica) HandleMessages(msgs []Message) (HandleResult, error) {
 	// Encode as [u32 count][msg1][msg2]...
 	var enc []byte

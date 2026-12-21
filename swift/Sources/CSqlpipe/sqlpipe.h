@@ -252,9 +252,18 @@ enum class OpType : std::uint8_t {
     Insert = 1,
     Update = 2,
     Delete = 3,
+    /// Not a row: the table (or view) named in `table` has a different
+    /// shape since the last report, because the replica adopted a schema
+    /// (or an `on_schema_mismatch` callback altered it): a column added,
+    /// removed or retyped, a table created or dropped. `SELECT *` over it
+    /// returns something else though no row was written. `pk_flags` and
+    /// the values are empty. Reported once, in the result of the step that
+    /// changed it, so "act when `changes` is not empty" covers it.
+    Schema = 4,
 };
 
-/// A single row-level change extracted from a changeset.
+/// A single change a replica reports: a row (Insert, Update, Delete), or a
+/// table whose shape changed (Schema).
 struct ChangeEvent {
     std::string        table;
     OpType             op;
@@ -1383,12 +1392,14 @@ struct ReplicaConfig {
     /// Default (nullptr): ConflictAction::Abort.
     ConflictCallback on_conflict = nullptr;
 
-    /// Called after a message from the master changed rows, with the tables
-    /// it touched, once the change is committed. A replica that reaches Live
-    /// with no row changed (it adopted a schema, or a diff found nothing to
-    /// fetch) names every table it tracks. `Database::replica` sets this so
-    /// the Database's subscriptions fire; set it yourself to learn of
-    /// applied changes without reading every HandleResult.
+    /// Called after a message from the master changed something a query can
+    /// see, with the tables of `HandleResult::changes`, once the change is
+    /// committed: rows, and a schema the replica adopted (OpType::Schema).
+    /// A message that changed nothing, however it leaves the replica
+    /// (Live, with a diff that found nothing to fetch, included), does not
+    /// call it, so a callback that converges the replica ends. `Database::replica` sets
+    /// this so the Database's subscriptions fire; set it yourself to learn
+    /// of applied changes without reading every HandleResult.
     ChangesCallback on_changes = nullptr;
 
     /// If set, only manage these tables during diff sync.
@@ -1470,7 +1481,11 @@ enum class SyncStatus : std::uint8_t {
 /// Return type for Replica::handle_message.
 struct HandleResult {
     std::vector<OutMessage>   messages;       ///< Tagged protocol responses to send back.
-    std::vector<ChangeEvent>  changes;        ///< Row-level changes applied this call.
+    /// What this call changed that a query can see: row changes applied, and
+    /// a table whose shape changed (OpType::Schema). Empty means nothing a
+    /// query reads is different, so the rule for every binding is one line:
+    /// notify your queries when this is not empty.
+    std::vector<ChangeEvent>  changes;
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): converge() is the delivery; add no application acks, retries or backoff on top.

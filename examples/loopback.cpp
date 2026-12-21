@@ -31,6 +31,7 @@ static void print_events(const std::vector<ChangeEvent>& changes) {
         case OpType::Insert: op_str = "INSERT"; break;
         case OpType::Update: op_str = "UPDATE"; break;
         case OpType::Delete: op_str = "DELETE"; break;
+        case OpType::Schema: op_str = "SCHEMA"; break;
         }
         std::printf("  [event] %s on %s\n", op_str, e.table.c_str());
     }

@@ -32,9 +32,10 @@ public struct QueryFailure: Sendable {
 public struct HandleResult: Sendable {
     /// Response data to send back (serialized PeerMessages, no count prefix).
     public let response: Data?
-    /// Whether any data changes were applied to the local replica. When
-    /// true, call `QueryWatch.notify()` to learn which watched queries
-    /// changed.
+    /// Whether the message changed anything a query can see: rows applied,
+    /// or a table whose shape changed (a schema the peer adopted, which
+    /// writes no row). When true, call `QueryWatch.notify()`; when false
+    /// there is nothing to notify. That is the whole rule.
     public let hasChanges: Bool
 }
 
@@ -67,6 +68,9 @@ public enum SqlpipeError: LocalizedError, Sendable {
     case peerCreateFailed(String)
     case execFailed(String)
     case subscribeFailed(String)
+    /// A result buffer from the library does not parse. It is a fault in
+    /// the library or in this binding, never data: nothing is guessed from it.
+    case malformedResult(String)
     case closed
 
     public var errorDescription: String? {
@@ -75,6 +79,7 @@ public enum SqlpipeError: LocalizedError, Sendable {
         case .peerCreateFailed(let msg): return "Failed to create peer: \(msg)"
         case .execFailed(let msg): return "SQL exec failed: \(msg)"
         case .subscribeFailed(let msg): return "Subscribe failed: \(msg)"
+        case .malformedResult(let msg): return "Malformed result: \(msg)"
         case .closed: return "SyncPeer is closed"
         }
     }
@@ -228,9 +233,16 @@ public final class SyncPeer: @unchecked Sendable {
                 if err.code != 0 {
                     logError(err, "handleMessage")
                 } else {
-                    let decoded = decodePeerHandleResult(outBuf)
-                    if let resp = decoded.messages { allResponse.append(resp) }
-                    if decoded.changeCount > 0 { anyChanges = true }
+                    do {
+                        let decoded = try decodePeerHandleResult(outBuf)
+                        if let resp = decoded.messages { allResponse.append(resp) }
+                        if decoded.changeCount > 0 { anyChanges = true }
+                    } catch {
+                        // The message was applied; what it changed is unknown.
+                        // Say so, and tell the caller to notify.
+                        logContext?.handler(.error, "SyncPeer.handleMessage: \(error.localizedDescription)")
+                        anyChanges = true
+                    }
                 }
                 sqlpipe_free_buf(outBuf)
                 offset += total
@@ -332,56 +344,9 @@ public final class SyncPeer: @unchecked Sendable {
 
     // MARK: - Binary decoding
 
-    private struct DecodedPeerHandleResult {
-        let messages: Data?
-        let changeCount: Int
-    }
-
-    private func decodePeerHandleResult(_ buf: sqlpipe_buf) -> DecodedPeerHandleResult {
-        guard let data = buf.data, buf.len > 0 else {
-            return DecodedPeerHandleResult(messages: nil, changeCount: 0)
-        }
-        let bytes = UnsafeBufferPointer(start: data, count: buf.len)
-        var offset = 0
-
-        // Messages are encoded as [u32 count][[4B len][payload][u8 delivery]]...
-        // We strip the delivery bytes and concatenate the raw wire messages.
-        let msgCount = readU32(bytes, offset: &offset)
-        var responseData: Data?
-        if msgCount > 0 {
-            var msgs = Data()
-            for _ in 0..<msgCount {
-                guard offset + 4 <= bytes.count else { break }
-                let msgStart = offset
-                let msgLen = readU32(bytes, offset: &offset)
-                offset += Int(msgLen)
-                let msgEnd = offset
-                // Copy the wire message (4B length prefix + payload).
-                msgs.append(Data(bytes: bytes.baseAddress!.advanced(by: msgStart),
-                                 count: msgEnd - msgStart))
-                // Skip the delivery hint byte.
-                offset += 1
-            }
-            responseData = msgs
-        }
-
-        let changeCount = readU32(bytes, offset: &offset)
-        for _ in 0..<changeCount { skipChangeEvent(bytes, offset: &offset) }
-
-        return DecodedPeerHandleResult(messages: responseData, changeCount: Int(changeCount))
-    }
-
-    private func skipChangeEvent(
-        _ bytes: UnsafeBufferPointer<UInt8>, offset: inout Int
-    ) {
-        _ = readString(bytes, offset: &offset)
-        offset += 1
-        let pkCount = readU32(bytes, offset: &offset)
-        offset += Int(pkCount)
-        let oldCount = readU32(bytes, offset: &offset)
-        for _ in 0..<oldCount { _ = readValue(bytes, offset: &offset) }
-        let newCount = readU32(bytes, offset: &offset)
-        for _ in 0..<newCount { _ = readValue(bytes, offset: &offset) }
+    private func decodePeerHandleResult(_ buf: sqlpipe_buf) throws -> (messages: Data?, changeCount: Int) {
+        guard let data = buf.data, buf.len > 0 else { return (nil, 0) }
+        return try decodeHandleResult(UnsafeBufferPointer(start: data, count: buf.len))
     }
 
     // MARK: - Helpers
@@ -393,23 +358,23 @@ public final class SyncPeer: @unchecked Sendable {
         guard let data = buf.data, buf.len > 4 else { return nil }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
         var offset = 0
-
-        let count = readU32(bytes, offset: &offset)
-        guard count > 0 else { return nil }
-
-        var result = Data()
-        for _ in 0..<count {
-            guard offset + 4 <= bytes.count else { break }
-            let msgStart = offset
-            let msgLen = readU32(bytes, offset: &offset)
-            offset += Int(msgLen)
-            let msgEnd = offset
-            result.append(Data(bytes: bytes.baseAddress!.advanced(by: msgStart),
-                               count: msgEnd - msgStart))
-            // Skip the delivery hint byte.
-            offset += 1
+        do {
+            let count = try readU32(bytes, offset: &offset)
+            var result = Data()
+            for _ in 0..<count {
+                let start = offset
+                let len = try readU32(bytes, offset: &offset)
+                guard Int(len) <= bytes.count - offset - 1 else { throw truncated("a message") }
+                offset += Int(len)
+                result.append(Data(bytes: bytes.baseAddress!.advanced(by: start),
+                                   count: offset - start))
+                offset += 1  // the delivery hint
+            }
+            return result.isEmpty ? nil : result
+        } catch {
+            logContext?.handler(.error, "SyncPeer: \(error.localizedDescription)")
+            return nil
         }
-        return result.isEmpty ? nil : result
     }
 
     private func logError(_ err: sqlpipe_error, _ ctx: String) {

@@ -76,8 +76,12 @@ type Link struct {
 	OnPeerInitialized func() error
 
 	// OnPeerUpdate runs under OwnerLock after each successful received message.
-	// Database watches may notify when state is Live, and defer otherwise.
-	// Errors terminate the link even for best-effort messages.
+	// It is told the peer's state, not what the message changed. To notify
+	// a QueryWatch, use the handler given to RunReplica or RunPeer: it runs
+	// whenever the result's Changes is not empty (rows applied, or a
+	// table's shape changed), which is the whole rule for QueryWatch.Notify;
+	// take OwnerLock around the call. Errors terminate the link even for
+	// best-effort messages.
 	OnPeerUpdate func(sqlpipe.PeerState) error
 
 	// ReConvergeInterval controls how often the replica re-probes while

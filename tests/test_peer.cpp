@@ -863,6 +863,7 @@ TEST_CASE("peer: a schema mismatch on their table never touches ours") {
         server_cfg.role = PeerRole::Server;
         Peer server(server_db.db, server_cfg);
 
+        std::vector<ChangeEvent> reported;
         auto to_server = client.start();
         for (int i = 0; i < 20 && !to_server.empty(); ++i) {
             std::vector<PeerOutMessage> to_client;
@@ -874,8 +875,21 @@ TEST_CASE("peer: a schema mismatch on their table never touches ours") {
             for (const auto& m : to_client) {
                 auto r = client.handle_message(m.msg);
                 to_server.insert(to_server.end(), r.messages.begin(), r.messages.end());
+                reported.insert(reported.end(), r.changes.begin(), r.changes.end());
             }
         }
+
+        // A schema a peer adopts is a change in its result, once, for the
+        // one table it migrated; refusing changes nothing and says nothing
+        // about a schema. (The row on the server arrives as a row.)
+        std::size_t schema_changes = 0;
+        for (const auto& ev : reported) {
+            if (ev.op == OpType::Schema) {
+                CHECK(ev.table == "theirs");
+                ++schema_changes;
+            }
+        }
+        CHECK(schema_changes == (adopt ? 1u : 0u));
 
         CHECK(client_db.query_val("SELECT v FROM mine WHERE id = 1") == "precious");
         CHECK(client_db.query_val(

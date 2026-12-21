@@ -13464,6 +13464,24 @@ struct Replica::Impl {
     /// flag are as much the changeset as its blob (Astra review,
     /// 2026-12-14: holding only the blob lost a scoped delete).
     std::map<Seq, ChangesetMsg> held;
+
+    // ── Schema changes a query can see ──────────────────────────────
+    // Adopting a schema (or an on_schema_mismatch callback that alters the
+    // tables) changes what `SELECT *` returns without writing a row. The
+    // result of the step that did it says so: one ChangeEvent of op
+    // OpType::Schema per table whose columns, or view, changed. So "tell
+    // the application when changes is not empty" is the whole rule, with
+    // no case for a replica that reached Live, and a round that changed
+    // nothing reports nothing.
+    //
+    // `shapes` is each table's (and view's) shape as of PRAGMA
+    // schema_version `shapes_at`. A schema the application changed itself
+    // between messages is not this step's to report: it is read in again
+    // before the step. `owed_schema` holds what a step changed and its
+    // result did not deliver (the step threw).
+    std::map<std::string, std::string> shapes;
+    std::int64_t shapes_at = -1;
+    std::set<std::string> owed_schema;
     /// A master far ahead of a replica that never goes Live must not grow
     /// this without limit. When one more arrives the highest is shed: the
     /// lowest are the ones that apply next (Hold in formal/Sync.tla).
@@ -13590,8 +13608,80 @@ struct Replica::Impl {
             detail::replica_probes()[db] = [this] { return probe(); };
             probe_registered = true;
         }
+        rebase_shapes();
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
+    }
+
+    /// Each table this replica tracks, and each view when no filter limits
+    /// the tables, with a line that changes when a query over it could see
+    /// something else: the columns, their types and which are generated,
+    /// or the view's definition.
+    std::map<std::string, std::string> read_shapes() const {
+        std::map<std::string, std::string> out;
+        const detail::NameSet wanted =
+            filter() ? detail::name_set(*filter()) : detail::NameSet{};
+        auto stmt = detail::prepare(db,
+            "SELECT name, type, coalesce(sql, '') FROM sqlite_master "
+            "WHERE type IN ('table', 'view') ORDER BY name");
+        while (detail::step_row(stmt.get())) {
+            auto text = [&](int col) {
+                auto* t = sqlite3_column_text(stmt.get(), col);
+                return std::string(t ? reinterpret_cast<const char*>(t) : "");
+            };
+            const std::string name = text(0);
+            const bool view = text(1) == "view";
+            if (detail::reserved_table(name)) continue;
+            if (filter() && (view || !wanted.contains(name))) continue;
+            if (view) {
+                out[name] = "view " + text(2);
+                continue;
+            }
+            std::string line = "table";
+            for (const auto& c : detail::table_columns(db, name)) {
+                line += "|" + c.name + ":" + c.type + ":" +
+                        std::to_string(c.pk) + (c.generated ? ":g" : "");
+            }
+            out[name] = std::move(line);
+        }
+        return out;
+    }
+
+    std::int64_t schema_number() const {
+        auto stmt = detail::prepare(db, "PRAGMA schema_version");
+        if (!detail::step_row(stmt.get())) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        return sqlite3_column_int64(stmt.get(), 0);
+    }
+
+    /// Take the shapes as they are, reporting nothing: the baseline.
+    void rebase_shapes() {
+        if (pg) return;
+        const auto at = schema_number();
+        if (at == shapes_at) return;
+        shapes = read_shapes();
+        shapes_at = at;
+    }
+
+    /// The tables whose shape differs from the baseline, which becomes
+    /// the schema as it is now.
+    std::set<std::string> schema_changed() {
+        std::set<std::string> changed;
+        if (pg) return changed;
+        const auto at = schema_number();
+        if (at == shapes_at) return changed;
+        auto now = read_shapes();
+        for (const auto& [name, shape] : now) {
+            auto was = shapes.find(name);
+            if (was == shapes.end() || was->second != shape) changed.insert(name);
+        }
+        for (const auto& [name, shape] : shapes) {
+            if (!now.contains(name)) changed.insert(name);
+        }
+        shapes = std::move(now);
+        shapes_at = at;
+        return changed;
     }
 
     /// The tables this replica takes from the master, to look a name from
@@ -14384,6 +14474,7 @@ struct Replica::Impl {
                           const machine::ReplicaInput& in,
                           const Message* msg) {
         using K = machine::ReplicaCmdKind;
+        rebase_shapes();
         Fx fx{*this, msg, {}, {}};
         auto step = machine::replica_step_traced(state, vars, event, in, fx);
         const Seq seq_before = vars.seq;
@@ -14478,7 +14569,21 @@ struct Replica::Impl {
         // in). Their failures go to their own logs: this replica's result
         // must still reach its caller.
         detail::deliver_commits(db, /*rethrow=*/false);
+
+        // A schema this step changed, said once: in this result, or in the
+        // next one if this step throws.
+        {
+            const auto changed = schema_changed();
+            owed_schema.insert(changed.begin(), changed.end());
+        }
         if (raise) std::rethrow_exception(raise);
+        for (const auto& table : owed_schema) {
+            ChangeEvent ev;
+            ev.table = table;
+            ev.op = OpType::Schema;
+            out.changes.push_back(std::move(ev));
+        }
+        owed_schema.clear();
 
         if (release) {
             // In sequence order, so each one that applies makes the next
@@ -14509,20 +14614,15 @@ struct Replica::Impl {
         return out;
     }
 
-    /// Tell the application which tables a message changed (on_changes).
-    /// A replica that reaches Live without a row changing (a schema it
-    /// adopted, a diff that found nothing to fetch) names every table it
-    /// tracks: what a query over them reads may still have changed.
-    void announce(const HandleResult& result, State before) {
+    /// Tell the application which tables a message changed (on_changes):
+    /// the tables of `result.changes`, rows and schema alike. A message
+    /// that changed nothing, whatever state it left the replica in, says
+    /// nothing.
+    void announce(const HandleResult& result) {
         if (!config.on_changes) return;
         std::set<std::string> tables;
         for (const auto& ev : result.changes) {
             if (!ev.table.empty()) tables.insert(ev.table);
-        }
-        if (tables.empty() && result.changes.empty() &&
-            before != State::Live && state == State::Live) {
-            const auto tracked = tracked_set();
-            tables.insert(tracked.begin(), tracked.end());
         }
         if (!tables.empty()) config.on_changes(tables);
     }
@@ -14594,9 +14694,8 @@ HandleResult Replica::handle_message(const Message& msg) {
                     "prediction auto-rolled back (server response)");
     }
 
-    const auto before = impl_->state;
     auto result = impl_->visit_master_message(msg);
-    impl_->announce(result, before);
+    impl_->announce(result);
     return result;
 }
 
@@ -14604,8 +14703,9 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
+        // handle_message announces each message's changes; announcing the
+        // sum again would tell the application every table twice.
         HandleResult combined;
-        const auto before = impl_->state;
         for (const auto& msg : msgs) {
             auto r = handle_message(msg);
             combined.messages.insert(combined.messages.end(),
@@ -14613,7 +14713,6 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
             combined.changes.insert(combined.changes.end(),
                 r.changes.begin(), r.changes.end());
         }
-        impl_->announce(combined, before);
         return combined;
     }
 #endif
@@ -14633,7 +14732,6 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
         impl_->prediction = Impl::PredictionState::None;
     }
-    const auto before = impl_->state;
     HandleResult combined;
 
     for (const auto& msg : msgs) {
@@ -14647,7 +14745,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
                                 result.changes.end());
     }
 
-    impl_->announce(combined, before);
+    impl_->announce(combined);
     return combined;
 }
 

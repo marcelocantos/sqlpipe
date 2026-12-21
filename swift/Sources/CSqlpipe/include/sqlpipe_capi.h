@@ -294,8 +294,12 @@ sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out);
 void sqlpipe_query_watch_free(sqlpipe_query_watch* watch);
 sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* watch, const char* sql, sqlpipe_buf* out);
 sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
-// Encoded [u32 count][QueryResult...] for delivered results, followed by the
-// same optional query error trailer as HandleResult.
+// Encoded [u32 count][QueryResult...] for delivered results, then, when a
+// query failed, [u32 count][u64 id][string message]... (absent when none
+// did; HandleResult has no such trailer). It re-evaluates every
+// subscription when the schema changed since the last call, so a result
+// whose HandleResult carried a Schema change is picked up with no row
+// written: call it when that result's changes are not empty.
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 
 // ── Database utilities ──────────────────────────────────────────

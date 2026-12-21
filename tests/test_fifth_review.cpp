@@ -47,11 +47,12 @@ Message wire(const Message& m) { return deserialize(serialize(m)); }
 // when the message is a plain changeset. What the watch told is returned.
 std::vector<QueryResult> apply_and_notify(Replica& replica, QueryWatch& watch, const Message& msg) {
     auto hr = replica.handle_message(msg);
+    // The documented rule, and only it: notify when changes is not empty.
+    // Not a second guard on the tables: a result that changed something
+    // must name a table, and if one did not, the watch should hear of it.
+    if (hr.changes.empty()) return {};
     std::set<std::string> tables;
-    for (const auto& ev : hr.changes) {
-        if (!ev.table.empty()) tables.insert(ev.table);
-    }
-    if (tables.empty()) return {};
+    for (const auto& ev : hr.changes) tables.insert(ev.table);
     const auto* cs = std::get_if<ChangesetMsg>(&msg);
     return cs && !cs->scoped ? watch.notify(tables, cs->data) : watch.notify(tables);
 }

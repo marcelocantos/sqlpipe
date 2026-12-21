@@ -80,7 +80,9 @@ export class Reader {
 /** Decode a ChangeEvent from a Reader. */
 export function decodeChangeEvent(r: Reader): ChangeEvent {
   const table = r.string();
-  const op = r.u8() as OpType;
+  const op = r.u8();
+  // A byte this decoder does not know is an error, not an event to pass on.
+  if (op < OpType.Insert || op > OpType.Schema) throw new Error(`unknown change op: ${op}`);
   const pkCount = r.u32();
   const pkFlags: boolean[] = [];
   for (let i = 0; i < pkCount; i++) pkFlags.push(r.u8() !== 0);
@@ -90,7 +92,7 @@ export function decodeChangeEvent(r: Reader): ChangeEvent {
   const newCount = r.u32();
   const newValues: Value[] = [];
   for (let i = 0; i < newCount; i++) newValues.push(r.value());
-  return { table, op, pkFlags, oldValues, newValues };
+  return { table, op: op as OpType, pkFlags, oldValues, newValues };
 }
 
 /** Decode a QueryResult from a Reader. */

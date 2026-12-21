@@ -4,11 +4,20 @@
 /** Column value — mirrors SQLite types. */
 export type Value = null | bigint | number | string | Uint8Array;
 
-/** Row operation type. */
+/** What a ChangeEvent reports: a row operation, or a table whose shape changed. */
 export enum OpType {
   Insert = 1,
   Update = 2,
   Delete = 3,
+  /**
+   * Not a row: the table (or view) named in `table` has a different shape
+   * since the last report, because the replica adopted a schema (a column
+   * added, removed or retyped, a table created or dropped). `SELECT *` over
+   * it returns something else though no row was written. `pkFlags` and the
+   * values are empty. Reported once, in the result of the message that
+   * changed it, so "act when `changes` is not empty" covers it.
+   */
+  Schema = 4,
 }
 
 /** A serialized wire-format protocol message. */
@@ -17,7 +26,7 @@ export interface WireMessage {
   data: Uint8Array;
 }
 
-/** A row-level change extracted from a changeset. */
+/** A change a replica reports: a row (Insert, Update, Delete), or a table whose shape changed (Schema). */
 export interface ChangeEvent {
   table: string;
   op: OpType;
@@ -221,7 +230,14 @@ export interface QueryFailure {
   message: string;
 }
 
-/** Result from Replica.handleMessage(). */
+/**
+ * Result from Replica.handleMessage().
+ *
+ * `changes` is what the call changed that a query can see: rows applied, and
+ * a table whose shape changed (`OpType.Schema`). Empty means nothing a query
+ * reads is different. The rule for a `QueryWatch` is one line: call
+ * `notify(tables)` with the tables of `changes` when it is not empty.
+ */
 export interface HandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];

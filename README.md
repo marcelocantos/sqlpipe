@@ -189,8 +189,10 @@ auto r = db.query("SELECT {id, name} FROM items WHERE qty > 5");
 ### Replication with Database
 
 `Database` integrates cleanly with `Master` and `Replica` by exposing the
-underlying `sqlite3*` handle. After applying a changeset, call
-`replica_db.notify()` to fire subscriptions.
+underlying `sqlite3*` handle. A `Replica` made on that raw handle does not
+know the `Database`: when a `HandleResult` has `changes`, call
+`replica_db.notify()` to fire subscriptions. (A replica made with
+`replica_db.replica()` fires them itself; no call.)
 
 ```cpp
 Database master_db(":memory:", schema);
@@ -206,9 +208,11 @@ auto sub = replica_db.subscribe("SELECT count(*) FROM items",
 
 // Insert on master, flush, apply on replica.
 master_db.exec("INSERT INTO items VALUES (1, 'hello')");
-for (auto& om : master.flush())           // vector<OutMessage>
-    replica.handle_message(om.msg);       // handle_message takes Message
-replica_db.notify();  // fires subscriptions registered on replica_db
+for (auto& om : master.flush()) {         // vector<OutMessage>
+    auto result = replica.handle_message(om.msg);  // takes a Message
+    if (!result.changes.empty())          // rows applied, or a schema adopted
+        replica_db.notify();  // fires subscriptions registered on replica_db
+}
 ```
 
 ### Lower-level API (Master/Replica directly)
@@ -239,7 +243,9 @@ auto msgs = master.flush();  // vector<OutMessage> — {msg, delivery}
 for (auto& om : msgs) {
     auto result = replica.handle_message(om.msg);
     // result.messages      — vector<OutMessage> to send back
-    // result.changes       — per-row ChangeEvents
+    // result.changes       — what changed that a query can see: per-row
+    //                        ChangeEvents, and OpType::Schema for a table
+    //                        whose shape changed (see Query subscriptions)
 }
 // replica_db now has the row.
 ```
@@ -568,7 +574,7 @@ struct ReplicaConfig {
 
 struct HandleResult {
     std::vector<OutMessage>   messages;       // tagged protocol responses
-    std::vector<ChangeEvent>  changes;        // row-level changes applied
+    std::vector<ChangeEvent>  changes;        // rows applied, or a table whose shape changed (OpType::Schema); empty = nothing a query reads is different
 };
 
 class Replica {
@@ -644,19 +650,31 @@ public:
 There is one way to subscribe: on the database. `Database::subscribe` (and
 `Database::replica()` / `Database::peer()`) covers a replica's or peer's
 incoming tables; for a raw `sqlite3*` that a `Replica`, `Peer` or `Relay`
-writes to, use a `QueryWatch` over the handle and call `notify` when the
-`HandleResult` reports `changes`:
+writes to, use a `QueryWatch` over the handle.
+
+**One rule says when to notify: when the result's `changes` is not empty.**
+It is the same in C++, C, Go (`len(Changes) > 0`), Swift (`hasChanges`) and
+TypeScript (`changes.length > 0`), and it has no case for the replica's
+state. `changes` holds every change a query can see: the rows applied
+(`Insert`, `Update`, `Delete`) and a table whose shape changed (`Schema`,
+once, in the result of the message that adopted a schema: no row is
+written, yet `SELECT *` returns another column). A message that changed
+nothing, including a resync that found nothing and left the replica Live,
+has an empty `changes`, calls `on_changes` not at all, and needs no notify:
+a callback that responds to a change by converging again sees that round
+end.
 
 ```cpp
 QueryWatch watch(db);
 auto id = watch.subscribe("SELECT id, val FROM t1 WHERE val > 10 ORDER BY id");
 watch.notify({});  // the initial result: notify({}) evaluates everything owed
 
-// After applying a changeset, name the tables it touched:
+// After handling a message: notify when changes is not empty, naming
+// the tables it touched. Rows and a schema change alike.
 auto result = replica.handle_message(changeset_msg);
-std::set<std::string> touched;
-for (const auto& c : result.changes) touched.insert(c.table);
-if (!touched.empty()) {
+if (!result.changes.empty()) {
+    std::set<std::string> touched;
+    for (const auto& c : result.changes) touched.insert(c.table);
     for (const auto& r : watch.notify(touched)) {
         // r.id — which subscription fired; r.columns, r.rows — the full result
     }
@@ -848,7 +866,8 @@ interrupt or a failed snapshot close throw and leave every subscription owed.
 
 Subscriptions live on the database or watch, so `Replica::reset()` and
 `Peer::reset()` leave them registered. A watch keeps its last result, and
-the next `notify()` after the replica is Live again reports what changed.
+the next `notify()`, called when a result has changes as above, reports what
+changed.
 There is no cached payload to repair by polling.
 
 Initial registration dispatches every result the watch publishes. A

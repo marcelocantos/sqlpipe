@@ -179,7 +179,8 @@ auto buckets = replica.converge();             // vector<OutMessage> (BucketHash
 // There is no per-channel subscribe. To watch a query over what the replica
 // applies, subscribe on the database: Database::subscribe (with
 // db.replica()), or a QueryWatch over the handle, notified with the tables
-// of r.changes after each handle_message.
+// of r.changes whenever r.changes is not empty (rows applied, or a schema
+// adopted: OpType::Schema). A message that changed nothing has none.
 replica.reset();              // return to Init
 // (also rolls back any prediction and drops any queued inbound messages)
 ```
@@ -581,10 +582,15 @@ Also: `Master` / `Replica` / `Peer` with the same wire protocol as C++.
 There is one way to subscribe, on the database: Go `NewQueryWatch(db)`,
 Swift `QueryWatch(peer:)` / `QueryWatch(replica:)`, TypeScript
 `sp.createQueryWatch(db)`. Subscribe, then notify the watch after local
-writes and after `HandleMessage` reports changes (Go and Swift detect
-the changed tables themselves; TypeScript is given them, from
-`result.changes`). There is no `Replica.Subscribe` or `Peer.Subscribe`,
-and `HandleResult` carries no subscription results.
+writes and after each `HandleMessage` result whose changes are not empty
+(Go `len(hr.Changes) > 0`, Swift `hasChanges`, TypeScript
+`changes.length > 0`): one rule, with no case for the replica's state. A
+change is a row, or a table whose shape changed (op `Schema`: a schema the
+replica adopted writes no row, yet `SELECT *` returns another column), and
+a result that changed nothing is empty. Go and Swift detect the changed
+tables themselves; TypeScript is given them, from `result.changes`. There
+is no `Replica.Subscribe` or `Peer.Subscribe`, and `HandleResult` carries
+no subscription results.
 Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
 Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
@@ -633,9 +639,11 @@ messages both ways. A refusing one goes to `Error` with its data as it was.
 - `Database` owns the `sqlite3*` handle. `Master`, `Replica`, and `Peer` do
   **not** — they borrow it and must not outlive the owning `Database` (or your
   own `sqlite3*`).
-- After replication operations (`handle_message`, `flush`), call `db.notify()`
-  (or `db.notify(tables)`) to fire any `Database` subscriptions — replication
-  bypasses the normal change-detection path.
+- A `Replica` or `Peer` made on a raw `db.handle()` does not know the
+  `Database`: after each `handle_message` whose `result.changes` is not empty
+  (rows, or a schema adopted), call `db.notify()` (or `db.notify(tables)`)
+  to fire its subscriptions. One made with `db.replica()` / `db.peer()` does
+  it itself.
 - sqldeep transpilation is automatic in all `Database` methods. Do not call
   `sqldeep_transpile()` on SQL that will also pass through `exec()`, `query()`,
   or `subscribe()` — it will be double-transpiled.

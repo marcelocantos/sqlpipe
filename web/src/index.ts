@@ -657,7 +657,12 @@ export class QueryWatch {
     checkError(this.M, this.errPtr);
   }
 
-  /** Re-evaluate subscriptions affected by changes to the given tables. */
+  /**
+   * Re-evaluate subscriptions affected by changes to the given tables: the
+   * tables of a HandleResult's `changes`, whenever that is not empty (a
+   * `Schema` change re-evaluates every subscription, whatever tables it
+   * names).
+   */
   notify(tables: string[]): QueryResult[] {
     const [arrPtr, count] = allocStringArray(this.M, tables);
     try {

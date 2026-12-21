@@ -29,14 +29,25 @@ type SubscriptionID uint64
 // Concrete types: nil (NULL), int64, float64, string, []byte (BLOB).
 type Value any
 
-// OpType identifies a row-level operation.
+// OpType identifies what a ChangeEvent reports: a row operation, or a table
+// whose shape changed.
 type OpType uint8
 
 const (
 	OpInsert OpType = 1
 	OpUpdate OpType = 2
 	OpDelete OpType = 3
+	// OpSchema is not a row: the table (or view) named in the event has a
+	// different shape since the last report, because the replica adopted a
+	// schema (a column added, removed or retyped, a table created or
+	// dropped). SELECT * over it returns something else though no row was
+	// written. PKFlags and the values are empty. It is reported once, in the
+	// result of the message that changed it, so "act when len(Changes) > 0"
+	// covers it.
+	OpSchema OpType = 4
 )
+
+func (o OpType) valid() bool { return o >= OpInsert && o <= OpSchema }
 
 // ConflictAction is the resolution action returned by a ConflictCallback.
 type ConflictAction uint8
@@ -108,7 +119,8 @@ const (
 	PeerError                        // A protocol or application error occurred.
 )
 
-// ChangeEvent is a single row-level change extracted from a changeset.
+// ChangeEvent is a single change a replica reports: a row (OpInsert,
+// OpUpdate, OpDelete), or a table whose shape changed (OpSchema).
 type ChangeEvent struct {
 	Table     string
 	Op        OpType
