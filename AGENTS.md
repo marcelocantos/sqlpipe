@@ -357,7 +357,7 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   it is blind to UNIQUE constraints and column-level CHECKs.
   Computing it parses every table's SQL, so a Master and a Replica keep
   it (`detail::FingerprintCache`, `schema_now()`) and work it out again
-  only when `PRAGMA schema_version` moves.
+  only when `detail::SchemaWatch` sees another schema.
 - **Protocol versions**: SQLite engine speaks 9 (`kProtocolVersion`) and
   still serves 7 (`kBaseProtocolVersion`); 8 is the Postgres engine. A
   session runs at the version the replica offers; a replica refused at 9
@@ -417,7 +417,7 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   docs/schema-as-rows.md, step 1). It is refused by name, with nothing
   changed. Any other table is the application's and never counts. A plan
   names the application's views and its triggers elsewhere on both sides,
-  so sqlift puts them aside while it rebuilds a table they read.
+  so sqlift leaves them as they are.
 - **Schema changes on a receiver.** The sequence stored here knows nothing of
   a table dropped and made again here. A Replica keeps the `SchemaMark` it
   last saw beside its sequence (`<seq_key>_schema`), so a change made while it
@@ -433,8 +433,20 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   schema changes is no more than the visible differences need; otherwise
   the flush makes a mark (a sequence with no changeset), drops open rounds
   and hash caches and asks replicas to converge. An equal fingerprint
-  proves nothing about rows. Nothing read inside a transaction is kept as
+  proves nothing about rows. Nor does an equal `schema_version`, which an
+  application may set: always compare the entries (`SchemaMark::same`).
+  `detail::SchemaWatch` says when they must be read; every write asks it, so
+  it must not read them for a write (`tests/test_schema_review.cpp` counts).
+  Nothing read inside a transaction is kept as
   proof: a rollback gives the same count to another schema.
+- **A callback may re-enter.** `on_progress`, `on_log`, `on_conflict` and
+  `on_schema_mismatch` run in the middle of a step and may call `flush()` or
+  `handle_message()`, which may drop every round. So nothing holds an
+  iterator, reference or raw pointer to a `Round`, or iterates a member
+  container, across a call that can reach `evict_rounds` or a callback: the
+  step owns its round (`shared_ptr`) and compares `rounds_dropped` before it
+  stores anything. A Peer cannot be started or reset from its own callback
+  (`InvalidState`), since that destroys the object that called.
 - **Live schema changes.** When a master's fingerprint changes, its
   next flush puts a `SchemaMismatch` `ErrorMsg` (fingerprint plus full
   schema) ahead of the changesets. To a Live replica that message is an
@@ -523,7 +535,7 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   Replica each keep the bucket hashes of the last round and a second
   session that records the rows written since; the next round rehashes
   only those buckets. The cache is derived state and is dropped when
-  `PRAGMA data_version` or `schema_version` moves, or bypassed inside an
+  `PRAGMA data_version` moves or the schema changes, or bypassed inside an
   open transaction. `hash_stats()` counts rows hashed;
   `tests/test_incremental_hashes.cpp` compares every case with a full
   scan and holds the cost ratchet (rows hashed, not milliseconds).

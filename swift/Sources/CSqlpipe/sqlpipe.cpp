@@ -515,28 +515,33 @@ std::uint64_t hash_values(const std::vector<Value>& values);
 ///
 ///   - its own entry is as it was, and
 ///   - PRAGMA schema_version, which every statement that changes the schema
-///     moves by at least one, moved by no more than the differences seen
-///     account for, so nothing was done and undone out of sight.
+///     moves by at least one, moved by just what the differences seen account
+///     for, so nothing was done and undone out of sight.
 ///
-/// When it cannot be shown the table counts as touched, and that costs a
-/// comparison of hashes. This says nothing of a schema change that was rolled
-/// back: the count goes back with it, and so do the rows.
+/// The count alone shows nothing: an application may set it (`PRAGMA
+/// schema_version = N`), so the entries are always compared. When it cannot be
+/// shown the table counts as touched, and that costs a comparison of hashes.
+/// This says nothing of a schema change that was rolled back: the count goes
+/// back with it, and so do the rows.
+///
+/// A limit: a table made again by the same statement, in the same place of
+/// sqlite_master and on the same root page, with the count then set back by
+/// hand, is the same in every field there is. Nothing here can see that.
 class SchemaMark {
 public:
-    static SchemaMark now(sqlite3* db);
+    static SchemaMark now(sqlite3* db, const std::string& database = "main");
 
-    /// Whether the schema has not moved since, nor can have.
-    bool current(sqlite3* db) const;
     /// Whether some schema change between this mark and `later` may have
     /// touched the rows of one of `tables`.
     bool touched(const SchemaMark& later, const std::vector<std::string>& tables) const;
     /// Whether more happened between this mark and `later` than can be seen.
     bool hides(const SchemaMark& later) const;
-    /// Whether `later` is of the same count, so of the same schema, given that
-    /// neither was read inside a transaction since undone.
-    bool same_count(const SchemaMark& later) const { return version_ == later.version_; }
-    /// The transaction it was read in has been committed.
-    void settle() { unsettled_ = false; }
+    /// Whether the two read the same, the count and every entry.
+    bool same(const SchemaMark& later) const {
+        return version_ == later.version_ && entries_ == later.entries_;
+    }
+    /// Read inside a transaction that had not ended.
+    bool unsettled() const { return unsettled_; }
     /// The application's tables.
     std::vector<std::string> tables() const;
 
@@ -561,6 +566,58 @@ private:
     /// The fewest statements that make this schema into `later`, leaving out
     /// what may be one statement's doing with another.
     std::int64_t fewest_statements(const SchemaMark& later) const;
+};
+
+/// Says when a database's schema may have changed, cheaply enough to ask at
+/// every write: the entries are read again only when there is a sign.
+///
+/// PRAGMA schema_version is one sign and not enough, since an application may
+/// set it back. The others are what SQLite does by itself. `PRAGMA
+/// schema_version = N`, a rollback of DDL and any DDL on this connection make
+/// it load the schema again, or give it another number, and a statement kept
+/// here is then prepared again (SQLITE_STMTSTATUS_REPREPARE). A change by
+/// another connection moves PRAGMA data_version, whatever it does to the count.
+///
+/// Statements are prepared again for much else: applying a message turns
+/// triggers off and on. What tells the two apart is how often this connection
+/// has loaded the schema, which SQLite shows in the first instruction of a
+/// compiled statement. Where it shows none, the entries are read.
+class SchemaWatch {
+public:
+    struct Seen {
+        /// Another number means another schema, or that nobody can say: the
+        /// last look was inside a transaction, which may have been undone and
+        /// this schema be another that reads the same.
+        std::uint64_t generation = 0;
+        /// Another number means that the schema reads otherwise.
+        std::uint64_t reading = 0;
+        std::shared_ptr<const SchemaMark> mark;
+        /// Whether a schema change between this look and `later` may have
+        /// touched the rows of one of `tables`.
+        bool touched(const Seen& later, const std::vector<std::string>& tables) const {
+            return generation != later.generation && mark->touched(*later.mark, tables);
+        }
+    };
+    /// The database `name` of the connection as it is now.
+    const Seen& look(sqlite3* db, const std::string& name = "main", const std::string& file = "",
+                     bool reloaded = false);
+    /// Between look() and this, the schema of `name` was loaded again for a
+    /// reason that is not a change of it, and no code but this library's ran.
+    void loaded_unchanged(sqlite3* db, const std::string& name = "main");
+    /// Forget the databases that are not in `names`.
+    void keep_only(const std::set<std::string>& names);
+
+private:
+    struct Database {
+        std::string  file;
+        StmtGuard    kept, count, data;
+        int          prepared_again = 0;
+        std::string  loaded;
+        std::int64_t version = -1, data_version = -1;
+        Seen         seen;
+    };
+    std::map<std::string, Database> databases_;
+    std::uint64_t last_ = 0;
 };
 
 } // namespace sqlpipe::detail
@@ -1695,19 +1752,21 @@ void strip_own_objects(nlohmann::json& schema) {
 }
 
 namespace {
-std::int64_t schema_count(sqlite3* db) {
-    auto stmt = catalogue(db, "schema_version");
-    if (!step_row(stmt.get())) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-    return sqlite3_column_int64(stmt.get(), 0);
+std::int64_t read_int(sqlite3* db, sqlite3_stmt* stmt) {
+    if (!step_row(stmt)) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    const auto out = sqlite3_column_int64(stmt, 0);
+    sqlite3_reset(stmt);
+    return out;
 }
 }  // namespace
 
-SchemaMark SchemaMark::now(sqlite3* db) {
+SchemaMark SchemaMark::now(sqlite3* db, const std::string& database) {
     SchemaMark mark;
-    mark.version_ = schema_count(db);
+    const auto in = quote_ident(database) + ".";
+    mark.version_ = read_int(db, prepare(db, ("PRAGMA " + in + "schema_version").c_str()).get());
     mark.unsettled_ = sqlite3_get_autocommit(db) == 0;
-    auto stmt = prepare(db, "SELECT type, name, tbl_name, sql, rowid, rootpage "
-                            "FROM main.sqlite_master");
+    auto stmt = prepare(db, ("SELECT type, name, tbl_name, sql, rowid, rootpage FROM " + in +
+                             "sqlite_master").c_str());
     while (step_row(stmt.get())) {
         auto text = [&](int col) {
             auto* t = sqlite3_column_text(stmt.get(), col);
@@ -1752,10 +1811,6 @@ std::optional<SchemaMark> SchemaMark::parse(const std::string& stored) {
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;
     }
-}
-
-bool SchemaMark::current(sqlite3* db) const {
-    return !unsettled_ && version_ == schema_count(db);
 }
 
 std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
@@ -1810,12 +1865,13 @@ std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
 }
 
 bool SchemaMark::hides(const SchemaMark& later) const {
-    return unsettled_ || later.version_ < version_ ||
-           later.version_ - version_ > fewest_statements(later);
+    // Fewer than the differences took is as much a count set by hand as one
+    // that went back.
+    return unsettled_ || later.version_ - version_ != fewest_statements(later);
 }
 
 bool SchemaMark::touched(const SchemaMark& later, const std::vector<std::string>& tables) const {
-    if (!unsettled_ && version_ == later.version_) return false;
+    if (!unsettled_ && same(later)) return false;
     if (hides(later)) return !tables.empty();
     const auto was = entries_.find("table"), is = later.entries_.find("table");
     if (was == entries_.end() || is == later.entries_.end()) return !tables.empty();
@@ -1823,6 +1879,94 @@ bool SchemaMark::touched(const SchemaMark& later, const std::vector<std::string>
         auto a = was->second.find(t), b = is->second.find(t);
         return a == was->second.end() || b == is->second.end() || !(a->second == b->second);
     });
+}
+
+namespace {
+/// Which load of the schema of database `in` a statement compiled now is of:
+/// what its Transaction instruction checks. Empty if that is not shown.
+std::string schema_load(sqlite3* db, const std::string& in) {
+    constexpr int kOpcode = 1, kCount = 4, kLoad = 5;
+    auto stmt = prepare(db, ("EXPLAIN SELECT 1 FROM " + in + "sqlite_master LIMIT 0").c_str());
+    while (step_row(stmt.get())) {
+        auto text = [&](int column) {
+            auto* t = sqlite3_column_text(stmt.get(), column);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        if (text(kOpcode) != "Transaction") continue;
+        const auto load = text(kLoad);
+        return load.empty() ? "" : text(kCount) + "/" + load;
+    }
+    return "";
+}
+}  // namespace
+
+const SchemaWatch::Seen& SchemaWatch::look(sqlite3* db, const std::string& name,
+                                           const std::string& file, bool reloaded) {
+    auto& d = databases_[name];
+    const auto in = quote_ident(name) + ".";
+    // Prepared anew each time, for two things. A schema SQLite has marked to be
+    // loaded again is loaded when a new statement first runs, and only then is
+    // the kept one prepared again. And it stays on its row, if there is one, so
+    // that all that follows reads one state, in one read transaction.
+    auto pin = prepare(db, ("SELECT 1 FROM " + in + "sqlite_master").c_str());
+    (void)step_row(pin.get());
+    if (!d.kept.get() || d.file != file) {
+        d = Database{};
+        d.file = file;
+        d.kept = prepare(db, ("SELECT 1 FROM " + in + "sqlite_master LIMIT 0").c_str());
+        d.count = prepare(db, ("PRAGMA " + in + "schema_version").c_str());
+        d.data = prepare(db, ("PRAGMA " + in + "data_version").c_str());
+    }
+    (void)step_row(d.kept.get());
+    sqlite3_reset(d.kept.get());
+    const auto again = sqlite3_stmt_status(d.kept.get(), SQLITE_STMTSTATUS_REPREPARE, 0);
+    const auto data = read_int(db, d.data.get()), version = read_int(db, d.count.get());
+    const bool quiet = d.seen.mark && data == d.data_version && version == d.version;
+    if (quiet && again == d.prepared_again) return d.seen;
+    const auto loaded = schema_load(db, in);
+    if (quiet && !loaded.empty() && loaded == d.loaded) {
+        d.prepared_again = again;
+        return d.seen;
+    }
+    // The signs come for other reasons too (a commit elsewhere, a rollback of
+    // DDL), so the entries decide.
+    auto mark = std::make_shared<SchemaMark>(SchemaMark::now(db, name));
+    const bool same = d.seen.mark && d.seen.mark->same(*mark);
+    if (d.seen.mark && !d.seen.mark->unsettled() && d.seen.mark->hides(*mark) && !reloaded) {
+        // The count was set by hand. If another connection did it, SQLite has
+        // no sign that this connection's copy of the schema is out of date,
+        // and would go on reading rows by it. Loading it is this statement's
+        // only effect; the setting it names is put back.
+        auto setting = prepare(db, "PRAGMA writable_schema");
+        const bool writable = step_row(setting.get()) && sqlite3_column_int(setting.get(), 0) != 0;
+        setting = StmtGuard{};
+        pin = StmtGuard{};
+        exec(db, "PRAGMA writable_schema=RESET");
+        if (writable) exec(db, "PRAGMA writable_schema=ON");
+        return look(db, name, file, true);
+    }
+    if (!same || d.seen.mark->unsettled()) {
+        d.seen = Seen{++last_, same ? d.seen.reading : last_, std::move(mark)};
+    }
+    d.prepared_again = again;
+    d.loaded = loaded;
+    d.data_version = data;
+    d.version = version;
+    return d.seen;
+}
+
+void SchemaWatch::loaded_unchanged(sqlite3* db, const std::string& name) {
+    auto d = databases_.find(name);
+    if (d != databases_.end() && d->second.seen.mark) {
+        // The statement's first step does the loading, if it is still due.
+        auto pin = prepare(db, ("SELECT 1 FROM " + quote_ident(name) + ".sqlite_master").c_str());
+        (void)step_row(pin.get());
+        d->second.loaded = schema_load(db, quote_ident(name) + ".");
+    }
+}
+
+void SchemaWatch::keep_only(const std::set<std::string>& names) {
+    std::erase_if(databases_, [&](const auto& d) { return !names.contains(d.first); });
 }
 
 namespace {
@@ -2160,9 +2304,8 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
         }
     }
     // The application's own views and its triggers elsewhere stay as they
-    // are, but SQLite will not rename a rebuilt table into place while one
-    // of them reads it. Named on both sides, they are put aside for the
-    // rebuild and made again after it.
+    // are. Named on both sides, they are no part of the plan, and sqlift
+    // rebuilds a table without SQLite asking any of them.
     if (filter) desired["views"] = nlohmann::json::object();
     for (const auto& [name, view] : section(current, "views").items()) {
         auto& views = section(desired, "views");
@@ -2665,7 +2808,7 @@ std::vector<BucketHashEntry> compute_all_buckets(
 // The cache is derived state. Anything it cannot account for throws it
 // away and the next computation is a full one:
 //   - a commit by another connection (PRAGMA data_version moved);
-//   - a schema change (PRAGMA schema_version moved);
+//   - a schema change (SchemaWatch);
 //   - a computation inside an open transaction or savepoint, whose rows
 //     may yet be rolled back, which no session reports. Such a call reads
 //     the tables in full and leaves the cache as it was;
@@ -2800,15 +2943,15 @@ private:
         // Read both versions before any row: a foreign commit that lands
         // while the rows are being read then shows up on the next call.
         auto data_version = pragma_int(db, "PRAGMA data_version");
-        auto schema_version = pragma_int(db, "PRAGMA schema_version");
+        const auto schema = schema_.look(db).generation;
         if (valid_ && (data_version != data_version_ ||
-                       schema_version != schema_version_ ||
+                       schema != schema_generation_ ||
                        bucket_size != bucket_size_)) {
             drop();
         }
         if (!valid_) {
             data_version_ = data_version;
-            schema_version_ = schema_version;
+            schema_generation_ = schema;
             bucket_size_ = bucket_size;
             valid_ = true;
             return;
@@ -2942,7 +3085,8 @@ private:
     /// tables_ holds every tracked table.
     bool whole_ = false;
     std::int64_t data_version_ = 0;
-    std::int64_t schema_version_ = 0;
+    std::uint64_t schema_generation_ = 0;
+    SchemaWatch schema_;
     std::int64_t bucket_size_ = 0;
     /// In get_tracked_tables order, which is the order of the result.
     std::vector<std::pair<std::string, Buckets>> tables_;
@@ -3611,30 +3755,22 @@ void require_tables(const Changeset& data,
 }
 
 /// The schema fingerprint of one database under one table filter, worked
-/// out again only when SQLite says the schema has moved. Computing it
+/// out again only when the schema may have moved (SchemaWatch). Computing it
 /// parses every table's SQL, and a session asks for it on every flush and
-/// every round. PRAGMA schema_version counts every change of schema, by
-/// any connection. A count read in a transaction may be rolled back, and
-/// then stand for another schema, so nothing is kept from one.
+/// every round.
 class FingerprintCache {
 public:
-    const SchemaVersion& get(sqlite3* db, const std::set<std::string>* filter) {
-        auto stmt = prepare(db, "PRAGMA schema_version");
-        if (!detail::step_row(stmt.get())) {
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-        }
-        const std::int64_t now = sqlite3_column_int64(stmt.get(), 0);
-        if (!known_ || now != version_) {
+    const SchemaVersion& get(sqlite3* db, const std::set<std::string>* filter,
+                             const SchemaWatch::Seen& schema) {
+        if (schema.generation != generation_) {
             fingerprint_ = compute_schema_fingerprint(db, filter);
-            version_ = now;
-            known_ = sqlite3_get_autocommit(db) != 0;
+            generation_ = schema.generation;
         }
         return fingerprint_;
     }
 
 private:
-    bool          known_ = false;
-    std::int64_t  version_ = 0;
+    std::uint64_t generation_ = 0;
     SchemaVersion fingerprint_;
 };
 
@@ -6589,9 +6725,11 @@ namespace detail {
 /// The databases of a connection and the schema each has now: any DDL,
 /// ATTACH or DETACH changes it. What is analysed or prepared under one
 /// generation is stale under another.
-using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int>>;
+/// The last is SchemaWatch's number, or 0 where none was asked.
+using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int, std::uint64_t>>;
 
-SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers = nullptr) {
+SchemaGeneration schema_generation(sqlite3* db, SchemaWatch* watch = nullptr,
+                                   std::vector<StmtGuard>* readers = nullptr) {
     SchemaGeneration generation;
     auto databases = prepare(db, "PRAGMA database_list");
     while (step_row(databases.get())) {
@@ -6599,10 +6737,11 @@ SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers 
             auto* t = sqlite3_column_text(databases.get(), i);
             return std::string(t ? reinterpret_cast<const char*>(t) : "");
         };
-        generation.emplace_back(text(1), text(2), 0);
+        generation.emplace_back(text(1), text(2), 0, 0);
     }
     if (readers) readers->reserve(generation.size());
-    for (auto& [name, file, version] : generation) {
+    std::set<std::string> names;
+    for (auto& [name, file, version, number] : generation) {
         auto stmt = prepare(db, ("PRAGMA " + quote_ident(name) + ".schema_version").c_str());
         const bool row = step_row(stmt.get());
         if (row) version = sqlite3_column_int(stmt.get(), 0);
@@ -6613,7 +6752,10 @@ SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers 
             }
             readers->push_back(std::move(stmt));
         }
+        if (watch) number = watch->look(db, name, name == "main" ? "" : file).reading;
+        names.insert(name);
     }
+    if (watch) watch->keep_only(names);
     return generation;
 }
 
@@ -6901,7 +7043,7 @@ public:
         const auto is = SchemaMark::now(db);
         const auto kept_mark = read_text_meta(db, kSchemaKey);
         const auto was = kept_mark ? SchemaMark::parse(*kept_mark) : std::nullopt;
-        if (!was || !was->same_count(is)) {
+        if (!was || !was->same(is)) {
             exec(db, "SAVEPOINT sqlpipe_brought");
             try {
                 if (was && was->hides(is)) {
@@ -7827,7 +7969,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         SchemaVersion schema;
         /// The same schema, to tell whether a table's rows may have changed
         /// by a schema change since, of which `since` says nothing.
-        detail::SchemaMark mark;
+        detail::SchemaWatch::Seen seen;
         /// What `since` holds, read when the replica's hashes arrive; absent
         /// when it can no longer say.
         std::optional<std::map<std::string, std::set<std::int64_t>>> touched;
@@ -7841,7 +7983,14 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         /// what this master publishes.
         bool through_view = false;
     };
-    std::map<RoundId, Round> rounds;
+    /// The application's callbacks may call this Master again, and that may
+    /// drop every open round. So a step owns the round it works on for as long
+    /// as it lasts, whatever becomes of the map meanwhile, and nothing holds a
+    /// place in the map across a call.
+    std::map<RoundId, std::shared_ptr<Round>> rounds;
+    /// How often the open rounds were dropped for what they were compared
+    /// against. A step that opens one looks whether that was meanwhile.
+    std::uint64_t rounds_dropped = 0;
     std::uint64_t rounds_opened = 0;
     /// The scope of the replica whose message is being handled, set by a
     /// MasterView for the length of the call; or this master's origin.
@@ -7853,18 +8002,22 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// many, the oldest is dropped; its replica simply converges again.
     static constexpr std::size_t kMaxOpenRounds = 64;
 
+    mutable detail::SchemaWatch schema_watch;
+    const detail::SchemaWatch::Seen& schema_as_is() const { return schema_watch.look(db); }
     mutable detail::FingerprintCache schema_cache;
     /// This database's schema fingerprint, as it is now.
-    const SchemaVersion& schema_now() const { return schema_cache.get(db, filter()); }
+    const SchemaVersion& schema_now() const {
+        return schema_cache.get(db, filter(), schema_as_is());
+    }
 
     /// The schema the capture session has recorded under. A fingerprint that
     /// is what it was does not say capture was continuous: see SchemaMark.
-    detail::SchemaMark captured_under;
-    /// Whether a schema change since `mark` may have changed rows of
+    detail::SchemaWatch::Seen captured_under;
+    /// Whether a schema change since `then` may have changed rows of
     /// `tables`, unseen by any session.
-    bool schema_touched(const detail::SchemaMark& mark,
+    bool schema_touched(const detail::SchemaWatch::Seen& then,
                         const std::vector<std::string>& tables) const {
-        return !mark.current(db) && mark.touched(detail::SchemaMark::now(db), tables);
+        return then.touched(schema_as_is(), tables);
     }
 
     void enqueue_changeset(Seq s, const Changeset& data) {
@@ -7905,12 +8058,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     std::vector<OutMessage> pg_flush() {
         pg_capture();
         std::vector<OutMessage> out;
-        for (auto& w : withheld) {
+        for (auto& w : std::exchange(withheld, {})) {
             SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                         "pg flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
             out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
         }
-        withheld.clear();
         return out;
     }
 
@@ -8139,7 +8291,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// on another connection.
     void report_unsent() {
         detail::BroughtRows brought(db);
-        for (const auto& t : origin_tables) {
+        // A copy: what is reported may call this Master again, which finds
+        // the tables anew.
+        for (const auto& t : std::vector(origin_tables)) {
             if (!detail::needs_proof(t)) continue;
             reporter.unowned(db, config.on_log, t);
             if (!own_origin) continue;
@@ -8166,7 +8320,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     void refresh_origins() {
         if (!config.origin) return;
         bool look = false;
-        auto now = detail::schema_generation(db);
+        auto now = detail::schema_generation(db, &schema_watch);
         if (origins_found_under != now) {
             bool lost = false;
             if (local_writes.get()) {
@@ -8459,6 +8613,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     }
 
     void evict_rounds() {
+        ++rounds_dropped;
         while (!rounds.empty()) {
             step_round(rounds.begin()->first, machine::MasterEvent::evict, {}, nullptr);
         }
@@ -8560,16 +8715,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             seen_data_version = now;
             if (foreign_commit && config.origin) report_unsent();
         }
-        auto sv = schema_now();
+        const auto schema_seen = schema_as_is();
+        auto sv = schema_cache.get(db, filter(), schema_seen);
         const bool schema_changed = sv != cached_sv;
         // The schema may read as it did and rows still have gone with a
         // table that was dropped and made again. Only DDL that is shown to
         // have left every tracked table's rows alone passes here.
-        const bool schema_moved = !captured_under.current(db);
-        const auto schema_mark = schema_moved ? detail::SchemaMark::now(db)
-                                              : detail::SchemaMark{};
-        capture_lost |= schema_moved && !schema_changed &&
-                        captured_under.touched(schema_mark, tracked_tables);
+        capture_lost |= !schema_changed && captured_under.touched(schema_seen, tracked_tables);
         // Two things a changeset cannot carry a replica across: rows that
         // changed with no changeset (another connection's commit, a schema
         // change), and a change of schema, after which a replica on the old
@@ -8583,7 +8735,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         if (schema_changed) note_schema();
         stash_session();
-        if (schema_moved) captured_under = schema_mark;
+        captured_under = schema_seen;
 
         // The notices go ahead of the changesets. A replica that takes one
         // first starts a round (or stops) and holds what follows; one that
@@ -8616,12 +8768,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     "rows changed outside change capture", {}, {}}}));
             }
         }
-        for (auto& w : withheld) {
+        for (auto& w : std::exchange(withheld, {})) {
             SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                         "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
             out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
         }
-        withheld.clear();
         return out;
     }
 
@@ -8652,7 +8803,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
         recreate_session();
-        captured_under = detail::SchemaMark::now(db);
+        captured_under = schema_as_is();
         seen_data_version = data_version();
         // A master that ran on this database before may have stopped with
         // rows committed and never flushed (T53): this process cannot know.
@@ -8786,13 +8937,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             out += first ? "" : ",";
             first = false;
             out += "{\"id\":\"" + std::to_string(id) + "\",\"state\":\"" +
-                machine::master_state_name(round.state) + "\",\"version\":" +
-                std::to_string(round.vars.version) + ",\"need\":[";
-            for (std::size_t i = 0; i < round.pending.size(); ++i) {
-                out += (i ? ",[" : "[") + std::to_string(round.pending[i].lo) + "," +
-                    std::to_string(round.pending[i].hi) + "]";
+                machine::master_state_name(round->state) + "\",\"version\":" +
+                std::to_string(round->vars.version) + ",\"need\":[";
+            for (std::size_t i = 0; i < round->pending.size(); ++i) {
+                out += (i ? ",[" : "[") + std::to_string(round->pending[i].lo) + "," +
+                    std::to_string(round->pending[i].hi) + "]";
             }
-            out += "],\"since\":" + probe_session(round.since.get()) + "}";
+            out += "],\"since\":" + probe_session(round->since.get()) + "}";
         }
         return out + "]}";
     }
@@ -8816,7 +8967,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     struct Fx {
         Impl&          self;
         const Message* msg;
-        const Round*   round;  ///< The round's data, or null when it is Idle.
+        /// The round's data, or null when it is Idle.
+        std::shared_ptr<const Round> round;
+        /// Impl::rounds_dropped when the buckets were compared.
+        std::uint64_t compared_at = 0;
 
         SchemaVersion             my_sv;
         NeedBucketsMsg            need;
@@ -8880,6 +9034,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
 
         machine::MasterCompareBucketsOutcome compare_buckets() {
             const auto& msg = std::get<BucketHashesMsg>(*this->msg);
+            compared_at = self.rounds_dropped;
         // Compute our own bucket hashes.
         self.report(DiffPhase::ComputingBuckets, {},
                0, static_cast<std::int64_t>(self.tracked_tables.size()));
@@ -9008,6 +9163,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             }
             const detail::ScopeSql* scope =
                 round->scope ? &*round->scope : nullptr;
+            // Taken before anything reports: a callback may be handed the
+            // same hashes again, which reads this anew.
+            auto touched = *round->touched;
         // Build map of replica's rows: table → (rowid → hash).
         std::map<std::string,
                  std::map<std::int64_t, std::uint64_t>> replica_rows;
@@ -9109,7 +9267,6 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // written since then in a bucket that matched is not in the ranges
         // above, and without this it would be in neither the diff nor any
         // later changeset.
-        auto touched = *round->touched;
         if (scope) {
             // A write to a row that others follow can move them in or out
             // of scope. If there are too many to list, the diff says what
@@ -9268,15 +9425,15 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     // Also when it reads the same and rows may have gone
                     // unseen since the buckets were compared: the ranges
                     // asked for no longer cover what differs.
-                    const Round& round = slot->second;
+                    const Round& round = *slot->second;
                     in.schema_moved = round.schema != schema_now() || !round.touched ||
-                        schema_touched(round.mark, tracked_tables);
+                        schema_touched(round.seen, tracked_tables);
                 }
                 // The replica sends one entry per range it was asked for.
                 using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
                 std::set<Range> asked, answered;
                 if (auto slot = rounds.find(m.round); slot != rounds.end()) {
-                    for (const auto& r : slot->second.pending) {
+                    for (const auto& r : slot->second->pending) {
                         asked.emplace(r.table, r.lo, r.hi);
                     }
                 }
@@ -9314,19 +9471,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                                        const Message* msg) {
         using K = machine::MasterCmdKind;
         using S = machine::MasterState;
-        auto slot = rounds.find(id);
-        const bool open = slot != rounds.end();
-        Fx fx{*this, msg, open ? &slot->second : nullptr, {}, {}, {}, {}, 0, {}};
-        auto step = machine::master_step_traced(
-            open ? slot->second.state : S::Idle,
-            open ? slot->second.vars : machine::MasterVars{}, event, in, fx);
-
-        // What the answers below say of the round, taken now. A command can
-        // drop every open round, this one too: restart_session does when the
-        // session can no longer say what it recorded (stash_session).
-        const bool scoped = open && slot->second.through_view;
-        const SchemaVersion round_schema = open ? slot->second.schema : SchemaVersion{};
-        const auto round_version = open ? slot->second.vars.version : 0;
+        std::shared_ptr<Round> held;
+        if (auto slot = rounds.find(id); slot != rounds.end()) held = slot->second;
+        const auto was = held ? held->state : S::Idle;
+        const auto vars = held ? held->vars : machine::MasterVars{};
+        Fx fx{*this, msg, held, 0, {}, {}, {}, {}, 0, {}};
+        auto step = machine::master_step_traced(was, vars, event, in, fx);
 
         std::vector<OutMessage> out;
         // Every answer carries the round id back.
@@ -9334,7 +9484,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             m.round = id;
             out.push_back(tagged(Message{std::move(m)}));
         };
-        std::optional<Round> opened;
+        std::shared_ptr<Round> opened;
         std::exception_ptr raise;
         for (const auto& cmd : step.cmds) {
             switch (cmd.kind) {
@@ -9354,9 +9504,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 const auto* buckets = std::get_if<BucketHashesMsg>(msg);
                 const SchemaVersion& theirs = hello ? hello->schema_version
                     : buckets ? buckets->schema_version
-                    : round_schema;
-                const auto version = hello || buckets ? in.version
-                                                      : round_version;
+                    : held->schema;
+                const auto version = hello || buckets ? in.version : vars.version;
                 if (!hello && !buckets) {
                     fx.my_sv = schema_now();
                 }
@@ -9421,12 +9570,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 break;
             }
             case K::open_round:
-                opened = Round{};
+                opened = std::make_shared<Round>();
                 // Postgres needs none: rows written since sit in its outbox.
                 if (!pg) {
                     opened->since = new_session(tracked_tables);
                     opened->schema = schema_now();
-                    opened->mark = detail::SchemaMark::now(db);
+                    opened->seen = schema_as_is();
                 }
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
@@ -9440,14 +9589,14 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 break;
             case K::send_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes)};
-                diff.scoped = scoped;
+                diff.scoped = held->through_view;
                 answer(std::move(diff));
                 break;
             }
             case K::send_partial_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset),
                                   std::move(fx.deletes), true};
-                diff.scoped = scoped;
+                diff.scoped = held->through_view;
                 answer(std::move(diff));
                 break;
             }
@@ -9457,14 +9606,24 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             }
         }
 
-        // Commit. An Idle round carries no data and is not stored.
-        if (step.next == S::Idle) {
-            rounds.erase(id);
-        } else {
-            Round& round = rounds[id];
-            if (opened) round = std::move(*opened);
-            round.state = step.next;
-            round.vars = step.vars;
+        // Commit. An Idle round carries no data and is not stored. A round
+        // this step worked on is only still open if it is the one in the map:
+        // it may have been dropped meanwhile, by this step or a callback, and
+        // then it stays dropped.
+        const auto slot = rounds.find(id);
+        const bool still_open = held && slot != rounds.end() && slot->second == held;
+        if (opened) {
+            opened->state = step.next;
+            opened->vars = step.vars;
+            // Compared against rows or a schema that this Master has since
+            // said, or will at its next flush, were not what they seemed.
+            // The replica is told as any other whose round was dropped.
+            if (fx.compared_at == rounds_dropped) rounds[id] = std::move(opened);
+            else if (still_open) rounds.erase(slot);
+        } else if (still_open) {
+            held->state = step.next;
+            held->vars = step.vars;
+            if (step.next == S::Idle) rounds.erase(slot);
         }
         if (step.log) {
             SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, seq);
@@ -9598,11 +9757,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// the changeset queue, neither of which knows what it holds.
     std::vector<OutMessage> handle(const Message& msg,
                                    const detail::ScopeSql* scope = nullptr) {
+        // Put back as they were, and not cleared: this may be a callback's
+        // call in the middle of another message's step, which goes on under
+        // its own scope.
         struct Active {
             Impl& self;
+            const detail::ScopeSql* scope = self.active_scope;
+            bool through_view = self.through_view;
             ~Active() {
-                self.active_scope = nullptr;
-                self.through_view = false;
+                self.active_scope = scope;
+                self.through_view = through_view;
             }
         } active{*this};
         through_view = scope != nullptr;
@@ -9624,7 +9788,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && !pg) {
             if (auto slot = rounds.find(rows->round); slot != rounds.end()) {
-                auto& round = slot->second;
+                auto& round = *slot->second;
                 try {
                     round.touched = session_rowids(round.since.get());
                 } catch (const detail::CaptureLost&) {
@@ -9645,7 +9809,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             !rounds.contains(in.round) && rounds.size() >= kMaxOpenRounds) {
             auto oldest = std::min_element(rounds.begin(), rounds.end(),
                 [](const auto& a, const auto& b) {
-                    return a.second.opened < b.second.opened;
+                    return a.second->opened < b.second->opened;
                 });
             step_round(oldest->first, machine::MasterEvent::evict, {}, nullptr);
         }
@@ -9924,7 +10088,7 @@ SchemaMap build_schema_map(sqlite3* db) {
             schema.utf8 = text && same_name(reinterpret_cast<const char*>(text), "UTF-8");
         }
     }
-    for (const auto& [database, file, version] : schema_generation(db)) {
+    for (const auto& [database, file, version, number] : schema_generation(db)) {
         if (same_name(database, "main")) continue;
         auto names = prepare(db, ("SELECT name FROM " + quote_ident(database) +
                                   ".sqlite_master").c_str());
@@ -13049,12 +13213,13 @@ struct QueryWatch::Impl {
     // until a notify reads the same schema committed.
     std::optional<std::uint64_t> unsettled;
 
-    SchemaCookie schema_cookie() const { return detail::schema_generation(db); }
+    mutable detail::SchemaWatch schema_watch;
+    SchemaCookie schema_cookie() const { return detail::schema_generation(db, &schema_watch); }
 
     /// A hash of every database's schema as written.
     std::uint64_t schema_text() const {
         std::uint64_t h = detail::kFnv64Offset;
-        for (const auto& [database, file, version] : schema_cookie()) {
+        for (const auto& [database, file, version, number] : schema_cookie()) {
             detail::hash_value(h, Value{database});
             detail::hash_value(h, Value{file});
             auto rows = detail::prepare(db,
@@ -13079,8 +13244,8 @@ struct QueryWatch::Impl {
         std::vector<detail::StmtGuard> readers;
         SchemaCookie generation;
 
-        void open(sqlite3* db) {
-            generation = detail::schema_generation(db, &readers);
+        void open(sqlite3* db, detail::SchemaWatch& watch) {
+            generation = detail::schema_generation(db, &watch, &readers);
         }
 
         void discard() noexcept {
@@ -13444,7 +13609,7 @@ struct QueryWatch::Impl {
                 notifications->reserve(notifications->size() + subscriptions.size());
             }
             if (start == Command::acquire_read) {
-                snapshot.open(db);
+                snapshot.open(db, schema_watch);
                 transition(Event::acquired);
             }
             staged = stage(affected, changeset, versioned, acquire ? &snapshot : nullptr, invalidation);
@@ -13553,7 +13718,7 @@ struct QueryWatch::Impl {
                 }
                 if (snapshot) {
                     snapshot->close();
-                    snapshot->open(db);
+                    snapshot->open(db, schema_watch);
                 }
                 continue;
             }
@@ -14684,10 +14849,11 @@ struct Database::Impl {
         std::string from, to;
         std::vector<std::pair<std::string, std::string>> columns;
     };
-    /// The join keys sqldeep resolves `->` and `<-` with, and the schema
-    /// version they were read at.
+    /// The join keys sqldeep resolves `->` and `<-` with, and the look at the
+    /// schema they were read at.
     std::vector<JoinKey> join_keys;
-    int join_keys_version = -1;
+    detail::SchemaWatch schema_watch;
+    std::uint64_t join_keys_version = 0;
 
     /// Read the join keys from the schema (T122). A declared FOREIGN KEY
     /// says how two tables join, whatever its columns are called. Where
@@ -14697,13 +14863,7 @@ struct Database::Impl {
     /// them is that convention, it is the one used, as it was before
     /// declared keys were read at all.
     void load_join_keys() {
-        int version = 0;
-        {
-            auto stmt = detail::prepare(db, "PRAGMA schema_version");
-            if (detail::step_row(stmt.get())) {
-                version = sqlite3_column_int(stmt.get(), 0);
-            }
-        }
+        const auto version = schema_watch.look(db).generation;
         if (version == join_keys_version) return;
 
         // table -> columns, both as the database spells them
@@ -15528,6 +15688,9 @@ struct Replica::Impl {
     /// waiting for its grant leaves out (see leave_out_own).
     bool own_rows_left_out = false;
     detail::RowReporter reporter;
+    /// Tables with rows no channel can own, found while hashing. Reported once
+    /// that is done: the log callback may call this replica again.
+    std::set<std::string> unowned_in;
 
     /// What one message settles about this channel's origin: bound, or
     /// granted. It holds from here on if the message's rows commit; if they
@@ -15580,7 +15743,9 @@ struct Replica::Impl {
     std::vector<Scope> query_scopes;
     std::optional<detail::SchemaGeneration> scopes_derived_under;
 
-    detail::SchemaGeneration schema_cookie() const { return detail::schema_generation(db); }
+    detail::SchemaGeneration schema_cookie() const {
+        return detail::schema_generation(db, &schema_watch);
+    }
 
     /// The scope of one query, over the tables this replica replicates.
     Scope scope_of(const std::string& sql) const {
@@ -15664,13 +15829,13 @@ struct Replica::Impl {
     // no case for a replica that reached Live, and a round that changed
     // nothing reports nothing.
     //
-    // `shapes` is each table's (and view's) shape as of PRAGMA
-    // schema_version `shapes_at`. A schema the application changed itself
+    // `shapes` is each table's (and view's) shape as of the look at the
+    // schema `shapes_at`. A schema the application changed itself
     // between messages is not this step's to report: it is read in again
     // before the step. `owed_schema` holds what a step changed and its
     // result did not deliver (the step threw).
     std::map<std::string, std::string> shapes;
-    std::int64_t shapes_at = -1;
+    std::uint64_t shapes_at = 0;
     std::set<std::string> owed_schema;
     /// A step is under way, or the last one ended by throwing where it
     /// stood (an on_schema_mismatch that altered the tables and then threw):
@@ -15726,9 +15891,13 @@ struct Replica::Impl {
         return config.table_filter ? &*config.table_filter : nullptr;
     }
 
+    mutable detail::SchemaWatch schema_watch;
+    const detail::SchemaWatch::Seen& schema_as_is() const { return schema_watch.look(db); }
     mutable detail::FingerprintCache schema_cache;
     /// This database's schema fingerprint, as it is now.
-    const SchemaVersion& schema_now() const { return schema_cache.get(db, filter()); }
+    const SchemaVersion& schema_now() const {
+        return schema_cache.get(db, filter(), schema_as_is());
+    }
 
     /// Whether adopting this master's schema could drop a table the
     /// master has and does not say: this replica holds a table releases
@@ -15766,8 +15935,9 @@ struct Replica::Impl {
     /// Where the database keeps the schema as this replica last saw it.
     std::string schema_key() const { return config.seq_key + "_schema"; }
 
-    /// The same, while the database's own count says it is still so.
-    std::optional<detail::SchemaMark> schema_seen;
+    /// The look at the schema that what is stored was last brought up to; 0
+    /// if none was, or it may be rolled back.
+    std::uint64_t rows_seen_under = 0;
 
     /// Look whether a schema change may have moved the rows taken from the
     /// master: a table dropped, made again or rebuilt, by this program or
@@ -15780,7 +15950,7 @@ struct Replica::Impl {
     /// the change first (refresh_origins), while the schema seen before is
     /// still the one stored.
     bool rows_moved() {
-        if (pg || (schema_seen && schema_seen->current(db))) return false;
+        if (pg || schema_as_is().generation == rows_seen_under) return false;
         try {
             // The rows of a partition cannot be named until this succeeds,
             // and until it does nothing is applied either.
@@ -15788,6 +15958,7 @@ struct Replica::Impl {
         } catch (const Error&) {
             return false;
         }
+        const auto seen = schema_as_is().generation;
         const bool own = sqlite3_get_autocommit(db) != 0;
         detail::exec(db, own ? "BEGIN IMMEDIATE" : "SAVEPOINT sqlpipe_schema");
         struct Undo {
@@ -15799,9 +15970,9 @@ struct Replica::Impl {
                              nullptr, nullptr, nullptr);
             }
         } undo{db, own};
-        auto is = detail::SchemaMark::now(db);
-        // What is stored is compared, not `schema_seen`: a rollback takes it
-        // back with the schema it was of.
+        const auto is = detail::SchemaMark::now(db);
+        // What is stored is compared: a rollback takes it back with the schema
+        // it was of.
         const auto kept = detail::read_text_meta(db, schema_key());
         const auto was = kept ? detail::SchemaMark::parse(*kept) : std::nullopt;
         std::vector<std::string> moved;
@@ -15809,19 +15980,18 @@ struct Replica::Impl {
         if (!was) {
             // A store from before this was kept, or a new one.
             unknown = detail::read_seq(db, config.seq_key) != 0;
-        } else if (!was->same_count(is)) {
+        } else if (!was->same(is)) {
             for (const auto& table : was->tables()) {
                 if (filter() && !std::ranges::any_of(*filter(), [&](const auto& t) {
                         return detail::fold_name(t) == detail::fold_name(table); })) continue;
                 if (was->touched(is, {table})) moved.push_back(table);
             }
         }
-        if (!was || !was->same_count(is)) detail::write_text_meta(db, schema_key(), is.stored());
+        if (!was || !was->same(is)) detail::write_text_meta(db, schema_key(), is.stored());
         if (unknown || !moved.empty()) detail::write_seq(db, 1, dirty_key());
         detail::exec(db, own ? "COMMIT" : "RELEASE sqlpipe_schema");
         undo.done = true;
-        if (own) is.settle();
-        schema_seen = std::move(is);
+        rows_seen_under = own ? seen : 0;
         if (moved.empty()) return unknown;
         std::string names;
         for (const auto& t : moved) names += (names.empty() ? "'" : ", '") + t + "'";
@@ -16023,7 +16193,8 @@ struct Replica::Impl {
             origin_tables = std::move(before);
             throw;
         }
-        for (const auto& t : origin_tables) {
+        // A copy: the log callback may call this replica again.
+        for (const auto& t : std::vector(origin_tables)) {
             if (detail::find_origin(before, t.table)) continue;
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "channel on seq_key '{}' owns its partition of new table '{}' by '{}'",
@@ -16379,7 +16550,7 @@ struct Replica::Impl {
                 detail::quote_ident(t->table) + " WHERE rowid BETWEEN " + detail::int_literal(lo) +
                 " AND " + detail::int_literal(hi) + " AND typeof(" +
                 detail::quote_ident(t->column) + ") <> 'text' LIMIT 1").c_str()).get())) {
-            reporter.unowned(db, config.on_log, *t);
+            unowned_in.insert(t->table);
         }
         auto& keys = unproven[t->table];
         keys.erase(keys.lower_bound(lo), keys.upper_bound(hi));
@@ -16695,18 +16866,10 @@ struct Replica::Impl {
         return out;
     }
 
-    std::int64_t schema_number() const {
-        auto stmt = detail::prepare(db, "PRAGMA schema_version");
-        if (!detail::step_row(stmt.get())) {
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-        }
-        return sqlite3_column_int64(stmt.get(), 0);
-    }
-
     /// Take the shapes as they are, reporting nothing: the baseline.
     void rebase_shapes() {
         if (pg) return;
-        const auto at = schema_number();
+        const auto at = schema_as_is().generation;
         if (at == shapes_at) return;
         shapes = read_shapes();
         shapes_at = at;
@@ -16717,7 +16880,7 @@ struct Replica::Impl {
     std::set<std::string> schema_changed() {
         std::set<std::string> changed;
         if (pg) return changed;
-        const auto at = schema_number();
+        const auto at = schema_as_is().generation;
         if (at == shapes_at) return changed;
         auto now = read_shapes();
         for (const auto& [name, shape] : now) {
@@ -16789,7 +16952,9 @@ struct Replica::Impl {
         struct ConflictContext {
             ReplicaConfig* config;
             std::exception_ptr failure;
+            bool asked = false;  ///< on_conflict was called, and may have done anything.
         } conflict_ctx{&config, {}};
+        if (!data.empty()) (void)schema_as_is();
         int rc = data.empty() ? SQLITE_OK : sqlite3changeset_apply_v2(
             db,
             static_cast<int>(data.size()),
@@ -16809,6 +16974,7 @@ struct Replica::Impl {
                     }
 
                     auto event = detail::extract_event(iter);
+                    cc.asked = true;
 
                     ConflictType ct;
                     switch (conflict_type) {
@@ -16839,6 +17005,9 @@ struct Replica::Impl {
             throw Error(ErrorCode::SqliteError,
                         std::string("changeset_apply: ") + sqlite3_errmsg(db));
         }
+        // SQLITE_CHANGESETAPPLY_FKNOACTION makes SQLite load the schema again
+        // before and after, at every apply.
+        if (!data.empty() && !conflict_ctx.asked) schema_watch.loaded_unchanged(db);
 
         std::vector<ChangeEvent> events;
         if (!data.empty()) events = detail::collect_events(data);
@@ -17484,6 +17653,11 @@ struct Replica::Impl {
                                   })
             : bucket_cache.all(db, filter(), config.bucket_size,
                                config.incremental_hashes);
+        for (const auto& name : std::exchange(unowned_in, {})) {
+            if (const auto* t = origin_table(name)) {
+                reporter.unowned(db, config.on_log, detail::OriginTable(*t));
+            }
+        }
         report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(buckets.size()),
                static_cast<std::int64_t>(buckets.size()));
@@ -18258,6 +18432,7 @@ struct Peer::Impl {
 
     std::unique_ptr<Master>  master;
     std::unique_ptr<Replica> replica;
+    bool dispatching = false;
 
     bool is_server() const {
         return config.role == PeerRole::Server;
@@ -18539,6 +18714,19 @@ struct Peer::Impl {
     /// new state is committed after the commands have run.
     PeerHandleResult dispatch(machine::PeerEvent event, const PeerMessage* msg) {
         using K = machine::PeerCmdKind;
+        // A callback may flush or hand on a message, but may not have the
+        // Master or Replica that called it destroyed or replaced under it.
+        if (dispatching && (event == machine::PeerEvent::call_reset ||
+                            event == machine::PeerEvent::call_start)) {
+            throw Error(ErrorCode::InvalidState,
+                        "a Peer's callback may not start or reset it: do so once the call "
+                        "that made the callback has returned");
+        }
+        struct Dispatching {
+            bool& on;
+            const bool was = std::exchange(on, true);
+            ~Dispatching() { on = was; }
+        } entered{dispatching};
         machine::PeerInput in;
         in.is_server = is_server();
         in.is_hello = msg && std::holds_alternative<HelloMsg>(msg->payload);
@@ -20610,7 +20798,37 @@ std::vector<Operation> emit_pg_table_ops(const Table& current,
     return ops;
 }
 
-// Build the SQL for a 12-step table rebuild.
+// What to call the rowid of `current`'s rows so that a rebuild can copy it, or
+// nothing. SQLite would number the rows anew, and a program may have kept the
+// numbers. There is nothing to copy if either table has no rowid, if the copy
+// sets it already (it is the INTEGER PRIMARY KEY, among `copied`), or if
+// columns have taken all of its names.
+std::string rowid_to_copy(const Table& current, const Table& desired,
+                          const std::set<std::string>& copied) {
+    if (current.without_rowid || desired.without_rowid) return "";
+    const auto is_key = [](const Column& c) { return c.pk != 0; };
+    if (std::count_if(desired.columns.begin(), desired.columns.end(), is_key) == 1) {
+        const auto& key = *std::find_if(desired.columns.begin(), desired.columns.end(), is_key);
+        if (to_upper(key.type) == "INTEGER" && copied.count(key.name)) return "";
+    }
+    for (const char* name : {"rowid", "_rowid_", "oid"}) {
+        const auto taken = [&](const Column& c) { return to_upper(c.name) == to_upper(name); };
+        if (std::none_of(current.columns.begin(), current.columns.end(), taken) &&
+            std::none_of(desired.columns.begin(), desired.columns.end(), taken)) return name;
+    }
+    return "";
+}
+
+// Whether a CREATE TABLE statement says AUTOINCREMENT.
+bool is_autoincrement(const std::string& create_sql) {
+    const auto toks = tokenize(create_sql);
+    return std::any_of(toks.begin(), toks.end(),
+                       [](const Token& t) { return t.is("AUTOINCREMENT"); });
+}
+
+// Build the SQL for a 12-step table rebuild. Dropping a table forgets more
+// than CREATE TABLE says, so what SQLite and other programs rely on is carried
+// over: the rows' rowids, and the highest id an AUTOINCREMENT table gave out.
 std::vector<std::string> rebuild_table_sql(
     const Table& current, const Table& desired,
     const Schema& desired_schema)
@@ -20666,6 +20884,15 @@ std::vector<std::string> rebuild_table_sql(
         common_cols.push_back(quote_id(col.name));
         values.push_back("(" + col.fill + ")");
     }
+    std::set<std::string> copied;
+    for (const auto& col : desired.columns) {
+        if (std::find(common_cols.begin(), common_cols.end(), quote_id(col.name)) !=
+            common_cols.end()) copied.insert(col.name);
+    }
+    if (const auto rowid = rowid_to_copy(current, desired, copied); !rowid.empty()) {
+        common_cols.push_back(rowid);
+        values.push_back(rowid);
+    }
     if (!common_cols.empty()) {
         std::ostringstream oss;
         oss << "INSERT INTO " << tmp_name << " (";
@@ -20680,6 +20907,22 @@ std::vector<std::string> rebuild_table_sql(
         }
         oss << " FROM " << tbl_name;
         stmts.push_back(oss.str());
+    }
+
+    // The old table's sequence may be past every row it still has. The new one
+    // has a sequence only once a row went in; the rename below moves it.
+    if (is_autoincrement(desired.raw_sql)) {
+        const auto literal = [](const std::string& text) {
+            std::string out = "'";
+            for (char c : text) out += c == '\'' ? std::string("''") : std::string(1, c);
+            return out + "'";
+        };
+        const std::string was = literal(current.name), is = literal(desired.name + "_sqlift_new");
+        stmts.push_back("INSERT INTO sqlite_sequence (name, seq) SELECT " + is + ", 0 "
+                        "WHERE EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + was + ") "
+                        "AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + is + ")");
+        stmts.push_back("UPDATE sqlite_sequence SET seq = max(seq, (SELECT ifnull(max(seq), 0) "
+                        "FROM sqlite_sequence WHERE name = " + was + ")) WHERE name = " + is);
     }
 
     // Step 5: Drop old table
@@ -20697,7 +20940,7 @@ std::vector<std::string> rebuild_table_sql(
 
     // Step 8: Recreate triggers for this table
     for (const auto& [trig_name, trig] : desired_schema.triggers) {
-        if (trig.table_name == desired.name && !trig.sql.empty()) {
+        if (to_upper(trig.table_name) == to_upper(desired.name) && !trig.sql.empty()) {
             stmts.push_back(trig.sql);
         }
     }
@@ -20872,53 +21115,19 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         }
     }
 
-    // A rebuild drops the old table and renames the new one into place.
-    // SQLite refuses the rename while any view or trigger refers to a table
-    // that does not exist, so unchanged views and triggers that reach a
-    // rebuilt table (directly or through another view) are dropped before
-    // the rebuild and created again after it.
-    std::set<std::string> recreate_views;     // unchanged, dropped and recreated
-    std::set<std::string> recreate_triggers;  // unchanged, must be created again
-    std::set<std::string> redrop_triggers;    // of those, the ones to drop explicitly
-    if (!tables_to_rebuild.empty()) {
-        std::set<std::string> gone = tables_to_rebuild;
-        for (const auto& [name, view] : current.views) {
-            auto it = desired.views.find(name);
-            if (it == desired.views.end() || it->second.sql != view.sql)
-                gone.insert(name);
-        }
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (const auto& [name, view] : current.views) {
-                if (gone.count(name)) continue;
-                auto refs = extract_sql_references(view.sql, name, known_names);
-                bool hit = std::any_of(refs.begin(), refs.end(),
-                    [&](const std::string& r) { return gone.count(r) != 0; });
-                if (hit) {
-                    gone.insert(name);
-                    recreate_views.insert(name);
-                    grew = true;
-                }
-            }
-        }
-        for (const auto& [name, trig] : current.triggers) {
-            auto it = desired.triggers.find(name);
-            if (it == desired.triggers.end() || it->second.sql != trig.sql)
-                continue;  // removed or changed: handled below
-            if (tables_to_rebuild.count(trig.table_name))
-                continue;  // dropped with its table, recreated by the rebuild
-            if (gone.count(trig.table_name)) {
-                recreate_triggers.insert(name);  // dropped with its view
-                continue;
-            }
-            auto refs = extract_sql_references(trig.sql, name, known_names);
-            bool hit = std::any_of(refs.begin(), refs.end(),
-                [&](const std::string& r) { return gone.count(r) != 0; });
-            if (hit) {
-                recreate_triggers.insert(name);
-                redrop_triggers.insert(name);
-            }
-        }
+    // SQLite keeps the ON name of a trigger as it was written, in any case.
+    const auto among = [](const std::set<std::string>& names, const std::string& name) {
+        return std::any_of(names.begin(), names.end(), [&](const std::string& n) {
+            return to_upper(n) == to_upper(name); });
+    };
+
+    // Dropping a view drops its triggers. Those that stay are made again after
+    // it. Nothing else has to give way: apply() rebuilds a table without SQLite
+    // looking at the views and triggers that read it.
+    std::set<std::string> replaced_views;
+    for (const auto& [name, view] : current.views) {
+        auto it = desired.views.find(name);
+        if (it != desired.views.end() && it->second.sql != view.sql) replaced_views.insert(name);
     }
 
     // --- Phase 1: Drop triggers that are removed or changed ---
@@ -20931,9 +21140,6 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.triggers.end() || it->second.sql != trig.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.triggers.end());
-            } else if (redrop_triggers.count(name)) {
-                to_drop.push_back(name);
-                drop_destructive[name] = false;
             }
         }
         // Build dependency graph for triggers being dropped
@@ -20974,9 +21180,6 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.views.end() || it->second.sql != view.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.views.end());
-            } else if (recreate_views.count(name)) {
-                to_drop.push_back(name);
-                drop_destructive[name] = false;
             }
         }
         std::map<std::string, std::set<std::string>> deps;
@@ -21263,8 +21466,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         std::vector<std::string> to_create;
         for (const auto& [name, view] : desired.views) {
             auto it = current.views.find(name);
-            if (it == current.views.end() || it->second.sql != view.sql ||
-                recreate_views.count(name)) {
+            if (it == current.views.end() || it->second.sql != view.sql) {
                 to_create.push_back(name);
             }
         }
@@ -21297,9 +21499,9 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         for (const auto& [name, trig] : desired.triggers) {
             auto it = current.triggers.find(name);
             // A trigger on a rebuilt table is created by the rebuild itself.
-            if (tables_to_rebuild.count(trig.table_name)) continue;
+            if (among(tables_to_rebuild, trig.table_name)) continue;
             if (it == current.triggers.end() || it->second.sql != trig.sql ||
-                recreate_triggers.count(name)) {
+                among(replaced_views, trig.table_name)) {
                 to_create.push_back(name);
             }
         }
@@ -21639,10 +21841,49 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
             }
         }
     }
+    // A rebuild ends in a rename. By default SQLite then reads every view and
+    // trigger there is, temporary ones too, and refuses if one of them refers
+    // to something missing, as those that read the table do just then. The
+    // older behaviour leaves them alone, which is right here: none of them
+    // refers to the name that is changed.
+    bool legacy_was_on = true;
+    if (plan.has_rebuild_operations()) {
+        Statement legacy(db, "PRAGMA legacy_alter_table");
+        legacy_was_on = !legacy.step() || legacy.column_int(0) != 0;
+    }
+    // Both settings are the caller's again whichever way this is left.
+    struct Settings {
+        sqlite3* db;
+        bool     fk_was_on, legacy_was_on;
+        ~Settings() {
+            sqlite3_exec(db, fk_was_on ? "PRAGMA foreign_keys=ON" : "PRAGMA foreign_keys=OFF",
+                         nullptr, nullptr, nullptr);
+            if (!legacy_was_on)
+                sqlite3_exec(db, "PRAGMA legacy_alter_table=OFF", nullptr, nullptr, nullptr);
+        }
+    } settings{db, fk_was_on, legacy_was_on};
     if (fk_was_on && plan.has_rebuild_operations()) run(kFkOff);
-    auto restore_fk = [&] {
-        try { run(fk_was_on ? kFkOn : kFkOff); } catch (...) {}
-    };
+    if (!legacy_was_on) run("PRAGMA legacy_alter_table=ON");
+
+    // Temporary triggers are this connection's own, and no part of the schema
+    // that was compared, but one on a rebuilt table is dropped with it.
+    std::vector<std::pair<std::string, std::string>> temp_triggers;  // name, SQL
+    if (plan.has_rebuild_operations()) {
+        Statement st(db, "SELECT tbl_name, name, sql FROM sqlite_temp_master WHERE type = 'trigger'");
+        while (st.step()) {
+            const std::string table = to_upper(st.column_text(0)), sql = st.column_text(2);
+            if (std::none_of(plan.operations().begin(), plan.operations().end(), [&](const auto& op) {
+                    return op.requires_rebuild && to_upper(op.object_name) == table; })) continue;
+            // SQLite keeps the text without its TEMP, but with a `temp.`
+            // before the name, and takes only one of the two.
+            const std::string kept = "CREATE TRIGGER ";
+            const auto toks = tokenize(sql);
+            const bool qualified = toks.size() > 3 && toks[3].punct('.');
+            temp_triggers.emplace_back(st.column_text(1),
+                qualified || !starts_with(sql, kept) ? sql
+                                                     : "CREATE TEMP TRIGGER " + sql.substr(kept.size()));
+        }
+    }
 
     run("SAVEPOINT sqlift_apply");
     try {
@@ -21682,6 +21923,14 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
                 }
             }
         }
+        for (const auto& [name, sql] : temp_triggers) {
+            bool there = false;
+            {
+                Statement st(db, "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'");
+                while (st.step()) there = there || st.column_text(0) == name;
+            }
+            if (!there) run(sql.c_str());
+        }
         Schema after = extract(db);
         store_schema_hash(db, after.hash());
         run("RELEASE SAVEPOINT sqlift_apply");
@@ -21690,10 +21939,8 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
             run("ROLLBACK TO SAVEPOINT sqlift_apply");
             run("RELEASE SAVEPOINT sqlift_apply");
         } catch (...) {}
-        restore_fk();
         throw;
     }
-    restore_fk();
 }
 
 int64_t migration_version(sqlite3* db) {

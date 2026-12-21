@@ -1718,7 +1718,37 @@ std::vector<Operation> emit_pg_table_ops(const Table& current,
     return ops;
 }
 
-// Build the SQL for a 12-step table rebuild.
+// What to call the rowid of `current`'s rows so that a rebuild can copy it, or
+// nothing. SQLite would number the rows anew, and a program may have kept the
+// numbers. There is nothing to copy if either table has no rowid, if the copy
+// sets it already (it is the INTEGER PRIMARY KEY, among `copied`), or if
+// columns have taken all of its names.
+std::string rowid_to_copy(const Table& current, const Table& desired,
+                          const std::set<std::string>& copied) {
+    if (current.without_rowid || desired.without_rowid) return "";
+    const auto is_key = [](const Column& c) { return c.pk != 0; };
+    if (std::count_if(desired.columns.begin(), desired.columns.end(), is_key) == 1) {
+        const auto& key = *std::find_if(desired.columns.begin(), desired.columns.end(), is_key);
+        if (to_upper(key.type) == "INTEGER" && copied.count(key.name)) return "";
+    }
+    for (const char* name : {"rowid", "_rowid_", "oid"}) {
+        const auto taken = [&](const Column& c) { return to_upper(c.name) == to_upper(name); };
+        if (std::none_of(current.columns.begin(), current.columns.end(), taken) &&
+            std::none_of(desired.columns.begin(), desired.columns.end(), taken)) return name;
+    }
+    return "";
+}
+
+// Whether a CREATE TABLE statement says AUTOINCREMENT.
+bool is_autoincrement(const std::string& create_sql) {
+    const auto toks = tokenize(create_sql);
+    return std::any_of(toks.begin(), toks.end(),
+                       [](const Token& t) { return t.is("AUTOINCREMENT"); });
+}
+
+// Build the SQL for a 12-step table rebuild. Dropping a table forgets more
+// than CREATE TABLE says, so what SQLite and other programs rely on is carried
+// over: the rows' rowids, and the highest id an AUTOINCREMENT table gave out.
 std::vector<std::string> rebuild_table_sql(
     const Table& current, const Table& desired,
     const Schema& desired_schema)
@@ -1774,6 +1804,15 @@ std::vector<std::string> rebuild_table_sql(
         common_cols.push_back(quote_id(col.name));
         values.push_back("(" + col.fill + ")");
     }
+    std::set<std::string> copied;
+    for (const auto& col : desired.columns) {
+        if (std::find(common_cols.begin(), common_cols.end(), quote_id(col.name)) !=
+            common_cols.end()) copied.insert(col.name);
+    }
+    if (const auto rowid = rowid_to_copy(current, desired, copied); !rowid.empty()) {
+        common_cols.push_back(rowid);
+        values.push_back(rowid);
+    }
     if (!common_cols.empty()) {
         std::ostringstream oss;
         oss << "INSERT INTO " << tmp_name << " (";
@@ -1788,6 +1827,22 @@ std::vector<std::string> rebuild_table_sql(
         }
         oss << " FROM " << tbl_name;
         stmts.push_back(oss.str());
+    }
+
+    // The old table's sequence may be past every row it still has. The new one
+    // has a sequence only once a row went in; the rename below moves it.
+    if (is_autoincrement(desired.raw_sql)) {
+        const auto literal = [](const std::string& text) {
+            std::string out = "'";
+            for (char c : text) out += c == '\'' ? std::string("''") : std::string(1, c);
+            return out + "'";
+        };
+        const std::string was = literal(current.name), is = literal(desired.name + "_sqlift_new");
+        stmts.push_back("INSERT INTO sqlite_sequence (name, seq) SELECT " + is + ", 0 "
+                        "WHERE EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + was + ") "
+                        "AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + is + ")");
+        stmts.push_back("UPDATE sqlite_sequence SET seq = max(seq, (SELECT ifnull(max(seq), 0) "
+                        "FROM sqlite_sequence WHERE name = " + was + ")) WHERE name = " + is);
     }
 
     // Step 5: Drop old table
@@ -1805,7 +1860,7 @@ std::vector<std::string> rebuild_table_sql(
 
     // Step 8: Recreate triggers for this table
     for (const auto& [trig_name, trig] : desired_schema.triggers) {
-        if (trig.table_name == desired.name && !trig.sql.empty()) {
+        if (to_upper(trig.table_name) == to_upper(desired.name) && !trig.sql.empty()) {
             stmts.push_back(trig.sql);
         }
     }
@@ -1980,53 +2035,19 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         }
     }
 
-    // A rebuild drops the old table and renames the new one into place.
-    // SQLite refuses the rename while any view or trigger refers to a table
-    // that does not exist, so unchanged views and triggers that reach a
-    // rebuilt table (directly or through another view) are dropped before
-    // the rebuild and created again after it.
-    std::set<std::string> recreate_views;     // unchanged, dropped and recreated
-    std::set<std::string> recreate_triggers;  // unchanged, must be created again
-    std::set<std::string> redrop_triggers;    // of those, the ones to drop explicitly
-    if (!tables_to_rebuild.empty()) {
-        std::set<std::string> gone = tables_to_rebuild;
-        for (const auto& [name, view] : current.views) {
-            auto it = desired.views.find(name);
-            if (it == desired.views.end() || it->second.sql != view.sql)
-                gone.insert(name);
-        }
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (const auto& [name, view] : current.views) {
-                if (gone.count(name)) continue;
-                auto refs = extract_sql_references(view.sql, name, known_names);
-                bool hit = std::any_of(refs.begin(), refs.end(),
-                    [&](const std::string& r) { return gone.count(r) != 0; });
-                if (hit) {
-                    gone.insert(name);
-                    recreate_views.insert(name);
-                    grew = true;
-                }
-            }
-        }
-        for (const auto& [name, trig] : current.triggers) {
-            auto it = desired.triggers.find(name);
-            if (it == desired.triggers.end() || it->second.sql != trig.sql)
-                continue;  // removed or changed: handled below
-            if (tables_to_rebuild.count(trig.table_name))
-                continue;  // dropped with its table, recreated by the rebuild
-            if (gone.count(trig.table_name)) {
-                recreate_triggers.insert(name);  // dropped with its view
-                continue;
-            }
-            auto refs = extract_sql_references(trig.sql, name, known_names);
-            bool hit = std::any_of(refs.begin(), refs.end(),
-                [&](const std::string& r) { return gone.count(r) != 0; });
-            if (hit) {
-                recreate_triggers.insert(name);
-                redrop_triggers.insert(name);
-            }
-        }
+    // SQLite keeps the ON name of a trigger as it was written, in any case.
+    const auto among = [](const std::set<std::string>& names, const std::string& name) {
+        return std::any_of(names.begin(), names.end(), [&](const std::string& n) {
+            return to_upper(n) == to_upper(name); });
+    };
+
+    // Dropping a view drops its triggers. Those that stay are made again after
+    // it. Nothing else has to give way: apply() rebuilds a table without SQLite
+    // looking at the views and triggers that read it.
+    std::set<std::string> replaced_views;
+    for (const auto& [name, view] : current.views) {
+        auto it = desired.views.find(name);
+        if (it != desired.views.end() && it->second.sql != view.sql) replaced_views.insert(name);
     }
 
     // --- Phase 1: Drop triggers that are removed or changed ---
@@ -2039,9 +2060,6 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.triggers.end() || it->second.sql != trig.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.triggers.end());
-            } else if (redrop_triggers.count(name)) {
-                to_drop.push_back(name);
-                drop_destructive[name] = false;
             }
         }
         // Build dependency graph for triggers being dropped
@@ -2082,9 +2100,6 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
             if (it == desired.views.end() || it->second.sql != view.sql) {
                 to_drop.push_back(name);
                 drop_destructive[name] = (it == desired.views.end());
-            } else if (recreate_views.count(name)) {
-                to_drop.push_back(name);
-                drop_destructive[name] = false;
             }
         }
         std::map<std::string, std::set<std::string>> deps;
@@ -2371,8 +2386,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         std::vector<std::string> to_create;
         for (const auto& [name, view] : desired.views) {
             auto it = current.views.find(name);
-            if (it == current.views.end() || it->second.sql != view.sql ||
-                recreate_views.count(name)) {
+            if (it == current.views.end() || it->second.sql != view.sql) {
                 to_create.push_back(name);
             }
         }
@@ -2405,9 +2419,9 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         for (const auto& [name, trig] : desired.triggers) {
             auto it = current.triggers.find(name);
             // A trigger on a rebuilt table is created by the rebuild itself.
-            if (tables_to_rebuild.count(trig.table_name)) continue;
+            if (among(tables_to_rebuild, trig.table_name)) continue;
             if (it == current.triggers.end() || it->second.sql != trig.sql ||
-                recreate_triggers.count(name)) {
+                among(replaced_views, trig.table_name)) {
                 to_create.push_back(name);
             }
         }
@@ -2747,10 +2761,49 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
             }
         }
     }
+    // A rebuild ends in a rename. By default SQLite then reads every view and
+    // trigger there is, temporary ones too, and refuses if one of them refers
+    // to something missing, as those that read the table do just then. The
+    // older behaviour leaves them alone, which is right here: none of them
+    // refers to the name that is changed.
+    bool legacy_was_on = true;
+    if (plan.has_rebuild_operations()) {
+        Statement legacy(db, "PRAGMA legacy_alter_table");
+        legacy_was_on = !legacy.step() || legacy.column_int(0) != 0;
+    }
+    // Both settings are the caller's again whichever way this is left.
+    struct Settings {
+        sqlite3* db;
+        bool     fk_was_on, legacy_was_on;
+        ~Settings() {
+            sqlite3_exec(db, fk_was_on ? "PRAGMA foreign_keys=ON" : "PRAGMA foreign_keys=OFF",
+                         nullptr, nullptr, nullptr);
+            if (!legacy_was_on)
+                sqlite3_exec(db, "PRAGMA legacy_alter_table=OFF", nullptr, nullptr, nullptr);
+        }
+    } settings{db, fk_was_on, legacy_was_on};
     if (fk_was_on && plan.has_rebuild_operations()) run(kFkOff);
-    auto restore_fk = [&] {
-        try { run(fk_was_on ? kFkOn : kFkOff); } catch (...) {}
-    };
+    if (!legacy_was_on) run("PRAGMA legacy_alter_table=ON");
+
+    // Temporary triggers are this connection's own, and no part of the schema
+    // that was compared, but one on a rebuilt table is dropped with it.
+    std::vector<std::pair<std::string, std::string>> temp_triggers;  // name, SQL
+    if (plan.has_rebuild_operations()) {
+        Statement st(db, "SELECT tbl_name, name, sql FROM sqlite_temp_master WHERE type = 'trigger'");
+        while (st.step()) {
+            const std::string table = to_upper(st.column_text(0)), sql = st.column_text(2);
+            if (std::none_of(plan.operations().begin(), plan.operations().end(), [&](const auto& op) {
+                    return op.requires_rebuild && to_upper(op.object_name) == table; })) continue;
+            // SQLite keeps the text without its TEMP, but with a `temp.`
+            // before the name, and takes only one of the two.
+            const std::string kept = "CREATE TRIGGER ";
+            const auto toks = tokenize(sql);
+            const bool qualified = toks.size() > 3 && toks[3].punct('.');
+            temp_triggers.emplace_back(st.column_text(1),
+                qualified || !starts_with(sql, kept) ? sql
+                                                     : "CREATE TEMP TRIGGER " + sql.substr(kept.size()));
+        }
+    }
 
     run("SAVEPOINT sqlift_apply");
     try {
@@ -2790,6 +2843,14 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
                 }
             }
         }
+        for (const auto& [name, sql] : temp_triggers) {
+            bool there = false;
+            {
+                Statement st(db, "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'");
+                while (st.step()) there = there || st.column_text(0) == name;
+            }
+            if (!there) run(sql.c_str());
+        }
         Schema after = extract(db);
         store_schema_hash(db, after.hash());
         run("RELEASE SAVEPOINT sqlift_apply");
@@ -2798,10 +2859,8 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
             run("ROLLBACK TO SAVEPOINT sqlift_apply");
             run("RELEASE SAVEPOINT sqlift_apply");
         } catch (...) {}
-        restore_fk();
         throw;
     }
-    restore_fk();
 }
 
 int64_t migration_version(sqlite3* db) {

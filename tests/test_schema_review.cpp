@@ -461,3 +461,45 @@ TEST_CASE("schema review: writes do not read the catalogue again") {
     CHECK(scans > 0);
     for (auto* db : {&m, &r}) sqlite3_trace_v2(*db, 0, nullptr, nullptr);
 }
+
+TEST_CASE("schema review: adopting a rebuilt table leaves what the application built on it") {
+    // SQLite refused the rebuild's rename for any view or trigger it could not
+    // make sense of at that moment, and then no migration ever completed.
+    for (const char* own : {
+            "CREATE VIEW x AS SELECT id FROM t",
+            "CREATE VIEW x AS SELECT id FROM T",
+            "CREATE VIEW x AS SELECT id FROM nowhere",
+            "CREATE TEMP VIEW x AS SELECT id FROM t",
+            "CREATE VIEW v AS SELECT id FROM t;"
+            "CREATE TRIGGER x INSTEAD OF INSERT ON V BEGIN SELECT 1; END",
+            "CREATE TRIGGER x AFTER INSERT ON own BEGIN DELETE FROM T WHERE id < 0; END"}) {
+        for (bool filtered : {false, true}) {
+            CAPTURE(own);
+            CAPTURE(filtered);
+            DB m, r;
+            m.exec("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v BLOB); INSERT INTO t VALUES (1, 'one')");
+            r.exec("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);"
+                   "CREATE TABLE own (id INTEGER PRIMARY KEY);"
+                   "INSERT INTO t VALUES (1, 'one'), (5, 'five'); DELETE FROM t WHERE id = 5");
+            r.exec(own);
+            const std::string object = "SELECT name, sql FROM (SELECT * FROM sqlite_master UNION ALL "
+                                       "SELECT * FROM sqlite_temp_master) WHERE name = 'x'";
+            const auto before = r.text(object);
+            MasterConfig mc;
+            ReplicaConfig rc;
+            if (filtered) mc.table_filter = rc.table_filter = std::set<std::string>{"t"};
+            else r.exec("DROP TABLE own");
+            if (!filtered && r.text(object) != before) continue;  // It was on that table.
+            rc.schema_policy = SchemaPolicy::Adopt;
+            Master master(m, mc);
+            Replica replica(r, rc);
+            sync_handshake(master, replica);
+            sync_handshake(master, replica);
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.text("SELECT type FROM pragma_table_info('t') WHERE name = 'v'") == "BLOB\n");
+            CHECK(r.text(object) == before);
+            // An id this side once gave out is not given out again.
+            CHECK(r.text("SELECT seq FROM sqlite_sequence WHERE name = 't'") == "5\n");
+        }
+    }
+}

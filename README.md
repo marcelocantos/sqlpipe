@@ -366,7 +366,7 @@ module factory when the `.wasm` file is hosted somewhere else.
 Add the repository as a package dependency and use the `Sqlpipe` product:
 
 ```swift
-.package(url: "https://github.com/marcelocantos/sqlpipe", from: "0.42.0")
+.package(url: "https://github.com/marcelocantos/sqlpipe", from: "0.43.0")
 ```
 
 (0.38.0 is the first release with the manifest at the repository root.)

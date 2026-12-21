@@ -4,9 +4,9 @@
 // Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md)
 #pragma once
 
-#define SQLPIPE_VERSION       "0.42.0"
+#define SQLPIPE_VERSION       "0.43.0"
 #define SQLPIPE_VERSION_MAJOR 0
-#define SQLPIPE_VERSION_MINOR 42
+#define SQLPIPE_VERSION_MINOR 43
 #define SQLPIPE_VERSION_PATCH 0
 
 // ── Bundled: sqldeep (query transpiler) ─────────────────────────
@@ -392,6 +392,9 @@ struct DiffProgress {
 };
 
 /// Callback for diff sync progress reporting.
+/// This one and the log callback run in the middle of a step. They may write
+/// to the database and call flush() or handle_message(), also when that ends
+/// the round being reported.
 using ProgressCallback = std::function<void(const DiffProgress&)>;
 
 // ── Logging ────────────────────────────────────────────────────────
@@ -1923,6 +1926,8 @@ public:
     PeerHandleResult handle_message(const PeerMessage& msg);
 
     /// Reset to Init for reconnection. Call start() again to re-handshake.
+    /// Neither may be called from one of this Peer's own callbacks, which
+    /// would destroy what is calling: that throws InvalidState.
     /// Table ownership is preserved.
     void reset();
 

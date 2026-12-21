@@ -211,10 +211,17 @@ what the sender now has. No list of old epochs, no holding, no `accept`.
   (`docs/partitioned-tables.md`). Step 2 decides whether `define` goes further.
 - **DDL that sqlpipe did not do counts too**, on either side, also when it
   ends as it began, and also when another program did it while this one was
-  closed. sqlpipe stores the schema version it last saw (`PRAGMA
-  schema_version`) and looks at it wherever it begins to work. If it moved,
-  every channel whose tables cannot be shown untouched
-  (`detail::SchemaMark`) is treated as changed.
+  closed. sqlpipe stores the schema it last saw (`detail::SchemaMark`: `PRAGMA
+  schema_version`, and the place, root page and SQL of every entry) and looks
+  wherever it begins to work. If it is not the same, every channel whose tables
+  cannot be shown untouched is treated as changed. *An equal `schema_version`
+  proves nothing*, since an application may set it: the entries decide, and
+  `detail::SchemaWatch` says from SQLite's own signs when they must be read, so
+  that an ordinary write reads none.
+  **The limit:** a table dropped and made again with the same SQL, that lands
+  on the same place and root page, *and* a `schema_version` set back by hand.
+  Nothing in the catalogue differs then. A program that does this converges
+  again by itself (`Replica::reset`, a new Master).
 
 **When a channel runs**
 
