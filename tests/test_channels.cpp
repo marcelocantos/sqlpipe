@@ -679,3 +679,38 @@ TEST_CASE("channels: an on_conflict that throws rolls the apply back and reaches
     // As any failed apply, it leaves the replica in Error, to be reset.
     CHECK(r.state() == Replica::State::Error);
 }
+
+TEST_CASE("channels: an exec that commits and then throws still delivers the commit") {
+    // The row is in the database whatever failed after it, so on_flush
+    // hears it from that call, not from some later one.
+    Database hub(":memory:", ddl({kRequest}));
+    int sent = 0;
+    MasterConfig c = out("out_1", {"request"});
+    c.on_flush = [&](const std::vector<OutMessage>& m) { sent += static_cast<int>(m.size()); };
+    Master m(hub.handle(), c);
+
+    SUBCASE("a subscription callback throws") {
+        bool throwing = false;
+        auto sub = hub.subscribe("SELECT id FROM request", [&](const QueryResult&) {
+            if (throwing) throw std::runtime_error("view down");
+        });
+        throwing = true;
+        CHECK_THROWS_WITH_AS(hub.exec("INSERT INTO request VALUES (1, 'tea')"),
+                             "view down", std::runtime_error);
+        CHECK(sent == 1);
+        CHECK_THROWS_WITH_AS(hub.exec("INSERT INTO request VALUES (?, 'cake')",
+                                      {Value{std::int64_t{2}}}),
+                             "view down", std::runtime_error);
+        CHECK(sent == 2);
+    }
+    SUBCASE("a later statement fails, through the Database") {
+        CHECK_THROWS_AS(hub.exec("INSERT INTO request VALUES (1, 'tea'); "
+                                 "INSERT INTO request VALUES (1, 'again')"), Error);
+        CHECK(sent == 1);
+    }
+    SUBCASE("a later statement fails, through the Master") {
+        CHECK_THROWS_AS(m.exec("INSERT INTO request VALUES (1, 'tea'); "
+                               "INSERT INTO request VALUES (1, 'again')"), Error);
+        CHECK(sent == 1);
+    }
+}

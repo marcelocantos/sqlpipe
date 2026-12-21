@@ -1240,7 +1240,10 @@ struct MasterConfig {
     /// another Master's exec(), Database::exec(), or a Replica or Peer
     /// applying a change. So on_flush may run inside those calls. A failure
     /// in it is rethrown by an exec(); from a Replica's call it is logged
-    /// (on_log, Error) and the replica's result is still returned. A write
+    /// (on_log, Error) and the replica's result is still returned. An exec()
+    /// that throws after committing (a later statement or a subscription
+    /// callback failed) still delivers what it committed; its own exception
+    /// reaches the caller and an on_flush failure is then logged. A write
     /// made on the handle directly goes out at the next of those calls on
     /// the connection, or at flush(). A write on_flush itself commits (an
     /// exec inside it, on this Master or any other channel) does not call

@@ -6168,6 +6168,22 @@ void deliver_commits(sqlite3* db, bool rethrow) {
     if (first) std::rethrow_exception(first);
 }
 
+/// Run write, then deliver what it committed, however it ends. A write
+/// can commit and still throw: a later statement fails, or a subscription
+/// callback does. The rows are in the database either way, so they go
+/// out; write's own exception is the one the caller gets, and an on_flush
+/// failure is then logged.
+template <typename Write>
+void write_and_deliver(sqlite3* db, Write&& write) {
+    try {
+        write();
+    } catch (...) {
+        deliver_commits(db, /*rethrow=*/false);
+        throw;
+    }
+    deliver_commits(db, /*rethrow=*/true);
+}
+
 /// A channel's hold on its seq_key and, for a replica, the tables it
 /// writes, for as long as it lives. A new channel in the same role, on the
 /// same key and the same table_filter, shares the old one's claim: that is
@@ -7559,13 +7575,14 @@ void Master::exec(const std::string& sql) {
         }
         return;
     }
-    detail::exec(impl_->db, sql.c_str());
     // Auto-flush only after a real commit: the commit hook (which fires on
     // COMMIT, not ROLLBACK) marked each auto-flushing Master on the
     // connection, this one and any other, and deliver_commits does nothing
     // until the connection is back in autocommit mode, so uncommitted rows
     // are never flushed mid-transaction (F2).
-    detail::deliver_commits(impl_->db, /*rethrow=*/true);
+    detail::write_and_deliver(impl_->db, [&] {
+        detail::exec(impl_->db, sql.c_str());
+    });
 }
 
 std::vector<OutMessage> Master::flush() {
@@ -13016,27 +13033,28 @@ void Database::exec(const std::string& sql) {
 #endif
 #endif
     impl_->dirty_tables.clear();
-    // Run every statement, like sqlite3_exec: prepare stops at the first
-    // semicolon, so loop on the tail (T108).
-    for (const char* rest = tsql.c_str(); *rest;) {
-        sqlite3_stmt* raw = nullptr;
-        const char* tail = nullptr;
-        if (sqlite3_prepare_v2(impl_->db, rest, -1, &raw, &tail) != SQLITE_OK) {
-            sqlite3_finalize(raw);
-            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(impl_->db));
-        }
-        rest = tail;
-        if (!raw) continue;  // whitespace or comment only
-        detail::StmtGuard stmt(raw);
-        while (detail::step_row(raw)) {}
-    }
-
-    if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
-        impl_->notify(impl_->dirty_tables);
-        impl_->dirty_tables.clear();
-    }
     // Every auto-flushing Master on the connection delivers what committed.
-    detail::deliver_commits(impl_->db, /*rethrow=*/true);
+    detail::write_and_deliver(impl_->db, [&] {
+        // Run every statement, like sqlite3_exec: prepare stops at the first
+        // semicolon, so loop on the tail (T108).
+        for (const char* rest = tsql.c_str(); *rest;) {
+            sqlite3_stmt* raw = nullptr;
+            const char* tail = nullptr;
+            if (sqlite3_prepare_v2(impl_->db, rest, -1, &raw, &tail) != SQLITE_OK) {
+                sqlite3_finalize(raw);
+                throw Error(ErrorCode::SqliteError, sqlite3_errmsg(impl_->db));
+            }
+            rest = tail;
+            if (!raw) continue;  // whitespace or comment only
+            detail::StmtGuard stmt(raw);
+            while (detail::step_row(raw)) {}
+        }
+
+        if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
+            impl_->notify(impl_->dirty_tables);
+            impl_->dirty_tables.clear();
+        }
+    });
 }
 
 void Database::exec(const std::string& sql, const std::vector<Value>& params) {
@@ -13047,14 +13065,15 @@ void Database::exec(const std::string& sql, const std::vector<Value>& params) {
     }
     auto tsql = impl_->transpile(sql);
     impl_->dirty_tables.clear();
-    auto stmt = detail::prepare_single(impl_->db, tsql);
-    detail::bind_values(impl_->db, stmt.get(), params);
-    while (detail::step_row(stmt.get())) {}
-    if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
-        impl_->notify(impl_->dirty_tables);
-        impl_->dirty_tables.clear();
-    }
-    detail::deliver_commits(impl_->db, /*rethrow=*/true);
+    detail::write_and_deliver(impl_->db, [&] {
+        auto stmt = detail::prepare_single(impl_->db, tsql);
+        detail::bind_values(impl_->db, stmt.get(), params);
+        while (detail::step_row(stmt.get())) {}
+        if (!impl_->dirty_tables.empty() && !impl_->callbacks.empty()) {
+            impl_->notify(impl_->dirty_tables);
+            impl_->dirty_tables.clear();
+        }
+    });
 }
 
 QueryResult Database::query(const std::string& sql,
