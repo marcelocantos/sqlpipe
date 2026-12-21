@@ -9320,6 +9320,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             open ? slot->second.state : S::Idle,
             open ? slot->second.vars : machine::MasterVars{}, event, in, fx);
 
+        // What the answers below say of the round, taken now. A command can
+        // drop every open round, this one too: restart_session does when the
+        // session can no longer say what it recorded (stash_session).
+        const bool scoped = open && slot->second.through_view;
+        const SchemaVersion round_schema = open ? slot->second.schema : SchemaVersion{};
+        const auto round_version = open ? slot->second.vars.version : 0;
+
         std::vector<OutMessage> out;
         // Every answer carries the round id back.
         auto answer = [&](auto m) {
@@ -9346,9 +9353,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 const auto* buckets = std::get_if<BucketHashesMsg>(msg);
                 const SchemaVersion& theirs = hello ? hello->schema_version
                     : buckets ? buckets->schema_version
-                    : slot->second.schema;
+                    : round_schema;
                 const auto version = hello || buckets ? in.version
-                                                      : slot->second.vars.version;
+                                                      : round_version;
                 if (!hello && !buckets) {
                     fx.my_sv = schema_now();
                 }
@@ -9432,14 +9439,14 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 break;
             case K::send_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes)};
-                diff.scoped = open && slot->second.through_view;
+                diff.scoped = scoped;
                 answer(std::move(diff));
                 break;
             }
             case K::send_partial_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset),
                                   std::move(fx.deletes), true};
-                diff.scoped = open && slot->second.through_view;
+                diff.scoped = scoped;
                 answer(std::move(diff));
                 break;
             }
