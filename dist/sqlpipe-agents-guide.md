@@ -668,6 +668,12 @@ schema owns it. Two ways to do otherwise:
   tables and columns added later included. A filtered replica that leaves
   out a table the master replicates cannot match its fingerprint: it stops
   in Error and logs why, rather than converging forever.
+  Your own tables, views and triggers may change freely between adoptions.
+  A table the replica takes from the master may not: if you alter it, or put
+  an index or trigger on it, the next adoption is refused and the log names
+  the table, because adopting would undo your change. With no filter, a
+  table of your own with an INTEGER PRIMARY KEY is one it would take: keep
+  such tables out with `table_filter`.
 
 The policy is in every binding: Go `ReplicaConfig.SchemaPolicy` and
 `PeerConfig.SchemaPolicy` (`SchemaRefuse`, `SchemaAdopt`), Swift
@@ -688,6 +694,9 @@ A master that changes its schema while replicas are Live tells them in its
 next `flush()`, before the changesets written under the new schema. An
 adopting replica migrates and converges by itself; just keep delivering
 messages both ways. A refusing one goes to `Error` with its data as it was.
+DDL needs no coordination with `flush()`, even dropping a table and making it again
+exactly as it was: replicas are told to compare. That costs a round, not a
+transfer of the table. DDL on tables the master does not carry costs nothing.
 
 ## Gotchas
 

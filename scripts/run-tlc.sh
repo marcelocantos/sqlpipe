@@ -317,7 +317,7 @@ check_mutant schema-change-unannounced SyncLiveSchema "$never_converges" \
 # A master that does not tell its replicas of another connection's commit:
 # a Live replica has no reason to converge and never gets the rows.
 check_mutant foreign-commit-unannounced SyncLiveForeign "$never_converges" \
-    Sync '\o (IF m_unnoticed THEN <<ErrorToReplica(r, 0, "resync")>> ELSE <<>>)' ''
+    Sync 'IF m_unnoticed \/ says_reopened' 'IF says_reopened'
 
 # A replica that drops a changeset arriving before it is Live: a transport
 # that keeps delivering the replayed changeset first keeps it behind.
@@ -358,12 +358,16 @@ check_mutant held-gap-waits SyncLive "Error: Invariant LiveHoldsNothing is viola
 check_mutant clears-for-any-failure SyncFaults "rows cleared for a failure no row caused" \
     ReplicaMachine '[] fx.apply_diff = "rejected" ->' '[] fx.apply_diff \in {"rejected", "failed"} ->'
 
-# An application that does not see its link drop when the master
-# restarts: nothing tells it that a Live replica is behind. The liveness
-# runs hold only because the README's contract (reset and converge on a
-# disconnect) is in the model.
-check_mutant restart-unseen SyncLiveRestart "$never_converges" \
-    Sync "r_alarm' = [r \in Replicas |-> TRUE]" "r_alarm' = r_alarm"
+# A master that restarts and says nothing. What it had committed and not
+# flushed is in no changeset, and a Live replica whose link stayed up is
+# told nothing until the next write (Jevons upgrade review, 2026-12-21).
+check_mutant restart-unannounced SyncLiveRestart "$never_converges" \
+    Sync 'IF m_unnoticed \/ says_reopened' 'IF m_unnoticed'
+
+# A replica that stops at a NeedBuckets repeated in an open round.
+check_mutant need-twice-stops SyncSafety \
+    "Error: Invariant NothingStopsAReplica is violated." \
+    ReplicaMachine 'IF state \in {"DiffRows"} /\ (msg.round /= 0) THEN' 'IF FALSE THEN'
 
 # A replica that keeps what it holds when a held changeset starts a round.
 # A changeset past a gap is kept across the round the gap starts. The

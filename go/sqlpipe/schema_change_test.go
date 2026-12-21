@@ -3,7 +3,11 @@
 
 package sqlpipe
 
-import "testing"
+import (
+	"fmt"
+	"reflect"
+	"testing"
+)
 
 // One rule says when to notify a QueryWatch: when the result's Changes is
 // not empty. A replica that adopts a schema writes no row, yet SELECT *
@@ -157,5 +161,67 @@ func TestResyncThatFindsNothingReportsNothing(t *testing.T) {
 	}
 	if changes != 0 {
 		t.Fatalf("an identical resync reported %d changes", changes)
+	}
+}
+
+// A schema change never stops Flush or leaves a Live replica with other
+// rows, and the application's own tables do not stop the next adoption
+// (T155.1). The C++ suite has every kind of change; this is that they reach
+// a Go caller.
+func TestSchemaChangesBetweenFlushesReachAnAdoptingReplica(t *testing.T) {
+	mDB, rDB := openMemory(t), openMemory(t)
+	mustExec(t, mDB, `CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+		CREATE TABLE gone (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1, 'a', 'b')`)
+	master, err := NewMaster(mDB, MasterConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	replica, err := NewReplica(rDB, ReplicaConfig{SchemaPolicy: SchemaAdopt, TableFilter: &TableFilter{Tables: map[string]bool{"t": true, "gone": true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	nothing := func(HandleResult) {}
+	for range 2 {
+		start, err := replica.Converge()
+		if err != nil {
+			t.Fatal(err)
+		}
+		run(t, master, replica, []OutMessage{start}, nothing)
+	}
+	for i, change := range []string{
+		// Captured, and then gone with what it was captured from.
+		`INSERT INTO gone VALUES (1); DELETE FROM gone; INSERT INTO t VALUES (2, 'x', 'y'); ALTER TABLE t DROP COLUMN b`,
+		// The same table again: the schema reads as before.
+		`DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (7, 'new')`,
+		`ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'c'`,
+	} {
+		mustExec(t, rDB, fmt.Sprintf(`CREATE TABLE local%d (id INTEGER PRIMARY KEY)`, i))
+		mustExec(t, mDB, change)
+		down, err := master.Flush()
+		if err != nil {
+			t.Fatalf("%s: %v", change, err)
+		}
+		var up []OutMessage
+		for _, m := range down {
+			hr, err := replica.HandleMessage(m.Msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			up = append(up, hr.Messages...)
+		}
+		run(t, master, replica, up, nothing)
+		want, err := mDB.Query(`SELECT * FROM t ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := rDB.Query(`SELECT * FROM t ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replica.State() != ReplicaLive || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: state %v, rows %v; the master has %v", change, replica.State(), got, want)
+		}
 	}
 }

@@ -174,7 +174,7 @@ struct World {
     std::map<Seq, Rows> hist;                         // m_hist
     std::map<Seq, std::pair<Rows, Rows>> changesets;  // m_cs
     int writes = 0;
-    bool unnoticed = false;
+    bool unnoticed = false, reopened = false;
     Rows escaped, escaped_ever;
     struct RoundGhost { Rows seen, fresh; };
     std::map<std::uint64_t, RoundGhost> round_ghost;  // by the code's round id
@@ -406,7 +406,7 @@ struct World {
     bool flush_enabled() {
         const Rows rows = rows_of(mdb);
         return !session_adds(rows).empty() || !session_dels(rows).empty() ||
-               !mprobe()["withheld"].empty() || unnoticed;
+               !mprobe()["withheld"].empty() || unnoticed || reopened;
     }
 
     void flush() {
@@ -427,7 +427,7 @@ struct World {
         }
         const bool marked = unnoticed;
         if (unnoticed) escaped.clear();
-        unnoticed = false;
+        unnoticed = reopened = false;
         after_master(before, adds, dels, marked);
         record("flush" + who);
     }
@@ -445,9 +445,8 @@ struct World {
         session.clear();
         fresh.clear();
         unnoticed = false;
+        reopened = true;
         round_ghost.clear();
-        // Every replica's link drops with the process.
-        for (int r = 0; r < kReplicas; ++r) alarm[r] = true;
         const Rows rows = rows_of(mdb);
         for (Seq s = before + 1; s <= master->current_seq(); ++s) hist[s] = rows;
         record("the master restarts");
@@ -542,7 +541,7 @@ struct World {
         o << "[id \\in AllRounds |-> IdleRound]";
         const Seq mark = mp["untrusted"].get<Seq>();
         o << ", m_writes |-> " << writes << ", m_qfloor |-> " << mark << ", m_untrusted |-> " << mark
-          << ", m_unnoticed |-> " << tla(unnoticed) << ", m_escaped |-> " << tla(escaped)
+          << ", m_unnoticed |-> " << tla(unnoticed) << ", m_reopened |-> " << tla(reopened) << ", m_escaped |-> " << tla(escaped)
           << ", m_escaped_ever |-> " << tla(escaped_ever) << ", m_schema |-> 0, m_cached |-> 0";
 
         std::string state, vars, rows, usedv, held, sheds, alarms, schemas, ords;

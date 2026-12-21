@@ -39,6 +39,7 @@ TraceInit ==
         /\ m_withheld = s.m_withheld /\ m_rounds = s.m_rounds
         /\ m_writes = s.m_writes /\ m_qfloor = s.m_qfloor
         /\ m_untrusted = s.m_untrusted /\ m_unnoticed = s.m_unnoticed
+        /\ m_reopened = s.m_reopened
         /\ m_escaped = s.m_escaped /\ m_escaped_ever = s.m_escaped_ever
         /\ m_schema = s.m_schema /\ m_cached = s.m_cached /\ r_schema = s.r_schema
         /\ m_ord = s.m_ord
@@ -54,6 +55,7 @@ Reaches(s) ==
     /\ m_withheld' = s.m_withheld /\ m_rounds' = s.m_rounds
     /\ m_writes' = s.m_writes /\ m_qfloor' = s.m_qfloor
     /\ m_untrusted' = s.m_untrusted /\ m_unnoticed' = s.m_unnoticed
+    /\ m_reopened' = s.m_reopened
     /\ m_escaped' = s.m_escaped /\ m_escaped_ever' = s.m_escaped_ever
     /\ m_schema' = s.m_schema /\ m_cached' = s.m_cached /\ r_schema' = s.r_schema
     /\ m_ord' = s.m_ord

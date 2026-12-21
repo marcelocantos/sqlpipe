@@ -108,6 +108,7 @@ VARIABLES
     m_qfloor,      \* the replay queue holds nothing at or below this sequence
     m_untrusted,   \* a replica at or below this sequence is made to diff
     m_unnoticed,   \* another connection has committed since the last flush
+    m_reopened,    \* the master has restarted and not flushed since
     m_escaped,     \* rows that changed with no changeset, since the last mark
     m_escaped_ever, \* rows that ever did
     m_schema,      \* the master's schema, as a version number
@@ -126,7 +127,7 @@ VARIABLES
     adv            \* what the adversary has spent, by kind
 
 mvars == <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld, m_rounds,
-           m_writes, m_qfloor, m_untrusted, m_unnoticed, m_escaped,
+           m_writes, m_qfloor, m_untrusted, m_unnoticed, m_reopened, m_escaped,
            m_escaped_ever, m_schema, m_cached, m_ord>>
 rvars == <<r_state, r_vars, r_rows, r_used, r_held, r_shed, r_alarm, r_schema>>
 vars == <<mvars, rvars, net, adv>>
@@ -290,6 +291,7 @@ Init ==
     /\ m_qfloor = 0
     /\ m_untrusted = 0
     /\ m_unnoticed = FALSE
+    /\ m_reopened = FALSE
     /\ m_escaped = {}
     /\ m_escaped_ever = {}
     /\ m_schema = 0
@@ -327,7 +329,7 @@ Write(x) ==
                   !.fresh = IF x \in m_rounds[id].seen \/ x \in m_rows
                             THEN @ ELSE @ \cup {x}]]
     /\ UNCHANGED <<m_seq, m_hist, m_cs, m_withheld, m_qfloor,
-                   m_untrusted, m_unnoticed, m_escaped, m_escaped_ever,
+                   m_untrusted, m_unnoticed, m_reopened, m_escaped, m_escaped_ever,
                    m_schema, m_cached, m_ord, rvars, net, adv>>
 
 \* Another connection commits to the master's database. The capture
@@ -341,7 +343,7 @@ ForeignWrite(x) ==
     /\ m_escaped' = m_escaped \cup {x}
     /\ m_escaped_ever' = m_escaped_ever \cup {x}
     /\ UNCHANGED <<m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
-                   m_rounds, m_writes, m_qfloor, m_untrusted, m_schema,
+                   m_rounds, m_writes, m_qfloor, m_untrusted, m_reopened, m_schema,
                    m_cached, m_ord, rvars, net>>
 
 \* The master's schema changes (ALTER TABLE, say). Nothing else happens
@@ -352,7 +354,7 @@ SchemaChange ==
     /\ Spend("schema")
     /\ m_schema' = m_schema + 1
     /\ UNCHANGED <<m_rows, m_seq, m_session, m_fresh, m_hist, m_cs, m_withheld,
-                   m_rounds, m_writes, m_qfloor, m_untrusted, m_unnoticed,
+                   m_rounds, m_writes, m_qfloor, m_untrusted, m_unnoticed, m_reopened,
                    m_escaped, m_escaped_ever, m_cached, m_ord, rvars, net>>
 
 \* Rows have changed with no changeset to carry the change. The master
@@ -372,10 +374,13 @@ Mark(seq) == seq + 1
 \* drops the rounds it had open (their buckets were compared before it
 \* knew), and tells the connected replicas, ahead of the changesets. The
 \* adversary chooses which replicas are connected for this broadcast.
+\* The first flush after a restart also tells them, if it carries nothing
+\* else that would: a changeset past the restart's mark shows the gap, and
+\* replicas that have compared since need no other round.
 SchemaChanged == m_schema /= m_cached
 
 Flush ==
-    /\ Closing \/ m_withheld /= {} \/ m_unnoticed \/ SchemaChanged
+    /\ Closing \/ m_withheld /= {} \/ m_unnoticed \/ m_reopened \/ SchemaChanged
     /\ \E sent \in SUBSET Replicas :
         LET missed == Cardinality(Replicas \ sent)
             marking == m_unnoticed \/ SchemaChanged
@@ -387,10 +392,12 @@ Flush ==
                                          schema |-> m_schema])
                   ELSE m_cs
             sending == IF Closing THEN m_withheld \cup {last} ELSE m_withheld
+            says_reopened == m_reopened /\ sending = {} /\ ~SchemaChanged
             \* What one connected replica is sent, in this order.
             batch(r) ==
                 (IF SchemaChanged THEN <<ErrorToReplica(r, 0, "schema")>> ELSE <<>>)
-                \o (IF m_unnoticed THEN <<ErrorToReplica(r, 0, "resync")>> ELSE <<>>)
+                \o (IF m_unnoticed \/ says_reopened
+                    THEN <<ErrorToReplica(r, 0, "resync")>> ELSE <<>>)
                 \o Changesets(r, sending, cs)
         IN
         /\ adv.misses + missed <= MaxMisses
@@ -404,6 +411,7 @@ Flush ==
                        ELSE m_rounds
         /\ m_withheld' = {}
         /\ m_unnoticed' = FALSE
+        /\ m_reopened' = FALSE
         /\ m_cached' = m_schema
         /\ m_untrusted' = IF marking THEN base ELSE m_untrusted
         /\ m_qfloor' = IF marking THEN base ELSE m_qfloor
@@ -423,9 +431,10 @@ Flush ==
 \* mark. The replay queue, the changesets given a sequence and not yet
 \* sent, and every open round are lost too. Nothing is assumed of the
 \* replicas or of the messages in flight: a transport may reconnect by
-\* itself and deliver either side's old messages. Every replica's link
-\* drops with the process, and its application sees that (the README's
-\* contract: on a disconnect the caller calls reset() and converges).
+\* itself and deliver either side's old messages, and an application may
+\* reopen its Master and keep the link, so that nobody at the replica sees
+\* anything (Jevons upgrade review, 2026-12-21: this action used to assume
+\* that every link drops). The next flush tells them (m_reopened).
 MasterRestart ==
     /\ adv.restarts < MaxRestarts
     /\ Spend("restarts")
@@ -440,10 +449,10 @@ MasterRestart ==
     /\ m_qfloor' = Mark(m_seq)
     /\ m_untrusted' = Mark(m_seq)
     /\ m_unnoticed' = FALSE
+    /\ m_reopened' = TRUE
     /\ m_cached' = m_schema
-    /\ r_alarm' = [r \in Replicas |-> TRUE]
     /\ UNCHANGED <<m_rows, m_cs, m_writes, m_schema, m_ord, r_state, r_vars,
-                   r_rows, r_used, r_held, r_shed, r_schema, net>>
+                   r_rows, r_used, r_held, r_shed, r_alarm, r_schema, net>>
 
 ----
 \* The master receives a message. `rest` is the network without it (or
@@ -565,7 +574,7 @@ MasterRecv(m, rest, base) ==
     /\ CASE m.type = "BucketHashes" -> MasterBuckets(m, rest, base)
          [] m.type = "RowHashes" -> MasterRows(m, rest, base)
          [] OTHER -> MasterOther(m, rest, base)
-    /\ UNCHANGED <<m_rows, m_writes, m_qfloor, m_untrusted, m_unnoticed,
+    /\ UNCHANGED <<m_rows, m_writes, m_qfloor, m_untrusted, m_unnoticed, m_reopened,
                    m_escaped, m_escaped_ever, m_schema, m_cached, rvars>>
 
 ----
@@ -804,7 +813,7 @@ InSync(r) ==
 Quiet(r) == \A m \in net : m.to /= r /\ (m.to = MasterId => m.from /= r)
 
 \* The master has nothing left to send.
-Flushed == ~Closing /\ m_withheld = {} /\ ~m_unnoticed /\ ~SchemaChanged
+Flushed == ~Closing /\ m_withheld = {} /\ ~m_unnoticed /\ ~m_reopened /\ ~SchemaChanged
 
 NoMessage == [adds |-> {}, dels |-> {}, need |-> {}, schema |-> 0]
 NoRows == [adds |-> {}, dels |-> {}]
@@ -950,6 +959,10 @@ LiveKnowsItIsBehind ==
     \A r \in Replicas :
         (r_state[r] = "Live" /\ ~r_alarm[r] /\ Quiet(r) /\ Flushed)
             => r_vars[r].seq = m_seq
+
+\* Repeated, late and reordered messages stop no replica. Checked where
+\* nothing else can: no effect fails and no schema changes.
+NothingStopsAReplica == \A r \in Replicas : r_state[r] /= "Error"
 
 \* A replica's sequence never goes backwards.
 SeqNeverBackwards ==

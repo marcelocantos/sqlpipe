@@ -296,6 +296,16 @@ transitions:
       partner of a DiffReady that already arrived, or a duplicate. Stepping
       to DiffRows would reject every later changeset.
 
+  - name: need_repeated
+    on: recv_need_buckets
+    from: [DiffRows]
+    guard: 'msg.round != 0'
+    to: same
+    log: {level: Info, text: ignoring NeedBuckets already answered in this round}
+    desc: >-
+      A transport delivered this round's NeedBuckets twice (need_stale took
+      every other round's). The row hashes went out for the first.
+
   - name: need_unexpected
     on: recv_need_buckets
     from: [Init, Handshake, DiffRows, Error]

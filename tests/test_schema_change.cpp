@@ -266,6 +266,59 @@ TEST_CASE("schema change: across a restart of the master, and of both") {
     }
 }
 
+TEST_CASE("schema change: a replica at the master's sequence that reconnects before the flush is not told it is in step") {
+    for (const auto& change : kChanges) {
+        for (bool by_hello : {true, false}) {
+            CAPTURE(change.name);
+            CAPTURE(by_hello);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            std::string log;
+            Master master(m, {});
+            Replica replica(r, adopting(&log));
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            // Past the mark a Master starts with, so its sequence is trusted.
+            m.exec("INSERT INTO a (v) VALUES ('one')");
+            link.flush();
+            REQUIRE(replica.current_seq() == master.current_seq());
+            m.exec(change.sql);
+            replica.reset();
+            if (by_hello) {
+                link.to_replica(master.handle_message(Link::wire(replica.hello().msg)));
+            } else {
+                link.converge();
+            }
+            // An adoption during a handshake leaves the replica to ask again.
+            if (replica.state() == Replica::State::Init) link.converge();
+            CAPTURE(log);
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+        }
+    }
+}
+
+TEST_CASE("schema change: a flush inside a transaction that is then undone") {
+    // The master looks at the schema while the change may still be undone.
+    // After the rollback the same count of changes stands for others.
+    const std::string again = "DROP TABLE t; " + kT + "; CREATE INDEX t_x ON t (x)";
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    m.exec(kRows);
+    Master master(m, {});
+    Replica replica(r, adopting());
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    m.exec("BEGIN; CREATE VIEW v1 AS SELECT 1; CREATE VIEW v2 AS SELECT 1; CREATE VIEW v3 AS SELECT 1");
+    (void)master.flush();
+    m.exec("ROLLBACK");
+    m.exec(again);
+    link.flush();
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.all() == m.all());
+}
+
 TEST_CASE("schema change: in the middle of a round") {
     for (const auto& change : kChanges) {
         CAPTURE(change.name);
@@ -818,7 +871,8 @@ TEST_CASE("schema change: a table that cannot be replicated is refused by name, 
 }
 
 TEST_CASE("schema change: a row of another origin is still refused when the session can no longer name it") {
-    for (std::string change : {"DROP TABLE q", "BEGIN; DROP TABLE p; ROLLBACK"}) {
+    for (std::string change : {"DROP TABLE q", "BEGIN; ALTER TABLE p ADD COLUMN w TEXT; "
+                               "INSERT INTO p VALUES (3, 'hub', 'x', 'y'); ROLLBACK"}) {
         CAPTURE(change);
         const std::string table = "CREATE TABLE p (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT);";
         DB m, r;

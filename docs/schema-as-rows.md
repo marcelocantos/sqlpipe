@@ -240,19 +240,21 @@ schema change. Tested, STRICT tables included.
   to row (time, random ids: SQLite has functions), or that a query should
   join to.
 
-**Adding such a column to a table that has rows.** sqlift fails today when it
-is the last column: it takes ADD COLUMN, which SQLite refuses, and it also
-drops the brackets round the expression. When it is not the last, sqlift
-rebuilds, and *fills every row with the local value*, so another producer's
-row says it was written here. The rule:
+**Adding such a column to a table that has rows.** sqlift rebuilds the table
+for it (since 0.20.0; before, it failed when the column was the last). Left to
+itself the rebuild *fills every row with the local value*, so another
+producer's row says it was written here. The rule:
 
 > A row is given its writer's parameter. The writer is the row's origin, or
 > the sender of the channel that owns the table, or this database when neither
 > applies. A writer that has not stated the parameter: the migration is held
 > by name.
 
-So sqlift rebuilds the table and takes from sqlpipe an expression for the
-existing rows. It refuses if there are rows and it is given none.
+So sqlpipe gives sqlift an expression for the existing rows: `fill` on the
+new column, SQL over the row as it was, in the schema passed to `sqlift_diff`
+(0.20.0). sqlift does not insist on one, because `DEFAULT (lower(x))` needs
+none. The refusal when there are rows and no expression is sqlpipe's, and
+belongs to step 3, which knows which defaults are parameters.
 
 **The proof of brought rows** (partitioned-tables.md, section 3): v0.42.0
 cannot work such a default out afterwards, so it drops the table's records.
@@ -303,16 +305,37 @@ The split is mine, from the table names. Jevons decides.
 All wire changes are in step 4, one release, protocol 10. Every step runs the
 gate and moves its cases out of the prototype file into the suite.
 
-1. **Three faults in v0.42.0 that this rests on.** No wire change.
+1. **Four faults in v0.42.0 that this rests on. Done**
+   (`tests/test_schema_change.cpp`). No wire change.
    - A column or table dropped under rows the Master has captured, even an
-     insert that was deleted again, makes every later `flush()` throw, for
-     all tables. Fix: mark, and start a new session.
-   - Adoption fails with "Schema drift detected" once any unrelated table was
-     created here after an earlier adoption. Fix: record the hash per schema.
-   - sqlift (its own repo, then bundled): brackets on expression defaults;
-     rebuild instead of ADD COLUMN; the expression for existing rows.
-   - *Accept:* each is a test that fails on v0.42.0; the prototype passes with
-     its two workarounds removed (`asking`, `DELETE FROM _sqlift_state`).
+     insert that was deleted again, made every later `flush()` throw, for
+     all tables. Now: a mark, and a new session.
+   - A table dropped and made again, replaced by a rename, or changed and
+     changed back, left the fingerprint as it was. Its rows were lost and the
+     replica said Live. Now "the same layout" and "capture was continuous"
+     are two questions (`detail::SchemaMark`), and a no to either is a mark.
+   - Adoption failed with "Schema drift detected" once any unrelated table was
+     created here after an earlier adoption. Now each table has its own
+     record (below).
+   - sqlift 0.20.0: brackets on expression defaults; rebuild instead of ADD
+     COLUMN; `fill`.
+   - The prototype passes with its two workarounds removed.
+   **What is recorded about a migration**, for step 2 to build on. In
+   `_sqlpipe_meta`, written in the transaction of the migration itself:
+
+   | Key | Value |
+   |---|---|
+   | `adopted:<table>` | sqlift's hash of that table, its indexes and its triggers, as the adoption left them |
+   | `adopted-view:<view>` | the hash of a view the master sent (replicas without a filter) |
+
+   Names are folded. A record answers one question: *was this changed here
+   since an adoption left it?* It is per table, so membership is not in it:
+   a table can join, leave or change schemas and its record stays true. It
+   does **not** say which schema or version the table has, who defines it, or
+   that its rows are in step. Step 2 needs its own rows for those. No record
+   means nobody knows, and is treated as a first adoption. sqlift's own record
+   (`_sqlift_state`) covers the whole file; it still guards `Database` opened
+   with a schema, and no longer decides an adoption.
 2. **Named schemas, locally.** No wire change. Membership, the orthogonality
    check, policy per schema, channels opened by schema name. `BucketCache` and
    the fingerprint cache keyed by the schema's version: today any schema

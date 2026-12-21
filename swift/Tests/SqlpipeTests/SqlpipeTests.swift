@@ -490,4 +490,30 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertEqual(bytecode?.first?["opcode"] as? String != nil, true)
         XCTAssertFalse(bytecode?.isEmpty ?? true)
     }
+
+    // A schema change never stops flush() or leaves a Live replica with
+    // other rows (T155.1). The C++ suite has every kind of change; this is
+    // that they reach a Swift caller.
+    func testSchemaChangesBetweenFlushesReachAnAdoptingReplica() throws {
+        let master = try Master(dbPath: ":memory:", schema: "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false, schemaPolicy: .adopt)
+        for _ in 0..<2 {
+            try run(master, replica, try XCTUnwrap(replica.converge()).dropLast()) { _ in }
+        }
+        for change in [
+            "INSERT INTO t VALUES (1, 'a', 'b'); DELETE FROM t; INSERT INTO t VALUES (2, 'x', 'y'); ALTER TABLE t DROP COLUMN b",
+            "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT); INSERT INTO t VALUES (7, 'new')",
+        ] {
+            try master.execute(change)
+            for message in messages(in: try master.flush()) {
+                for up in messages(in: replica.handleMessage(message)) {
+                    try run(master, replica, up) { _ in }
+                }
+            }
+            let rows = try XCTUnwrap(replica.query("SELECT * FROM t"))
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?.count, 2)
+        }
+        XCTAssertEqual(replica.query("SELECT a FROM t")?.first?["a"] as? String, "new")
+    }
 }

@@ -411,6 +411,23 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   Replica filters to the other side's tables, so adoption can never touch
   what this side owns. A protocol-9 master sends the fuller schema
   (`get_adoptable_schema_sql`); a protocol-7 one sends tables only.
+- **What counts as drift in an adoption** (`auto_migrate_schema`): a table
+  the replica takes from the master that was changed here since an adoption
+  left it, by the record `adopted:<table>` in `_sqlpipe_meta` (see
+  docs/schema-as-rows.md, step 1). It is refused by name, with nothing
+  changed. Any other table is the application's and never counts. A plan
+  names the application's views and its triggers elsewhere on both sides,
+  so sqlift puts them aside while it rebuilds a table they read.
+- **Capture and schema changes.** SQLite reports no row that DDL adds or
+  takes away, and a session whose table lost a column or its key fails as a
+  whole, for good (`detail::CaptureLost`). So the Master keeps a
+  `detail::SchemaMark` of the schema it captured under. A tracked table was
+  left alone only if its catalogue entry is the same *and* the count of
+  schema changes is no more than the visible differences need; otherwise
+  the flush makes a mark (a sequence with no changeset), drops open rounds
+  and hash caches and asks replicas to converge. An equal fingerprint
+  proves nothing about rows. Nothing read inside a transaction is kept as
+  proof: a rollback gives the same count to another schema.
 - **Live schema changes.** When a master's fingerprint changes, its
   next flush puts a `SchemaMismatch` `ErrorMsg` (fingerprint plus full
   schema) ahead of the changesets. To a Live replica that message is an
@@ -622,6 +639,7 @@ Add new tests to the file matching the component:
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
+- `test_schema_change.cpp` — schema changes under a running Master and Replica (T155.1): 21 kinds of change against what was captured, between flushes, mid-round, across restarts, by another connection, under every kind of Master; and adopting more than once beside the application's own tables
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
 - `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs
