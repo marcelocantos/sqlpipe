@@ -1,0 +1,9 @@
+{
+  "rules": {
+    "tlc": {
+      "floor": "12m",
+      "reason": "Work not served by the result cache: about 190 core-minutes of TLC (22 configurations and 38 mutants over about 19M distinct states; the three liveness configurations are the bulk: SyncLive2 about 72 core-min, SyncLiveFaults about 42, because TLC evaluates the fairness conditions at about 4 ms per generated state). TLC's workers scale almost linearly here (SyncLiveForeign: 145 core-s on 1 worker, about 176 on 8), so across 16 cores that is about 12 min; the longest single check, SyncLive2, is about 4.5 min on 16 cores, so the sum of work and not the critical path sets the floor. No data to speak of (state files are tens of MB on disk), no sleeps or polling. The rule reserves cpu=8, so a cold run there takes about 24 min (measured 24m31s at 98% of 8 cores on a quiet machine); the floor is for the work, over the machine. Unchanged inputs are served from the result cache (scripts/tlc_exec.py) in under a second, and a change to one model re-runs only the checks that read it. Splitting a liveness model into disjoint machines would lower the floor but changes what is verified, and is not done.",
+      "volume": {"measure": "TLC check (configuration or seeded mutant)", "command": "grep -cE '^ *check_(passes|mutant) ' scripts/run-tlc.sh"}
+    }
+  }
+}
