@@ -211,6 +211,24 @@ struct SqliteStepError : Error {
         : Error(code, std::move(message)), sqlite_code(sqlite_code) {}
 };
 
+/// A SQLite session can no longer say what it recorded, because the schema
+/// changed under it: a table it saw written is gone, or has fewer columns or
+/// another key than it had, or did for a while (a schema change that was
+/// rolled back leaves a session just as unable). It reports this for good,
+/// and for every table. The rows are in the database: compare them.
+struct CaptureLost : Error {
+    using Error::Error;
+};
+
+/// Throw what a failed session call says. SQLITE_SCHEMA and SQLITE_ERROR
+/// (no such table or column) are the schema's doing.
+[[noreturn]] inline void throw_session_error(sqlite3* db, int rc, const char* call) {
+    const std::string what = std::string(call) + ": " +
+        (rc == SQLITE_SCHEMA ? "the schema changed under it" : sqlite3_errmsg(db));
+    if (rc == SQLITE_SCHEMA || rc == SQLITE_ERROR) throw CaptureLost(ErrorCode::SqliteError, what);
+    throw Error(ErrorCode::SqliteError, what);
+}
+
 inline bool step_row(sqlite3_stmt* stmt, ErrorCode code = ErrorCode::SqliteError,
                      const char* what = "") {
     int rc = sqlite3_step(stmt);
@@ -463,11 +481,66 @@ std::string get_adoptable_schema_sql(
 bool is_without_rowid(sqlite3* db, const std::string& table);
 
 /// Let a migration of an existing store through when sqlpipe's own tables
-/// are the only thing sqlift would call drift (see the definition).
-void reconcile_schema_hash(sqlite3* db);
+/// are the only thing sqlift would call drift (see the definition). False
+/// when something else changed the schema since the last migration.
+bool reconcile_schema_hash(sqlite3* db);
+
+namespace {
+std::string fold_name(std::string s);
+bool table_exists(sqlite3* db, const std::string& name);
+
+/// Text kept in _sqlpipe_meta under a key.
+std::optional<std::string> read_text_meta(sqlite3* db, const std::string& key);
+void write_text_meta(sqlite3* db, const std::string& key, const std::string& value);
+}  // namespace
 
 /// Remove sqlpipe's own objects from an extracted sqlift schema (JSON).
 void strip_own_objects(nlohmann::json& schema);
+
+/// The main database's schema at one moment, kept to say later whose rows a
+/// change of schema may have touched since.
+///
+/// SQLite reports no row that a schema change adds, alters or takes away: not
+/// to a session, nor to any hook. And two schemas that read the same do not
+/// say nothing happened between them. A table dropped and made again by the
+/// same statement can come back with the same definition, root page and place
+/// in sqlite_master, and none of its rows. So a table counts as untouched only
+/// when that can be shown:
+///
+///   - its own entry is as it was, and
+///   - PRAGMA schema_version, which every statement that changes the schema
+///     moves by at least one, moved by no more than the differences seen
+///     account for, so nothing was done and undone out of sight.
+///
+/// When it cannot be shown the table counts as touched, and that costs a
+/// comparison of hashes. This says nothing of a schema change that was rolled
+/// back: the count goes back with it, and so do the rows.
+class SchemaMark {
+public:
+    static SchemaMark now(sqlite3* db);
+
+    /// Whether the schema has not moved since, nor can have.
+    bool current(sqlite3* db) const;
+    /// Whether some schema change between this mark and `later` may have
+    /// touched the rows of one of `tables`.
+    bool touched(const SchemaMark& later, const std::vector<std::string>& tables) const;
+
+private:
+    struct Entry {
+        std::int64_t place = 0, root = 0;  ///< Its rowid in sqlite_master; its root page.
+        std::string  table, sql;           ///< tbl_name; "" for an automatic index.
+        bool operator==(const Entry&) const = default;
+    };
+    std::int64_t version_ = -1;
+    /// Read inside a transaction. If that was rolled back, the same count can
+    /// come round again for another schema.
+    bool unsettled_ = false;
+    std::map<std::string, NameMap<Entry>> entries_;  ///< type → name → entry
+
+    /// The fewest statements that make this schema into `later`, leaving out
+    /// what may be one statement's doing with another.
+    std::int64_t fewest_statements(const SchemaMark& later) const;
+};
 
 } // namespace sqlpipe::detail
 
@@ -1600,74 +1673,187 @@ void strip_own_objects(nlohmann::json& schema) {
     }
 }
 
+namespace {
+std::int64_t schema_count(sqlite3* db) {
+    auto stmt = catalogue(db, "schema_version");
+    if (!step_row(stmt.get())) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+    return sqlite3_column_int64(stmt.get(), 0);
+}
+}  // namespace
+
+SchemaMark SchemaMark::now(sqlite3* db) {
+    SchemaMark mark;
+    mark.version_ = schema_count(db);
+    mark.unsettled_ = sqlite3_get_autocommit(db) == 0;
+    auto stmt = prepare(db, "SELECT type, name, tbl_name, sql, rowid, rootpage "
+                            "FROM main.sqlite_master");
+    while (step_row(stmt.get())) {
+        auto text = [&](int col) {
+            auto* t = sqlite3_column_text(stmt.get(), col);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        mark.entries_[text(0)].insert_or_assign(text(1), Entry{
+            sqlite3_column_int64(stmt.get(), 4), sqlite3_column_int64(stmt.get(), 5),
+            text(2), text(3)});
+    }
+    return mark;
+}
+
+bool SchemaMark::current(sqlite3* db) const {
+    return !unsettled_ && version_ == schema_count(db);
+}
+
+std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
+    static const NameMap<Entry> none;
+    auto of = [](const SchemaMark& m, const char* type) -> const NameMap<Entry>& {
+        auto it = m.entries_.find(type);
+        return it == m.entries_.end() ? none : it->second;
+    };
+    std::int64_t made = 0, gone = 0;
+    std::set<std::int64_t> new_roots;
+    for (const char* type : {"table", "view", "index", "trigger"}) {
+        for (const auto& [name, e] : of(later, type)) {
+            // An automatic index comes with its table, and SQLite's own
+            // tables with another statement.
+            if (e.sql.empty() || of(*this, type).contains(name) ||
+                name.starts_with("sqlite_")) continue;
+            ++made;
+            if (e.root) new_roots.insert(e.root);
+        }
+    }
+    for (const char* type : {"table", "view"}) {
+        for (const auto& [name, e] : of(*this, type)) {
+            // A table that came back under another name was renamed, by the
+            // statement counted above.
+            if (!of(later, type).contains(name) && !(e.root && new_roots.contains(e.root))) ++gone;
+        }
+    }
+    // Indexes and triggers go with their table, so those that are gone from
+    // one that is still there are one statement's doing at the least.
+    NameSet lost;
+    for (const char* type : {"index", "trigger"}) {
+        for (const auto& [name, e] : of(*this, type)) {
+            if (!e.sql.empty() && !of(later, type).contains(name) &&
+                (of(later, "table").contains(e.table) || of(later, "view").contains(e.table))) {
+                lost.insert(e.table);
+            }
+        }
+    }
+    auto counted = made + gone + static_cast<std::int64_t>(lost.size());
+    // To create something leaves every table's text alone, so a table that
+    // reads differently took a statement more. A rename or a drop may
+    // account for that by itself, so only when nothing here can be one.
+    if (counted == made) {
+        const auto& before = of(*this, "table");
+        const bool renamed = std::ranges::any_of(before, [&](const auto& t) {
+            return new_roots.contains(t.second.root); });
+        if (!renamed && std::ranges::any_of(of(later, "table"), [&](const auto& t) {
+                auto was = before.find(t.first);
+                return was != before.end() && was->second.sql != t.second.sql; })) ++counted;
+    }
+    return counted > 0 || entries_ == later.entries_ ? counted : 1;
+}
+
+bool SchemaMark::touched(const SchemaMark& later, const std::vector<std::string>& tables) const {
+    if (!unsettled_ && version_ == later.version_) return false;
+    if (unsettled_ || later.version_ < version_ ||
+        later.version_ - version_ > fewest_statements(later)) return !tables.empty();
+    const auto was = entries_.find("table"), is = later.entries_.find("table");
+    if (was == entries_.end() || is == later.entries_.end()) return !tables.empty();
+    return std::ranges::any_of(tables, [&](const auto& t) {
+        auto a = was->second.find(t), b = is->second.find(t);
+        return a == was->second.end() || b == is->second.end() || !(a->second == b->second);
+    });
+}
+
+namespace {
+
+/// An sqlift schema (JSON) of this database, or nothing with `why` set.
+std::optional<nlohmann::json> extract_schema(sqlite3* db, std::string* why = nullptr) {
+    int err_type = 0;
+    char* err_msg = nullptr;
+    sqlift_db* sdb = sqlift_db_wrap(db);
+    char* json = sdb ? sqlift_extract(sdb, &err_type, &err_msg) : nullptr;
+    sqlift_db_close(sdb);
+    if (!json) {
+        if (why) *why = err_msg ? err_msg : "unknown";
+        sqlift_free(err_msg);
+        return std::nullopt;
+    }
+    auto schema = nlohmann::json::parse(json, nullptr, false);
+    sqlift_free(json);
+    if (schema.is_discarded()) {
+        if (why) *why = "invalid schema JSON";
+        return std::nullopt;
+    }
+    return schema;
+}
+
+/// sqlift's hash of a schema: its definition, whatever way it is written.
+/// Empty if it cannot be had.
+std::string schema_hash(const nlohmann::json& schema) {
+    int err_type = 0;
+    char* err_msg = nullptr;
+    char* hex = sqlift_schema_hash(schema.dump().c_str(), &err_type, &err_msg);
+    std::string out = hex ? hex : "";
+    sqlift_free(hex);
+    sqlift_free(err_msg);
+    return out;
+}
+
+/// The model a hash was made by ("v2"): hashes of two models say nothing of
+/// each other.
+std::string_view hash_model(std::string_view hash) {
+    return hash.substr(0, hash.find(':') == std::string_view::npos ? 0 : hash.find(':'));
+}
+
+}  // namespace
+
 /// sqlift records a schema hash after every migration and refuses the
 /// next one ("drift") unless the database still hashes the same. Its hash
 /// covers every table except its own state table, so sqlpipe's
-/// bookkeeping (_sqlpipe_meta, created when a Master or Replica attaches,
-/// after the app schema was first migrated) looks like drift to the next
-/// migration of every existing store. When the stored hash equals the
-/// database's hash with sqlpipe's own objects left out, those objects are
-/// the only difference: record the full hash so sqlift proceeds. Any other
-/// difference leaves the stored hash alone and sqlift still refuses it.
-void reconcile_schema_hash(sqlite3* db) {
+/// bookkeeping (_sqlpipe_meta, _sqlpipe_brought), created when a channel
+/// first needs it, looks like drift to the next migration of every existing
+/// store. When the stored hash is that of the application's schema with some
+/// of sqlpipe's own tables, those tables are the only difference: record the
+/// full hash so sqlift proceeds. Any other difference leaves the stored hash
+/// alone, and sqlift still refuses it.
+bool reconcile_schema_hash(sqlite3* db) {
+    if (!table_exists(db, "_sqlift_state")) return true;  // never migrated by sqlift
     std::string stored;
     {
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db,
-                "SELECT value FROM _sqlift_state WHERE key='schema_hash'",
-                -1, &raw, nullptr) != SQLITE_OK) {
-            sqlite3_finalize(raw);
-            return;  // never migrated by sqlift: nothing recorded to reconcile
+        auto stmt = prepare(db, "SELECT value FROM main._sqlift_state WHERE key='schema_hash'");
+        if (!step_row(stmt.get())) return true;
+        if (auto* text = sqlite3_column_text(stmt.get(), 0)) {
+            stored = reinterpret_cast<const char*>(text);
         }
-        StmtGuard stmt(raw);
-        if (!detail::step_row(stmt.get())) return;
-        auto* text = sqlite3_column_text(stmt.get(), 0);
-        if (!text) return;
-        stored = reinterpret_cast<const char*>(text);
     }
-    if (stored.empty()) return;
+    auto schema = extract_schema(db);
+    if (!schema) return true;  // sqlift_apply will report the same failure
+    const std::string full = schema_hash(*schema);
+    // sqlift takes a hash of an older model for no hash at all.
+    if (full.empty() || full == stored || hash_model(stored) != hash_model(full)) return true;
 
-    sqlift_db* sdb = sqlift_db_wrap(db);
-    if (!sdb) return;
-    int err_type = 0;
-    char* err_msg = nullptr;
-    char* schema_json = sqlift_extract(sdb, &err_type, &err_msg);
-    sqlift_db_close(sdb);
-    if (!schema_json) {
-        sqlift_free(err_msg);
-        return;  // sqlift_apply will report the same failure
+    std::vector<std::pair<std::string, nlohmann::json>> own;
+    for (const auto& [name, table] : (*schema)["tables"].items()) {
+        if (reserved_table(name)) own.emplace_back(name, table);
     }
-    auto hash_of = [](const char* json) -> std::string {
-        int et = 0;
-        char* em = nullptr;
-        char* hex = sqlift_schema_hash(json, &et, &em);
-        if (!hex) {
-            sqlift_free(em);
-            return {};
+    strip_own_objects(*schema);
+    constexpr std::size_t kMostOwnTables = 6;  // Two today; each doubles the work.
+    if (own.size() > kMostOwnTables) own.resize(kMostOwnTables);
+    bool known = false;
+    for (std::size_t with = 0; with < (std::size_t{1} << own.size()) && !known; ++with) {
+        auto then = *schema;
+        for (std::size_t i = 0; i < own.size(); ++i) {
+            if (with >> i & 1) then["tables"][own[i].first] = own[i].second;
         }
-        std::string out(hex);
-        sqlift_free(hex);
-        return out;
-    };
-    std::string full = hash_of(schema_json);
-    nlohmann::json schema = nlohmann::json::parse(schema_json, nullptr, false);
-    sqlift_free(schema_json);
-    if (full.empty() || full == stored || schema.is_discarded()) return;
-
-    strip_own_objects(schema);
-    if (hash_of(schema.dump().c_str()) != stored) return;
-
-    sqlite3_stmt* raw = nullptr;
-    if (sqlite3_prepare_v2(db,
-            "UPDATE _sqlift_state SET value=? WHERE key='schema_hash'",
-            -1, &raw, nullptr) != SQLITE_OK) {
-        sqlite3_finalize(raw);
-        return;
+        known = schema_hash(then) == stored;
     }
-    StmtGuard update(raw);
-    sqlite3_bind_text(update.get(), 1, full.c_str(),
-                      static_cast<int>(full.size()), SQLITE_TRANSIENT);
+    if (!known) return false;
+    auto update = prepare(db, "UPDATE main._sqlift_state SET value=? WHERE key='schema_hash'");
+    bind_values(db, update.get(), {full});
     step_done(db, update.get());
+    return true;
 }
 
 std::string get_adoptable_schema_sql(
@@ -1700,102 +1886,292 @@ std::string get_adoptable_schema_sql(
     return sql;
 }
 
+// ── What is kept about an adoption ──────────────────────────────────
+//
+// For each table an adoption brought to the master's definition, _sqlpipe_meta
+// holds, under "adopted:<name>" (folded), sqlift's hash of that table with its
+// indexes and triggers as the adoption left them. For each view of the
+// master's, "adopted-view:<name>" holds the hash of the view. They are written
+// in the transaction of the migration they describe.
+//
+// They answer one question: has this table been changed here since? It is
+// asked of each table by itself, so what happens to any other table of the
+// database (the application's own, or another channel's) is never drift, and a
+// table may move from one channel, or one group of tables, to another without
+// losing its record. No record means nobody knows, and then the table is
+// treated as on a first adoption. The records say nothing of who defines the
+// table, which version it is or whether it is in step: nothing may be read
+// into them but "as an adoption left it".
+
+namespace {
+
+std::string adopted_key(const std::string& table) { return "adopted:" + fold_name(table); }
+std::string adopted_view_key(const std::string& view) { return "adopted-view:" + fold_name(view); }
+
+/// The entries of one section of an sqlift schema (JSON).
+nlohmann::json& section(nlohmann::json& schema, const char* name) {
+    auto& entries = schema[name];
+    if (!entries.is_object()) entries = nlohmann::json::object();
+    return entries;
+}
+std::string table_of(const nlohmann::json& entry) {
+    return entry.is_object() ? entry.value("table_name", "") : "";
+}
+
+/// Keep the entries `keep` admits.
+template <typename Keep>
+void keep_entries(nlohmann::json& entries, Keep keep) {
+    for (auto it = entries.begin(); it != entries.end();) {
+        it = keep(it.key(), it.value()) ? std::next(it) : entries.erase(it);
+    }
+}
+
+/// The hash of one table of `schema`, with its indexes and triggers.
+std::string table_hash(const nlohmann::json& schema, const std::string& table) {
+    auto one = schema;
+    keep_entries(section(one, "tables"), [&](const auto& name, const auto&) {
+        return same_name(name, table); });
+    for (const char* kind : {"indexes", "triggers"}) {
+        keep_entries(section(one, kind), [&](const auto&, const auto& e) {
+            return same_name(table_of(e), table); });
+    }
+    one["views"] = one["virtual_tables"] = nlohmann::json::object();
+    return schema_hash(one);
+}
+std::string view_hash(const nlohmann::json& view) {
+    return schema_hash({{"views", {{view.value("name", ""), view}}}});
+}
+
+/// Record how an adoption left the tables `mine` admits (and, when it takes
+/// the master's views, the views `theirs` names), and forget those it dropped.
+template <typename Mine>
+void record_adopted(sqlite3* db, Mine mine, const NameSet* theirs) {
+    auto schema = extract_schema(db);
+    if (!schema) throw Error(ErrorCode::SqliteError, "cannot read the schema an adoption left");
+    std::map<std::string, std::string> left;
+    for (const auto& [name, table] : section(*schema, "tables").items()) {
+        if (!reserved_table(name) && mine(name)) left[adopted_key(name)] = table_hash(*schema, name);
+    }
+    if (theirs) {
+        for (const auto& [name, view] : section(*schema, "views").items()) {
+            if (theirs->contains(name)) left[adopted_view_key(name)] = view_hash(view);
+        }
+    }
+    std::vector<std::string> gone;
+    {
+        auto stmt = prepare(db, "SELECT key FROM main._sqlpipe_meta WHERE key GLOB 'adopted*'");
+        while (step_row(stmt.get())) {
+            const std::string key = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+            const auto name = key.substr(key.find(':') + 1);
+            const bool about_mine = key.starts_with("adopted:") ? mine(name) : theirs != nullptr;
+            if (about_mine && !left.contains(key)) gone.push_back(key);
+        }
+    }
+    for (const auto& key : gone) {
+        auto stmt = prepare(db, "DELETE FROM main._sqlpipe_meta WHERE key = ?");
+        bind_values(db, stmt.get(), {key});
+        step_done(db, stmt.get());
+    }
+    for (const auto& [key, hash] : left) write_text_meta(db, key, hash);
+}
+
+/// A migration and the record of it, in one: a savepoint, with foreign keys
+/// off when they can be. They cannot inside the caller's transaction, and
+/// then sqlift refuses a rebuild that would reach other tables' rows.
+class AdoptionStep {
+public:
+    explicit AdoptionStep(sqlite3* db) : db_(db) {
+        if (sqlite3_get_autocommit(db)) {
+            auto stmt = prepare(db, "PRAGMA foreign_keys");
+            enforced_ = step_row(stmt.get()) && sqlite3_column_int(stmt.get(), 0) != 0;
+        }
+        if (enforced_) exec(db, "PRAGMA foreign_keys=OFF");
+        try {
+            exec(db, "SAVEPOINT sqlpipe_adopt");
+        } catch (...) {
+            restore();
+            throw;
+        }
+        open_ = true;
+    }
+    void keep() {
+        exec(db_, "RELEASE sqlpipe_adopt");
+        open_ = false;
+    }
+    ~AdoptionStep() {
+        if (open_) {
+            sqlite3_exec(db_, "ROLLBACK TO sqlpipe_adopt; RELEASE sqlpipe_adopt",
+                         nullptr, nullptr, nullptr);
+        }
+        restore();
+    }
+    AdoptionStep(const AdoptionStep&) = delete;
+    AdoptionStep& operator=(const AdoptionStep&) = delete;
+
+private:
+    void restore() {
+        if (enforced_) sqlite3_exec(db_, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
+    }
+    sqlite3* db_;
+    bool     enforced_ = false, open_ = false;
+};
+
+}  // namespace
+
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
                          const LogCallback& on_log) {
     int err_type = 0;
     char* err_msg = nullptr;
-    auto fail = [&](const char* what) {
-        SQLPIPE_LOG(on_log, LogLevel::Error, "adopt schema: {}: {}",
-                    what, err_msg ? err_msg : "unknown");
-        sqlift_free(err_msg);
+    auto refuse = [&](const std::string& why) {
+        SQLPIPE_LOG(on_log, LogLevel::Error, "adopt schema: {}", why);
         return false;
+    };
+    auto fail = [&](const char* what) {
+        const std::string why = std::string(what) + ": " + (err_msg ? err_msg : "unknown");
+        sqlift_free(err_msg);
+        return refuse(why);
     };
 
     char* parsed = sqlift_parse(remote_schema_sql.c_str(), &err_type, &err_msg);
     if (!parsed) return fail("the master's schema does not parse");
     auto desired = nlohmann::json::parse(parsed, nullptr, false);
     sqlift_free(parsed);
-
-    sqlift_db* sdb = sqlift_db_wrap(db);
-    char* extracted = sqlift_extract(sdb, &err_type, &err_msg);
-    if (!extracted) {
-        sqlift_db_close(sdb);
-        return fail("cannot read the local schema");
-    }
-    auto current = nlohmann::json::parse(extracted, nullptr, false);
-    sqlift_free(extracted);
-    if (desired.is_discarded() || current.is_discarded()) {
-        sqlift_db_close(sdb);
-        SQLPIPE_LOG(on_log, LogLevel::Error, "adopt schema: invalid schema JSON");
-        return false;
-    }
+    if (desired.is_discarded()) return refuse("invalid schema JSON");
+    ensure_meta_table(db);
+    std::string why;
+    auto extracted = extract_schema(db, &why);
+    if (!extracted) return refuse("cannot read the local schema: " + why);
+    auto& current = *extracted;
     strip_own_objects(current);
 
     // Only what this replica takes from the master may change (T125). A
     // table outside the filter belongs to someone else: to this side of a
-    // Peer, or to the application. It, its indexes and its triggers are
-    // left out of both sides of the comparison, so no plan can touch them.
-    // Views span tables, so under a filter they are left alone too.
-    auto restrict_to = [&](nlohmann::json& schema) {
-        if (!filter) return;
-        const NameSet wanted = name_set(*filter);
-        auto keep = [&](const std::string& table) { return wanted.contains(table); };
-        if (schema.contains("tables") && schema["tables"].is_object()) {
-            auto& tables = schema["tables"];
-            for (auto it = tables.begin(); it != tables.end();) {
-                it = keep(it.key()) ? std::next(it) : tables.erase(it);
-            }
-        }
-        for (const char* section : {"indexes", "triggers"}) {
-            if (!schema.contains(section) || !schema[section].is_object()) continue;
-            auto& entries = schema[section];
-            for (auto it = entries.begin(); it != entries.end();) {
-                const bool mine = it->is_object() && it->contains("table_name") &&
-                    (*it)["table_name"].is_string() &&
-                    keep((*it)["table_name"].get<std::string>());
-                it = mine ? std::next(it) : entries.erase(it);
-            }
-        }
-        schema["views"] = nlohmann::json::object();
-    };
-    restrict_to(current);
-    restrict_to(desired);
+    // Peer, or to the application. Without a filter the replica takes every
+    // table that can be replicated, and one that cannot (it has no key, or
+    // is virtual) is still the application's.
+    NameSet takes;
+    if (filter) {
+        takes = name_set(*filter);
+    } else {
+        for (auto& t : get_tracked_tables(db)) takes.insert(std::move(t));
+        for (const auto& [name, table] : section(desired, "tables").items()) takes.insert(name);
+    }
+    auto mine = [&](const std::string& table) { return takes.contains(table); };
 
     // A master on protocol 7 sends its tables only. Reading that as "no
-    // indexes, views or triggers" would drop the replica's.
-    auto empty = [&](const char* section) {
-        return !desired.contains(section) || desired[section].empty();
-    };
-    if (empty("indexes") && empty("views") && empty("triggers")) {
-        for (const char* section : {"indexes", "views", "triggers"}) {
-            current[section] = nlohmann::json::object();
+    // indexes, views or triggers" would drop the replica's, so they stay,
+    // but for those of a table or a column that goes.
+    const auto whole = current;
+    NameSet their_views;
+    for (const auto& [name, view] : section(desired, "views").items()) their_views.insert(name);
+    if (section(desired, "indexes").empty() && section(desired, "views").empty() &&
+        section(desired, "triggers").empty()) {
+        for (const char* kind : {"indexes", "views", "triggers"}) desired[kind] = section(current, kind);
+        for (const auto& [name, view] : section(current, "views").items()) {
+            if (read_text_meta(db, adopted_view_key(name))) their_views.insert(name);
         }
+        auto columns = [&](nlohmann::json& schema, const std::string& table) {
+            NameSet names;
+            for (const auto& [name, t] : section(schema, "tables").items()) {
+                if (!same_name(name, table)) continue;
+                for (const auto& c : t.value("columns", nlohmann::json::array())) {
+                    names.insert(c.value("name", ""));
+                }
+            }
+            return names;
+        };
+        keep_entries(section(desired, "indexes"), [&](const auto&, const auto& e) {
+            const auto had = columns(current, table_of(e)), has = columns(desired, table_of(e));
+            return !has.empty() && std::ranges::none_of(
+                e.value("columns", std::vector<std::string>{}), [&](const auto& c) {
+                    return had.contains(c) && !has.contains(c); });
+        });
+        keep_entries(section(desired, "triggers"), [&](const auto&, const auto& e) {
+            return !columns(desired, table_of(e)).empty() ||
+                   section(current, "views").contains(table_of(e)); });
+    }
+    for (auto* schema : {&current, &desired}) {
+        (*schema)["virtual_tables"] = nlohmann::json::object();
+        keep_entries(section(*schema, "tables"), [&](const auto& name, const auto&) {
+            return mine(name); });
+        for (const char* kind : {"indexes", "triggers"}) {
+            keep_entries(section(*schema, kind), [&](const auto&, const auto& e) {
+                return mine(table_of(e)); });
+        }
+    }
+    // The application's own views and its triggers elsewhere stay as they
+    // are, but SQLite will not rename a rebuilt table into place while one
+    // of them reads it. Named on both sides, they are put aside for the
+    // rebuild and made again after it.
+    if (filter) desired["views"] = nlohmann::json::object();
+    for (const auto& [name, view] : section(current, "views").items()) {
+        auto& views = section(desired, "views");
+        if (filter || (!views.contains(name) && !read_text_meta(db, adopted_view_key(name)))) {
+            views[name] = view;
+        }
+    }
+    for (const auto& [name, trigger] : (whole.contains("triggers")
+             ? whole["triggers"] : nlohmann::json::object()).items()) {
+        if (mine(table_of(trigger))) continue;
+        section(current, "triggers")[name] = trigger;
+        section(desired, "triggers")[name] = trigger;
     }
 
     char* plan = sqlift_diff(current.dump().c_str(), desired.dump().c_str(),
                              &err_type, &err_msg);
-    if (!plan) {
-        sqlift_db_close(sdb);
-        return fail("cannot plan the migration");
+    if (!plan) return fail("cannot plan the migration");
+    const std::string planned = plan;
+    sqlift_free(plan);
+    const auto steps = nlohmann::json::parse(planned, nullptr, false);
+    const bool nothing_to_do = steps.is_object() && steps.contains("operations") &&
+                               steps["operations"].empty();
+
+    // The plan was made from the tables as they are, so sqlift's own check,
+    // that the database is as the last migration left it, guards nothing
+    // here, and it would count tables that have no part in this. What is
+    // asked instead is whether a table about to be changed was changed here
+    // since an adoption left it: what was done to it would be undone.
+    if (!nothing_to_do && !reconcile_schema_hash(db)) {
+        std::string changed;
+        for (const auto& [name, table] : section(current, "tables").items()) {
+            const auto left = read_text_meta(db, adopted_key(name));
+            const auto now = left ? table_hash(current, name) : "";
+            const bool drifted = left ? hash_model(*left) == hash_model(now) && *left != now
+                                      : !filter && !section(desired, "tables").contains(name);
+            if (drifted) changed += (changed.empty() ? "'" : ", '") + name + "'";
+        }
+        if (!changed.empty()) {
+            return refuse("migration failed: schema drift: changed here since the last "
+                          "adoption, and adopting the master's schema would undo it: " + changed +
+                          ". Nothing was changed. Undo it, or make the same change on the "
+                          "master; a table of this replica's own must be left out of its "
+                          "channel by a table_filter");
+        }
+        auto stmt = prepare(db, "DELETE FROM main._sqlift_state WHERE key='schema_hash'");
+        step_done(db, stmt.get());
     }
+
     // The master is the authority for these tables, so every kind of
     // change is allowed, drops included.
-    reconcile_schema_hash(db);
-    int rc = sqlift_apply(sdb, plan, {.allow = SQLIFT_ALLOW_ALL},
-                          &err_type, &err_msg);
-    if (rc != 0) {
-        SQLPIPE_LOG(on_log, LogLevel::Error,
-                    "adopt schema: migration failed [sqlift err_type={}]: {} | plan={}",
-                    err_type, err_msg ? err_msg : "unknown", plan);
-        sqlift_free(err_msg);
-    } else {
-        SQLPIPE_LOG(on_log, LogLevel::Info,
-                    "adopt schema: migrated to match the master");
+    AdoptionStep step(db);
+    if (!nothing_to_do) {
+        sqlift_db* sdb = sqlift_db_wrap(db);
+        const int rc = sqlift_apply(sdb, planned.c_str(), {.allow = SQLIFT_ALLOW_ALL},
+                                    &err_type, &err_msg);
+        sqlift_db_close(sdb);
+        if (rc != 0) {
+            SQLPIPE_LOG(on_log, LogLevel::Error,
+                        "adopt schema: migration failed [sqlift err_type={}]: {} | plan={}",
+                        err_type, err_msg ? err_msg : "unknown", planned);
+            sqlift_free(err_msg);
+            return false;
+        }
     }
-    sqlift_free(plan);
-    sqlift_db_close(sdb);
-    return rc == 0;
+    record_adopted(db, mine, filter ? nullptr : &their_views);
+    step.keep();
+    SQLPIPE_LOG(on_log, LogLevel::Info, "adopt schema: migrated to match the master");
+    return true;
 }
 
 std::string get_table_create_sql(sqlite3* db, const std::string& table) {
@@ -2354,7 +2730,16 @@ private:
             valid_ = true;
             return;
         }
-        for (auto& [table, dirty] : take_dirty(db, bucket_size)) {
+        std::map<std::string, std::set<std::int64_t>> written;
+        try {
+            written = take_dirty(db, bucket_size);
+        } catch (const CaptureLost&) {
+            // Which rows were written is not to be had: read them all.
+            drop();
+            valid_ = true;
+            return;
+        }
+        for (auto& [table, dirty] : written) {
             if (whole_) pending_[table].insert(dirty.begin(), dirty.end());
             for (auto it = scoped_.begin(); it != scoped_.end();) {
                 if (it->second.parents.contains(table)) {
@@ -2426,10 +2811,7 @@ private:
             void* p;
             ~Free() { sqlite3_free(p); }
         } free_blob{p};
-        if (rc != SQLITE_OK) {
-            throw Error(ErrorCode::SqliteError,
-                        std::string("sqlite3session_patchset: ") + sqlite3_errmsg(db));
-        }
+        if (rc != SQLITE_OK) throw_session_error(db, rc, "sqlite3session_patchset");
         if (n == 0 || !p) return dirty;
 
         sqlite3_changeset_iter* raw = nullptr;
@@ -3149,7 +3531,8 @@ void require_tables(const Changeset& data,
 /// out again only when SQLite says the schema has moved. Computing it
 /// parses every table's SQL, and a session asks for it on every flush and
 /// every round. PRAGMA schema_version counts every change of schema, by
-/// any connection.
+/// any connection. A count read in a transaction may be rolled back, and
+/// then stand for another schema, so nothing is kept from one.
 class FingerprintCache {
 public:
     const SchemaVersion& get(sqlite3* db, const std::set<std::string>* filter) {
@@ -3161,7 +3544,7 @@ public:
         if (!known_ || now != version_) {
             fingerprint_ = compute_schema_fingerprint(db, filter);
             version_ = now;
-            known_ = true;
+            known_ = sqlite3_get_autocommit(db) != 0;
         }
         return fingerprint_;
     }
@@ -6333,9 +6716,6 @@ std::string quote_text(std::string_view text) {
     return out + "'";
 }
 
-std::optional<std::string> read_text_meta(sqlite3* db, const std::string& key);
-void write_text_meta(sqlite3* db, const std::string& key, const std::string& value);
-
 /// What channels brought into the partitioned tables: by table and key, a
 /// hash of the row as it was brought. It is what a round needs to read the
 /// master's silence. A row the master does not have was deleted there if it
@@ -7252,6 +7632,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         /// built under another would be applied by a replica whose tables
         /// are not those.
         SchemaVersion schema;
+        /// The same schema, to tell whether a table's rows may have changed
+        /// by a schema change since, of which `since` says nothing.
+        detail::SchemaMark mark;
+        /// What `since` holds, read when the replica's hashes arrive; absent
+        /// when it can no longer say.
+        std::optional<std::map<std::string, std::set<std::int64_t>>> touched;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
         /// The scope the bucket comparison used, when the round came
         /// through a MasterView or this master has an origin. The diff is
@@ -7277,6 +7663,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     mutable detail::FingerprintCache schema_cache;
     /// This database's schema fingerprint, as it is now.
     const SchemaVersion& schema_now() const { return schema_cache.get(db, filter()); }
+
+    /// The schema the capture session has recorded under. A fingerprint that
+    /// is what it was does not say capture was continuous: see SchemaMark.
+    detail::SchemaMark captured_under;
+    /// Whether a schema change since `mark` may have changed rows of
+    /// `tables`, unseen by any session.
+    bool schema_touched(const detail::SchemaMark& mark,
+                        const std::vector<std::string>& tables) const {
+        return !mark.current(db) && mark.touched(detail::SchemaMark::now(db), tables);
+    }
 
     void enqueue_changeset(Seq s, const Changeset& data) {
         if (config.changeset_queue_size == 0) return;
@@ -7491,7 +7887,17 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// Nothing leaves while a stray is here: what the application wrote in
     /// one transaction would leave in part.
     void refuse_strays() {
-        find_strays();
+        try {
+            find_strays();
+        } catch (const detail::CaptureLost& e) {
+            // By a schema change that was rolled back; refresh_origins saw to
+            // any other.
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "what this device wrote is not to be told ({}); looking at every row "
+                        "of the origin tables", e.what());
+            for (const auto& t : origin_tables) find_strays_in(t);
+            carry_strays();
+        }
         if (strays.empty()) return;
         throw Error(ErrorCode::InvalidState,
                     "nothing sent: " + strays.begin()->second.why +
@@ -7870,8 +8276,24 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     // built after this carries those rows at that same sequence, so the
     // replica that takes the diff skips the changeset as already applied,
     // and the replicas that did not resync still receive it.
+    //
+    // When the session can no longer say what it recorded, for any table,
+    // the rows go by diff instead: whatever it held is in no changeset, and
+    // a new session begins.
     void stash_session() {
-        auto cs = extract_changeset(session.get());
+        Changeset cs;
+        try {
+            cs = extract_changeset(session.get());
+        } catch (const detail::CaptureLost& e) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "schema changed under unflushed writes ({}); replicas converge",
+                        e.what());
+            recreate_session();
+            mark_untracked_change();
+            evict_rounds();
+            capture_lost = true;
+            return;
+        }
         if (cs.empty()) return;
         cs = own_part(std::move(cs));
         recreate_session();
@@ -7881,6 +8303,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         enqueue_changeset(seq, cs);
         withheld.push_back(Withheld{seq, std::move(cs)});
     }
+
+    /// Rows the session had recorded are in no changeset (see stash_session),
+    /// and the replicas already live have not been told.
+    bool capture_lost = false;
 
     // The tracked set changed. Keep rows committed against the old set.
     void note_schema() {
@@ -7941,19 +8367,28 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         auto sv = schema_now();
         const bool schema_changed = sv != cached_sv;
+        // The schema may read as it did and rows still have gone with a
+        // table that was dropped and made again. Only DDL that is shown to
+        // have left every tracked table's rows alone passes here.
+        const bool schema_moved = !captured_under.current(db);
+        const auto schema_mark = schema_moved ? detail::SchemaMark::now(db)
+                                              : detail::SchemaMark{};
+        capture_lost |= schema_moved && !schema_changed &&
+                        captured_under.touched(schema_mark, tracked_tables);
         // Two things a changeset cannot carry a replica across: rows that
-        // changed with no changeset (another connection's commit), and a
-        // change of schema, after which a replica on the old schema applies
-        // what still fits its tables and silently skips the rest. For
-        // either the master makes a mark first, so the changesets that
-        // follow leave a gap no such replica can cross, and drops its open
-        // rounds, whose buckets were compared before it knew.
-        if (foreign_commit || schema_changed) {
+        // changed with no changeset (another connection's commit, a schema
+        // change), and a change of schema, after which a replica on the old
+        // schema applies what still fits its tables and silently skips the
+        // rest. For either the master makes a mark first, so the changesets
+        // that follow leave a gap no such replica can cross, and drops its
+        // open rounds, whose buckets were compared before it knew.
+        if (foreign_commit || schema_changed || capture_lost) {
             mark_untracked_change();
             evict_rounds();
         }
         if (schema_changed) note_schema();
         stash_session();
+        if (schema_moved) captured_under = schema_mark;
 
         // The notices go ahead of the changesets. A replica that takes one
         // first starts a round (or stops) and holds what follows; one that
@@ -7967,10 +8402,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 ErrorCode::SchemaMismatch, "master schema changed", cached_sv,
                 detail::get_adoptable_schema_sql(db, filter())}}));
         }
-        if (foreign_commit || std::exchange(resync_due, false)) {
+        // A change of schema that shows has been said above.
+        const bool lost = std::exchange(capture_lost, false) && !schema_changed;
+        if (std::exchange(resync_due, false) || foreign_commit || lost) {
             SQLPIPE_LOG(config.on_log, LogLevel::Info, "{}; asking replicas to converge",
                         foreign_commit ? "another connection committed"
-                                       : "an origin was granted");
+                        : lost ? "a schema change may have changed rows"
+                               : "an origin was granted");
             if (!served_base_version) {
                 out.push_back(tagged(Message{ErrorMsg{
                     ErrorCode::ResyncNeeded,
@@ -8013,6 +8451,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
         recreate_session();
+        captured_under = detail::SchemaMark::now(db);
         seen_data_version = data_version();
         // A master that ran on this database before may have stopped with
         // rows committed and never flushed (T53): this process cannot know.
@@ -8078,10 +8517,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         int n = 0;
         void* p = nullptr;
         int rc = sqlite3session_changeset(from, &n, &p);
-        if (rc != SQLITE_OK) {
-            throw Error(ErrorCode::SqliteError,
-                        std::string("sqlite3session_changeset: ") + sqlite3_errmsg(db));
-        }
+        if (rc != SQLITE_OK) detail::throw_session_error(db, rc, "sqlite3session_changeset");
 
         Changeset cs;
         if (n > 0 && p) {
@@ -8469,7 +8905,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // written since then in a bucket that matched is not in the ranges
         // above, and without this it would be in neither the diff nor any
         // later changeset.
-        auto touched = self.session_rowids(round->since.get());
+        auto touched = *round->touched;
         if (scope) {
             // A write to a row that others follow can move them in or out
             // of scope. If there are too many to list, the diff says what
@@ -8590,10 +9026,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// since the last flush: the queue then holds changesets read under
     /// the old schema, and a replica that has already taken the new one
     /// would apply what still fits and skip the rest (found by TLC,
-    /// formal/Sync.tla, SyncSchema).
+    /// formal/Sync.tla, SyncSchema). Nor while a schema change may have
+    /// changed rows, whatever the schema reads now.
     bool trusts(Seq replica_seq) const {
         if (replica_seq <= untrusted_through) return false;
-        return pg || schema_now() == cached_sv;
+        return pg || (schema_now() == cached_sv &&
+                      !schema_touched(captured_under, tracked_tables));
     }
 
     /// The event a message is, and the facts about it the guards read.
@@ -8623,8 +9061,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
                 in.round = m.round;
                 if (auto slot = rounds.find(m.round); slot != rounds.end() && !pg) {
-                    in.schema_moved = slot->second.schema !=
-                        schema_now();
+                    // Also when it reads the same and rows may have gone
+                    // unseen since the buckets were compared: the ranges
+                    // asked for no longer cover what differs.
+                    const Round& round = slot->second;
+                    in.schema_moved = round.schema != schema_now() || !round.touched ||
+                        schema_touched(round.mark, tracked_tables);
                 }
                 // The replica sends one entry per range it was asked for.
                 using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
@@ -8773,6 +9215,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 if (!pg) {
                     opened->since = new_session(tracked_tables);
                     opened->schema = schema_now();
+                    opened->mark = detail::SchemaMark::now(db);
                 }
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
@@ -8967,6 +9410,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         if (pg && (std::holds_alternative<HelloMsg>(msg) ||
                    std::holds_alternative<BucketHashesMsg>(msg))) {
             pg_capture();
+        }
+        if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && !pg) {
+            if (auto slot = rounds.find(rows->round); slot != rounds.end()) {
+                auto& round = slot->second;
+                try {
+                    round.touched = session_rowids(round.since.get());
+                } catch (const detail::CaptureLost&) {
+                    round.touched.reset();
+                }
+            }
         }
         auto [event, in] = classify(msg);
         if (through_view) in.trusted = false;
@@ -18252,8 +18705,19 @@ struct Column {
     std::string collation;
     GeneratedType generated = GeneratedType::Normal;
     std::string generated_expr;
+    // Set by a caller on a column of the desired schema: an expression over
+    // the table as it was, giving each row already there its value when a
+    // migration adds the column. Empty: the rows take the DEFAULT. It is an
+    // instruction, not a property of the column, so neither the comparison
+    // nor the hash sees it.
+    std::string fill;
 
-    bool operator==(const Column&) const = default;
+    bool operator==(const Column& o) const {
+        return name == o.name && type == o.type && notnull == o.notnull &&
+               default_value == o.default_value && pk == o.pk &&
+               collation == o.collation && generated == o.generated &&
+               generated_expr == o.generated_expr;
+    }
 };
 
 struct CheckConstraint {
@@ -19398,16 +19862,60 @@ Schema parse(const std::string& sql) {
 
 namespace {
 
+// Whether a DEFAULT is NULL, which is what a column without one has.
+bool defaults_to_null(const Column& col) {
+    return col.default_value.empty() || to_upper(trim(col.default_value)) == "NULL";
+}
+
+// Whether a DEFAULT, as SQLite reports it (without the brackets an
+// expression was written in), is a literal: a number, string or blob, signed
+// or not, or one word or quoted name, which SQLite reads as a string.
+// CURRENT_TIME, CURRENT_DATE and CURRENT_TIMESTAMP are not. A literal can be
+// written after DEFAULT as it stands; anything else needs its brackets.
+bool is_literal_default(const std::string& text) {
+    std::string s = trim(text);
+    const bool is_signed = !s.empty() && (s[0] == '-' || s[0] == '+');
+    if (is_signed) s = trim(s.substr(1));
+    if (s.empty()) return false;
+
+    if (std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '.') {
+        const bool hex = s.size() > 1 && (s[1] == 'x' || s[1] == 'X');
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (std::isalnum(c) || c == '.' || c == '_') continue;
+            const bool exponent = !hex && (c == '-' || c == '+') && i > 0 &&
+                                  (s[i - 1] == 'e' || s[i - 1] == 'E');
+            if (!exponent) return false;
+        }
+        return true;
+    }
+
+    const auto toks = tokenize(s);
+    if (toks.size() == 2)
+        return toks[0].is("X") && toks[1].kind == Token::String &&
+               toks[0].end == toks[1].begin;
+    if (toks.size() != 1) return false;
+    if (toks[0].kind == Token::String) return true;
+    if (is_signed) return false;
+    if (toks[0].kind == Token::Quoted) return true;
+    return toks[0].kind == Token::Word && !toks[0].is("CURRENT_TIME") &&
+           !toks[0].is("CURRENT_DATE") && !toks[0].is("CURRENT_TIMESTAMP");
+}
+
 // Check if a column can be added via simple ALTER TABLE ADD COLUMN.
-bool can_add_column(const Column& col) {
+bool can_add_column(const Column& col, bool is_pg) {
     // SQLite restrictions on ADD COLUMN:
     // - Cannot be PRIMARY KEY
     // - Must have DEFAULT or allow NULL if NOT NULL
     // - Cannot be a generated column
+    // - To a table with rows, only a DEFAULT that is a constant. A plan does
+    //   not know whether there are rows, and says the same either way.
     if (col.pk != 0) return false;
-    if (col.notnull && col.default_value.empty()) return false;
     if (col.generated != GeneratedType::Normal) return false;
-    return true;
+    if (is_pg) return !(col.notnull && col.default_value.empty());
+    if (col.notnull && defaults_to_null(col)) return false;
+    if (!col.default_value.empty() && !is_literal_default(col.default_value)) return false;
+    return col.fill.empty();
 }
 
 // Extract SQL references: tokenize SQL into identifiers and check against known names.
@@ -19485,7 +19993,7 @@ std::vector<std::string> topo_sort(
 }
 
 // Check if the only difference is columns appended at the end (AddColumn fast path).
-bool is_append_only(const Table& current, const Table& desired) {
+bool is_append_only(const Table& current, const Table& desired, bool is_pg) {
     // All existing columns must be unchanged
     if (desired.columns.size() <= current.columns.size()) return false;
     for (size_t i = 0; i < current.columns.size(); ++i) {
@@ -19503,7 +20011,7 @@ bool is_append_only(const Table& current, const Table& desired) {
     if (current.strict != desired.strict) return false;
     // All new columns must be addable
     for (size_t i = current.columns.size(); i < desired.columns.size(); ++i) {
-        if (!can_add_column(desired.columns[i])) return false;
+        if (!can_add_column(desired.columns[i], is_pg)) return false;
     }
     return true;
 }
@@ -19525,7 +20033,7 @@ bool schema_empty(const Schema& s) {
         && s.triggers.empty() && s.virtual_tables.empty();
 }
 
-std::string create_table_sql_from_ir(const Table& table) {
+std::string create_table_sql_from_ir(const Table& table, bool is_pg) {
     if (!table.raw_sql.empty()) return table.raw_sql;
     std::ostringstream oss;
     oss << "CREATE TABLE " << quote_id(table.name) << " (";
@@ -19535,7 +20043,14 @@ std::string create_table_sql_from_ir(const Table& table) {
         oss << quote_id(col.name);
         if (!col.type.empty()) oss << ' ' << col.type;
         if (col.notnull) oss << " NOT NULL";
-        if (!col.default_value.empty()) oss << " DEFAULT " << col.default_value;
+        // Postgres reports a default ready to write; SQLite, without the
+        // brackets an expression was written in.
+        if (!col.default_value.empty()) {
+            if (is_pg || is_literal_default(col.default_value))
+                oss << " DEFAULT " << col.default_value;
+            else
+                oss << " DEFAULT (" << col.default_value << ")";
+        }
     }
     std::vector<std::string> pk;
     for (const auto& col : table.columns)
@@ -19796,9 +20311,11 @@ std::vector<std::string> rebuild_table_sql(
         }
     }
 
-    // Step 4: Copy data from old table to new (common columns only).
+    // Step 4: Copy data from old table to new (common columns, and new ones
+    // the caller gave a fill). The rest take their DEFAULT, evaluated here.
     // Skip generated columns — they are computed and can't be inserted into.
-    std::vector<std::string> common_cols;
+    std::vector<std::string> common_cols;  // what goes in
+    std::vector<std::string> values;       // and where it comes from
     std::set<std::string> desired_col_names;
     std::set<std::string> generated_col_names;
     for (const auto& col : desired.columns) {
@@ -19810,6 +20327,14 @@ std::vector<std::string> rebuild_table_sql(
         if (desired_col_names.count(col.name) && !generated_col_names.count(col.name))
             common_cols.push_back(quote_id(col.name));
     }
+    values = common_cols;
+    for (const auto& col : desired.columns) {
+        if (col.fill.empty() || col.generated != GeneratedType::Normal ||
+            std::any_of(current.columns.begin(), current.columns.end(),
+                        [&](const Column& c) { return c.name == col.name; })) continue;
+        common_cols.push_back(quote_id(col.name));
+        values.push_back("(" + col.fill + ")");
+    }
     if (!common_cols.empty()) {
         std::ostringstream oss;
         oss << "INSERT INTO " << tmp_name << " (";
@@ -19818,9 +20343,9 @@ std::vector<std::string> rebuild_table_sql(
             oss << common_cols[i];
         }
         oss << ") SELECT ";
-        for (size_t i = 0; i < common_cols.size(); ++i) {
+        for (size_t i = 0; i < values.size(); ++i) {
             if (i > 0) oss << ", ";
-            oss << common_cols[i];
+            oss << values[i];
         }
         oss << " FROM " << tbl_name;
         stmts.push_back(oss.str());
@@ -19988,6 +20513,16 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
     const bool is_pg = current.dialect == "postgres" ||
                        desired.dialect == "postgres";
 
+    if (is_pg) {
+        for (const auto& [name, table] : desired.tables) {
+            for (const auto& col : table.columns) {
+                if (!col.fill.empty())
+                    throw DiffError("column '" + col.name + "' of '" + name +
+                                    "' has a fill, which the Postgres engine does not take");
+            }
+        }
+    }
+
     // Build known names for dependency analysis
     std::set<std::string> known_names;
     for (const auto& [n, _] : current.tables) known_names.insert(n);
@@ -20000,7 +20535,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
     for (const auto& [name, table] : desired.tables) {
         auto it = current.tables.find(name);
         if (it != current.tables.end() && !(it->second == table)) {
-            if (!is_pg && !is_append_only(it->second, table)) {
+            if (!is_pg && !is_append_only(it->second, table, false)) {
                 tables_to_rebuild.insert(name);
             }
         }
@@ -20165,7 +20700,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                 .type = OpType::CreateTable,
                 .object_name = name,
                 .description = "Create table " + name,
-                .sql = {create_table_sql_from_ir(table)},
+                .sql = {create_table_sql_from_ir(table, is_pg)},
                 .destructive = false,
             });
         }
@@ -20248,7 +20783,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         // (d) New NOT NULL column without DEFAULT.
         for (const auto& col : desired_table.columns) {
             if (cur_col_map.find(col.name) == cur_col_map.end() &&
-                col.notnull && col.default_value.empty() && col.pk == 0) {
+                col.notnull && defaults_to_null(col) && col.pk == 0) {
                 violations.push_back(
                     "new column '" + col.name +
                     "' is NOT NULL without DEFAULT");
@@ -20267,7 +20802,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
 
         if (current_table == desired_table) continue;
 
-        if (is_append_only(current_table, desired_table)) {
+        if (is_append_only(current_table, desired_table, is_pg)) {
             // AddColumn fast path
             for (size_t i = current_table.columns.size();
                  i < desired_table.columns.size(); ++i)
@@ -20719,8 +21254,9 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
     // no-op inside a transaction, so enforcement is switched off before the
     // savepoint opens and restored after it closes; the per-rebuild pragmas
     // in the plan are skipped. When the caller already holds a transaction
-    // the switch cannot take effect and rebuilds run under the caller's
-    // setting.
+    // the switch cannot take effect: dropping the old table would then carry
+    // out ON DELETE CASCADE, SET NULL or SET DEFAULT on the rows that refer
+    // to it, so such a rebuild is refused.
     const char* kFkOff = "PRAGMA foreign_keys=OFF";
     const char* kFkOn = "PRAGMA foreign_keys=ON";
     bool fk_was_on = false;
@@ -20729,6 +21265,24 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         fk_was_on = fk_query.step() && fk_query.column_int(0) != 0;
     }
     auto run = [&](const char* sql) { Statement st(db, sql); st.step(); };
+    if (fk_was_on && plan.has_rebuild_operations() && !sqlite3_get_autocommit(db)) {
+        for (const auto& op : plan.operations()) {
+            if (!op.requires_rebuild) continue;
+            for (const auto& [name, table] : current.tables) {
+                if (to_upper(name) == to_upper(op.object_name)) continue;
+                for (const auto& fk : table.foreign_keys) {
+                    if (to_upper(fk.to_table) != to_upper(op.object_name) ||
+                        fk.on_delete == "NO ACTION" || fk.on_delete == "RESTRICT") continue;
+                    throw ApplyError(
+                        "Cannot rebuild '" + op.object_name + "' (" + op.description +
+                        ") inside a transaction with foreign keys on: dropping the old "
+                        "table would apply ON DELETE " + fk.on_delete + " to the rows of '" +
+                        name + "' that refer to it. Migrate outside the transaction, or "
+                        "with PRAGMA foreign_keys=OFF set before it.");
+                }
+            }
+        }
+    }
     if (fk_was_on && plan.has_rebuild_operations()) run(kFkOff);
     auto restore_fk = [&] {
         try { run(fk_was_on ? kFkOn : kFkOff); } catch (...) {}
@@ -21056,6 +21610,7 @@ std::string schema_to_json(const Schema& schema) {
             jcol["collation"] = col.collation;
             jcol["generated"] = static_cast<int>(col.generated);
             jcol["generated_expr"] = col.generated_expr;
+            if (!col.fill.empty()) jcol["fill"] = col.fill;
             jcols.push_back(std::move(jcol));
         }
 
@@ -21178,6 +21733,7 @@ Schema schema_from_json(const std::string& json_str) {
                     col.collation = jcol.value("collation", "");
                     col.generated = static_cast<GeneratedType>(jcol.value("generated", 0));
                     col.generated_expr = jcol.value("generated_expr", "");
+                    col.fill = jcol.value("fill", "");
                     table.columns.push_back(std::move(col));
                 }
             }
@@ -21484,7 +22040,7 @@ Schema extract_exec(const sqlift_exec& ex, const std::string& schema_name) {
         if (!pkn.empty() && !pkn[0].empty())
             table.pk_constraint_name = pkn[0][0];
 
-        table.raw_sql = create_table_sql_from_ir(table);
+        table.raw_sql = create_table_sql_from_ir(table, true);
         schema.tables[table.name] = std::move(table);
     }
 

@@ -124,8 +124,19 @@ struct Column {
     std::string collation;
     GeneratedType generated = GeneratedType::Normal;
     std::string generated_expr;
+    // Set by a caller on a column of the desired schema: an expression over
+    // the table as it was, giving each row already there its value when a
+    // migration adds the column. Empty: the rows take the DEFAULT. It is an
+    // instruction, not a property of the column, so neither the comparison
+    // nor the hash sees it.
+    std::string fill;
 
-    bool operator==(const Column&) const = default;
+    bool operator==(const Column& o) const {
+        return name == o.name && type == o.type && notnull == o.notnull &&
+               default_value == o.default_value && pk == o.pk &&
+               collation == o.collation && generated == o.generated &&
+               generated_expr == o.generated_expr;
+    }
 };
 
 struct CheckConstraint {
@@ -1270,16 +1281,60 @@ Schema parse(const std::string& sql) {
 
 namespace {
 
+// Whether a DEFAULT is NULL, which is what a column without one has.
+bool defaults_to_null(const Column& col) {
+    return col.default_value.empty() || to_upper(trim(col.default_value)) == "NULL";
+}
+
+// Whether a DEFAULT, as SQLite reports it (without the brackets an
+// expression was written in), is a literal: a number, string or blob, signed
+// or not, or one word or quoted name, which SQLite reads as a string.
+// CURRENT_TIME, CURRENT_DATE and CURRENT_TIMESTAMP are not. A literal can be
+// written after DEFAULT as it stands; anything else needs its brackets.
+bool is_literal_default(const std::string& text) {
+    std::string s = trim(text);
+    const bool is_signed = !s.empty() && (s[0] == '-' || s[0] == '+');
+    if (is_signed) s = trim(s.substr(1));
+    if (s.empty()) return false;
+
+    if (std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '.') {
+        const bool hex = s.size() > 1 && (s[1] == 'x' || s[1] == 'X');
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (std::isalnum(c) || c == '.' || c == '_') continue;
+            const bool exponent = !hex && (c == '-' || c == '+') && i > 0 &&
+                                  (s[i - 1] == 'e' || s[i - 1] == 'E');
+            if (!exponent) return false;
+        }
+        return true;
+    }
+
+    const auto toks = tokenize(s);
+    if (toks.size() == 2)
+        return toks[0].is("X") && toks[1].kind == Token::String &&
+               toks[0].end == toks[1].begin;
+    if (toks.size() != 1) return false;
+    if (toks[0].kind == Token::String) return true;
+    if (is_signed) return false;
+    if (toks[0].kind == Token::Quoted) return true;
+    return toks[0].kind == Token::Word && !toks[0].is("CURRENT_TIME") &&
+           !toks[0].is("CURRENT_DATE") && !toks[0].is("CURRENT_TIMESTAMP");
+}
+
 // Check if a column can be added via simple ALTER TABLE ADD COLUMN.
-bool can_add_column(const Column& col) {
+bool can_add_column(const Column& col, bool is_pg) {
     // SQLite restrictions on ADD COLUMN:
     // - Cannot be PRIMARY KEY
     // - Must have DEFAULT or allow NULL if NOT NULL
     // - Cannot be a generated column
+    // - To a table with rows, only a DEFAULT that is a constant. A plan does
+    //   not know whether there are rows, and says the same either way.
     if (col.pk != 0) return false;
-    if (col.notnull && col.default_value.empty()) return false;
     if (col.generated != GeneratedType::Normal) return false;
-    return true;
+    if (is_pg) return !(col.notnull && col.default_value.empty());
+    if (col.notnull && defaults_to_null(col)) return false;
+    if (!col.default_value.empty() && !is_literal_default(col.default_value)) return false;
+    return col.fill.empty();
 }
 
 // Extract SQL references: tokenize SQL into identifiers and check against known names.
@@ -1357,7 +1412,7 @@ std::vector<std::string> topo_sort(
 }
 
 // Check if the only difference is columns appended at the end (AddColumn fast path).
-bool is_append_only(const Table& current, const Table& desired) {
+bool is_append_only(const Table& current, const Table& desired, bool is_pg) {
     // All existing columns must be unchanged
     if (desired.columns.size() <= current.columns.size()) return false;
     for (size_t i = 0; i < current.columns.size(); ++i) {
@@ -1375,7 +1430,7 @@ bool is_append_only(const Table& current, const Table& desired) {
     if (current.strict != desired.strict) return false;
     // All new columns must be addable
     for (size_t i = current.columns.size(); i < desired.columns.size(); ++i) {
-        if (!can_add_column(desired.columns[i])) return false;
+        if (!can_add_column(desired.columns[i], is_pg)) return false;
     }
     return true;
 }
@@ -1397,7 +1452,7 @@ bool schema_empty(const Schema& s) {
         && s.triggers.empty() && s.virtual_tables.empty();
 }
 
-std::string create_table_sql_from_ir(const Table& table) {
+std::string create_table_sql_from_ir(const Table& table, bool is_pg) {
     if (!table.raw_sql.empty()) return table.raw_sql;
     std::ostringstream oss;
     oss << "CREATE TABLE " << quote_id(table.name) << " (";
@@ -1407,7 +1462,14 @@ std::string create_table_sql_from_ir(const Table& table) {
         oss << quote_id(col.name);
         if (!col.type.empty()) oss << ' ' << col.type;
         if (col.notnull) oss << " NOT NULL";
-        if (!col.default_value.empty()) oss << " DEFAULT " << col.default_value;
+        // Postgres reports a default ready to write; SQLite, without the
+        // brackets an expression was written in.
+        if (!col.default_value.empty()) {
+            if (is_pg || is_literal_default(col.default_value))
+                oss << " DEFAULT " << col.default_value;
+            else
+                oss << " DEFAULT (" << col.default_value << ")";
+        }
     }
     std::vector<std::string> pk;
     for (const auto& col : table.columns)
@@ -1668,9 +1730,11 @@ std::vector<std::string> rebuild_table_sql(
         }
     }
 
-    // Step 4: Copy data from old table to new (common columns only).
+    // Step 4: Copy data from old table to new (common columns, and new ones
+    // the caller gave a fill). The rest take their DEFAULT, evaluated here.
     // Skip generated columns — they are computed and can't be inserted into.
-    std::vector<std::string> common_cols;
+    std::vector<std::string> common_cols;  // what goes in
+    std::vector<std::string> values;       // and where it comes from
     std::set<std::string> desired_col_names;
     std::set<std::string> generated_col_names;
     for (const auto& col : desired.columns) {
@@ -1682,6 +1746,14 @@ std::vector<std::string> rebuild_table_sql(
         if (desired_col_names.count(col.name) && !generated_col_names.count(col.name))
             common_cols.push_back(quote_id(col.name));
     }
+    values = common_cols;
+    for (const auto& col : desired.columns) {
+        if (col.fill.empty() || col.generated != GeneratedType::Normal ||
+            std::any_of(current.columns.begin(), current.columns.end(),
+                        [&](const Column& c) { return c.name == col.name; })) continue;
+        common_cols.push_back(quote_id(col.name));
+        values.push_back("(" + col.fill + ")");
+    }
     if (!common_cols.empty()) {
         std::ostringstream oss;
         oss << "INSERT INTO " << tmp_name << " (";
@@ -1690,9 +1762,9 @@ std::vector<std::string> rebuild_table_sql(
             oss << common_cols[i];
         }
         oss << ") SELECT ";
-        for (size_t i = 0; i < common_cols.size(); ++i) {
+        for (size_t i = 0; i < values.size(); ++i) {
             if (i > 0) oss << ", ";
-            oss << common_cols[i];
+            oss << values[i];
         }
         oss << " FROM " << tbl_name;
         stmts.push_back(oss.str());
@@ -1860,6 +1932,16 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
     const bool is_pg = current.dialect == "postgres" ||
                        desired.dialect == "postgres";
 
+    if (is_pg) {
+        for (const auto& [name, table] : desired.tables) {
+            for (const auto& col : table.columns) {
+                if (!col.fill.empty())
+                    throw DiffError("column '" + col.name + "' of '" + name +
+                                    "' has a fill, which the Postgres engine does not take");
+            }
+        }
+    }
+
     // Build known names for dependency analysis
     std::set<std::string> known_names;
     for (const auto& [n, _] : current.tables) known_names.insert(n);
@@ -1872,7 +1954,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
     for (const auto& [name, table] : desired.tables) {
         auto it = current.tables.find(name);
         if (it != current.tables.end() && !(it->second == table)) {
-            if (!is_pg && !is_append_only(it->second, table)) {
+            if (!is_pg && !is_append_only(it->second, table, false)) {
                 tables_to_rebuild.insert(name);
             }
         }
@@ -2037,7 +2119,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                 .type = OpType::CreateTable,
                 .object_name = name,
                 .description = "Create table " + name,
-                .sql = {create_table_sql_from_ir(table)},
+                .sql = {create_table_sql_from_ir(table, is_pg)},
                 .destructive = false,
             });
         }
@@ -2120,7 +2202,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
         // (d) New NOT NULL column without DEFAULT.
         for (const auto& col : desired_table.columns) {
             if (cur_col_map.find(col.name) == cur_col_map.end() &&
-                col.notnull && col.default_value.empty() && col.pk == 0) {
+                col.notnull && defaults_to_null(col) && col.pk == 0) {
                 violations.push_back(
                     "new column '" + col.name +
                     "' is NOT NULL without DEFAULT");
@@ -2139,7 +2221,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
 
         if (current_table == desired_table) continue;
 
-        if (is_append_only(current_table, desired_table)) {
+        if (is_append_only(current_table, desired_table, is_pg)) {
             // AddColumn fast path
             for (size_t i = current_table.columns.size();
                  i < desired_table.columns.size(); ++i)
@@ -2591,8 +2673,9 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
     // no-op inside a transaction, so enforcement is switched off before the
     // savepoint opens and restored after it closes; the per-rebuild pragmas
     // in the plan are skipped. When the caller already holds a transaction
-    // the switch cannot take effect and rebuilds run under the caller's
-    // setting.
+    // the switch cannot take effect: dropping the old table would then carry
+    // out ON DELETE CASCADE, SET NULL or SET DEFAULT on the rows that refer
+    // to it, so such a rebuild is refused.
     const char* kFkOff = "PRAGMA foreign_keys=OFF";
     const char* kFkOn = "PRAGMA foreign_keys=ON";
     bool fk_was_on = false;
@@ -2601,6 +2684,24 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         fk_was_on = fk_query.step() && fk_query.column_int(0) != 0;
     }
     auto run = [&](const char* sql) { Statement st(db, sql); st.step(); };
+    if (fk_was_on && plan.has_rebuild_operations() && !sqlite3_get_autocommit(db)) {
+        for (const auto& op : plan.operations()) {
+            if (!op.requires_rebuild) continue;
+            for (const auto& [name, table] : current.tables) {
+                if (to_upper(name) == to_upper(op.object_name)) continue;
+                for (const auto& fk : table.foreign_keys) {
+                    if (to_upper(fk.to_table) != to_upper(op.object_name) ||
+                        fk.on_delete == "NO ACTION" || fk.on_delete == "RESTRICT") continue;
+                    throw ApplyError(
+                        "Cannot rebuild '" + op.object_name + "' (" + op.description +
+                        ") inside a transaction with foreign keys on: dropping the old "
+                        "table would apply ON DELETE " + fk.on_delete + " to the rows of '" +
+                        name + "' that refer to it. Migrate outside the transaction, or "
+                        "with PRAGMA foreign_keys=OFF set before it.");
+                }
+            }
+        }
+    }
     if (fk_was_on && plan.has_rebuild_operations()) run(kFkOff);
     auto restore_fk = [&] {
         try { run(fk_was_on ? kFkOn : kFkOff); } catch (...) {}
@@ -2928,6 +3029,7 @@ std::string schema_to_json(const Schema& schema) {
             jcol["collation"] = col.collation;
             jcol["generated"] = static_cast<int>(col.generated);
             jcol["generated_expr"] = col.generated_expr;
+            if (!col.fill.empty()) jcol["fill"] = col.fill;
             jcols.push_back(std::move(jcol));
         }
 
@@ -3050,6 +3152,7 @@ Schema schema_from_json(const std::string& json_str) {
                     col.collation = jcol.value("collation", "");
                     col.generated = static_cast<GeneratedType>(jcol.value("generated", 0));
                     col.generated_expr = jcol.value("generated_expr", "");
+                    col.fill = jcol.value("fill", "");
                     table.columns.push_back(std::move(col));
                 }
             }
@@ -3356,7 +3459,7 @@ Schema extract_exec(const sqlift_exec& ex, const std::string& schema_name) {
         if (!pkn.empty() && !pkn[0].empty())
             table.pk_constraint_name = pkn[0][0];
 
-        table.raw_sql = create_table_sql_from_ir(table);
+        table.raw_sql = create_table_sql_from_ir(table, true);
         schema.tables[table.name] = std::move(table);
     }
 

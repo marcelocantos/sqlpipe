@@ -80,12 +80,11 @@ int sqldeep_register_sqlite(sqlite3* db);
 // Auto-synced from vendor/include/sqlift.h by scripts/bundle-deps.sh —
 // do not edit this block by hand.
 
-#define SQLIFT_VERSION "0.19.0"
+#define SQLIFT_VERSION "0.20.0"
 #define SQLIFT_VERSION_MAJOR 0
-#define SQLIFT_VERSION_MINOR 19
+#define SQLIFT_VERSION_MINOR 20
 #define SQLIFT_VERSION_PATCH 0
 
-#include <exception>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -174,6 +173,7 @@ sqlift_db* sqlift_db_wrap(sqlite3* handle);
 
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <map>

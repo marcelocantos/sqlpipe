@@ -1,0 +1,610 @@
+// Copyright 2026 The sqlpipe Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Schema changes under a running Master and Replica (🎯T155.1).
+//
+// The Master sends what a SQLite session recorded. A session records rows
+// written, by table name, and nothing of a schema change: rows that a DROP
+// TABLE, a rebuild or a dropped column took with it are in no changeset, and
+// some changes leave the session unable to answer at all. The rule tested
+// here: when a schema change may have come between the rows and the session,
+// every replica compares again, and what was captured for other tables still
+// arrives.
+#include <doctest.h>
+#include <sqlpipe.h>
+
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sqlite3.h>
+#include <string>
+#include <vector>
+
+using namespace sqlpipe;
+
+namespace sqlpipe::detail {
+bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
+                         const std::set<std::string>* filter,
+                         const LogCallback& on_log);
+}
+
+namespace {
+
+struct DB {
+    sqlite3* db = nullptr;
+    explicit DB(const std::string& path = ":memory:") { sqlite3_open(path.c_str(), &db); }
+    DB(const DB&) = delete;
+    ~DB() { sqlite3_close(db); }
+    operator sqlite3*() const { return db; }
+    void exec(const std::string& sql) {
+        char* err = nullptr;
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err) != SQLITE_OK) {
+            std::string msg = err ? err : "error";
+            sqlite3_free(err);
+            throw std::runtime_error(msg + ": " + sql);
+        }
+    }
+    std::string text(const std::string& sql) const {
+        std::string out;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            return std::string("<") + sqlite3_errmsg(db) + ">";
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            for (int i = 0; i < sqlite3_column_count(stmt); ++i) {
+                auto* t = sqlite3_column_text(stmt, i);
+                out += std::string(i ? "|" : "") + (t ? reinterpret_cast<const char*>(t) : "NULL");
+            }
+            out += "\n";
+        }
+        sqlite3_finalize(stmt);
+        return out;
+    }
+    /// Every row of every table of the application's.
+    std::string all() const {
+        std::string out, names = text("SELECT name FROM sqlite_master WHERE type = 'table' AND "
+                                      "name NOT GLOB '_sql*' AND name NOT GLOB 'sqlite_*' ORDER BY name");
+        for (std::size_t at = 0; at < names.size();) {
+            auto end = names.find('\n', at);
+            auto name = names.substr(at, end - at);
+            out += name + ":\n" + text("SELECT * FROM \"" + name + "\" ORDER BY rowid");
+            at = end + 1;
+        }
+        return out;
+    }
+};
+
+/// A Master and a Replica of it, with every message through the wire format.
+struct Link {
+    Master*  master;
+    Replica* replica;
+    int      rounds = 0;
+    /// Called before the master is given the replica's row hashes.
+    std::function<void()> mid_round;
+
+    static Message wire(const Message& m) { return deserialize(serialize(m)); }
+    void to_replica(const std::vector<OutMessage>& down) {
+        std::deque<Message> queue;
+        for (auto& m : down) queue.push_back(wire(m.msg));
+        for (int steps = 0; !queue.empty(); ++steps) {
+            REQUIRE(steps < 200);
+            auto msg = std::move(queue.front());
+            queue.pop_front();
+            for (auto& up : replica->handle_message(msg).messages) {
+                if (std::holds_alternative<BucketHashesMsg>(up.msg)) ++rounds;
+                if (std::holds_alternative<RowHashesMsg>(up.msg) && mid_round) {
+                    std::exchange(mid_round, nullptr)();
+                }
+                for (auto& m : master->handle_message(wire(up.msg))) queue.push_back(wire(m.msg));
+            }
+        }
+    }
+    void converge() {
+        for (auto& up : replica->converge()) {
+            ++rounds;
+            to_replica(master->handle_message(wire(up.msg)));
+        }
+    }
+    void flush() { to_replica(master->flush()); }
+};
+
+LogCallback keep_errors(std::string& to) {
+    return [&to](LogLevel l, std::string_view m) {
+        if (l == LogLevel::Error || l == LogLevel::Warn) to += std::string(m) + "\n";
+    };
+}
+
+const std::string kTables =
+    "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT);"
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, y TEXT);"
+    "CREATE INDEX t_x ON t (x);"
+    "CREATE TABLE z (id INTEGER PRIMARY KEY, v TEXT);";
+const std::string kT = "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, y TEXT)";
+const std::string kRows =
+    "INSERT INTO a VALUES (1, 'a1'); INSERT INTO z VALUES (1, 'z1');"
+    "INSERT INTO t VALUES (1, 'x1', 'y1'), (2, 'x2', 'y2'), (3, 'x3', 'y3');";
+
+struct Change {
+    std::string name;
+    std::string sql;
+    /// The tables end as they began, so nothing about the schema says so.
+    bool same = false;
+};
+
+const std::vector<Change> kChanges = {
+    {"drop a column", "ALTER TABLE t DROP COLUMN y"},
+    {"drop the table", "DROP TABLE t"},
+    {"drop and make again", "DROP TABLE t; " + kT + "; CREATE INDEX t_x ON t (x)", true},
+    {"drop and make again with rows",
+     "DROP TABLE t; " + kT + "; CREATE INDEX t_x ON t (x); INSERT INTO t VALUES (2, 'new', 'new')", true},
+    {"drop and make again as something else",
+     "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, w INTEGER, x TEXT); INSERT INTO t VALUES (9, 9, '9')"},
+    {"replace by a rename",
+     "CREATE TABLE n (id INTEGER PRIMARY KEY, x TEXT, y TEXT); INSERT INTO n SELECT id, x || '!', y FROM t WHERE id <> 1;"
+     "DROP TABLE t; ALTER TABLE n RENAME TO t; CREATE INDEX t_x ON t (x)", true},
+    {"A to B to A by column",
+     "ALTER TABLE t DROP COLUMN y; ALTER TABLE t ADD COLUMN y TEXT", true},
+    {"A to B to A by table",
+     "ALTER TABLE t RENAME TO other; " + kT + "; INSERT INTO t VALUES (7, '7', '7');"
+     "DROP TABLE t; DROP INDEX t_x; ALTER TABLE other RENAME TO t; CREATE INDEX t_x ON t (x);"
+     "DELETE FROM t WHERE id = 3", true},
+    {"drop and make again, then a new table",
+     "DROP TABLE z; CREATE TABLE z (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO z VALUES (5, 'z5');"
+     "CREATE TABLE extra (id INTEGER PRIMARY KEY)"},
+    {"every table made again in the old order",
+     "DROP TABLE a; DROP TABLE t; DROP TABLE z;" + kTables + "INSERT INTO a VALUES (4, 'a4')", true},
+    {"rename the table", "ALTER TABLE t RENAME TO t2"},
+    {"rename a column", "ALTER TABLE t RENAME COLUMN y TO yy"},
+    {"add a column", "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'w'; INSERT INTO t VALUES (8, '8', '8', '8')"},
+    {"add a column with an expression default",
+     "CREATE TABLE n (id INTEGER PRIMARY KEY, x TEXT, y TEXT, w TEXT NOT NULL DEFAULT (lower('W')));"
+     "INSERT INTO n (id, x, y) SELECT * FROM t; DROP TABLE t; ALTER TABLE n RENAME TO t; CREATE INDEX t_x ON t (x)"},
+    {"add a generated column", "ALTER TABLE t ADD COLUMN g TEXT AS (x || y); UPDATE t SET x = 'g' WHERE id = 2"},
+    {"make a column generated",
+     "CREATE TABLE n (id INTEGER PRIMARY KEY, x TEXT, y TEXT AS (x || '?') STORED);"
+     "INSERT INTO n (id, x) SELECT id, x FROM t; DROP TABLE t; ALTER TABLE n RENAME TO t; CREATE INDEX t_x ON t (x)"},
+    {"a trigger that writes another table",
+     "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO a (v) VALUES (new.x); END; INSERT INTO t VALUES (8, 'tr', '')"},
+    {"undone: a column added and written in a savepoint",
+     "SAVEPOINT s; ALTER TABLE t ADD COLUMN w TEXT; INSERT INTO t VALUES (8, '8', '8', '8'); ROLLBACK TO s; RELEASE s", true},
+    {"undone: a column dropped and written in a transaction",
+     "BEGIN; ALTER TABLE t DROP COLUMN y; UPDATE t SET x = 'no' WHERE id = 1; ROLLBACK", true},
+    {"undone: the table made again in a transaction",
+     "BEGIN; DROP TABLE t; CREATE TABLE t (id TEXT, k INTEGER PRIMARY KEY); INSERT INTO t VALUES ('q', 1); ROLLBACK", true},
+    {"undone, then done",
+     "BEGIN; DROP TABLE t; ROLLBACK; DROP TABLE t; " + kT + "; CREATE INDEX t_x ON t (x)", true},
+};
+
+/// What was captured before the schema changed.
+const std::vector<std::pair<std::string, std::string>> kCaptured = {
+    {"nothing", ""},
+    {"an insert, deleted again", "INSERT INTO t VALUES (4, '4', '4'); DELETE FROM t WHERE id = 4;"},
+    {"every kind of write", "INSERT INTO t VALUES (4, '4', '4'); UPDATE t SET y = 'u' WHERE id = 1; DELETE FROM t WHERE id = 2;"},
+};
+
+ReplicaConfig adopting(std::string* log = nullptr) {
+    ReplicaConfig c;
+    c.schema_policy = SchemaPolicy::Adopt;
+    if (log) c.on_log = keep_errors(*log);
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("schema change: between two flushes, whatever was captured, the replica ends with the master's rows") {
+    for (const auto& change : kChanges) {
+        for (const auto& [what, captured] : kCaptured) {
+            // A master and what it says are the same whatever hash cache
+            // each side keeps; the other table's change must arrive too.
+            CAPTURE(change.name);
+            CAPTURE(what);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            std::string log;
+            Master master(m, {});
+            Replica replica(r, adopting(&log));
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            REQUIRE(r.all() == m.all());
+            m.exec(captured);
+            m.exec("UPDATE a SET v = 'other table' WHERE id = 1");
+            m.exec(change.sql);
+            m.exec("INSERT INTO a (v) VALUES ('after')");
+            CHECK_NOTHROW(link.flush());
+            CAPTURE(log);
+            CAPTURE(m.all());
+            CAPTURE(r.all());
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(replica.current_seq() == master.current_seq());
+            CHECK(r.all() == m.all());
+            // And from there on, as ever: by changeset, with no round.
+            const int before = link.rounds;
+            m.exec("INSERT INTO a (v) VALUES ('later')");
+            CHECK_NOTHROW(link.flush());
+            CHECK(r.all() == m.all());
+            CHECK(replica.current_seq() == master.current_seq());
+            CHECK(link.rounds == before);
+        }
+    }
+}
+
+TEST_CASE("schema change: across a restart of the master, and of both") {
+    for (const auto& change : kChanges) {
+        for (bool both : {false, true}) {
+            CAPTURE(change.name);
+            CAPTURE(both);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            std::string log;
+            auto master = std::make_unique<Master>(m, MasterConfig{});
+            auto replica = std::make_unique<Replica>(r, adopting(&log));
+            Link link{master.get(), replica.get(), 0, {}};
+            link.converge();
+            m.exec("INSERT INTO t VALUES (4, '4', '4'); INSERT INTO a (v) VALUES ('before')");
+            master.reset();
+            m.exec(change.sql);
+            master = std::make_unique<Master>(m, MasterConfig{});
+            if (both) {
+                replica.reset();
+                replica = std::make_unique<Replica>(r, adopting(&log));
+            }
+            link.master = master.get();
+            link.replica = replica.get();
+            link.converge();
+            m.exec("INSERT INTO a (v) VALUES ('after')");
+            link.flush();
+            CAPTURE(log);
+            CHECK(replica->state() == Replica::State::Live);
+            CHECK(replica->current_seq() == master->current_seq());
+            CHECK(r.all() == m.all());
+        }
+    }
+}
+
+TEST_CASE("schema change: in the middle of a round") {
+    for (const auto& change : kChanges) {
+        CAPTURE(change.name);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(kTables + kRows);
+        // One bucket differs, so the round asks for that one alone. What the
+        // change does to the others, no row hash will say.
+        r.exec("UPDATE a SET v = 'stale'");
+        std::string log;
+        Master master(m, {});
+        Replica replica(r, adopting(&log));
+        Link link{&master, &replica, 0, {}};
+        link.mid_round = [&] {
+            m.exec("UPDATE t SET x = 'since' WHERE id = 2");
+            m.exec(change.sql);
+        };
+        CHECK_NOTHROW(link.converge());
+        CAPTURE(log);
+        CHECK(replica.state() == Replica::State::Live);
+        // The master did not have to be flushed for the round to be right.
+        CHECK(r.all() == m.all());
+        CHECK_NOTHROW(link.flush());
+        CHECK(r.all() == m.all());
+        CHECK(replica.current_seq() == master.current_seq());
+    }
+}
+
+TEST_CASE("schema change: made by another connection") {
+    const char* path = "test_schema_change_other.db";
+    for (bool resync : {true, false}) {
+        for (const auto& change : kChanges) {
+            CAPTURE(change.name);
+            CAPTURE(resync);
+            std::remove(path);
+            {
+                DB m(path), other(path), r;
+                for (auto* db : {&m, &r}) db->exec(kTables);
+                m.exec(kRows);
+                std::string log;
+                MasterConfig config;
+                config.resync_on_foreign_commit = resync;
+                Master master(m, config);
+                Replica replica(r, adopting(&log));
+                Link link{&master, &replica, 0, {}};
+                link.converge();
+                m.exec("INSERT INTO t VALUES (4, '4', '4'); DELETE FROM t WHERE id = 4");
+                // Its schema alone, so only the schema can tell the master.
+                other.exec(change.sql);
+                CHECK_NOTHROW(link.flush());
+                CAPTURE(log);
+                CHECK(replica.state() == Replica::State::Live);
+                CHECK(replica.current_seq() == master.current_seq());
+                // A schema change by another connection is always noticed.
+                // Rows it wrote are only looked for when the master is told
+                // to, and a new trigger touches none itself.
+                if (resync || change.name != "a trigger that writes another table") {
+                    CHECK(r.all() == m.all());
+                }
+            }
+            std::remove(path);
+        }
+    }
+}
+
+TEST_CASE("schema change: to tables a channel does not carry costs it nothing") {
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    m.exec(kRows);
+    MasterConfig out;
+    out.table_filter = std::set<std::string>{"a", "t"};
+    ReplicaConfig in = adopting();
+    in.table_filter = out.table_filter;
+    Master master(m, out);
+    Replica replica(r, in);
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    for (std::string sql : {"CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+                            "CREATE INDEX u_v ON u (v)", "CREATE VIEW w AS SELECT * FROM t",
+                            "ALTER TABLE u ADD COLUMN more TEXT", "DROP TABLE u",
+                            "ALTER TABLE z RENAME TO z2",
+                            // Of a table it carries, but not of its rows.
+                            "CREATE INDEX t_y ON t (y)", "DROP INDEX t_y",
+                            "CREATE TABLE u (id INTEGER PRIMARY KEY); CREATE TABLE u2 (id INTEGER PRIMARY KEY); "
+                            "CREATE INDEX u2_i ON u2 (id)",
+                            "CREATE TABLE u3 (id INTEGER PRIMARY KEY); ALTER TABLE u2 ADD COLUMN w TEXT"}) {
+        CAPTURE(sql);
+        const int before = link.rounds;
+        const auto seq = master.current_seq();
+        m.exec("INSERT INTO t (x) VALUES ('x')");
+        m.exec(sql);
+        m.exec("UPDATE t SET y = 'y' WHERE id = 1");
+        link.flush();
+        CHECK(link.rounds == before);
+        CHECK(master.current_seq() == seq + 1);
+        CHECK(r.text("SELECT * FROM t") == m.text("SELECT * FROM t"));
+    }
+}
+
+TEST_CASE("schema change: inside the caller's transaction, whichever way it ends") {
+    for (const char* end : {"COMMIT", "ROLLBACK"}) {
+        CAPTURE(end);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(kTables);
+        m.exec(kRows);
+        Master master(m, {});
+        Replica replica(r, adopting());
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        m.exec("BEGIN; ALTER TABLE t DROP COLUMN y");
+        // Asked for the schema while it may still be undone.
+        (void)master.schema_version();
+        m.exec(end);
+        if (std::string(end) == "ROLLBACK") {
+            // The same count of changes, and another one.
+            m.exec("ALTER TABLE t ADD COLUMN w TEXT");
+        }
+        m.exec("INSERT INTO t (id, x) VALUES (6, '6')");
+        link.flush();
+        CHECK(replica.schema_version() == master.schema_version());
+        CHECK(r.all() == m.all());
+    }
+}
+
+// ── Adopting a schema more than once ────────────────────────────────
+
+namespace {
+
+const std::string kV1 = "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT);";
+const std::string kV2 = "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, y TEXT);";
+/// A column in the middle, so that SQLite needs the table rebuilt.
+const std::string kV3 = "CREATE TABLE t (id INTEGER PRIMARY KEY, w TEXT, x TEXT, y TEXT);";
+
+/// Adopt `sql`, for the tables in `filter` or for all. What went wrong, or "".
+std::string adopt(sqlite3* db, const std::string& sql, std::optional<std::set<std::string>> filter) {
+    std::string log;
+    const bool ok = detail::auto_migrate_schema(db, sql, filter ? &*filter : nullptr, keep_errors(log));
+    return ok ? "" : log.empty() ? "failed and did not say why" : log;
+}
+
+std::string columns(const DB& db, const std::string& table) {
+    return db.text("SELECT group_concat(name) FROM pragma_table_info('" + table + "')");
+}
+
+}  // namespace
+
+TEST_CASE("schema change: what is done to a table the channel does not carry is no drift") {
+    struct Local { std::string name, first, then; };
+    const std::vector<Local> locals = {
+        {"a table made", "", "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO mine VALUES (1, 'v')"},
+        {"a table altered", "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO mine VALUES (1, 'v')",
+         "ALTER TABLE mine ADD COLUMN w TEXT DEFAULT 'w'"},
+        {"a table dropped", "CREATE TABLE mine (id INTEGER PRIMARY KEY)", "DROP TABLE mine"},
+        {"a table with no key", "", "CREATE TABLE mine (v TEXT); INSERT INTO mine VALUES ('v')"},
+        {"an index", "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT)", "CREATE INDEX mine_v ON mine (v)"},
+        {"a view of the table", "", "CREATE VIEW seen AS SELECT id, x FROM t"},
+        {"a trigger that reads the table", "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT)",
+         "CREATE TRIGGER mine_ai AFTER INSERT ON mine BEGIN UPDATE mine SET v = (SELECT max(x) FROM t) WHERE id = new.id; END"},
+        {"a table that refers to it", "",
+         "CREATE TABLE mine (id INTEGER PRIMARY KEY, t INTEGER REFERENCES t (id) ON DELETE CASCADE); INSERT INTO mine VALUES (1, 1)"},
+        {"a full-text index", "", "CREATE VIRTUAL TABLE mine USING fts5 (v); INSERT INTO mine VALUES ('v')"},
+        {"a table WITHOUT ROWID", "", "CREATE TABLE mine (k TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO mine VALUES ('k')"},
+    };
+    const std::set<std::string> only{"t"};
+    for (const auto& local : locals) {
+        // By a first adoption that had something to do, and one that had not.
+        for (bool had_it : {false, true}) {
+            for (bool in_transaction : {false, true}) {
+                CAPTURE(local.name);
+                CAPTURE(had_it);
+                CAPTURE(in_transaction);
+                DB db;
+                try { db.exec("CREATE VIRTUAL TABLE probe USING fts5 (v); DROP TABLE probe"); }
+                catch (const std::exception&) { if (local.name == "a full-text index") continue; }
+                db.exec("PRAGMA foreign_keys = ON");
+                db.exec(local.first);
+                if (had_it) db.exec(kV1);
+                REQUIRE(adopt(db, kV1, only) == "");
+                db.exec("INSERT INTO t VALUES (1, 'x1')");
+                db.exec(local.then);
+                auto others = [&] {
+                    return db.text("SELECT type, name, sql FROM sqlite_master WHERE tbl_name <> 't' AND "
+                                   "name NOT GLOB '_sql*' AND name NOT GLOB 'sqlite_*' ORDER BY type, name");
+                };
+                const auto before = others();
+                const auto rows = db.text("SELECT * FROM mine");
+                // Rebuilding a table others refer to with ON DELETE takes
+                // foreign keys off, which SQLite does not do in a transaction.
+                const bool stuck = in_transaction && local.name == "a table that refers to it";
+                for (const auto& [next, want] : {std::pair{kV2, "id,x,y\n"}, {kV3, "id,w,x,y\n"}}) {
+                    if (in_transaction) db.exec("BEGIN");
+                    const auto why = adopt(db, next, only);
+                    if (in_transaction) db.exec("COMMIT");
+                    if (stuck && next == kV3) {
+                        CHECK(why.find("mine") != std::string::npos);
+                        CHECK(columns(db, "t") == "id,x,y\n");
+                    } else {
+                        CHECK(why == "");
+                        CHECK(columns(db, "t") == want);
+                    }
+                    CHECK(others() == before);
+                    CHECK(db.text("SELECT * FROM mine") == rows);
+                    CHECK(db.text("SELECT id, x FROM t") == "1|x1\n");
+                    CHECK(db.text("PRAGMA foreign_keys") == "1\n");
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("schema change: channels that share a database adopt in any order") {
+    DB db;
+    const std::set<std::string> a{"t"}, b{"u"};
+    const std::string u1 = "CREATE TABLE u (id INTEGER PRIMARY KEY);";
+    const std::string u2 = "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX u_v ON u (v);";
+    CHECK(adopt(db, kV1, a) == "");
+    CHECK(adopt(db, u1, b) == "");
+    db.exec("CREATE TABLE mine (id INTEGER PRIMARY KEY)");
+    CHECK(adopt(db, kV2, a) == "");
+    CHECK(adopt(db, u2, b) == "");
+    CHECK(adopt(db, kV3, a) == "");
+    // A table goes over to the other channel, and is known there still.
+    db.exec("CREATE TABLE mine2 (id INTEGER PRIMARY KEY); ALTER TABLE t ADD COLUMN here TEXT");
+    CHECK(adopt(db, kV2 + u2, std::set<std::string>{"t", "u"}).find("'t'") != std::string::npos);
+    CHECK(columns(db, "t") == "id,w,x,y,here\n");
+}
+
+TEST_CASE("schema change: a carried table changed here is still refused, by name, and nothing is undone") {
+    for (std::string drift : {"ALTER TABLE t ADD COLUMN here TEXT", "CREATE INDEX t_here ON t (x)",
+                              "CREATE TRIGGER t_here AFTER INSERT ON t BEGIN SELECT 1; END",
+                              "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)"}) {
+        for (bool filtered : {true, false}) {
+            CAPTURE(drift);
+            CAPTURE(filtered);
+            DB db;
+            auto only = filtered ? std::optional(std::set<std::string>{"t"}) : std::nullopt;
+            REQUIRE(adopt(db, kV1, only) == "");
+            db.exec(drift);
+            const auto before = db.text("SELECT name, sql FROM sqlite_master ORDER BY name");
+            const auto why = adopt(db, kV2, only);
+            CHECK(why.find("drift") != std::string::npos);
+            CHECK(why.find("'t'") != std::string::npos);
+            CHECK(db.text("SELECT name, sql FROM sqlite_master ORDER BY name") == before);
+            // Again, and the same: being refused does not clear it.
+            CHECK(adopt(db, kV2, only) == why);
+        }
+    }
+    // Dropped here: there is nothing to undo, and it comes back.
+    DB db;
+    REQUIRE(adopt(db, kV1, std::set<std::string>{"t"}) == "");
+    db.exec("DROP TABLE t; CREATE TABLE mine (id INTEGER PRIMARY KEY)");
+    CHECK(adopt(db, kV2, std::set<std::string>{"t"}) == "");
+    CHECK(columns(db, "t") == "id,x,y\n");
+}
+
+TEST_CASE("schema change: a replica of every table keeps what cannot be replicated, and names what can") {
+    DB db;
+    REQUIRE(adopt(db, kV1 + "CREATE VIEW s AS SELECT x FROM t;", std::nullopt) == "");
+    db.exec("CREATE TABLE log (line TEXT); INSERT INTO log VALUES ('kept')");
+    db.exec("CREATE VIEW mine AS SELECT id FROM t");
+    CHECK(adopt(db, kV3 + "CREATE VIEW s AS SELECT x, y FROM t;", std::nullopt) == "");
+    CHECK(columns(db, "t") == "id,w,x,y\n");
+    CHECK(columns(db, "s") == "x,y\n");
+    CHECK(db.text("SELECT * FROM log") == "kept\n");
+    CHECK(columns(db, "mine") == "id\n");
+    // The master drops its view, and the one here stays.
+    CHECK(adopt(db, kV3 + "CREATE INDEX t_w ON t (w);", std::nullopt) == "");
+    CHECK(columns(db, "s") == "NULL\n");
+    CHECK(columns(db, "mine") == "id\n");
+    // A table with a key is one it would take from the master, who has none:
+    // it is not thrown away for that.
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO notes VALUES (1, 'only copy')");
+    CHECK(adopt(db, kV2, std::nullopt).find("'notes'") != std::string::npos);
+    CHECK(db.text("SELECT v FROM notes") == "only copy\n");
+    CHECK(columns(db, "t") == "id,w,x,y\n");
+}
+
+TEST_CASE("schema change: an adoption that fails leaves the schema and its record, and works when its cause is gone") {
+    DB db;
+    const std::set<std::string> only{"t"};
+    REQUIRE(adopt(db, kV2, only) == "");
+    db.exec("INSERT INTO t VALUES (1, 'same', ''), (2, 'same', ''); CREATE TABLE mine (id INTEGER PRIMARY KEY)");
+    const auto before = db.text("SELECT name, sql FROM sqlite_master ORDER BY name");
+    const auto kept = db.text("SELECT * FROM _sqlpipe_meta ORDER BY key");
+    const std::string next = kV3 + "CREATE UNIQUE INDEX t_one ON t (x);";
+    CHECK(adopt(db, next, only).find("t_one") != std::string::npos);
+    CHECK(db.text("SELECT name, sql FROM sqlite_master ORDER BY name") == before);
+    CHECK(db.text("SELECT * FROM _sqlpipe_meta ORDER BY key") == kept);
+    CHECK(sqlite3_get_autocommit(db) != 0);
+    db.exec("DELETE FROM t WHERE id = 2");
+    CHECK(adopt(db, next, only) == "");
+    CHECK(columns(db, "t") == "id,w,x,y\n");
+}
+
+TEST_CASE("schema change: a store v0.42 adopted into, with a table made since, adopts again") {
+    DB db;
+    const std::set<std::string> only{"t"};
+    REQUIRE(adopt(db, kV1, only) == "");
+    db.exec("DELETE FROM _sqlpipe_meta WHERE key GLOB 'adopted*'");
+    db.exec("CREATE TABLE mine (id INTEGER PRIMARY KEY)");
+    CHECK(adopt(db, kV2, only) == "");
+    CHECK(columns(db, "t") == "id,x,y\n");
+}
+
+TEST_CASE("schema change: a running replica adopts each version, whatever the application makes in between") {
+    DB m, r;
+    m.exec(kTables + kRows);
+    MasterConfig out;
+    out.table_filter = std::set<std::string>{"a", "t"};
+    std::string log;
+    ReplicaConfig in = adopting(&log);
+    in.table_filter = out.table_filter;
+    Master master(m, out);
+    Replica replica(r, in);
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    for (int n = 0; n < 4; ++n) {
+        CAPTURE(n);
+        const auto c = std::to_string(n);
+        r.exec("CREATE TABLE local" + c + " (id INTEGER PRIMARY KEY); INSERT INTO local" + c + " VALUES (1)");
+        m.exec("ALTER TABLE t ADD COLUMN c" + c + " TEXT DEFAULT 'd'; INSERT INTO t (x) VALUES ('" + c + "')");
+        link.flush();
+        CAPTURE(log);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(r.text("SELECT * FROM t") == m.text("SELECT * FROM t"));
+        CHECK(r.text("SELECT * FROM local" + c) == "1\n");
+    }
+}
+
+TEST_CASE("schema change: a master that names no index, view or trigger costs the replica none of its own") {
+    // One on protocol 7 sends its tables only, and one that has none reads
+    // the same. The table is rebuilt, and what stands on it with it.
+    DB db;
+    db.exec(kV2 + "CREATE INDEX t_x ON t (x); CREATE INDEX t_y ON t (y); CREATE VIEW s AS SELECT x FROM t;"
+            "CREATE TABLE seen (id INTEGER PRIMARY KEY, x TEXT);"
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO seen (x) VALUES (new.x); END");
+    CHECK(adopt(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, w TEXT, x TEXT);", std::set<std::string>{"t"}) == "");
+    CHECK(columns(db, "t") == "id,w,x\n");
+    CHECK(db.text("SELECT name FROM sqlite_master WHERE name GLOB 't_*' ORDER BY name") == "t_ai\nt_x\n");
+    db.exec("INSERT INTO t (x) VALUES ('new')");
+    CHECK(db.text("SELECT x FROM s") == "new\n");
+    CHECK(db.text("SELECT x FROM seen") == "new\n");
+}

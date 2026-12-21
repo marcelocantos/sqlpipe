@@ -311,9 +311,6 @@ struct Node {
                     break;
                 }
                 std::set<std::string> one{t};
-                // v0.42.0 refuses to migrate one table once any other has
-                // been altered by hand ("schema drift"): forget the record.
-                try { db.exec("DELETE FROM _sqlift_state"); } catch (const std::exception&) {}
                 detail::auto_migrate_schema(db, want, &one, [&](LogLevel l, std::string_view w) {
                     if (l == LogLevel::Error) why = w.substr(0, 160);
                 });
@@ -368,21 +365,6 @@ struct Node {
         for (char c : in.at(s).must) v.push_back(static_cast<std::uint8_t>(c));
         return v;
     }
-    /// v0.42.0: a column or table dropped under rows its capture session has
-    /// seen leaves a Master unable to read that session, for good. A new one
-    /// marks its sequence, so replicas compare: what the fix would do.
-    template <typename Call>
-    std::vector<OutMessage> asking(const std::string& s, Call call) {
-        try {
-            return call(*out[s].master);
-        } catch (const Error&) {
-            ++reopened;
-            out[s].master.reset();
-            open_masters();
-            return call(*out[s].master);
-        }
-    }
-    int reopened = 0;
     Packets connect() {
         sys_in->reset();
         auto send = converge(kSys);
@@ -398,7 +380,7 @@ struct Node {
         state();
         open_masters();
         auto send = pack(kSys, false, sys_out->flush());
-        for (auto& [s, m] : out) add(send, pack(s, false, asking(s, [](Master& to) { return to.flush(); })));
+        for (auto& [s, m] : out) add(send, pack(s, false, m.master->flush()));
         return send;
     }
     Packets recv(const Packet& p) {
@@ -420,7 +402,7 @@ struct Node {
                 }
                 b->schema_version = o.master->schema_version();
             }
-            return pack(p.channel, false, asking(p.channel, [&](Master& to) { return to.handle_message(msg); }));
+            return pack(p.channel, false, o.master->handle_message(msg));
         }
         if (p.channel == kSys) {
             auto send = pack(kSys, true, sys_in->handle_message(p.msg).messages);
@@ -874,7 +856,7 @@ TEST_CASE("system channel: a trigger or foreign key that leaves its schema can b
 
 namespace {
 
-struct Tally { int changes = 0; int early = 0; int reopened = 0; };
+struct Tally { int changes = 0; int early = 0; };
 
 /// Random writes and schema changes in two schemas on a hub, a pipe per
 /// channel with no order between them, losses, cut links and restarts.
@@ -994,7 +976,6 @@ std::string random_run(unsigned seed, Fault fault, Tally* tally = nullptr) {
     for (int n = 0; link.step(0); look()) if (++n > 1000) return "never settles";
     link.connect();
     for (int n = 0; link.step(0); look()) if (++n > 1000) return "never settles";
-    if (tally) tally->reopened += hub.reopened;
     if (!broken.empty()) return broken;
     for (std::string s : {"a", "b"}) {
         if (!pad.live(s)) return s + " is not live: " + pad.why(s);
@@ -1031,8 +1012,7 @@ TEST_CASE("system channel: random schema changes, writes, losses and restarts co
         }
         REQUIRE_MESSAGE(wrong == "", "seed " << seed << ": " << wrong);
     }
-    MESSAGE("schema changes: " << tally.changes << "; steps spent waiting for a definition: " << tally.early
-            << "; masters reopened after a drop: " << tally.reopened);
+    MESSAGE("schema changes: " << tally.changes << "; steps spent waiting for a definition: " << tally.early);
     CHECK(tally.early > 0);
 }
 
@@ -1150,7 +1130,11 @@ TEST_CASE("parameter default: one definition on every side, and rows keep the se
     CHECK(mac.dump("log") == "1|fold|a|\n2|fold|b|\n100|mac|mine|\n");
 }
 
-TEST_CASE("parameter default: what sqlift does today with one added to a table that has rows") {
+TEST_CASE("parameter default: adopting one added to a table that has rows gives them this device's value") {
+    // Wherever the column stands. An adoption knows only the definition, and
+    // the definition says "whoever writes the row": so the Fold's row reads
+    // as written on the Mac until a round brings the master's. The value the
+    // rows ought to get is sqlift's `fill` for whoever plans the migration.
     for (bool last : {true, false}) {
         CAPTURE(last);
         DB hub;
@@ -1159,25 +1143,12 @@ TEST_CASE("parameter default: what sqlift does today with one added to a table t
         hub.exec("CREATE TABLE log (id INTEGER PRIMARY KEY, who TEXT, v TEXT);"
                  "INSERT INTO log VALUES (1, 'fold', 'a')");
         const std::string added = "site TEXT NOT NULL DEFAULT (sqlpipe_param('site'))";
-        std::string why;
         std::set<std::string> one{"log"};
-        const bool ok = detail::auto_migrate_schema(hub,
+        CHECK(detail::auto_migrate_schema(hub,
             "CREATE TABLE log (id INTEGER PRIMARY KEY, " +
                 (last ? "who TEXT, v TEXT, " + added : added + ", who TEXT, v TEXT") + ");",
-            &one, [&](LogLevel l, std::string_view w) { if (l == LogLevel::Error) why = w; });
-        if (last) {
-            // As the last column it takes the ADD COLUMN road, which SQLite
-            // refuses (and sqlift writes the default without the brackets an
-            // expression needs). Nothing is changed.
-            CHECK_FALSE(ok);
-            CHECK(why.find("Add column site to log") != std::string::npos);
-            CHECK(hub.dump("log") == "1|fold|a|\n");
-        } else {
-            // Anywhere else it rebuilds, and the Fold's row says it was
-            // written on the Mac.
-            CHECK(ok);
-            CHECK(hub.dump("log") == "1|mac|fold|a|\n");
-        }
+            &one, {}));
+        CHECK(hub.dump("log") == (last ? "1|fold|a|mac|\n" : "1|mac|fold|a|\n"));
     }
 }
 
