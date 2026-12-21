@@ -5,6 +5,7 @@ package sqlpipe
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -248,6 +249,141 @@ func TestOriginGranted(t *testing.T) {
 	}
 	if got := originRows(t, hub, "SELECT sqlpipe_origin_device, value FROM pad_state"); got != origin+"|1;" {
 		t.Fatalf("hub rows = %q", got)
+	}
+}
+
+// TestOriginRefusesToDeleteTheOnlyCopy: a row nobody brought to this device
+// and nobody sent from it is not deleted because the hub lacks it.
+func TestOriginRefusesToDeleteTheOnlyCopy(t *testing.T) {
+	hub := openMemory(t)
+	mustExec(t, hub, originSchema(t))
+	mustExec(t, hub, "INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')")
+	out, err := NewMaster(hub, MasterConfig{SeqKey: "out", TableFilter: originDown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
+	back, err := NewMasterView(out, MasterViewConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { back.Close() })
+
+	const stray = "INSERT INTO pad_state VALUES (7, 'pippa', 'draft', 'only copy')"
+	for _, when := range []string{"before the Master", "on another connection"} {
+		t.Run(when, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pad.db")
+			open := func() *Database {
+				db, err := OpenDatabase(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				return db
+			}
+			pad := open()
+			mustExec(t, pad, originSchema(t))
+			if when == "before the Master" {
+				mustExec(t, pad, stray)
+			}
+			var log strings.Builder
+			up, err := NewMaster(pad, MasterConfig{SeqKey: "up", TableFilter: originUp,
+				Origin: OriginFixed("fold"), OnLog: func(level LogLevel, line string) {
+					if level >= LogWarn {
+						log.WriteString(line + "\n")
+					}
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { up.Close() })
+			down, err := NewReplica(pad, ReplicaConfig{SeqKey: "down", TableFilter: originDown,
+				Origin: OriginExcept("fold")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { down.Close() })
+			if when == "on another connection" {
+				mustExec(t, open(), stray)
+			}
+			named := func(text string) bool {
+				return strings.Contains(text, "'pad_state'") && strings.Contains(text, "key 7") &&
+					strings.Contains(text, "'pippa'")
+			}
+			if _, err := up.Flush(); err != nil || !named(log.String()) {
+				t.Fatalf("Flush = %v, log %q", err, log.String())
+			}
+			err = originRound(down, back.HandleMessage)
+			if err == nil || !named(err.Error()) {
+				t.Fatalf("converge over an only copy = %v", err)
+			}
+			if got := originRows(t, pad, "SELECT value FROM pad_state WHERE id = 7"); got != "only copy;" {
+				t.Fatalf("the row = %q", got)
+			}
+			// Put right, everything arrives.
+			mustExec(t, pad, "UPDATE pad_state SET sqlpipe_origin_device = 'fold' WHERE id = 7")
+			if err := originRound(down, back.HandleMessage); err != nil {
+				t.Fatal(err)
+			}
+			if got := originRows(t, pad, "SELECT id, value FROM pad_state ORDER BY id"); got != "7|only copy;101|3;" {
+				t.Fatalf("rows = %q", got)
+			}
+		})
+	}
+}
+
+// TestOriginGrantBesideItsRows: a device that lost its database gets its
+// grant in the same diff as the rows it once sent, and keeps it.
+func TestOriginGrantBesideItsRows(t *testing.T) {
+	hub, pad := openMemory(t), openMemory(t)
+	mustExec(t, hub, originSchema(t))
+	mustExec(t, pad, originSchema(t))
+	out, err := NewMaster(hub, MasterConfig{SeqKey: "out", TableFilter: originDown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	in, err := NewReplica(hub, ReplicaConfig{SeqKey: "in_7", TableFilter: originUp,
+		Origin: OriginAllocate(), Receiver: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	mustExec(t, hub, `INSERT INTO pad_state
+		SELECT 1, origin, 'page', 'old' FROM sqlpipe_origin_grant;
+		INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')`)
+	back, err := NewMasterView(out, MasterViewConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Close()
+	// The second is a Replica made again, as a reconnect makes it.
+	for i := 0; i < 2; i++ {
+		down, err := NewReplica(pad, ReplicaConfig{SeqKey: "down", TableFilter: originDown,
+			Origin: OriginExceptGranted("in_7")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = originRound(down, back.HandleMessage)
+		state := down.State()
+		down.Close()
+		if err != nil || state != ReplicaLive {
+			t.Fatalf("round %d: %v, state %v", i, err, state)
+		}
+		if got := originRows(t, pad, "SELECT id, value FROM pad_state"); got != "101|3;" {
+			t.Fatalf("rows = %q", got)
+		}
+		// The grant table is not what it is kept in.
+		mustExec(t, hub, "DELETE FROM sqlpipe_origin_grant")
+	}
+	up, err := NewMaster(pad, MasterConfig{SeqKey: "up", TableFilter: originUp,
+		Origin: OriginGranted("in_7")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	if origin, ok, err := up.Origin(); err != nil || !ok || len(origin) != 36 {
+		t.Fatalf("origin = %q %v %v", origin, ok, err)
 	}
 }
 

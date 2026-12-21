@@ -1203,9 +1203,14 @@ struct HashStats {
 /// - except(v): every origin but v. For a return path: a device's own
 ///   rows, coming back, must never overwrite what it writes.
 /// - except_granted(channel): the same, of the origin granted(channel) is.
-///   Until the grant is known, any row here may be this device's, so the
-///   channel takes rows and removes none; it catches up at the first round
-///   after.
+///   Until the grant is known, any row here that no channel brought in may
+///   be this device's, so the channel leaves those alone.
+///
+/// Owning an origin is not enough to delete a row. A master that does not
+/// have a row has deleted it only if it once had it; a row written here that
+/// never left may be the only copy. So a partitioned channel records which
+/// rows channels brought in (_sqlpipe_brought, local), and refuses a diff
+/// that would delete any other, naming table, key and origin.
 struct Origin {
     enum class Kind : std::uint8_t { Fixed, Learn, Except, Allocate, Granted, ExceptGranted };
     Kind        kind = Kind::Learn;
@@ -1363,9 +1368,9 @@ struct MasterConfig {
     /// a row here that carries another origin, or has changed or deleted a
     /// row an incoming channel brought in: nothing is sent, including the
     /// good rows, until the row is put right, and then everything goes. It
-    /// judges what was written on this connection since the Master was
-    /// made; a stray row from before is not reported, but is never sent
-    /// either. While the Master lives no Replica on the connection may own
+    /// refuses for what was written on this connection since the Master was
+    /// made; a stray row from before, or from another connection, is named
+    /// in the log and never sent. While the Master lives no Replica on the connection may own
     /// its origin: the return path is Origin::except. With
     /// sqlpipe_origin_claim in the database it records there what it
     /// writes. nullopt: every row is published and none is checked.
@@ -1511,7 +1516,9 @@ struct ReplicaConfig {
     /// origin is not this channel's, or that would overwrite or delete a
     /// row of another origin, is refused (ProtocolError; rows and sequence
     /// unchanged). A diff round compares and replaces only this channel's
-    /// rows, never another's. A table with no origin column is owned whole.
+    /// rows, never another's, and one that would delete a row no channel
+    /// brought here is refused the same way: write the row under this
+    /// database's own origin, or delete it, and converge again. A table with no origin column is owned whole.
     /// One created or altered while the Replica lives is taken into account
     /// at the next message: partitioned if it has an origin column, and
     /// refused if this channel may then not write it beside another. With

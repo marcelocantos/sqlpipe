@@ -42,7 +42,9 @@ func OriginAllocate() *Origin { return &Origin{C.SQLPIPE_ORIGIN_ALLOCATE, ""} }
 
 // OriginExcept is, for a Replica, every origin but value: the return path to
 // a device whose own rows must never be overwritten by what comes back.
-// Serve it through a MasterView.
+// Serve it through a MasterView. Like any partitioned Replica, it refuses a
+// diff that would delete a row no channel brought here (it may be the only
+// copy), naming table, key and origin.
 func OriginExcept(value string) *Origin {
 	return &Origin{C.SQLPIPE_ORIGIN_EXCEPT, value}
 }

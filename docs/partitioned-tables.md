@@ -57,17 +57,19 @@ The `sqlpipe_` prefix (no leading underscore) is sqlpipe's
 | `Origin::except_granted("in_7")` | every origin but the one granted to the receiver's channel `in_7` | the return path of a sender that takes the key it is offered |
 
 `except_granted` does not know which rows are the device's until the grant
-arrives. Until then it takes rows and removes none: some of those here may
-be the device's, and the hub, which has never seen them, says to drop them.
-The grant is usually in the very diff being applied, and is read from it
-first. Otherwise the channel catches up at the first round after.
+arrives. Until then it leaves alone every row here that no channel brought
+in (section 3): some may be the device's. The grant is usually in the very
+diff being applied. It is read from it first, and kept in the transaction
+that applies the diff.
 
 **What a device sends** is `MasterConfig::origin`: `Origin::fixed("fold")`,
-or `Origin::granted("in_7")`, the origin its receiver granted (section 3).
+or `Origin::granted("in_7")`, the origin its receiver granted (section 4).
 
 Values are text: a meaningful key (a device name) or an allocated one (a
-UUID). A row whose origin is NULL or not text belongs to no channel and is
-refused.
+UUID). A row whose origin is NULL or not text belongs to no channel. One that
+arrives is refused. One already here is in no hash and no changeset, so no
+round sees it: a Master and a Replica each name the table, the count, and the
+first key in the log (Error), once until that changes.
 
 **Claims** (extending T151's per-connection registry). A table is written
 either by one channel that owns it whole, or by any number of channels
@@ -101,8 +103,9 @@ refused as a rename (see below).
 
 ## 2. Enforcement on apply
 
-Enforcement runs in the replica's **check phase**, before anything is
-written. A refusal is a `ProtocolError` raised from `handle_message`. The
+Enforcement runs first in the transaction that would apply the message,
+before any row is written, so no other connection can write in between. A
+refusal is a `ProtocolError` raised from `handle_message`. The
 replica's rows and sequence are unchanged, and the replica is **not**
 cleared and retried. Retrying cannot fix a sender that writes the wrong
 origin, and clearing would only invite the same rows again.
@@ -117,6 +120,8 @@ a scoped share or a diff's patchset:
 - the origin value the change writes (insert, the new value of an update)
   or names (the old values of a delete or update) must be one this channel
   owns;
+- a row the sender says to drop because it does not have it must be one a
+  channel brought here (section 3);
 - the row the change would write over or delete, as this database holds it
   (looked up by key), must be one this channel owns. This catches an
   update that does not touch the origin column, since a changeset carries
@@ -139,10 +144,11 @@ A scoped share's "gone" can legitimately name a row of another origin that
 the master does not admit.
 
 **Clearing** after a rejected diff (a constraint the rows break) clears
-only the channel's own partition.
+only the channel's own partition, and of it only rows a channel brought
+in, which the master can send again.
 
 **Conflicts.** A clash across partitions never reaches `on_conflict`: it is
-refused in the check phase. Within the partition, `on_conflict` behaves as
+refused before anything is applied. Within the partition, `on_conflict` behaves as
 before.
 
 **Primary keys.** sqlpipe requires one `INTEGER PRIMARY KEY` per table
@@ -159,7 +165,101 @@ A collision is refused loudly, never merged. Allowing composite keys would
 reach into every rowid-keyed path (buckets, row hashes, deletes) and is
 not proposed.
 
-## 3. Outgoing
+## 3. What a channel can prove
+
+**The invariant.** *A channel removes a row, or writes over one, only when
+it can show that the row came in by a channel or that the sender has it. It
+judges nothing by an origin it has not established, and what it establishes
+is kept in the transaction that acts on it.*
+
+A diff says "delete row 7" when the master does not have row 7. That is
+evidence of a deletion only if row 7 once came from there. Otherwise the row
+was written here and never left, and this may be the only copy. The origin
+does not settle it: on a pad, a row tagged `pippa` is normally the hub's
+copy, but it may be one this pad's application mis-tagged before its Master
+was made, or that another process wrote. After a restart the two look the
+same.
+
+**The record.** So a partitioned channel keeps the fact: `_sqlpipe_brought
+(tbl, key)`, local, one row for each row a channel brought into a
+partitioned table, written in the transaction that writes the row.
+
+- A live change or a diff's row is recorded as it is applied, and forgotten
+  when it is deleted.
+- Rows that a round finds the same on both sides are never sent, so
+  nothing records them as they are applied. Before hashing, the channel
+  lists the rows it holds with no record. When a complete diff has answered
+  those hashes without asking for a row to go, the master has it too, and it
+  is recorded. The list is taken before the hashes, so a row written while
+  the round is under way is not on it.
+- Before hashing, records of rows that are gone are dropped, so a later
+  local row that reuses the key is not taken for the old one.
+
+**What it decides:**
+
+| The sender says | The row here | Outcome |
+|---|---|---|
+| it does not have it | brought in | deleted |
+| it does not have it | never brought in | the whole message is refused, naming table, key and origin; the replica does not go Live |
+| it does not have it | never brought in, and a return path has no grant yet | kept, not recorded: it may be the device's own |
+| here is my version | brought in | replaced |
+| here is my version | never brought in, same origin | replaced, with a Warn naming table, key and origin: the sender speaks for that origin, and has that row |
+| here is my version | never brought in, and the origin is unknown or only now being learned | refused |
+
+The last three are about a diff. In a live changeset a row that is already
+here is a conflict, and goes to `on_conflict` as before.
+
+A refused row is put right by the application: written under this
+database's own origin (it then goes up) or deleted. The next round
+completes. sqlpipe's own claim and grant tables are exempt: they are worked
+out from state and are never an only copy.
+
+**Why refuse, and not keep the row and carry on?** A replica that said Live
+while holding a row the hub lacks would be wrong in silence, round after
+round. A Master refuses to flush a stray for the same reason.
+
+**Why every partitioned channel, and not only the return path?** The hub has
+the same case: a row its own application wrote under a pad's name was
+deleted by that pad's next round. One rule covers both.
+
+**Cost.** No wire change. Measured on an M4 Max, in memory, a table of
+100,000 short rows, medians of three: the first full sync takes 0.54 s
+instead of 0.46 s, a live row 76 µs instead of 67 µs, and the file grows by
+13 bytes a row. A round with nothing changed still reads no rows (0.07 ms),
+because only the rows about to be hashed are looked at. The alternatives were cheaper and did not work. Scanning by origin cannot tell
+a stray from a mirrored row. The capture session begins with the Master and
+sees one connection. Leaving unrecorded rows out of the hashes would keep
+them, but the replica would go Live without them.
+
+**What it does not protect.** A row here that *was* brought in, and that this
+side then edits, is still the sender's row: the next round puts it back, as
+before. On the writing connection the flush refuses first. A channel that
+held the table whole under an earlier release has no records. Rows the
+master still has are recorded by its first complete round; any the master
+dropped before that are refused once, and are to be deleted by hand.
+
+**State by event.** "Established" means kept in this database.
+
+| Channel | Knows its origin | First rows arrive | The rows are rejected or the process dies | Restart |
+|---|---|---|---|---|
+| `fixed`, `except` | from configuration | judged by it | nothing kept | as configured |
+| `learn`, unbound | no; owns nothing, removes nothing | bound to the one origin they carry. Refused if another channel holds it, or if it would replace a row no channel brought | binding, claim and grant roll back with the rows; another channel may take the value | unbound |
+| `learn`, bound | yes | judged by it | the binding stays: it committed with earlier rows | bound; the claim is taken before any message |
+| `allocate` | no; its offer is kept | as `learn`, and the offer goes | as `learn`; the offer stands | the same offer |
+| `except_granted`, no grant | no; removes only what was brought, and replaces nothing that was not | the grant is read from them first, then as the next row | the grant rolls back with the rows, and is in the next round again | reads the grant table and the kept grant first |
+| `except_granted`, granted in this session | yes, but the hub was asked before | the device's own rows are left out, as the hub leaves them out of a round that asks with the grant | as above | asks with the grant |
+| `except_granted`, granted | yes | judged by it | the grant stays | asks with the grant |
+
+A binding may outlive its rows: a sender may delete them all, and clearing
+after a rejected diff may remove them. Its key is still its own. What
+cannot happen is a binding made by rows that never committed.
+
+A diff that carries the grant beside rows of the origin it grants is the
+usual case for a device that lost its database: the hub still holds what it
+sent. Those rows are left out, not taken: a return path never brings a
+device its own rows.
+
+## 4. Outgoing
 
 **A hub publishing a partitioned table.** A plain Master publishes every
 partition, and a downstream replica owns the table whole. To publish one
@@ -182,10 +282,13 @@ The Master then:
 - claims those rows as this database's own, so no incoming channel on the
   connection may own them.
 
-It judges what this connection wrote since the Master was made. A stray row
-from before that, or from another connection, is not reported, but it is
-never sent either. The same goes for one written just before its origin
-column is renamed, when an incoming channel could own it.
+It refuses for what this connection wrote since the Master was made. A stray
+row from before that, or from another connection, does not hold up the
+flush and is never sent. It is named in the log (Warn) when the Master is
+made, when another connection commits and when the schema changes, and the
+return path refuses to delete it (section 3). The same goes for one written
+just before its origin column is renamed, when an incoming channel could own
+it.
 
 **The return path** must be `Origin::except("fold")`, so an echo of the
 pad's rows can never overwrite what it writes. Serve it through a
@@ -193,7 +296,7 @@ pad's rows can never overwrite what it writes. Serve it through a
 leaves the pad's own rows out. A plain Master would send them, and they are
 refused with that advice.
 
-## 4. Hashing, sequence, fingerprints, wire
+## 5. Hashing, sequence, fingerprints, wire
 
 - **Sequence:** per channel, as now (one seq_key each).
   A Master's own origin does not disturb its sequence: every replica is sent
@@ -210,11 +313,11 @@ refused with that advice.
   one, is always answered by a diff round, never from its sequence or the
   changeset queue. This only matters when the master is a MasterView.
 - **Protocol 10 / 🎯T136:** not needed by any of this. T136 is related only
-  in that the reserved `sqlpipe_` tables of section 7 must be in the table
+  in that the reserved `sqlpipe_` tables of section 8 must be in the table
   set of a channel that carries them, and T136 is the work that lets a filtered replica
   follow a master with more tables.
 
-## 5. Relational fit
+## 6. Relational fit
 
 The origin is a fact: *this device said this row*. It is not routing
 metadata. It is true wherever the row is copied: on the hub, downstream,
@@ -225,7 +328,7 @@ or file per device, which bakes the topology into the schema, so adding a
 device means a new table (principle 4). The convention's prefix is the one
 concession to sqlpipe. The suffix (`_device`) names the domain fact.
 
-## 6. Jevons example
+## 7. Jevons example
 
 Today each pad's state comes in on its own channel into its own table (or
 file), because a table could have only one incoming writer. With origins:
@@ -256,7 +359,7 @@ CREATE TABLE pad_state (
 "The Jevons shape" in `tests/test_origins.cpp`, and `TestOriginsJevonsShape`
 in Go, run this with both pads going offline and coming back.
 
-## 7. Binding by convention: sqlpipe's own metadata as facts
+## 8. Binding by convention: sqlpipe's own metadata as facts
 
 The owner's steers: the receiver tells each sender which column to set and
 which value. This travels through reserved tables that sqlpipe replicates
@@ -372,6 +475,6 @@ recommendation is the convention, kept out of protocol 10.
   or `seq_key`, without which several channels cannot share a database, so
   that comes first.
 - The Postgres engine, which refuses an origin when a channel is made: the
-  check phase is SQLite's.
+  checks are SQLite's.
 - The `formal/` model says nothing about origins, as it says nothing about
   scopes.

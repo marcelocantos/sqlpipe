@@ -14,9 +14,12 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <filesystem>
 #include <functional>
+#include <random>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace sqlpipe;
@@ -423,6 +426,18 @@ struct Link {
              [&](const Message& m) { return back.handle_message(m); });
     }
 };
+
+/// A hub's Master on every table a pad takes back.
+MasterConfig hub_out() {
+    MasterConfig mc;
+    mc.seq_key = "out";
+    mc.table_filter = kDown;
+    return mc;
+}
+
+void round(Replica& r, MasterView& v) {
+    pump(r.converge(), r, [&](const Message& m) { return v.handle_message(m); });
+}
 
 const char* const kSlots = "SELECT sqlpipe_origin_device, slot, value FROM pad_state "
                            "ORDER BY sqlpipe_origin_device, slot";
@@ -981,15 +996,23 @@ TEST_CASE("origins: a granted origin is kept, and publishes the rows already her
         // this device's, and drops none.
         SUBCASE("told at once") {}
         SUBCASE("told late") {
-            // One of these is another device's, and gone from the hub.
-            pad.exec("INSERT INTO pad_state VALUES (2, 'gone', 'page', 'old')");
+            // One of these came from another device and is gone from the hub
+            // since; one came from nowhere.
             mac.exec("UPDATE sqlpipe_origin_grant SET channel = 'later'");
-            pump(down.converge(), down, [&](const Message& m) { return back.handle_message(m); });
-            CHECK(!up.origin());
+            mac.exec("INSERT INTO pad_state VALUES (2, 'gone', 'page', 'old')");
+            round(down, back);
             CHECK(text(pad, "SELECT value FROM pad_state") == "x;old;");
+            pad.exec("INSERT INTO pad_state VALUES (3, 'pippa', 'draft', 'only copy')");
+            mac.exec("DELETE FROM pad_state WHERE id = 2");
+            round(down, back);
+            CHECK(down.state() == Replica::State::Live);
+            CHECK(!up.origin());
+            CHECK(text(pad, "SELECT value FROM pad_state") == "x;only copy;");
             mac.exec("UPDATE sqlpipe_origin_grant SET channel = 'in_7'");
+            CHECK(has(thrown([&] { round(down, back); }), "key 3"));
+            pad.exec("DELETE FROM pad_state WHERE id = 3");
         }
-        pump(down.converge(), down, [&](const Message& m) { return back.handle_message(m); });
+        round(down, back);
         CHECK(text(pad, "SELECT value FROM pad_state") == "x;");
         // The hub, live, is told there is more than changesets will bring.
         for (const auto& m : up.flush()) {
@@ -1002,4 +1025,366 @@ TEST_CASE("origins: a granted origin is kept, and publishes the rows already her
     pad.exec("UPDATE sqlpipe_origin_grant SET origin = 'someone-else'");
     Master up{pad.handle(), sender(Origin::granted("in_7"))};
     CHECK(up.origin() == uuid);
+}
+
+// ── What a channel can prove (Grok round 1) ──────────────────────────
+// A round removes a row because the master does not have it. That means
+// "deleted" only of a row a channel brought here.
+
+namespace {
+
+ReplicaConfig logged(ReplicaConfig rc, std::string& log) {
+    rc.on_log = [&log](LogLevel level, std::string_view line) {
+        if (level >= LogLevel::Warn) log += std::string(line) + "\n";
+    };
+    return rc;
+}
+
+/// A database file two connections can open.
+struct TempDb {
+    std::string path = (std::filesystem::temp_directory_path() /
+        ("sqlpipe_origins_" + std::to_string(std::random_device{}()) + ".db")).string();
+    ~TempDb() {
+        std::error_code ignored;
+        for (const char* end : {"", "-wal", "-shm", "-journal"}) {
+            std::filesystem::remove(path + end, ignored);
+        }
+    }
+};
+
+} // namespace
+
+TEST_CASE("origins: a round does not delete a row no channel brought in") {
+    Database mac{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    TempDb file;
+    Database pad{file.path, kShared};
+    const std::string stray = "INSERT INTO pad_state VALUES (7, 'pippa', 'draft', 'only copy')";
+    // The two ways the sender's own check never sees it.
+    SUBCASE("written before the Master was made") { pad.exec(stray); }
+    SUBCASE("written on another connection") {}
+    std::string log;
+    auto mc = sender(Origin::fixed("fold"));
+    mc.on_log = [&](LogLevel level, std::string_view line) {
+        if (level >= LogLevel::Warn) log += std::string(line) + "\n";
+    };
+    Master up{pad.handle(), mc};
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    Database(file.path).exec("INSERT OR IGNORE" + stray.substr(6));
+
+    // The sender sends what is its own, and names what it does not.
+    CHECK(thrown([&] { up.flush(); }) == "");
+    CHECK(has(log, "key 7"));
+    CHECK(has(log, "'pippa'"));
+    Database(file.path).exec("INSERT INTO pad_state VALUES (8, 'pippa', 'other', 'x')");
+    up.flush();
+    CHECK(has(log, "2 rows"));
+    pad.exec("DELETE FROM pad_state WHERE id = 8");
+
+    auto error = thrown([&] { round(down, back); });
+    CHECK(has(error, "pad_state"));
+    CHECK(has(error, "key 7"));
+    CHECK(has(error, "'pippa'"));
+    CHECK(down.state() != Replica::State::Live);
+    CHECK(text(pad, "SELECT value FROM pad_state WHERE id = 7") == "only copy;");
+    // It stays refused, by a replica made again too.
+    {
+        auto again = pad.replica(channel("down", Origin::except("fold"), kDown));
+        CHECK(has(thrown([&] { round(again, back); }), "key 7"));
+    }
+    CHECK(text(pad, "SELECT value FROM pad_state WHERE id = 7") == "only copy;");
+
+    // Put right, the round completes and the row goes up.
+    pad.exec("UPDATE pad_state SET sqlpipe_origin_device = 'fold' WHERE id = 7");
+    round(down, back);
+    CHECK(down.state() == Replica::State::Live);
+    CHECK(text(pad, kSlots) == "fold|draft|only copy;pippa|page|3;");
+    auto in = mac.replica(receiver("in", Origin::fixed("fold")));
+    pump(in.converge(), in, direct(up));
+    CHECK(text(mac, kSlots) == "fold|draft|only copy;pippa|page|3;");
+}
+
+TEST_CASE("origins: rows a channel brought go when the hub drops them, after a restart too") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3'), (102, 'pippa', 'zoom', '1'), "
+             "(103, 'pippa', 'tab', '1')");
+    // 102 is here already, as the hub has it: what a round finds the same
+    // the hub has too, so it is no only copy.
+    pad.exec("INSERT INTO pad_state VALUES (102, 'pippa', 'zoom', '1')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    {
+        auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+        round(down, back);
+        CHECK(down.state() == Replica::State::Live);
+        // Live, a row comes and a row goes.
+        mac.exec("INSERT INTO pad_state VALUES (104, 'pippa', 'new', '1')");
+        mac.exec("DELETE FROM pad_state WHERE id = 103");
+        for (const auto& m : back.filter(out.flush())) down.handle_message(m.msg);
+        CHECK(text(pad, "SELECT id FROM pad_state ORDER BY id") == "101;102;104;");
+    }
+    mac.exec("DELETE FROM pad_state WHERE id IN (101, 102, 104)");
+    // Deleted here as well, and its key then used for a row of this side's:
+    // what was brought is gone, and the round before notices.
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    pad.exec("DELETE FROM pad_state WHERE id = 101");
+    round(down, back);
+    CHECK(down.state() == Replica::State::Live);
+    CHECK(text(pad, kSlots) == "");
+    pad.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'draft')");
+    CHECK(has(thrown([&] { round(down, back); }), "key 101"));
+    CHECK(text(pad, "SELECT value FROM pad_state") == "draft;");
+}
+
+TEST_CASE("origins: a row written while a round is under way is not taken for the hub's") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    pump(down.converge(), down, [&](const Message& m) { return back.handle_message(m); },
+         [&](const Message& m) {
+             if (std::holds_alternative<DiffReadyMsg>(m)) {
+                 pad.exec("INSERT INTO pad_state VALUES (7, 'pippa', 'draft', 'only copy')");
+             }
+         });
+    REQUIRE(down.state() == Replica::State::Live);
+    CHECK(has(thrown([&] { round(down, back); }), "key 7"));
+    CHECK(text(pad, "SELECT value FROM pad_state WHERE id = 7") == "only copy;");
+}
+
+TEST_CASE("origins: a hub's own row is not a pad's to drop") {
+    // The class, on the receiving side: the Mac wrote a row under the Fold's
+    // name, and the Fold does not have it.
+    Pads p;
+    p.mac.exec("INSERT INTO pad_state VALUES (9, 'fold', 'only copy')");
+    CHECK(has(thrown([&] {
+        pump(p.in_fold.converge(), p.in_fold, direct(p.from_fold)); }), "key 9"));
+    CHECK(rows(p.mac) == "1:fold:a;2:fold:b;3:fold:c;9:fold:only copy;101:pippa:x;102:pippa:y;");
+    // One the Fold did send still goes.
+    p.mac.exec("DELETE FROM pad_state WHERE id = 9");
+    p.fold.exec("DELETE FROM pad_state WHERE id = 1");
+    (void)p.from_fold.flush();
+    pump(p.in_fold.converge(), p.in_fold, direct(p.from_fold));
+    CHECK(rows(p.mac) == "2:fold:b;3:fold:c;101:pippa:x;102:pippa:y;");
+}
+
+TEST_CASE("origins: clearing after a refused diff keeps the rows no channel brought in") {
+    // The row that clashes with the hub's is this side's only copy: clearing
+    // makes no room for the hub's by dropping it.
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    auto error = thrown([&] {
+        pump(down.converge(), down, [&](const Message& m) { return back.handle_message(m); },
+             [&, once = false](const Message& m) mutable {
+                 if (std::holds_alternative<DiffReadyMsg>(m) && !std::exchange(once, true)) {
+                     pad.exec("INSERT INTO pad_state VALUES (7, 'pippa', 'page', 'only copy')");
+                 }
+             });
+    });
+    CHECK(has(error, "key 7"));
+    CHECK(text(pad, "SELECT id, value FROM pad_state") == "7|only copy;");
+}
+
+TEST_CASE("origins: the hub's row takes the place of one it did not bring, and says so") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
+    pad.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'mine')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    std::string log;
+    auto down = pad.replica(logged(channel("down", Origin::except("fold"), kDown), log));
+    round(down, back);
+    CHECK(text(pad, kSlots) == "pippa|page|3;");
+    CHECK(has(log, "key 101"));
+    CHECK(has(log, "'pippa'"));
+    // One it brought is replaced without a word.
+    log.clear();
+    mac.exec("UPDATE pad_state SET value = '4' WHERE id = 101");
+    round(down, back);
+    CHECK(text(pad, kSlots) == "pippa|page|4;");
+    CHECK(log == "");
+}
+
+TEST_CASE("origins: a grant is learned beside rows of the origin it grants") {
+    // The device sent rows, then lost its database. The hub offers what it
+    // always did, and holds those rows.
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    Master out{mac.handle(), hub_out()};
+    auto in = mac.replica(receiver("in_7", Origin::allocate()));
+    auto uuid = text(mac, "SELECT origin FROM sqlpipe_origin_grant");
+    uuid.pop_back();
+    mac.exec("INSERT INTO pad_state VALUES (1, '" + uuid + "', 'page', 'x'), "
+             "(101, 'pippa', 'page', '3')");
+    MasterView back{out, {}};
+    const auto rc = channel("down", Origin::except_granted("in_7"), kDown);
+    {
+        auto down = pad.replica(rc);
+        CHECK(thrown([&] { round(down, back); }) == "");
+        CHECK(down.state() == Replica::State::Live);
+        CHECK(text(pad, "SELECT id, value FROM pad_state") == "101|3;");
+        // Live, on a view that was not told which rows to leave out.
+        mac.exec("UPDATE pad_state SET value = 'echo' WHERE id = 1");
+        mac.exec("UPDATE pad_state SET value = '4' WHERE id = 101");
+        CHECK(thrown([&] {
+            for (const auto& m : back.filter(out.flush())) down.handle_message(m.msg); }) == "");
+        CHECK(text(pad, "SELECT id, value FROM pad_state") == "101|4;");
+    }
+    // Kept: a replica made again knows it before the hub says anything, and
+    // so does the Master.
+    CHECK(has(text(pad, "SELECT value FROM _sqlpipe_meta"), uuid));
+    auto again = pad.replica(rc);
+    std::size_t own = 0;
+    pump(again.converge(), again, [&](const Message& m) { return back.handle_message(m); },
+         [&](const Message& m) {
+             if (auto* d = std::get_if<DiffReadyMsg>(&m)) own += !d->patchset.empty();
+         });
+    CHECK(again.state() == Replica::State::Live);
+    CHECK(own == 0);
+    Master up{pad.handle(), sender(Origin::granted("in_7"))};
+    CHECK(up.origin() == uuid);
+}
+
+TEST_CASE("origins: before its grant a return path writes over nothing it did not bring") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    // The hub has an older copy of what may be this device's own row.
+    mac.exec("INSERT INTO pad_state VALUES (1, 'u', 'page', 'old'), (2, 'v', 'page', 'v1')");
+    pad.exec("INSERT INTO pad_state VALUES (1, 'u', 'page', 'new')");
+    const auto rc = channel("down", Origin::except_granted("in_7"), kDown);
+    auto down = pad.replica(rc);
+    auto error = thrown([&] { round(down, back); });
+    CHECK(has(error, "key 1"));
+    CHECK(has(error, "in_7"));
+    CHECK(text(pad, "SELECT value FROM pad_state") == "new;");
+    // The grant says it is: the round completes and leaves it.
+    mac.exec("INSERT INTO sqlpipe_origin_grant VALUES (5, 'mac', 'in_7', 'pad_state', "
+             "'sqlpipe_origin_device', 'u', 'offered', '')");
+    round(down, back);
+    CHECK(down.state() == Replica::State::Live);
+    CHECK(text(pad, "SELECT value FROM pad_state ORDER BY id") == "new;v1;");
+}
+
+TEST_CASE("origins: a binding commits with the rows that made it, or not at all") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared}, other{":memory:", kShared};
+    // The hub's tables refuse the sender's rows: (origin, slot) is taken by
+    // a row of the same name nobody brought.
+    mac.exec("INSERT INTO pad_state VALUES (9, 'fold', 'page', 'local')");
+    pad.exec("INSERT INTO pad_state VALUES (1, 'fold', 'page', 'x')");
+    MasterConfig mc;
+    mc.table_filter = kUp;
+    Master from{pad.handle(), mc};
+    auto in = mac.replica(receiver("in", Origin::learn()));
+    CHECK(has(thrown([&] { pump(in.converge(), in, direct(from)); }), "UNIQUE"));
+    CHECK(text(mac, "SELECT value FROM pad_state") == "local;");
+    CHECK(text(mac, "SELECT key FROM _sqlpipe_meta WHERE key LIKE 'origin%'") == "");
+    CHECK(grants(mac) == "");
+    // Nothing holds the name: another channel may have it.
+    mac.exec("DELETE FROM pad_state");
+    auto next = mac.replica(receiver("next", Origin::learn()));
+    pump(next.converge(), next, direct(from));
+    CHECK(next.state() == Replica::State::Live);
+    CHECK(text(mac, "SELECT value FROM pad_state") == "x;");
+}
+
+TEST_CASE("origins: a sender does not learn its way over rows already here") {
+    // The hub writes as 'mac' without a Master that claims it. A sender that
+    // says it is 'mac' too, with the same key, is refused.
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (1, 'mac', 'page', 'local')");
+    pad.exec("INSERT INTO pad_state VALUES (1, 'mac', 'page', 'x')");
+    MasterConfig mc;
+    mc.table_filter = kUp;
+    Master from{pad.handle(), mc};
+    auto in = mac.replica(receiver("in", Origin::learn()));
+    CHECK(has(thrown([&] { pump(in.converge(), in, direct(from)); }), "key 1"));
+    CHECK(text(mac, "SELECT value FROM pad_state") == "local;");
+}
+
+TEST_CASE("origins: a claim goes with the column it names") {
+    Pad fold{"fold"};
+    const std::string claims = "SELECT tbl, col FROM sqlpipe_origin_claim";
+    CHECK(text(fold.db, claims) == "pad_state|sqlpipe_origin_device;");
+    fold.db.exec("DROP TABLE pad_state; CREATE TABLE pad_state (id INTEGER PRIMARY KEY, v TEXT)");
+    fold.up.flush();
+    CHECK(text(fold.db, claims) == "");
+}
+
+TEST_CASE("origins: a row with no origin is named, not passed over") {
+    const std::string nullable =
+        "CREATE TABLE pad_state (id INTEGER PRIMARY KEY, sqlpipe_origin_device TEXT, page TEXT);";
+    Database pad{":memory:", nullable}, mac{":memory:", nullable};
+    pad.exec("INSERT INTO pad_state VALUES (1, 'fold', 'a'), (2, NULL, 'b'), (3, NULL, 'c')");
+    std::string log;
+    auto mc = sender(Origin::fixed("fold"), "up", {"pad_state"});
+    mc.on_log = [&](LogLevel level, std::string_view line) {
+        if (level >= LogLevel::Warn) log += std::string(line) + "\n";
+    };
+    Master up{pad.handle(), mc};
+    CHECK(has(log, "key 2"));
+    CHECK(has(log, "2 rows"));
+    CHECK(has(log, "NULL"));
+    // On the receiving side too, once and not every round.
+    mac.exec("INSERT INTO pad_state VALUES (5, NULL, 'x')");
+    std::string hub;
+    auto in = mac.replica(logged(channel("in", Origin::fixed("fold")), hub));
+    pump(in.converge(), in, direct(up));
+    CHECK(has(hub, "key 5"));
+    hub.clear();
+    pump(in.converge(), in, direct(up));
+    CHECK(hub == "");
+    CHECK(text(mac, "SELECT id FROM pad_state ORDER BY id") == "1;5;");
+}
+
+TEST_CASE("origins: a grant two receivers dispute is not taken from either") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO sqlpipe_origin_grant VALUES "
+             "(5, 'mac', 'in_7', 'pad_state', 'sqlpipe_origin_device', 'u', 'offered', ''), "
+             "(6, 'nas', 'in_7', 'pad_state', 'sqlpipe_origin_device', 'v', 'offered', '')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    auto down = pad.replica(channel("down", Origin::except_granted("in_7"), kDown));
+    CHECK(has(thrown([&] { round(down, back); }), "name the channels apart"));
+}
+
+TEST_CASE("origins: a live row is one the channel brought, and goes when its sender drops it") {
+    // Over a plain Master, whose changesets are not a view's shares.
+    Pads p;
+    p.fold.exec("INSERT INTO pad_state VALUES (4, 'fold', 'd')");
+    deliver(p.from_fold, p.in_fold);
+    p.fold.exec("DELETE FROM pad_state WHERE id = 4");
+    (void)p.from_fold.flush();
+    CHECK(thrown([&] { pump(p.in_fold.converge(), p.in_fold, direct(p.from_fold)); }) == "");
+    CHECK(rows(p.mac) == kBoth);
+}
+
+TEST_CASE("origins: a later round looks at what was written since the last") {
+    // The same Replica, whose kept hashes let it read only what changed.
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    round(down, back);
+    // A row both sides came by apart is the hub's too: it goes when the hub
+    // drops it.
+    const std::string both = "INSERT INTO pad_state VALUES (102, 'pippa', 'zoom', '1')";
+    mac.exec(both);
+    pad.exec(both);
+    round(down, back);
+    CHECK(text(pad, "SELECT id FROM pad_state ORDER BY id") == "101;102;");
+    mac.exec("DELETE FROM pad_state");
+    pad.exec("DELETE FROM pad_state WHERE id = 101");
+    CHECK(thrown([&] { round(down, back); }) == "");
+    CHECK(text(pad, kSlots) == "");
+    // 101 went on both sides before that round, which forgot it.
+    pad.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'draft')");
+    CHECK(has(thrown([&] { round(down, back); }), "key 101"));
+    CHECK(text(pad, "SELECT value FROM pad_state") == "draft;");
 }
