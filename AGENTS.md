@@ -657,7 +657,12 @@ verdict, is recorded; a failure or an interrupted run leaves nothing. The gate
 prints each reuse with the time and commit of the run it reuses, and the
 attestation ends `tlc=ran=N,reused=M,forced=F,oldest=...` (and `traces=...`
 for `scripts/check-traces.sh`, which keys its TLC runs on the recorded
-step and run files it feeds TLC). A model that reads files while it runs
+step and run files it feeds TLC, and runs its checks two at a time). Of those,
+only the two step checks are reused in practice: `tests/world_trace.cpp`
+records different round aliases in different processes on the same seed
+(101 in one, 201 in the next), so each recorded run, and each seeded fault's,
+is new bytes and is run again. Nothing stale is reused; making the harness
+deterministic is what would let those be reused. A model that reads files while it runs
 (`IOUtils`, `CSV*`, `Json*`, `IOEnv`) is refused, since the key could not see
 them. A release gate should run `make gate-full`: reuse is sound while the key
 is complete, a release is the one place where a gap in it would cost most, and

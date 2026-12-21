@@ -45,7 +45,9 @@ trap 'rm -rf "$work"' EXIT
 # (SQLPIPE_TRACE_JOBS, 2), each on one worker, and one whose recorded files
 # and tools are byte-identical to a pass it already has is reused instead
 # (scripts/tlc_exec.py says what a result depends on; SQLPIPE_GATE_FORCE=1
-# runs everything). TLC's exit status is non-zero for a failed check and for
+# runs everything). In practice only the two step checks are: world_trace
+# records different round aliases in each process on the same seed, so its
+# runs are new bytes each time. TLC's exit status is non-zero for a failed check and for
 # a crash alike, so the logs are read.
 plan="$work/plan"
 : >"$plan"
