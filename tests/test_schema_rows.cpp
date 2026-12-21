@@ -15,6 +15,7 @@
 #include <doctest.h>
 #include <sqlpipe.h>
 
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <optional>
@@ -31,6 +32,7 @@ namespace sqlpipe::detail {
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
                          const LogCallback& on_log);
+std::uint64_t hash_values(const std::vector<Value>& values);
 }
 
 namespace {
@@ -366,6 +368,21 @@ struct Node {
         for (char c : in.at(s).must) v.push_back(static_cast<std::uint8_t>(c));
         return v;
     }
+    /// v0.42.0: a column or table dropped under rows its capture session has
+    /// seen leaves a Master unable to read that session, for good. A new one
+    /// marks its sequence, so replicas compare: what the fix would do.
+    template <typename Call>
+    std::vector<OutMessage> asking(const std::string& s, Call call) {
+        try {
+            return call(*out[s].master);
+        } catch (const Error&) {
+            ++reopened;
+            out[s].master.reset();
+            open_masters();
+            return call(*out[s].master);
+        }
+    }
+    int reopened = 0;
     Packets connect() {
         sys_in->reset();
         auto send = converge(kSys);
@@ -381,7 +398,7 @@ struct Node {
         state();
         open_masters();
         auto send = pack(kSys, false, sys_out->flush());
-        for (auto& [s, m] : out) add(send, pack(s, false, m.master->flush()));
+        for (auto& [s, m] : out) add(send, pack(s, false, asking(s, [](Master& to) { return to.flush(); })));
         return send;
     }
     Packets recv(const Packet& p) {
@@ -403,7 +420,7 @@ struct Node {
                 }
                 b->schema_version = o.master->schema_version();
             }
-            return pack(p.channel, false, o.master->handle_message(msg));
+            return pack(p.channel, false, asking(p.channel, [&](Master& to) { return to.handle_message(msg); }));
         }
         if (p.channel == kSys) {
             auto send = pack(kSys, true, sys_in->handle_message(p.msg).messages);
@@ -857,7 +874,7 @@ TEST_CASE("system channel: a trigger or foreign key that leaves its schema can b
 
 namespace {
 
-struct Tally { int changes = 0; int early = 0; };
+struct Tally { int changes = 0; int early = 0; int reopened = 0; };
 
 /// Random writes and schema changes in two schemas on a hub, a pipe per
 /// channel with no order between them, losses, cut links and restarts.
@@ -928,16 +945,12 @@ std::string random_run(unsigned seed, Fault fault, Tally* tally = nullptr) {
         for (auto& c : cols) { names += "," + c; values += "," + std::to_string(pick(4)); }
         m.exec("INSERT OR REPLACE INTO " + t + " (" + names + ") VALUES (" + values + ")");
     };
-    // v0.42.0: a column or table dropped under rows not yet flushed leaves
-    // the Master unable to flush again. Send them first, and never write to
-    // a table in the transaction that then drops from it.
-    auto change = [&](bool in_transaction) {
+    auto change = [&] {
         if (tally) ++tally->changes;
         auto t = table();
         auto cols = columns(t);
         auto fresh = std::to_string(made++);
-        if (!in_transaction) link.give(pad, hub.flush());
-        switch (pick(in_transaction ? 4 : 6)) {
+        switch (pick(6)) {
         case 0: m.exec("ALTER TABLE " + t + " ADD COLUMN c" + fresh + " INTEGER DEFAULT " + std::to_string(pick(4))); break;
         case 1: if (!cols.empty()) m.exec("ALTER TABLE " + t + " RENAME COLUMN " + some(cols) + " TO c" + fresh); break;
         case 2:
@@ -952,17 +965,21 @@ std::string random_run(unsigned seed, Fault fault, Tally* tally = nullptr) {
         write(t);
     };
     for (int i = 0; i < 80; ++i) {
-        switch (pick(14)) {
+        switch (pick(15)) {
         case 0: case 1: write(table()); break;
-        case 2: change(false); break;
+        case 2: change(); break;
         case 3:
-            m.exec("BEGIN"); write(table()); change(true); write(table()); m.exec("COMMIT");
+            m.exec("BEGIN"); write(table()); change(); write(table()); m.exec("COMMIT");
             break;
         case 4: link.give(pad, hub.flush()); break;
         case 5:
             for (auto& [k, q] : link.pipes) if (!q.empty() && pick(3) == 0) q.pop_front();  // Lost.
             break;
         case 6: link.connect(); break;
+        case 13:
+            // A transport that does not keep order within a channel either.
+            for (auto& [k, q] : link.pipes) if (q.size() > 1) std::swap(q[0], q[static_cast<std::size_t>(pick(static_cast<int>(q.size())))]);
+            break;
         case 7:
             if (pick(2)) { pad.start(); } else { hub.start(); }
             link.connect();
@@ -977,6 +994,7 @@ std::string random_run(unsigned seed, Fault fault, Tally* tally = nullptr) {
     for (int n = 0; link.step(0); look()) if (++n > 1000) return "never settles";
     link.connect();
     for (int n = 0; link.step(0); look()) if (++n > 1000) return "never settles";
+    if (tally) tally->reopened += hub.reopened;
     if (!broken.empty()) return broken;
     for (std::string s : {"a", "b"}) {
         if (!pad.live(s)) return s + " is not live: " + pad.why(s);
@@ -1001,7 +1019,10 @@ int wrong_runs(Fault fault, int n) {
 
 TEST_CASE("system channel: random schema changes, writes, losses and restarts converge, whatever order the channels run in") {
     Tally tally;
-    for (unsigned seed = 1; seed <= 120; ++seed) {
+    // SCHEMA_SEEDS=2000 for a longer look.
+    const char* more = std::getenv("SCHEMA_SEEDS");
+    const unsigned seeds = more ? static_cast<unsigned>(std::atoi(more)) : 120;
+    for (unsigned seed = 1; seed <= seeds; ++seed) {
         std::string wrong;
         try {
             wrong = random_run(seed, Fault::None, &tally);
@@ -1010,14 +1031,288 @@ TEST_CASE("system channel: random schema changes, writes, losses and restarts co
         }
         REQUIRE_MESSAGE(wrong == "", "seed " << seed << ": " << wrong);
     }
-    MESSAGE("schema changes: " << tally.changes << "; steps spent waiting for a definition: " << tally.early);
+    MESSAGE("schema changes: " << tally.changes << "; steps spent waiting for a definition: " << tally.early
+            << "; masters reopened after a drop: " << tally.reopened);
     CHECK(tally.early > 0);
 }
 
 TEST_CASE("system channel: the same runs find a missing version, and a schema adopted without a round") {
     const int none = wrong_runs(Fault::NoStamp, 50);
-    const int streaming = wrong_runs(Fault::KeepStreaming, 50);
-    MESSAGE("of 50 runs, wrong without the version: " << none << "; without the round: " << streaming);
+    const int streaming = wrong_runs(Fault::KeepStreaming, 150);
+    MESSAGE("wrong without the version: " << none << " of 50; without the round: " << streaming << " of 150");
     CHECK(none > 0);
     CHECK(streaming > 0);
+}
+
+// ── Defaults that come from a parameter ─────────────────────────────
+// `DEFAULT (sqlpipe_param('origin'))`: a producer's rows say who wrote them
+// without the application stamping them. The function is a stand-in for the
+// one a build would register on every connection it is given.
+
+namespace {
+
+struct Param { std::optional<std::string> value; };
+
+void register_param(sqlite3* db, Param& p, int flags = SQLITE_INNOCUOUS) {
+    REQUIRE(sqlite3_create_function_v2(db, "sqlpipe_param", 1, SQLITE_UTF8 | flags, &p,
+        [](sqlite3_context* c, int, sqlite3_value** v) {
+            auto& param = *static_cast<Param*>(sqlite3_user_data(c));
+            if (!param.value) {
+                const std::string name = reinterpret_cast<const char*>(sqlite3_value_text(v[0]));
+                sqlite3_result_error(c, ("sqlpipe parameter '" + name + "' is not set").c_str(), -1);
+                return;
+            }
+            sqlite3_result_text(c, param.value->c_str(), -1, SQLITE_TRANSIENT);
+        }, nullptr, nullptr, nullptr) == SQLITE_OK);
+}
+
+std::string error_of(DB& db, const std::string& sql) {
+    try { db.exec(sql); } catch (const std::exception& e) { return e.what(); }
+    return {};
+}
+
+const char* kStamped = "CREATE TABLE log (id INTEGER PRIMARY KEY,"
+                       " sqlpipe_origin TEXT NOT NULL DEFAULT (sqlpipe_param('origin')), v TEXT)";
+
+void talk(Master& m, Replica& r, std::vector<OutMessage> up) {
+    while (!up.empty()) {
+        std::vector<OutMessage> next;
+        for (auto& u : up)
+            for (auto& d : m.handle_message(wire(u.msg)))
+                for (auto& n : r.handle_message(wire(d.msg)).messages) next.push_back(n);
+        up = std::move(next);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("parameter default: filled in at the insert, refused by name when not set, and no schema change") {
+    for (std::string strict : {"", " STRICT"}) {
+        DB db;
+        Param origin;
+        register_param(db, origin);
+        db.exec(kStamped + strict);
+        CHECK(error_of(db, "INSERT INTO log (id, v) VALUES (1, 'x')").find("'origin' is not set") != std::string::npos);
+        CHECK(db.dump("log") == "");
+        auto version = [&] { return db.rows("PRAGMA schema_version")[0][0]; };
+        const auto before = version();
+        origin.value = "fold";
+        db.exec("INSERT INTO log (id, v) VALUES (1, 'x')");
+        origin.value = "pippa";
+        db.exec("INSERT INTO log (id, v) VALUES (2, 'y'); INSERT INTO log VALUES (3, 'given', 'z')");
+        CHECK(db.dump("log") == "1|fold|x|\n2|pippa|y|\n3|given|z|\n");
+        CHECK(version() == before);
+        // The column says nothing for the key, which every producer must
+        // still choose: this one takes the next number, as another would.
+        db.exec("INSERT INTO log (v) VALUES ('no id')");
+        CHECK(db.rows("SELECT max(id) FROM log")[0][0] == "4");
+    }
+}
+
+TEST_CASE("parameter default: a connection that does not trust its schema needs the function marked innocuous") {
+    for (int flags : {0, SQLITE_INNOCUOUS}) {
+        DB db;
+        Param origin{"fold"};
+        register_param(db, origin, flags);
+        db.exec(kStamped);
+        db.exec("PRAGMA trusted_schema = OFF");
+        CHECK(error_of(db, "INSERT INTO log (id, v) VALUES (1, 'x')").empty() == (flags != 0));
+    }
+    // A connection without the function: it reads, and writes what it names.
+    DB plain;
+    plain.exec(kStamped);
+    CHECK(error_of(plain, "INSERT INTO log VALUES (1, 'shell', 'x')") == "");
+    CHECK(error_of(plain, "INSERT INTO log (id, v) VALUES (2, 'x')").find("sqlpipe_param") != std::string::npos);
+}
+
+TEST_CASE("parameter default: one definition on every side, and rows keep the sender's value") {
+    DB fold, mac;
+    Param on_fold{"fold"}, on_mac{"mac"};
+    register_param(fold, on_fold);
+    register_param(mac, on_mac);
+    fold.exec(kStamped);
+    fold.exec("INSERT INTO log (id, v) VALUES (1, 'a')");
+    MasterConfig out;
+    out.origin = Origin::fixed("fold");
+    Master master(fold, out);
+    ReplicaConfig in;
+    in.table_filter = std::set<std::string>{"log"};
+    in.origin = Origin::fixed("fold");
+    in.schema_policy = Adopt;
+    Replica replica(mac, in);
+    talk(master, replica, replica.converge());  // Adopts the table.
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(actual(mac, "log") == actual(fold, "log"));
+    CHECK(replica.schema_version() == master.schema_version());
+    fold.exec("INSERT INTO log (id, v) VALUES (2, 'b')");
+    for (auto& m : master.flush()) replica.handle_message(wire(m.msg));
+    mac.exec("INSERT INTO log (id, v) VALUES (100, 'mine')");
+    CHECK(mac.dump("log") == "1|fold|a|\n2|fold|b|\n100|mac|mine|\n");
+}
+
+TEST_CASE("parameter default: what sqlift does today with one added to a table that has rows") {
+    for (bool last : {true, false}) {
+        CAPTURE(last);
+        DB hub;
+        Param here{"mac"};
+        register_param(hub, here);
+        hub.exec("CREATE TABLE log (id INTEGER PRIMARY KEY, who TEXT, v TEXT);"
+                 "INSERT INTO log VALUES (1, 'fold', 'a')");
+        const std::string added = "site TEXT NOT NULL DEFAULT (sqlpipe_param('site'))";
+        std::string why;
+        std::set<std::string> one{"log"};
+        const bool ok = detail::auto_migrate_schema(hub,
+            "CREATE TABLE log (id INTEGER PRIMARY KEY, " +
+                (last ? "who TEXT, v TEXT, " + added : added + ", who TEXT, v TEXT") + ");",
+            &one, [&](LogLevel l, std::string_view w) { if (l == LogLevel::Error) why = w; });
+        if (last) {
+            // As the last column it takes the ADD COLUMN road, which SQLite
+            // refuses (and sqlift writes the default without the brackets an
+            // expression needs). Nothing is changed.
+            CHECK_FALSE(ok);
+            CHECK(why.find("Add column site to log") != std::string::npos);
+            CHECK(hub.dump("log") == "1|fold|a|\n");
+        } else {
+            // Anywhere else it rebuilds, and the Fold's row says it was
+            // written on the Mac.
+            CHECK(ok);
+            CHECK(hub.dump("log") == "1|mac|fold|a|\n");
+        }
+    }
+}
+
+TEST_CASE("parameter default: added by a plain rebuild on both sides, v0.42.0 refuses the round and loses nothing") {
+    DB hub, pad;
+    Param on_hub{"hub"}, on_pad{"pad"};
+    register_param(hub, on_hub);
+    register_param(pad, on_pad);
+    for (auto* db : {&hub, &pad})
+        db->exec("CREATE TABLE log (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT)");
+    hub.exec("INSERT INTO log VALUES (1, 'hub', 'a'), (2, 'hub', 'b')");
+    ReplicaConfig in;
+    in.table_filter = std::set<std::string>{"log"};
+    in.origin = Origin::except("pad");
+    {
+        Master m(hub, {});
+        Replica r(pad, in);
+        talk(m, r, r.converge());
+        REQUIRE(pad.dump("log") == hub.dump("log"));
+    }
+    for (auto* db : {&hub, &pad})
+        db->exec("CREATE TABLE n (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT,"
+                 " site TEXT DEFAULT (sqlpipe_param('site')));"
+                 "INSERT INTO n (id, sqlpipe_origin, v) SELECT * FROM log;"
+                 "DROP TABLE log; ALTER TABLE n RENAME TO log");
+    hub.exec("DELETE FROM log WHERE id = 2");
+    Master m(hub, {});
+    Replica r(pad, in);
+    std::string refusal;
+    try { talk(m, r, r.converge()); } catch (const Error& e) { refusal = e.what(); }
+    // The library works a new column's default out on a connection of its
+    // own, which has no sqlpipe_param: it gives up, and every record goes.
+    // Nothing is proven, so nothing is deleted or replaced, and the channel
+    // stops until someone puts it right.
+    CHECK(refusal.find("(key 2, sqlpipe_origin = 'hub')") != std::string::npos);
+    CHECK(pad.dump("log") == "1|hub|a|pad|\n2|hub|b|pad|\n");
+}
+
+namespace {
+
+std::map<std::int64_t, std::uint64_t> row_hashes(const DB& db) {
+    std::map<std::int64_t, std::uint64_t> out;
+    for (auto& row : query(db, "SELECT * FROM log").rows)
+        out[std::get<std::int64_t>(row[0])] = detail::hash_values(row);
+    return out;
+}
+
+/// The rule for adding a parameterised column to a table that has rows: a
+/// row is given its writer's parameter, never this database's own unless it
+/// wrote the row, and a row that was proven stays so.
+void add_site(DB& db) {
+    const auto was = row_hashes(db);
+    db.exec("BEGIN;"
+            "CREATE TABLE n (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT,"
+            " site TEXT NOT NULL DEFAULT (sqlpipe_param('site')));"
+            "INSERT INTO n SELECT id, sqlpipe_origin, v, (SELECT value FROM sys_param AS p"
+            " WHERE p.sqlpipe_origin = log.sqlpipe_origin AND p.name = 'site') FROM log;"
+            "DROP TABLE log; ALTER TABLE n RENAME TO log");
+    if (!db.rows("SELECT 1 FROM sqlite_master WHERE name = '_sqlpipe_brought'").empty()) {
+        auto now = row_hashes(db);
+        for (auto& r : db.rows("SELECT key, hash FROM _sqlpipe_brought WHERE tbl = 'log'")) {
+            const auto key = std::stoll(r[0]);
+            auto old = was.find(key);
+            if (old == was.end() || std::to_string(static_cast<std::int64_t>(old->second)) != r[1]) continue;
+            db.exec("UPDATE _sqlpipe_brought SET hash = " +
+                    std::to_string(static_cast<std::int64_t>(now[key])) + " WHERE tbl = 'log' AND key = " + r[0]);
+        }
+        db.exec("UPDATE _sqlpipe_meta SET value = 'id' || char(10) || 'sqlpipe_origin' || char(10) ||"
+                " 'v' || char(10) || 'site' || char(10) WHERE key = 'brought:log'");
+    }
+    db.exec("COMMIT");
+}
+
+}  // namespace
+
+TEST_CASE("parameter default: added to a shared sink, each row takes its writer's value and keeps its proof") {
+    for (bool edited : {false, true}) {
+        CAPTURE(edited);
+        DB fold, pippa, mac;
+        Param on_fold{"folding"}, on_pippa{"tablet"}, on_mac{"desk"};
+        register_param(fold, on_fold);
+        register_param(pippa, on_pippa);
+        register_param(mac, on_mac);
+        for (auto* db : {&fold, &pippa, &mac}) {
+            make_system(*db);  // What each states of itself, as the system channel leaves it.
+            db->exec("CREATE TABLE log (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT);"
+                     "INSERT INTO sys_param VALUES (1, 'fold', '', 'site', 'folding', 0),"
+                     " (2, 'pippa', '', 'site', 'tablet', 0), (3, 'mac', '', 'site', 'desk', 0)");
+        }
+        fold.exec("INSERT INTO log VALUES (1, 'fold', 'a'), (2, 'fold', 'b'), (3, 'fold', 'c')");
+        pippa.exec("INSERT INTO log VALUES (101, 'pippa', 'x')");
+        mac.exec("INSERT INTO log VALUES (201, 'mac', 'own')");
+        std::set<std::string> just_log{"log"};
+        auto sync = [&](DB& pad, const std::string& name) {
+            MasterConfig out;
+            out.table_filter = just_log;
+            out.origin = Origin::fixed(name);
+            Master m(pad, out);
+            ReplicaConfig in;
+            in.table_filter = just_log;
+            in.seq_key = "in_" + name;
+            in.origin = Origin::fixed(name);
+            Replica r(mac, in);
+            int rows_asked = 0;
+            std::vector<OutMessage> up = r.converge();
+            while (!up.empty()) {
+                std::vector<OutMessage> next;
+                for (auto& u : up)
+                    for (auto& d : m.handle_message(wire(u.msg))) {
+                        if (auto* n = std::get_if<NeedBucketsMsg>(&d.msg)) rows_asked += static_cast<int>(n->ranges.size());
+                        for (auto& n : r.handle_message(wire(d.msg)).messages) next.push_back(n);
+                    }
+                up = std::move(next);
+            }
+            return rows_asked;
+        };
+        sync(fold, "fold");
+        sync(pippa, "pippa");
+        if (edited) mac.exec("UPDATE log SET v = 'edited here' WHERE id = 2");
+
+        for (auto* db : {&fold, &pippa, &mac}) add_site(*db);
+        CHECK(mac.dump("log") == std::string("1|fold|a|folding|\n") +
+              (edited ? "2|fold|edited here|folding|\n" : "2|fold|b|folding|\n") +
+              "3|fold|c|folding|\n101|pippa|x|tablet|\n201|mac|own|desk|\n");
+
+        // Pippa's rows are what Pippa's own rebuild made: none need travel.
+        CHECK(sync(pippa, "pippa") == 0);
+        fold.exec("DELETE FROM log WHERE id = 2");
+        if (!edited) {
+            sync(fold, "fold");  // The Fold dropped it, and it was the Fold's.
+            CHECK(mac.dump("log") == "1|fold|a|folding|\n3|fold|c|folding|\n101|pippa|x|tablet|\n201|mac|own|desk|\n");
+        } else {
+            // Edited here before the change: still not the Fold's to drop.
+            CHECK_THROWS_WITH(sync(fold, "fold"), doctest::Contains("(key 2, sqlpipe_origin = 'fold')"));
+            CHECK(mac.dump("log").find("2|fold|edited here|folding|") != std::string::npos);
+        }
+    }
 }
