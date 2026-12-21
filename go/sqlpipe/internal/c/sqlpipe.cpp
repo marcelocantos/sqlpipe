@@ -2122,7 +2122,7 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
     // A master on protocol 7 sends its tables only. Reading that as "no
     // indexes, views or triggers" would drop the replica's, so they stay,
     // but for those of a table or a column that goes.
-    const auto whole = current;
+    auto whole = current;
     NameSet their_views;
     for (const auto& [name, view] : section(desired, "views").items()) their_views.insert(name);
     if (tables_only) {
@@ -2170,8 +2170,9 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
             views[name] = view;
         }
     }
-    for (const auto& [name, trigger] : (whole.contains("triggers")
-             ? whole["triggers"] : nlohmann::json::object()).items()) {
+    // `whole` holds the section for the loop's life: compilers before GCC 15
+    // end a temporary in a range-for's range before the first pass.
+    for (const auto& [name, trigger] : section(whole, "triggers").items()) {
         if (mine(table_of(trigger))) continue;
         section(current, "triggers")[name] = trigger;
         section(desired, "triggers")[name] = trigger;

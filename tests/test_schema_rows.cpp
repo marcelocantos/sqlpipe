@@ -491,7 +491,8 @@ struct Link {
 
 /// Every table of a schema, with its definition and its rows.
 std::string difference(const DB& hub, const DB& pad, const std::string& schema) {
-    for (const auto& t : user_tables(hub)[schema]) {
+    auto tables = user_tables(hub);  // Outlives the loop on every compiler.
+    for (const auto& t : tables[schema]) {
         if (shape(actual(hub, t)) != shape(actual(pad, t)))
             return t + ": hub has\n" + actual(hub, t) + "pad has\n" + actual(pad, t);
         if (hub.dump(t) != pad.dump(t))
@@ -878,7 +879,8 @@ std::string random_run(unsigned seed, Fault fault, Tally* tally = nullptr) {
     // hold one of the states the hub had at the sequence it claims.
     auto picture = [](const DB& db, const std::string& s) {
         std::string out;
-        for (auto& t : user_tables(db)[s]) {
+        auto tables = user_tables(db);
+        for (auto& t : tables[s]) {
             for (auto& c : db.rows("SELECT name FROM pragma_table_info(" + lit(t) + ")")) out += c[0] + ",";
             out += t + "\n" + db.dump(t);
         }

@@ -21,6 +21,7 @@
 #include <set>
 #include <sqlite3.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace sqlpipe;
