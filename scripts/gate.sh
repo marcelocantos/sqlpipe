@@ -73,6 +73,9 @@ cv tlc
 tlc_reuse=$(head -1 build/tlc-summary.tlc)
 echo "✓ TLC ($tlc_reuse)"
 ran tlc
+echo "→ TLC result reuse: one byte of each kind of input re-runs what reads it"
+python3 scripts/tests/test_tlc_exec.py
+echo "✓ TLC result reuse"
 
 echo "→ generated wrapper lockstep"
 python3 scripts/sync-wrappers.py --check
