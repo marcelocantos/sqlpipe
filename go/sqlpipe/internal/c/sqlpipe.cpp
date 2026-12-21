@@ -6363,10 +6363,11 @@ public:
 
     /// Bring the records up to the schema as it is now. Those of a table that
     /// is gone go. Those of a table whose columns changed are of its old
-    /// columns: a row that still has the content brought, and the default in
-    /// every column added since, is what the sender's own row became by the
-    /// same change, and is recorded as it is now. Any other record goes, and
-    /// the next round records again what both sides hold alike.
+    /// columns: while the row held still has the content brought in them, the
+    /// record becomes one of that content with the default in every column
+    /// added since, which is what the same change made of the sender's own
+    /// row. Any other record goes, and the next round records again what both
+    /// sides hold alike.
     static void follow(sqlite3* db, const std::vector<OriginTable>& tables) {
         if (!exists(db)) return;
         std::vector<std::string> dropped;
@@ -6508,8 +6509,42 @@ private:
         step_done(db, stmt.get());
     }
 
-    /// The rows of `table` that are what was brought when its columns were
-    /// `shape` (each name and a newline), hashed as they are now.
+    /// The value a row has in a column added with this default, as the table
+    /// stores it: of the type the column gives it, which is what a row's hash
+    /// is of. nullopt when that cannot be worked out here (a default that
+    /// calls a function only the application's connection has, say).
+    static std::optional<Value> default_value(const TableColumn& c, bool strict) {
+        if (c.fallback.empty()) return Value{};
+        sqlite3* raw = nullptr;
+        const int opened = sqlite3_open(":memory:", &raw);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> scratch(raw, sqlite3_close);
+        if (opened != SQLITE_OK) throw Error(ErrorCode::SqliteError, "cannot open :memory:");
+        // ANY keeps what it is given in a STRICT table, and is NUMERIC in any
+        // other. Quoted, a type still says the same of what it stores.
+        const bool any = c.type.empty() || (strict && fold_name(c.type) == "any");
+        const std::string column = "CREATE TABLE d (k INTEGER PRIMARY KEY, c " +
+                                   (any ? std::string() : quote_ident(c.type)) + " DEFAULT ";
+        // The catalogue drops the brackets an expression needs, and a bare
+        // word is text only without them.
+        for (const auto& clause : {"(" + c.fallback + "\n)", c.fallback + "\n"}) {
+            if (sqlite3_exec(raw, (column + clause + ")").c_str(), nullptr, nullptr, nullptr) !=
+                SQLITE_OK) continue;
+            if (sqlite3_exec(raw, "INSERT INTO d (k) VALUES (1)", nullptr, nullptr, nullptr) !=
+                SQLITE_OK) return std::nullopt;
+            auto stmt = prepare(raw, "SELECT c FROM d");
+            if (!step_row(stmt.get())) return std::nullopt;
+            return to_value(sqlite3_column_value(stmt.get(), 0));
+        }
+        return std::nullopt;
+    }
+
+    /// The rows of `table` that hold what was brought when its columns were
+    /// `shape` (each name and a newline), each with the hash of what the
+    /// sender's own row became by the same change: the values brought, and
+    /// the default in every column added since. Never the hash of the row
+    /// held here: what this side wrote in a new column is nobody else's, and
+    /// SQL calls it equal to a default that no sender would hash the same
+    /// (1.0 and 1, -0.0 and 0).
     static std::vector<RowHashInfo> still_as_brought(
             sqlite3* db, const std::string& table, const std::string& shape) {
         std::vector<std::string> then;
@@ -6517,52 +6552,50 @@ private:
              at = end + 1) {
             then.push_back(shape.substr(at, end - at));
         }
-        std::string where, was;
-        std::vector<Value> defaults;
-        std::set<std::string> now;
+        if (then.empty()) return {};
+        auto is_strict = prepare(db, "SELECT strict FROM pragma_table_list(?) WHERE schema = 'main'");
+        bind_values(db, is_strict.get(), {table});
+        const bool strict = step_row(is_strict.get()) &&
+                            sqlite3_column_int(is_strict.get(), 0) != 0;
+        // Each column as it is now: its place in `then`, or its default.
+        std::vector<std::variant<std::size_t, Value>> now;
+        std::set<std::string> names;
         for (const auto& c : table_columns(db, table)) {
             if (c.generated) continue;
-            now.insert(c.name);
-            if (std::find(then.begin(), then.end(), c.name) != then.end()) continue;
-            Value value;
-            if (!c.fallback.empty()) {
-                // Read on its own, so that a name in it is no column's. One
-                // that SQLite reads as text only in a DEFAULT clause fails,
-                // and says nothing of the row.
-                sqlite3_stmt* raw = nullptr;
-                const int rc = sqlite3_prepare_v2(
-                    db, ("SELECT (" + c.fallback + ")").c_str(), -1, &raw, nullptr);
-                StmtGuard stmt(raw);
-                if (rc == SQLITE_ERROR) return {};
-                if (rc != SQLITE_OK) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
-                step_row(raw);
-                value = to_value(sqlite3_column_value(raw, 0));
+            names.insert(c.name);
+            const auto old = std::find(then.begin(), then.end(), c.name);
+            if (old != then.end()) {
+                now.emplace_back(static_cast<std::size_t>(old - then.begin()));
+            } else if (auto value = default_value(c, strict)) {
+                now.emplace_back(std::move(*value));
+            } else {
+                return {};
             }
-            where += " AND t." + quote_ident(c.name) + " IS ? COLLATE BINARY";
-            defaults.push_back(std::move(value));
         }
+        std::string was;
         for (const auto& name : then) {
-            if (!now.contains(name)) return {};
+            if (!names.contains(name)) return {};
             was += ", t." + quote_ident(name);
         }
-        if (then.empty()) return {};
         std::vector<RowHashInfo> out;
-        BroughtRows brought(db);
         auto stmt = prepare(db, ("SELECT b.key, b.hash" + was +
             " FROM main._sqlpipe_brought AS b CROSS JOIN main." + quote_ident(table) +
-            " AS t ON t.rowid = b.key WHERE b.tbl = ?" + where).c_str());
-        defaults.insert(defaults.begin(), fold_name(table));
-        bind_values(db, stmt.get(), defaults);
+            " AS t ON t.rowid = b.key WHERE b.tbl = ?").c_str());
+        bind_values(db, stmt.get(), {fold_name(table)});
         const auto ncols = static_cast<int>(then.size());
         while (step_row(stmt.get())) {
-            const auto key = sqlite3_column_int64(stmt.get(), 0);
             std::vector<Value> values;
             for (int c = 0; c < ncols; ++c) {
                 values.push_back(to_value(sqlite3_column_value(stmt.get(), c + 2)));
             }
             if (static_cast<std::int64_t>(hash_values(values)) !=
                 sqlite3_column_int64(stmt.get(), 1)) continue;
-            if (auto hash = brought.held(table, key)) out.push_back({key, *hash});
+            std::uint64_t hash = kFnv64Offset;
+            for (const auto& c : now) {
+                const auto* old = std::get_if<std::size_t>(&c);
+                hash_value(hash, old ? values[*old] : std::get<Value>(c));
+            }
+            out.push_back({sqlite3_column_int64(stmt.get(), 0), hash});
         }
         return out;
     }

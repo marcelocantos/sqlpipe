@@ -1662,6 +1662,120 @@ TEST_CASE("origins: what was brought is still known when both sides change the s
     CHECK(m.held() == "101|3;");
 }
 
+TEST_CASE("origins: a default the row's hash tells from the row's value is not the hub's") {
+    // SQL calls these equal; the hash, which is what proves a row, does not.
+    // `mine` is what this side wrote in a column both sides had just added.
+    struct Added { std::string column, mine, type; };
+    for (const Added& a : {
+             Added{"extra DEFAULT 1", "1.0", "real"},
+             Added{"extra BLOB DEFAULT 1", "1.0", "real"},
+             Added{"extra DEFAULT 0", "-0.0", "real"},
+             Added{"extra DEFAULT 0.0", "-0.0", "real"},
+             Added{"extra DEFAULT 1.0", "1", "integer"},
+             Added{"extra DEFAULT 9007199254740992", "9007199254740992.0", "real"}}) {
+        for (const bool live : {true, false}) {
+            for (const std::string hub : {"", "UPDATE pad_state SET value = '4' WHERE id = 101",
+                                          "DELETE FROM pad_state WHERE id = 101"}) {
+                CAPTURE(a.column);
+                CAPTURE(a.mine);
+                CAPTURE(live);
+                CAPTURE(hub);
+                Mirror m;
+                if (!live) m.down.reset();
+                const auto ddl = "ALTER TABLE pad_state ADD COLUMN " + a.column;
+                m.mac.exec(ddl);
+                m.pad->exec(ddl);
+                m.pad->exec("UPDATE pad_state SET extra = " + a.mine + " WHERE id = 101");
+                if (!live) m.open();
+                const auto held = "SELECT value, typeof(extra), hex(extra), 1 / extra "
+                                  "FROM pad_state WHERE id = 101";
+                const auto before = text(*m.pad, held);
+                REQUIRE(has(before, "3|" + a.type));
+                if (!hub.empty()) m.mac.exec(hub);
+                m.refuses(101, "3");
+                m.refuses(101, "3");
+                CHECK(text(*m.pad, held) == before);
+                // The row beside it, left alone, is still the hub's to change
+                // and to drop, through the same records.
+                m.pad->exec("DELETE FROM pad_state WHERE id = 101");
+                m.mac.exec("UPDATE pad_state SET value = '2' WHERE id = 102");
+                CHECK(thrown([&] { m.converge(); }) == "");
+                CHECK(text(*m.pad, "SELECT value FROM pad_state WHERE id = 102") == "2;");
+                m.mac.exec("DELETE FROM pad_state");
+                CHECK(thrown([&] { m.converge(); }) == "");
+                CHECK(m.held() == "");
+            }
+        }
+    }
+}
+
+TEST_CASE("origins: a column added with any default leaves the rest the hub's") {
+    // The default is recorded as the table stores it, whether the column was
+    // added in place or the table made again round it. The hub changes both
+    // rows before the first round on the new schema: only the records say
+    // they are its own.
+    const auto create = [] {
+        const std::string all = kShared;
+        const auto at = all.find("CREATE TABLE pad_state");
+        return all.substr(at, all.find(';', at) - at);
+    }();
+    for (const std::string column : {
+             "extra", "extra DEFAULT 1", "extra REAL DEFAULT 1", "extra INTEGER DEFAULT 1.0",
+             "extra TEXT DEFAULT 5", "extra NUMERIC DEFAULT '7'", "extra ANY DEFAULT '7'",
+             "extra VARCHAR(10) DEFAULT 5", "extra BLOB DEFAULT x'00ff'", "extra DEFAULT -0.0",
+             "extra REAL DEFAULT -0.0", "extra DEFAULT (1 + 1)", "extra TEXT DEFAULT word",
+             "extra DEFAULT true", "extra TEXT DEFAULT 'it''s'", "extra TEXT DEFAULT ''",
+             "extra DEFAULT NULL", "extra INTEGER DEFAULT -9223372036854775808",
+             "extra \"odd type\" DEFAULT 3"}) {
+        for (const bool rebuilt : {false, true}) {
+            if (!rebuilt && has(column, "(1 + 1)")) continue;  // ADD COLUMN refuses it
+            for (const bool dropped : {true, false}) {
+                CAPTURE(column);
+                CAPTURE(rebuilt);
+                CAPTURE(dropped);
+                Mirror m;
+                auto ddl = "ALTER TABLE pad_state ADD COLUMN " + column;
+                if (rebuilt) {
+                    const auto cols = "id, sqlpipe_origin_device, slot, value";
+                    ddl = "ALTER TABLE pad_state RENAME TO old;" +
+                          create.substr(0, create.find("UNIQUE")) + column + ", " +
+                          create.substr(create.find("UNIQUE")) + ";" +
+                          "INSERT INTO pad_state (" + cols + ") SELECT " + cols + " FROM old;"
+                          "DROP TABLE old;";
+                }
+                // Not through exec, whose SQL dialect reads a bare word as a column.
+                for (sqlite3* db : {m.mac.handle(), m.pad->handle()}) {
+                    REQUIRE(sqlite3_exec(db, ddl.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                }
+                m.mac.exec(dropped ? "DELETE FROM pad_state" : "UPDATE pad_state SET value = 'new'");
+                CHECK(thrown([&] { m.converge(); }) == "");
+                CHECK(m.held() == (dropped ? "" : "101|new;102|new;"));
+            }
+        }
+    }
+}
+
+TEST_CASE("origins: a default in a STRICT table is as that table stores it") {
+    const std::string strict =
+        "CREATE TABLE pad_state (id INTEGER PRIMARY KEY, "
+        "sqlpipe_origin_device TEXT NOT NULL, page TEXT NOT NULL) STRICT;";
+    for (const std::string column : {"extra ANY DEFAULT '7'", "extra REAL DEFAULT 1"}) {
+        CAPTURE(column);
+        Database pippa{":memory:", strict}, mac{":memory:", strict};
+        pippa.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'x')");
+        Master from{pippa.handle(), publish()};
+        auto in = mac.replica(channel("in", Origin::fixed("pippa")));
+        pump(in.converge(), in, direct(from));
+        const auto ddl = "ALTER TABLE pad_state ADD COLUMN " + column;
+        pippa.exec(ddl);
+        mac.exec(ddl);
+        pippa.exec("DELETE FROM pad_state");
+        (void)from.flush();
+        CHECK(thrown([&] { pump(in.converge(), in, direct(from)); }) == "");
+        CHECK(text(mac, "SELECT id FROM pad_state") == "");
+    }
+}
+
 TEST_CASE("origins: records of what is gone are dropped") {
     Mirror m;
     CHECK(m.records() == "pad_state|101;pad_state|102;");
