@@ -515,14 +515,24 @@ recommendation is the convention, kept out of protocol 10.
 
 ### Other metadata that could move onto reserved tables
 
+Settled since by [schema-as-rows.md](schema-as-rows.md) (2026-12-21): all of
+it that is a fact moves to a system channel whose layout is compiled in. The
+last two rows used to say that table sets and schemas could not travel as
+rows, "because rows cannot be read until these agree". That is true only of
+the application's rows. A table whose layout is fixed by the protocol
+version can always be read, and `tests/test_schema_rows.cpp` shows schemas
+arriving that way.
+
 | Metadata today | Could it move? | Cost / why not |
 |---|---|---|
 | Origin bindings (`_sqlpipe_meta origin:<key>`, local) | **Done**: `sqlpipe_origin_grant` | The local copy stays, so a binding does not depend on the reserved tables. |
 | Channel claims (T151, in memory per connection) | **Yes, as observability**: `sqlpipe_channel(name, role, tables)` | Low. Lets a hub's topology be queried and replicated. The refusal itself stays local: it is about one connection. |
 | Peer table ownership (each side configured with what it owns) | **Yes**: the same claim facts, or partitioned Peer tables | Medium. Peer's split by whole tables becomes a special case of origins. |
 | Replica scope (`BucketHashesMsg.scope`, replica→master) | Only over a reverse path | The replica→master direction carries no rows. Over a Peer it could be a fact (`sqlpipe_scope`). Gains little over the field. |
-| Published table set (T136) | Partly: `sqlpipe_table(publisher, name)` as facts | The fingerprint compared at hello still has to cover the replica's tables. That comparison happens before rows can be read, so T136 stays a wire change. |
-| Protocol version, schema fingerprint, schema SQL, sequence, bucket and row hashes | **No** | Bootstrapping: rows cannot be read until these agree. The sequence and hashes are the transport's own position, not facts about the domain. |
+| Published table set (T136) | **Yes**: a channel belongs to a named schema, and each round names that schema's version | A wire change, in protocol 10. |
+| Schema definitions | **Yes**: one row per table, index and trigger, on the system channel | A wire change, in protocol 10. The rows' channel must still name the version it needs. |
+| Schema fingerprint | **Partly**: it stays on each round as the version its rows need, and covers one schema | Without it, rows for a newer layout are skipped in silence. |
+| Protocol version, sequence, bucket and row hashes | **No** | The version says how to read the system tables. The rest is the transport's own position, not facts. |
 
 ## Not built
 

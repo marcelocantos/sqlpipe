@@ -614,6 +614,7 @@ Add new tests to the file matching the component:
 - `test_chunked_diff.cpp` — partial diffs over several rounds, interruption, protocol 7/9 negotiation
 - `test_channels.cpp` — several incoming and outgoing channels on one database: a database subscription spanning them, one incoming writer per table (claims, restarts, an unfiltered Replica's claim on later tables), every auto-flushing Master delivering after any commit, nothing left on the connection however a Master goes, the application's commit hook
 - `test_origins.cpp` — row-partitioned shared tables (docs/partitioned-tables.md): several incoming channels in one table each owning its origin, enforcement on apply, resync and clearing; a sender confined to its own origin; claims and grants; tables created or altered later; the Jevons shape of two pads and a hub
+- `test_schema_rows.cpp` — prototype of 🎯T155 (docs/schema-as-rows.md): a system channel carrying named schemas' definitions as rows, ordering against the rows' channels, parameters, `sqlpipe_param` defaults (`SCHEMA_SEEDS=1500` for a longer random run)
 - `test_scoped.cpp` — scoped replication against SQL on the master: scopes, follows, limits, live shares, derived scopes
 - `test_foreign_writes.cpp` — commits by another connection, the resync notice, a row never flushed before a restart
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
