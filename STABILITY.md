@@ -761,7 +761,9 @@ The following C APIs are bundled into `dist/sqlpipe.h` and available to consumer
 
 Keys: `seq` (Master/Replica solo), `master_seq` / `replica_seq` (Peer mode),
 `relay_up_seq` / `relay_down_seq` (Relay). An older relay's single `seq` key
-is not migrated; the next handshake resyncs.
+is not migrated; the next handshake resyncs. Beside a Replica's key are
+`<key>_dirty` and `<key>_schema`, the schema it last saw. A store without the
+second (made before 0.43) compares once when it is opened.
 
 ## Recovery contract
 

@@ -418,6 +418,13 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   changed. Any other table is the application's and never counts. A plan
   names the application's views and its triggers elsewhere on both sides,
   so sqlift puts them aside while it rebuilds a table they read.
+- **Schema changes on a receiver.** The sequence stored here knows nothing of
+  a table dropped and made again here. A Replica keeps the `SchemaMark` it
+  last saw beside its sequence (`<seq_key>_schema`), so a change made while it
+  was closed is found too, and looks wherever it begins to work
+  (`Impl::rows_moved`: start, hello, converge, reset, each message,
+  `Peer::flush`). If a table it carries cannot be shown untouched, `dirty` is
+  stored in the same transaction and the machine is told (`schema_moved`).
 - **Capture and schema changes.** SQLite reports no row that DDL adds or
   takes away, and a session whose table lost a column or its key fails as a
   whole, for good (`detail::CaptureLost`). So the Master keeps a
@@ -640,7 +647,7 @@ Add new tests to the file matching the component:
 - `test_field_faults.cpp` — faults found in production (Jevons, 2026-12-14), each with its class
 - `test_review_faults.cpp` — faults the Astra review found in that work (2026-12-14), each from the reviewer's probe, with its class
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
-- `test_schema_change.cpp` — schema changes under a running Master and Replica (T155.1): 21 kinds of change against what was captured, between flushes, mid-round, across restarts, by another connection, under every kind of Master; and adopting more than once beside the application's own tables
+- `test_schema_change.cpp` — schema changes under a running Master and Replica (T155.1): 21 kinds of change against what was captured, between flushes, mid-round, across restarts, by another connection, under every kind of Master; the same on the receiver's side, open or closed; and adopting more than once beside the application's own tables
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
 - `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs

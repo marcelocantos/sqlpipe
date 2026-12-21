@@ -48,6 +48,9 @@ Next ==
     \/ \E m_schema_mismatch \in BOOLEAN :
          Take("call_reset", [ReplicaNoInput EXCEPT !.schema_mismatch = m_schema_mismatch],
               Base)
+    \/ \E m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
+         Take("schema_moved", [ReplicaNoInput EXCEPT !.schema_mismatch = m_schema_mismatch],
+              [Base EXCEPT !.fresh_round = x_fresh_round])
     \/ \E m_version \in {0, 9, (9 + 1), 7, (7 + 1)}, m_last_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
          Take("recv_hello", [ReplicaNoInput EXCEPT !.version = m_version, !.last_seq = m_last_seq, !.schema_mismatch = m_schema_mismatch],
               [Base EXCEPT !.fresh_round = x_fresh_round])

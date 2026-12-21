@@ -205,6 +205,10 @@ what the sender now has. No list of old epochs, no holding, no `accept`.
   the change made of it.** v0.42.0 refuses to replace a row that is not as it
   was brought (`_sqlpipe_brought`), so the change records the rows as they are
   now.
+  *As built in step 1, narrower:* only where the change took a column's values
+  away, or may have, and only for rows with a record. An ordinary ADD COLUMN
+  keeps v0.42.0's promise that a row edited here is not written over
+  (`docs/partitioned-tables.md`). Step 2 decides whether `define` goes further.
 - **DDL that sqlpipe did not do counts too**, on either side, also when it
   ends as it began, and also when another program did it while this one was
   closed. sqlpipe stores the schema version it last saw (`PRAGMA
@@ -339,10 +343,11 @@ acceptance of each step is in `bullseye.yaml` (T155.1 to T155.5).
    | Key | Value | Written |
    |---|---|---|
    | `<seq_key>_schema` | the schema as this Replica last saw it (`detail::SchemaMark`: version, and each object's place, root page and hash of its SQL) | with `dirty` and the proofs, when the schema moved |
+   | `brought_schema` | the same, as whoever last looked at the proofs saw it; one for the database | with the doubt it puts before each `brought:<table>` |
    | `adopted:<table>` | sqlift's hash of the table, its indexes and triggers, as an adoption left them | in the migration's transaction |
    | `adopted-view:<view>` | the hash of a view the sender stated | the same |
 
-   Names are folded. The first says *whose rows may have moved*. The others
+   Names are folded. The first two say *whose rows may have moved*. The others
    say *was this changed here since an adoption left it?*, per table, so
    membership is not in them: a table can change schemas and its record stays
    true. None says which schema or version a table has or who defines it: step

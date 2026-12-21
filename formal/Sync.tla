@@ -56,6 +56,10 @@
    Restart    The master process restarts on its database, losing what the
               capture session had recorded, the replay queue and its rounds.
    Foreign    Another connection commits to the master's database.
+   Ddl        A table is dropped and made again on a replica, and its rows
+              go with it. The replica looks before it does anything else, so
+              the change and the look are one action here. (Between the two
+              state() still says Live, which nothing here can see.)
    Miss       A replica is not connected when the master broadcasts.
    Schema     The master's schema changes. A replica adopts it or refuses
               (the constant Adopt), and one that applies rows read under
@@ -84,6 +88,7 @@ CONSTANTS
     MaxRestarts,   \* master process restarts
     MaxMisses,     \* broadcasts a replica is not sent (it was not connected)
     MaxForeign,    \* commits by another connection to the master's database
+    MaxDdl,        \* schema changes on a replica that take its rows, over all
     MaxSchema,     \* changes of the master's schema
     Adopt,         \* TRUE: replicas migrate to the master's schema
                    \* (SchemaPolicy::Adopt). FALSE: they refuse a mismatch.
@@ -307,7 +312,7 @@ Init ==
     /\ r_schema = [r \in Replicas |-> 0]
     /\ net = {}
     /\ adv = [dups |-> 0, losses |-> 0, faults |-> 0, resets |-> 0,
-              crashes |-> 0, restarts |-> 0, foreign |-> 0, misses |-> 0, schema |-> 0]
+              crashes |-> 0, restarts |-> 0, foreign |-> 0, ddl |-> 0, misses |-> 0, schema |-> 0]
 
 ----
 \* The master's application.
@@ -867,6 +872,32 @@ Crash(r) ==
     /\ r_alarm' = [r_alarm EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<mvars, r_rows, r_used, r_schema, net>>
 
+\* A table is made again on the replica's database, by its application or
+\* another program, and the rows are gone. The sequence stored beside them
+\* is not, so the database is made to say it no longer counts (`dirty`), in
+\* the transaction that notices.
+ReceiverDdl(r) ==
+    /\ adv.ddl < MaxDdl
+    /\ Spend("ddl")
+    /\ LET step == ReplicaStep(r_state[r], r_vars[r], "schema_moved",
+                               ReplicaNoInput, ReplicaFx(r, "ok", "unresolved"))
+           starts == Has(step.cmds, "send_bucket_hashes")
+           drops == Has(step.cmds, "drop_held")
+       IN /\ HoldsNothing(step)
+          /\ starts => r_used[r] < MaxRounds
+          /\ r_state' = [r_state EXCEPT ![r] = step.next]
+          /\ r_vars' = [r_vars EXCEPT ![r] = step.vars]
+          /\ r_used' = [r_used EXCEPT ![r] = IF starts THEN @ + 1 ELSE @]
+          /\ r_held' = [r_held EXCEPT ![r] = IF drops THEN {} ELSE @]
+          /\ r_shed' = [r_shed EXCEPT ![r] = IF drops THEN 0 ELSE @]
+          /\ r_alarm' = [r_alarm EXCEPT ![r] = IF starts THEN FALSE ELSE @]
+          /\ net' = net \cup
+                 (IF starts THEN {BucketsMsg(r, step.vars.round, ReplicaClaimedSeq(step.vars),
+                                             {}, r_schema[r])}
+                  ELSE {})
+    /\ r_rows' = [r_rows EXCEPT ![r] = {}]
+    /\ UNCHANGED <<mvars, r_schema>>
+
 ----
 \* The network.
 
@@ -895,7 +926,7 @@ Next ==
     \/ Flush
     \/ SchemaChange
     \/ MasterRestart
-    \/ \E r \in Replicas : Converge(r) \/ Reset(r) \/ Crash(r)
+    \/ \E r \in Replicas : Converge(r) \/ Reset(r) \/ Crash(r) \/ ReceiverDdl(r)
     \/ \E m \in net : Deliver(m) \/ Duplicate(m) \/ Lose(m)
 
 \* Fairness for the liveness check: what can be delivered eventually is,
@@ -968,10 +999,11 @@ NothingStopsAReplica == \A r \in Replicas : r_state[r] /= "Error"
 SeqNeverBackwards ==
     [][\A r \in Replicas : r_vars'[r].seq >= r_vars[r].seq]_vars
 
-\* A replica that has stopped keeps its rows as they were.
+\* A replica that has stopped keeps its rows as they were, unless somebody
+\* else takes them.
 ErrorKeepsRows ==
     [][\A r \in Replicas :
-          (r_state[r] = "Error" /\ r_state'[r] = "Error") => r_rows'[r] = r_rows[r]]_vars
+          (r_state[r] = "Error" /\ r_state'[r] = "Error" /\ adv'.ddl = adv.ddl) => r_rows'[r] = r_rows[r]]_vars
 
 \* Once the master stops writing and the adversary has spent its budget,
 \* every replica ends up in sync and stays there.

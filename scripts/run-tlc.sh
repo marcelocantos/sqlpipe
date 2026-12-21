@@ -223,6 +223,7 @@ check_passes SyncCrash
 check_passes SyncFaults
 check_passes SyncRestart
 check_passes SyncForeign
+check_passes SyncReceiver
 check_passes SyncSchema
 check_passes SyncSchemaRefuse
 check_passes SyncLive
@@ -286,6 +287,17 @@ check_mutant restart-without-mark SyncRestart "$rows_broken" \
 # and after another connection's commit.
 check_mutant foreign-commit-without-mark SyncForeign "$rows_broken" \
     Sync 'Mark(seq) == seq + 1' 'Mark(seq) == seq'
+
+# A replica whose table was dropped and made again under it: one that was
+# Live stays Live without the rows,
+check_mutant receiver-ddl-unnoticed SyncReceiver "$rows_broken" \
+    ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE, !.dirty = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "schema_moved"' \
+                   '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "schema_moved"'
+
+# and one that was not is answered from its sequence.
+check_mutant receiver-ddl-keeps-sequence SyncReceiver "$rows_broken" \
+    ReplicaMachine '[next |-> state, vars |-> [v EXCEPT !.dirty = TRUE], cmds |-> <<>>, transition |-> "schema_moved_not_syncing"' \
+                   '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "schema_moved_not_syncing"'
 
 # A master that keeps its open rounds across another connection's commit:
 # their buckets were compared before it, and the diff leaves the rows out.
@@ -428,4 +440,4 @@ check_mutant shed-behind-waits SyncSafety "Error: Invariant " \
     ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<>>, transition |-> "shed_behind"' \
                    '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "shed_behind"'
 
-echo "tlc: 21 configurations passed; 33 mutants failed as they must"
+echo "tlc: 22 configurations passed; 35 mutants failed as they must"

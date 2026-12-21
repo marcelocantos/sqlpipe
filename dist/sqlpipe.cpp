@@ -501,6 +501,8 @@ void write_text_meta(sqlite3* db, const std::string& key, const std::string& val
 /// Remove sqlpipe's own objects from an extracted sqlift schema (JSON).
 void strip_own_objects(nlohmann::json& schema);
 
+std::uint64_t hash_values(const std::vector<Value>& values);
+
 /// The main database's schema at one moment, kept to say later whose rows a
 /// change of schema may have touched since.
 ///
@@ -528,11 +530,26 @@ public:
     /// Whether some schema change between this mark and `later` may have
     /// touched the rows of one of `tables`.
     bool touched(const SchemaMark& later, const std::vector<std::string>& tables) const;
+    /// Whether more happened between this mark and `later` than can be seen.
+    bool hides(const SchemaMark& later) const;
+    /// Whether `later` is of the same count, so of the same schema, given that
+    /// neither was read inside a transaction since undone.
+    bool same_count(const SchemaMark& later) const { return version_ == later.version_; }
+    /// The transaction it was read in has been committed.
+    void settle() { unsettled_ = false; }
+    /// The application's tables.
+    std::vector<std::string> tables() const;
+
+    /// To keep in the database it is of, where a rollback takes it back with
+    /// the schema. parse() is nullopt for what stored() did not write.
+    std::string stored() const;
+    static std::optional<SchemaMark> parse(const std::string& stored);
 
 private:
     struct Entry {
-        std::int64_t place = 0, root = 0;  ///< Its rowid in sqlite_master; its root page.
-        std::string  table, sql;           ///< tbl_name; "" for an automatic index.
+        std::int64_t  place = 0, root = 0;  ///< Its rowid in sqlite_master; its root page.
+        std::string   table;                ///< tbl_name
+        std::uint64_t sql = 0;              ///< A hash; 0 for an automatic index, which has none.
         bool operator==(const Entry&) const = default;
     };
     std::int64_t version_ = -1;
@@ -1698,9 +1715,43 @@ SchemaMark SchemaMark::now(sqlite3* db) {
         };
         mark.entries_[text(0)].insert_or_assign(text(1), Entry{
             sqlite3_column_int64(stmt.get(), 4), sqlite3_column_int64(stmt.get(), 5),
-            text(2), text(3)});
+            text(2), sqlite3_column_type(stmt.get(), 3) == SQLITE_NULL
+                         ? 0 : hash_values({Value{text(3)}})});
     }
     return mark;
+}
+
+std::vector<std::string> SchemaMark::tables() const {
+    std::vector<std::string> out;
+    if (auto it = entries_.find("table"); it != entries_.end()) {
+        for (const auto& [name, e] : it->second) if (!reserved_table(name)) out.push_back(name);
+    }
+    return out;
+}
+
+std::string SchemaMark::stored() const {
+    auto all = nlohmann::json::array();
+    for (const auto& [type, names] : entries_) {
+        for (const auto& [name, e] : names) all.push_back({type, name, e.table, e.sql, e.place, e.root});
+    }
+    return nlohmann::json{{"version", version_}, {"objects", std::move(all)}}.dump();
+}
+
+std::optional<SchemaMark> SchemaMark::parse(const std::string& stored) {
+    try {
+        const auto json = nlohmann::json::parse(stored);
+        SchemaMark mark;
+        mark.version_ = json.at("version").get<std::int64_t>();
+        for (const auto& o : json.at("objects")) {
+            mark.entries_[o.at(0).get<std::string>()].insert_or_assign(
+                o.at(1).get<std::string>(),
+                Entry{o.at(4).get<std::int64_t>(), o.at(5).get<std::int64_t>(),
+                      o.at(2).get<std::string>(), o.at(3).get<std::uint64_t>()});
+        }
+        return mark;
+    } catch (const nlohmann::json::exception&) {
+        return std::nullopt;
+    }
 }
 
 bool SchemaMark::current(sqlite3* db) const {
@@ -1720,7 +1771,7 @@ std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
             // An automatic index comes with its table, and SQLite's own
             // tables with another statement.
             const bool sqlites = reserved_table(name) && name.front() != '_';
-            if (e.sql.empty() || of(*this, type).contains(name) || sqlites) continue;
+            if (!e.sql || of(*this, type).contains(name) || sqlites) continue;
             ++made;
             if (e.root) new_roots.insert(e.root);
         }
@@ -1737,7 +1788,7 @@ std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
     NameSet lost;
     for (const char* type : {"index", "trigger"}) {
         for (const auto& [name, e] : of(*this, type)) {
-            if (!e.sql.empty() && !of(later, type).contains(name) &&
+            if (e.sql && !of(later, type).contains(name) &&
                 (of(later, "table").contains(e.table) || of(later, "view").contains(e.table))) {
                 lost.insert(e.table);
             }
@@ -1758,10 +1809,14 @@ std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
     return counted > 0 || entries_ == later.entries_ ? counted : 1;
 }
 
+bool SchemaMark::hides(const SchemaMark& later) const {
+    return unsettled_ || later.version_ < version_ ||
+           later.version_ - version_ > fewest_statements(later);
+}
+
 bool SchemaMark::touched(const SchemaMark& later, const std::vector<std::string>& tables) const {
     if (!unsettled_ && version_ == later.version_) return false;
-    if (unsettled_ || later.version_ < version_ ||
-        later.version_ - version_ > fewest_statements(later)) return !tables.empty();
+    if (hides(later)) return !tables.empty();
     const auto was = entries_.find("table"), is = later.entries_.find("table");
     if (was == entries_.end() || is == later.entries_.end()) return !tables.empty();
     return std::ranges::any_of(tables, [&](const auto& t) {
@@ -5385,6 +5440,7 @@ enum class ReplicaEvent : std::uint8_t {
     call_hello,  ///< Replica::hello()
     call_converge,  ///< Replica::converge()
     call_reset,  ///< Replica::reset()
+    schema_moved,  ///< a schema change on this database may have moved the rows taken from the master, and the database now records that they no longer correspond to the sequence
     recv_hello,  ///< HelloMsg from the master
     recv_need_buckets,  ///< NeedBucketsMsg
     recv_diff_ready,  ///< DiffReadyMsg
@@ -5403,6 +5459,8 @@ enum class ReplicaTransition : std::uint8_t {
     hello_called,
     converge_called,
     reset_called,
+    schema_moved,
+    schema_moved_not_syncing,
     hello_wrong_version,
     hello_fast_reconnect,
     hello_begin_round,
@@ -5452,6 +5510,8 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::hello_called: return "hello_called";
     case ReplicaTransition::converge_called: return "converge_called";
     case ReplicaTransition::reset_called: return "reset_called";
+    case ReplicaTransition::schema_moved: return "schema_moved";
+    case ReplicaTransition::schema_moved_not_syncing: return "schema_moved_not_syncing";
     case ReplicaTransition::hello_wrong_version: return "hello_wrong_version";
     case ReplicaTransition::hello_fast_reconnect: return "hello_fast_reconnect";
     case ReplicaTransition::hello_begin_round: return "hello_begin_round";
@@ -5513,13 +5573,14 @@ struct ReplicaVars {
     /// master refuses it.
     std::uint32_t wire_version = kProtocolVersion;
     /// The rows have moved without the sequence: a partial diff was
-    /// applied. Until a complete diff lands, `seq` no longer says what this
-    /// replica holds, so it must not be offered to the master as a place to
-    /// resume from (found by TLC, formal/Sync.tla: the master replayed
-    /// queued changesets onto rows that were already past them). Mirrors a
-    /// value stored in the database with the rows, since the rows outlive
-    /// the process (also found by TLC: a replica restarted after a partial
-    /// diff offered its sequence again).
+    /// applied, or a schema change here may have taken rows with it. Until
+    /// a complete diff lands, `seq` no longer says what this replica holds,
+    /// so it must not be offered to the master as a place to resume from
+    /// (found by TLC, formal/Sync.tla: the master replayed queued
+    /// changesets onto rows that were already past them). Mirrors a value
+    /// stored in the database with the rows, since the rows outlive the
+    /// process (also found by TLC: a replica restarted after a partial diff
+    /// offered its sequence again).
     bool dirty = false;
     /// A diff failed to apply and the replicated tables were cleared, with
     /// no complete diff since. A diff that fails again, on tables that hold
@@ -5644,6 +5705,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         {
             step.transition = ReplicaTransition::hello_called;
             step.next = S::Handshake;
+            step.vars.dirty = fx.stored_dirty();
             step.cmds.push_back({ReplicaCmdKind::send_hello});
             return step;
         }
@@ -5654,6 +5716,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.next = S::DiffBuckets;
             step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
+            step.vars.dirty = fx.stored_dirty();
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             return step;
@@ -5667,7 +5730,27 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.vars.round = 0;
             step.vars.round_open = false;
             step.vars.seq = fx.stored_seq();
+            step.vars.dirty = fx.stored_dirty();
             step.cmds.push_back({ReplicaCmdKind::drop_held});
+            return step;
+        }
+        break;
+    case ReplicaEvent::schema_moved:
+        if (state == S::DiffBuckets || state == S::DiffRows || state == S::Live) {
+            step.transition = ReplicaTransition::schema_moved;
+            step.next = S::DiffBuckets;
+            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round_open = true;
+            step.vars.dirty = true;
+            step.cmds.push_back({ReplicaCmdKind::drop_held});
+            step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
+            step.log_level = LogLevel::Info;
+            step.log = "a schema change here may have moved the rows; converging";
+            return step;
+        }
+        {
+            step.transition = ReplicaTransition::schema_moved_not_syncing;
+            step.vars.dirty = true;
             return step;
         }
         break;
@@ -6080,6 +6163,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::DiffBuckets;
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
+                    step.vars.dirty = fx.stored_dirty();
                     step.cmds.push_back({ReplicaCmdKind::drop_held});
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
@@ -6106,6 +6190,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.next = S::DiffBuckets;
                     step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
+                    step.vars.dirty = fx.stored_dirty();
                     step.cmds.push_back({ReplicaCmdKind::drop_held});
                     step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
                     step.log_level = LogLevel::Info;
@@ -6131,6 +6216,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                     step.transition = ReplicaTransition::error_schema_mismatch;
                     step.next = S::Init;
                     step.vars.seq = fx.stored_seq();
+                    step.vars.dirty = fx.stored_dirty();
                     step.log_level = LogLevel::Info;
                     step.log = "schema mismatch resolved, resetting to Init";
                     return step;
@@ -6205,6 +6291,7 @@ inline const char* event_name(ReplicaEvent e) {
     case ReplicaEvent::call_hello: return "call_hello";
     case ReplicaEvent::call_converge: return "call_converge";
     case ReplicaEvent::call_reset: return "call_reset";
+    case ReplicaEvent::schema_moved: return "schema_moved";
     case ReplicaEvent::recv_hello: return "recv_hello";
     case ReplicaEvent::recv_need_buckets: return "recv_need_buckets";
     case ReplicaEvent::recv_diff_ready: return "recv_diff_ready";
@@ -6783,6 +6870,14 @@ public:
     /// added since, which is what the same change made of the sender's own
     /// row. Any other record goes, and the next round records again what both
     /// sides hold alike.
+    ///
+    /// Unless the change took a column's values away with the column. Then no
+    /// row can be shown to be as it was brought, though nobody wrote it, and
+    /// the sender's next edit of any of them would be refused as one over
+    /// something written here. So a row that had a record gets one of itself
+    /// as it stands. A column that is gone shows this. One dropped and added
+    /// again alike does not: it shows as more done to the schema than can be
+    /// seen (SchemaMark::hides), and as its default in every row.
     static void follow(sqlite3* db, const std::vector<OriginTable>& tables) {
         if (!exists(db)) return;
         std::vector<std::string> dropped;
@@ -6796,6 +6891,28 @@ public:
                 at = reinterpret_cast<const char*>(sqlite3_column_text(next.get(), 0));
                 sqlite3_reset(next.get());
                 if (!table_exists(db, at)) dropped.push_back(at);
+            }
+        }
+        // One mark for the whole database, since any channel on it, either way
+        // round, may be the first to look. What it finds is owed to every
+        // table that has records: a doubt stands before each one's columns
+        // until that table is next followed.
+        const auto is = SchemaMark::now(db);
+        const auto kept_mark = read_text_meta(db, kSchemaKey);
+        const auto was = kept_mark ? SchemaMark::parse(*kept_mark) : std::nullopt;
+        if (!was || !was->same_count(is)) {
+            exec(db, "SAVEPOINT sqlpipe_brought");
+            try {
+                if (was && was->hides(is)) {
+                    exec(db, "UPDATE main._sqlpipe_meta SET value = char(10) || value WHERE "
+                             "key GLOB 'brought:*' AND substr(value, 1, 1) <> char(10)");
+                }
+                write_text_meta(db, kSchemaKey, is.stored());
+                exec(db, "RELEASE sqlpipe_brought");
+            } catch (...) {
+                sqlite3_exec(db, "ROLLBACK TO sqlpipe_brought; RELEASE sqlpipe_brought",
+                             nullptr, nullptr, nullptr);
+                throw;
             }
         }
         std::vector<std::pair<const OriginTable*, std::string>> changed;
@@ -6819,10 +6936,23 @@ public:
                 step_done(db, stmt.get());
             }
             for (const auto& [t, shape] : changed) {
-                auto kept = still_as_brought(
-                    db, t->table, read_text_meta(db, shape_key(t->table)).value_or(""));
-                forget_table(db, t->table);
+                auto then = read_text_meta(db, shape_key(t->table)).value_or("");
+                const bool hidden = then.starts_with('\n');
+                if (hidden) then.erase(0, 1);
+                auto kept = still_as_brought(db, t->table, then);
                 BroughtRows brought(db);
+                if (lost_values(db, *t, then, hidden)) {
+                    std::set<std::int64_t> same;
+                    for (const auto& row : kept) same.insert(row.rowid);
+                    auto stmt = prepare(db, "SELECT key FROM main._sqlpipe_brought WHERE tbl = ?");
+                    bind_values(db, stmt.get(), {fold_name(t->table)});
+                    while (step_row(stmt.get())) {
+                        const auto key = sqlite3_column_int64(stmt.get(), 0);
+                        if (same.contains(key)) continue;
+                        if (auto hash = brought.held(t->table, key)) kept.push_back({key, *hash});
+                    }
+                }
+                forget_table(db, t->table);
                 for (const auto& row : kept) brought.note(t->table, row.rowid, row.hash);
                 write_text_meta(db, shape_key(t->table), shape);
             }
@@ -6915,6 +7045,7 @@ public:
     }
 
 private:
+    static constexpr const char* kSchemaKey = "brought_schema";
     static std::string shape_key(const std::string& table) {
         return "brought:" + fold_name(table);
     }
@@ -6951,6 +7082,32 @@ private:
             return to_value(sqlite3_column_value(stmt.get(), 0));
         }
         return std::nullopt;
+    }
+
+    /// Whether a schema change since the columns were `then` took the values
+    /// of one of them away: see follow().
+    static bool lost_values(sqlite3* db, const OriginTable& t, const std::string& then, bool hidden) {
+        std::map<std::string, TableColumn> now;
+        bool strict = false;
+        auto listed = catalogue(db, "table_list", &t.table);
+        while (step_row(listed.get())) strict |= sqlite3_column_int(listed.get(), 5) != 0;
+        for (auto& c : table_columns(db, t.table)) {
+            if (!c.generated) now.emplace(c.name, std::move(c));
+        }
+        for (std::size_t at = 0, end; (end = then.find('\n', at)) != std::string::npos; at = end + 1) {
+            const auto name = then.substr(at, end - at);
+            const auto it = now.find(name);
+            if (it == now.end()) return true;
+            if (!hidden || fold_name(name) == fold_name(t.column) ||
+                it->second.position == t.key_position) continue;
+            const auto value = default_value(it->second, strict);
+            if (!value) continue;
+            auto stmt = prepare(db, ("SELECT 1 FROM main." + quote_ident(t.table) + " WHERE " +
+                                     quote_ident(name) + " IS NOT ? LIMIT 1").c_str());
+            bind_values(db, stmt.get(), {*value});
+            if (!step_row(stmt.get())) return true;
+        }
+        return false;
     }
 
     /// The rows of `table` that hold what was brought when its columns were
@@ -15598,6 +15755,73 @@ struct Replica::Impl {
     /// Where the database records that a partial diff moved the rows
     /// without the sequence (machines/replica.yaml, `dirty`).
     std::string dirty_key() const { return config.seq_key + "_dirty"; }
+    /// Where the database keeps the schema as this replica last saw it.
+    std::string schema_key() const { return config.seq_key + "_schema"; }
+
+    /// The same, while the database's own count says it is still so.
+    std::optional<detail::SchemaMark> schema_seen;
+
+    /// Look whether a schema change may have moved the rows taken from the
+    /// master: a table dropped, made again or rebuilt, by this program or
+    /// another, now or while this one was closed. The stored sequence knows
+    /// nothing of it and would still be offered as what is here. So the
+    /// database is made to say otherwise (`dirty`), in one transaction with
+    /// the schema seen, and true is returned: the caller tells the machine.
+    ///
+    /// The records of what was brought into a table other senders share follow
+    /// the change first (refresh_origins), while the schema seen before is
+    /// still the one stored.
+    bool rows_moved() {
+        if (pg || (schema_seen && schema_seen->current(db))) return false;
+        try {
+            // The rows of a partition cannot be named until this succeeds,
+            // and until it does nothing is applied either.
+            refresh_origins();
+        } catch (const Error&) {
+            return false;
+        }
+        const bool own = sqlite3_get_autocommit(db) != 0;
+        detail::exec(db, own ? "BEGIN IMMEDIATE" : "SAVEPOINT sqlpipe_schema");
+        struct Undo {
+            sqlite3* db;
+            bool     own, done = false;
+            ~Undo() {
+                if (done) return;
+                sqlite3_exec(db, own ? "ROLLBACK" : "ROLLBACK TO sqlpipe_schema; RELEASE sqlpipe_schema",
+                             nullptr, nullptr, nullptr);
+            }
+        } undo{db, own};
+        auto is = detail::SchemaMark::now(db);
+        // What is stored is compared, not `schema_seen`: a rollback takes it
+        // back with the schema it was of.
+        const auto kept = detail::read_text_meta(db, schema_key());
+        const auto was = kept ? detail::SchemaMark::parse(*kept) : std::nullopt;
+        std::vector<std::string> moved;
+        bool unknown = false;
+        if (!was) {
+            // A store from before this was kept, or a new one.
+            unknown = detail::read_seq(db, config.seq_key) != 0;
+        } else if (!was->same_count(is)) {
+            for (const auto& table : was->tables()) {
+                if (filter() && !std::ranges::any_of(*filter(), [&](const auto& t) {
+                        return detail::fold_name(t) == detail::fold_name(table); })) continue;
+                if (was->touched(is, {table})) moved.push_back(table);
+            }
+        }
+        if (!was || !was->same_count(is)) detail::write_text_meta(db, schema_key(), is.stored());
+        if (unknown || !moved.empty()) detail::write_seq(db, 1, dirty_key());
+        detail::exec(db, own ? "COMMIT" : "RELEASE sqlpipe_schema");
+        undo.done = true;
+        if (own) is.settle();
+        schema_seen = std::move(is);
+        if (moved.empty()) return unknown;
+        std::string names;
+        for (const auto& t : moved) names += (names.empty() ? "'" : ", '") + t + "'";
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "the schema changed here, and the rows of {} may have changed with it: "
+                    "to be compared with the master's", names);
+        return true;
+    }
 
     void report(DiffPhase phase, const std::string& table,
                 std::int64_t done, std::int64_t total) {
@@ -15652,6 +15876,7 @@ struct Replica::Impl {
             probe_registered = true;
         }
         rebase_shapes();
+        rows_moved();
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
@@ -17217,6 +17442,8 @@ struct Replica::Impl {
                                 detail::fingerprint_hex(m.remote_schema_version));
                 }
             }
+            // The round that follows is of the tables as they are now.
+            if (resolved) self.rows_moved();
             return resolved ? machine::ReplicaResolveSchemaOutcome::resolved
                             : machine::ReplicaResolveSchemaOutcome::unresolved;
         }
@@ -17586,8 +17813,19 @@ struct Replica::Impl {
 
     /// One message from the master.
     HandleResult visit_master_message(const Message& msg) {
+        auto ask = look_at_schema();
         auto [event, in] = classify(msg);
-        return dispatch(event, in, &msg);
+        auto out = dispatch(event, in, &msg);
+        out.messages.insert(out.messages.begin(), std::make_move_iterator(ask.begin()),
+                            std::make_move_iterator(ask.end()));
+        return out;
+    }
+
+    /// Start a round if a schema change may have moved the rows, in a replica
+    /// that is at work. Returns what to send the master.
+    std::vector<OutMessage> look_at_schema() {
+        if (!rows_moved()) return {};
+        return dispatch(machine::ReplicaEvent::schema_moved, {}, nullptr).messages;
     }
 };
 
@@ -17619,7 +17857,10 @@ Replica::~Replica() = default;
 Replica::Replica(Replica&&) noexcept = default;
 Replica& Replica::operator=(Replica&&) noexcept = default;
 
+std::vector<OutMessage> Replica::look_at_schema() { return impl_->look_at_schema(); }
+
 OutMessage Replica::hello() const {
+    impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
         .messages.front();
 }
@@ -17627,6 +17868,7 @@ OutMessage Replica::hello() const {
 std::vector<OutMessage> Replica::converge() {
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
+    impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
         .messages;
 }
@@ -17821,6 +18063,7 @@ void Replica::reset() {
     }
     // Drop deferred messages — reconnect/diff will resync truth.
     impl_->prediction_queue.clear();
+    impl_->rows_moved();
     impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->vars.seq);
 }
@@ -18313,6 +18556,13 @@ struct Peer::Impl {
                 out = std::move(fx.out);
                 break;
             case K::flush_master:
+                // A sender with nothing to say would leave our Replica on
+                // the rows a schema change here left it.
+                for (auto& om : replica->look_at_schema()) {
+                    out.messages.push_back(PeerOutMessage{
+                        PeerMessage{SenderRole::AsReplica, std::move(om.msg)},
+                        om.delivery});
+                }
                 for (auto& om : master->flush()) {
                     out.messages.push_back(PeerOutMessage{
                         PeerMessage{SenderRole::AsMaster, std::move(om.msg)},

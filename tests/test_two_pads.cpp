@@ -331,7 +331,12 @@ struct Node {
     std::string cookie;
     void look_for_ddl() {
         if (db.one("PRAGMA schema_version") == cookie) return;
-        if (without == Without::Ddl) return;
+        if (without == Without::Ddl) {
+            // What the library asks for: a word to it after DDL of its
+            // application's own, since the sender may have nothing to say.
+            for (auto& i : in) if (live(i)) round(i);
+            return;
+        }
         settled.clear();
         for (auto& [s, c] : config) {
             db.exec("BEGIN");
@@ -500,8 +505,11 @@ struct Node {
                 scratch.exec(for_table(objs, t));
                 const auto had = db.columns(t);
                 for (auto& r : scratch.rows("SELECT name FROM pragma_table_info(" + lit(t) + ") WHERE dflt_value LIKE '%sqlpipe_param%'"))
-                    if (std::ranges::find(had, r[0]) == had.end() && db.one("SELECT count(*) FROM \"" + t + "\"") != "0")
-                        return t + "." + r[0] + " has no value for the rows already there";
+                    if (std::ranges::find(had, r[0]) == had.end()) {
+                        if (db.one("SELECT count(*) FROM \"" + t + "\"") != "0") return t + "." + r[0] + " has no value for the rows already there";
+                        db.exec("DROP TABLE \"" + t + "\"");  // No connection has the function before step 3.
+                        break;
+                    }
             }
             if (!detail::auto_migrate_schema(db.db, ddl, &want, [&](LogLevel l, std::string_view w) {
                     if (l == LogLevel::Error && first.empty()) first = w.substr(0, 200);
@@ -1170,7 +1178,7 @@ TEST_CASE("two pads: what each rule is for") {
         CHECK(notes(*net, "H", "B") == "101|B|b1|glad|\n");
         CHECK((*net)["H"].live("B", "talk"));
     }
-    SUBCASE("the stored sequence still trusted after a migration: Live, with values missing") {
+    SUBCASE("the stored sequence is not trusted after a migration, said or not: the library sees to it") {
         for (auto without : {Without::Nothing, Without::Dirty}) {
             Net net;
             one_pad(net, without);
@@ -1189,19 +1197,18 @@ TEST_CASE("two pads: what each rule is for") {
             net.connect("H", "A");
             net.run();
             CHECK(net["H"].live("A", "talk"));
-            CHECK(notes(net, "H", "A") == (without == Without::Nothing ? "1|A|a1|glad|\n2|A|a2|new|\n"
-                                                                      : "1|A|a1|NULL|\n2|A|a2|new|\n"));
+            CHECK(notes(net, "H", "A") == "1|A|a1|glad|\n2|A|a2|new|\n");
         }
     }
-    SUBCASE("rows a migration changed not taken as the mirror's own: v0.42.0 will not replace them") {
+    SUBCASE("rows a migration changed are the mirror's own still, said or not: the library sees to it") {
         for (bool own_ddl : {false, true}) {
             auto net = away(Without::Mirror, own_ddl);
             net->connect("H", "B");
             net->run();
-            CHECK(!(*net)["H"].live("B", "talk"));
-            CHECK((*net)["H"].held("B", "talk").find("not as any channel brought") != std::string::npos);
+            CHECK((*net)["H"].live("B", "talk"));
             CHECK((*net)["H"].live("A", "talk"));
             CHECK(notes(*net, "B", "B") == "101|B|b1|glad|\n102|B|b2|sad|\n");
+            CHECK(notes(*net, "H", "B") == notes(*net, "B", "B"));
         }
     }
     SUBCASE("a refused channel that is not asked for again") {
@@ -1426,7 +1433,8 @@ TEST_CASE("a table made again alike, by the application's own DDL, does not stay
                 net.run();
             }
             const auto a = net["A"].db.dump("SELECT * FROM note"), h = net["H"].db.dump("SELECT * FROM note");
-            CHECK((net["H"].live("A", "talk") && a == h) == (without == Without::Nothing));
+            CHECK(net["H"].live("A", "talk"));
+            CHECK(a == h);  // Whether the rule is the harness's or left to the library.
         }
 }
 
@@ -1953,12 +1961,9 @@ TEST_CASE("random: the same runs go wrong without each rule") {
     const unsigned many = env("SCHEMA_WITHOUT", 0), only = env("SCHEMA_RULE", 0), from = env("SCHEMA_FROM", 1);
     for (auto& [what, without, seed] : std::vector<std::tuple<std::string, Without, unsigned>>{
              std::tuple{"a changeset of another run is applied", Without::Fence, 13u},
-             std::tuple{"the same on the system channel", Without::SysFence, 1065u},
+             std::tuple{"the same on the system channel", Without::SysFence, 1170u},
              std::tuple{"a sequence is trusted without its epoch", Without::Epoch, 4u},
-             std::tuple{"rows moved by a migration keep their place", Without::Dirty, 9u},
-             std::tuple{"the application's own DDL is not noticed", Without::Ddl, 4u},
-             std::tuple{"the definition is not checked by the sender", Without::Definition, 6u},
-             std::tuple{"a migrated mirror is not the mirror's own", Without::Mirror, 1u}}) {
+             std::tuple{"the definition is not checked by the sender", Without::Definition, 11u}}) {
         CAPTURE(what);
         if (only && only != static_cast<unsigned>(without)) continue;
         if (!many) { CHECK(outcome(seed, without) != ""); continue; }
@@ -1966,6 +1971,17 @@ TEST_CASE("random: the same runs go wrong without each rule") {
         std::string how;
         for (unsigned s = from; s < from + many; ++s) if (auto w = outcome(s, without); !w.empty()) { ++bad; if (!found) { found = s; how = w; } }
         MESSAGE(what << ": " << bad << " of " << many << " runs go wrong, first at " << found << ": " << how.substr(0, how.find('\n')));
+    }
+}
+
+TEST_CASE("random: rules the library keeps by itself since T155.1 need no help") {
+    // Each of these left out went wrong on v0.42.0, on these seeds.
+    for (auto& [what, without, seed] : std::vector<std::tuple<std::string, Without, unsigned>>{
+             std::tuple{"rows moved by a migration keep their place", Without::Dirty, 9u},
+             std::tuple{"the application's own DDL is not noticed", Without::Ddl, 4u},
+             std::tuple{"a migrated mirror is not the mirror's own", Without::Mirror, 1u}}) {
+        CAPTURE(what);
+        CHECK(outcome(seed, without) == "");
     }
 }
 

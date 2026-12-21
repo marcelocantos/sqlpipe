@@ -515,5 +515,15 @@ final class SqlpipeTests: XCTestCase {
             XCTAssertEqual(rows.first?.count, 2)
         }
         XCTAssertEqual(replica.query("SELECT a FROM t")?.first?["a"] as? String, "new")
+
+        // The same under the replica: the next message finds it.
+        try replica.execute("DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)")
+        try master.execute("INSERT INTO t VALUES (8, 'more')")
+        for message in messages(in: try master.flush()) {
+            for up in messages(in: replica.handleMessage(message)) {
+                try run(master, replica, up) { _ in }
+            }
+        }
+        XCTAssertEqual(replica.query("SELECT a FROM t")?.count, 2)
     }
 }

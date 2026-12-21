@@ -1081,3 +1081,527 @@ TEST_CASE("reopened master: a Live replica whose link stayed up is told at the n
     CHECK(link.rounds == rounds);
     CHECK(r.all() == m.all());
 }
+
+// ── The receiver ────────────────────────────────────────────────────
+//
+// The same hole from the other side. A sequence says which of the master's
+// changes were applied here, and a schema change takes rows away without
+// touching it. So a Replica looks at the schema wherever it begins to work,
+// and one whose rows may have moved compares.
+
+namespace {
+
+/// What another program, or this one, does to a table a Replica carries.
+/// Each ends with the tables as they were.
+std::vector<Change> on_the_receiver() {
+    auto out = same_again();
+    out.push_back({"drop and add a column alike",
+                   "ALTER TABLE t DROP COLUMN y; ALTER TABLE t ADD COLUMN y TEXT", true});
+    return out;
+}
+
+void reconnect(Link& link) {
+    link.replica->reset();
+    const auto hello = link.replica->hello();
+    link.to_replica(link.master->handle_message(Link::wire(hello.msg)));
+}
+
+Seq claimed(Replica& replica) { return std::get<HelloMsg>(replica.hello().msg).last_seq; }
+
+struct TempFile {
+    std::string path;
+    explicit TempFile(const std::string& name)
+        : path("/tmp/sqlpipe_recv_" + name + "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".db") { gone(); }
+    ~TempFile() { gone(); }
+    void gone() const { for (const char* s : {"", "-wal", "-shm", "-journal"}) std::remove((path + s).c_str()); }
+};
+
+}  // namespace
+
+TEST_CASE("received schema change: under a Live replica, it ends with the master's rows and settles") {
+    for (const auto& change : on_the_receiver()) {
+        for (std::string then : {"a changeset", "a reconnect", "a comparison"}) {
+            CAPTURE(change.name);
+            CAPTURE(then);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            Master master(m, {});
+            Replica replica(r, {});
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            link.flush();
+            REQUIRE(r.all() == m.all());
+            r.exec(change.sql);
+            if (then == "a changeset") { m.exec("INSERT INTO a VALUES (3, 'a3')"); link.flush(); }
+            if (then == "a reconnect") reconnect(link);
+            if (then == "a comparison") link.converge();
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+            const int before = link.rounds;
+            m.exec("UPDATE t SET x = 'later' WHERE id = 2");
+            link.flush();
+            reconnect(link);
+            CHECK(link.rounds == before);
+            CHECK(r.all() == m.all());
+        }
+    }
+}
+
+TEST_CASE("received schema change: by another program while this one was closed") {
+    for (const auto& change : on_the_receiver()) {
+        CAPTURE(change.name);
+        TempFile file("closed");
+        DB m;
+        m.exec(kTables + kRows);
+        Master master(m, {});
+        {
+            DB r(file.path);
+            r.exec(kTables);
+            Replica replica(r, {});
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            link.flush();
+            REQUIRE(r.all() == m.all());
+        }
+        { DB other(file.path); other.exec(change.sql); }
+        for (int opened = 0; opened < 2; ++opened) {
+            // Opened twice: the first closes again before it hears a word.
+            DB r(file.path);
+            Replica replica(r, {});
+            // What was rolled back happened to nobody.
+            CHECK(claimed(replica) == (change.name.starts_with("undone:") ? master.current_seq() : -1));
+            if (opened == 0) continue;
+            Link link{&master, &replica, 0, {}};
+            reconnect(link);
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+        }
+        DB r(file.path);
+        Replica replica(r, {});
+        CHECK(claimed(replica) == master.current_seq());
+    }
+}
+
+TEST_CASE("received schema change: one that leaves the carried rows alone costs nothing, open or closed") {
+    for (std::string change : {
+             "CREATE TABLE mine (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO mine VALUES (1, 'x')",
+             "CREATE TABLE mine (id INTEGER PRIMARY KEY); DROP TABLE local",
+             "CREATE VIEW seen AS SELECT x FROM t", "CREATE INDEX t_y ON t (y)", "DROP INDEX t_x",
+             "ALTER TABLE local ADD COLUMN w TEXT", "ANALYZE",
+             "BEGIN; DROP TABLE t; ROLLBACK", "CREATE TEMP TABLE t (id INTEGER PRIMARY KEY)"}) {
+        for (bool closed : {false, true}) {
+            CAPTURE(change);
+            CAPTURE(closed);
+            TempFile file("alone");
+            DB m;
+            m.exec(kTables + kRows);
+            Master master(m, {});
+            ReplicaConfig in;
+            in.table_filter = std::set<std::string>{"a", "t", "z"};
+            auto r = std::make_unique<DB>(file.path);
+            r->exec(kTables + "CREATE TABLE local (id INTEGER PRIMARY KEY)");
+            auto replica = std::make_unique<Replica>(*r, in);
+            Link link{&master, replica.get(), 0, {}};
+            link.converge();
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            link.flush();
+            REQUIRE(replica->state() == Replica::State::Live);
+            const int before = link.rounds;
+            if (closed) {
+                replica.reset();
+                r.reset();
+                { DB other(file.path); other.exec(change); }
+                r = std::make_unique<DB>(file.path);
+                replica = std::make_unique<Replica>(*r, in);
+                link.replica = replica.get();
+                reconnect(link);
+            } else {
+                r->exec(change);
+            }
+            m.exec("INSERT INTO a VALUES (3, 'a3')");
+            link.flush();
+            CHECK(replica->state() == Replica::State::Live);
+            CHECK(link.rounds == before);
+            CHECK(replica->current_seq() == master.current_seq());
+        }
+    }
+}
+
+TEST_CASE("received schema change: in the middle of a round, and between a Hello and its answer") {
+    for (const auto& change : on_the_receiver()) {
+        for (int when = 0; when < 4; ++when) {
+            CAPTURE(change.name);
+            CAPTURE(when);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            Master master(m, {});
+            Replica replica(r, {});
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            link.flush();
+            if (when == 0) {
+                // The master says "same sequence" to a Hello sent before.
+                replica.reset();
+                auto hello = replica.hello();
+                auto answer = master.handle_message(Link::wire(hello.msg));
+                r.exec(change.sql);
+                link.to_replica(answer);
+            } else if (when == 1) {
+                auto ask = replica.converge();
+                auto answer = master.handle_message(Link::wire(ask[0].msg));
+                r.exec(change.sql);
+                link.to_replica(answer);
+            } else {
+                r.exec("UPDATE t SET x = 'astray' WHERE id = 1");
+                if (when == 2) link.mid_round = [&] { r.exec(change.sql); };
+                else link.mid_round = [&] { m.exec("INSERT INTO t VALUES (5, '5', '5')"); r.exec(change.sql); };
+                link.converge();
+                link.flush();
+            }
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+        }
+    }
+}
+
+TEST_CASE("received schema change: inside a transaction, a prediction, or by another connection") {
+    for (const auto& change : on_the_receiver()) {
+        for (std::string way : {"committed", "undone", "undone, then the same count again", "savepoint",
+                                "prediction", "opened inside", "another connection"}) {
+            // A change that is itself a transaction cannot be in one.
+            if (change.sql.find("BEGIN") != std::string::npos && way != "another connection") continue;
+            CAPTURE(change.name);
+            CAPTURE(way);
+            TempFile file("within");
+            DB m;
+            m.exec(kTables + kRows);
+            DB r(file.path);
+            r.exec(kTables);
+            Master master(m, {});
+            auto replica = std::make_unique<Replica>(r, ReplicaConfig{});
+            Link link{&master, replica.get(), 0, {}};
+            link.converge();
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            link.flush();
+            REQUIRE(r.all() == m.all());
+            const int before = link.rounds;
+            if (way == "committed") r.exec("BEGIN;" + change.sql + "; COMMIT");
+            if (way == "savepoint") r.exec("SAVEPOINT s;" + change.sql + "; RELEASE s");
+            if (way == "undone" || way.starts_with("undone,")) {
+                r.exec("BEGIN;" + change.sql);
+                // A look at the schema as it is for now must not be kept.
+                (void)replica->hello();
+                r.exec("ROLLBACK");
+                reconnect(link);
+                if (way == "undone") CHECK(claimed(*replica) == master.current_seq());
+                reconnect(link);
+                if (way != "undone") r.exec("BEGIN;" + change.sql + "; COMMIT");
+            }
+            if (way == "prediction") {
+                replica->begin_prediction();
+                r.exec(change.sql);
+                (void)replica->end_prediction();
+            }
+            if (way == "opened inside") {
+                replica.reset();
+                r.exec("BEGIN;" + change.sql);
+                replica = std::make_unique<Replica>(r, ReplicaConfig{});
+                r.exec("COMMIT");
+                link.replica = replica.get();
+                reconnect(link);
+            }
+            if (way == "another connection") { DB other(file.path); other.exec(change.sql); }
+            m.exec("INSERT INTO a VALUES (3, 'a3')");
+            link.flush();
+            CHECK(replica->state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+            if (way == "prediction") CHECK(link.rounds == before);
+        }
+    }
+}
+
+TEST_CASE("received schema change: that leaves the table different is never Live without the master's rows") {
+    for (const auto& change : kChanges) {
+        for (bool adopt : {false, true}) {
+            CAPTURE(change.name);
+            CAPTURE(adopt);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            Master master(m, {});
+            Replica replica(r, adopt ? adopting() : ReplicaConfig{});
+            Link link{&master, &replica, 0, {}};
+            link.converge();
+            REQUIRE(r.all() == m.all());
+            r.exec(change.sql);
+            m.exec("INSERT INTO a VALUES (2, 'a2')");
+            // One of them also writes a row of its own where the master's goes.
+            try { link.flush(); } catch (const Error&) { CHECK(!change.same); }
+            CHECK((replica.state() != Replica::State::Live || r.all() == m.all()));
+            if (change.same) CHECK(replica.state() == Replica::State::Live);
+        }
+    }
+}
+
+TEST_CASE("received schema change: on a partitioned table, the sender's next edit and delete are taken") {
+    const std::string table = "CREATE TABLE p (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT, w INTEGER DEFAULT 7)";
+    for (const auto& change : std::vector<std::string>{
+             "DROP TABLE p; " + table,
+             "ALTER TABLE p DROP COLUMN w; ALTER TABLE p ADD COLUMN w INTEGER DEFAULT 7",
+             "ALTER TABLE p DROP COLUMN w; ALTER TABLE p DROP COLUMN v; ALTER TABLE p ADD COLUMN v TEXT; ALTER TABLE p ADD COLUMN w INTEGER DEFAULT 7",
+             "CREATE TABLE n (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT, w INTEGER DEFAULT 7);"
+             "INSERT INTO n SELECT * FROM p; DROP TABLE p; ALTER TABLE n RENAME TO p"}) {
+        for (std::string kind : {"fixed", "learn", "except"}) {
+            for (std::string when : {"open", "closed"}) {
+                for (std::string next : {"DELETE FROM p WHERE id = 1", "UPDATE p SET v = 'new' WHERE id = 1",
+                                         "DELETE FROM p", "INSERT INTO p VALUES (3, 'pad', 'c', 3)"}) {
+                    CAPTURE(change);
+                    CAPTURE(kind);
+                    CAPTURE(when);
+                    CAPTURE(next);
+                    TempFile file("part");
+                    DB m;
+                    m.exec(table + "; INSERT INTO p VALUES (1, 'pad', 'a', 1), (2, 'pad', 'b', 2)");
+                    auto r = std::make_unique<DB>(file.path);
+                    r->exec(table + "; INSERT INTO p VALUES (100, 'hub', 'mine', 3)");
+                    ReplicaConfig in;
+                    in.origin = kind == "fixed" ? Origin::fixed("pad")
+                              : kind == "learn" ? Origin::learn() : Origin::except("hub");
+                    Master master(m, {});
+                    auto replica = std::make_unique<Replica>(*r, in);
+                    Link link{&master, replica.get(), 0, {}};
+                    link.converge();
+                    const std::string theirs = "SELECT * FROM p WHERE sqlpipe_origin = 'pad' ORDER BY id";
+                    REQUIRE(r->text(theirs) == m.text(theirs));
+                    if (when == "closed") {
+                        replica.reset();
+                        r.reset();
+                        { DB other(file.path); other.exec(change); }
+                        r = std::make_unique<DB>(file.path);
+                        replica = std::make_unique<Replica>(*r, in);
+                        link.replica = replica.get();
+                    } else {
+                        r->exec(change);
+                    }
+                    const auto own = r->text("SELECT * FROM p WHERE sqlpipe_origin = 'hub'");
+                    // The sender writes before the two have compared.
+                    m.exec(next);
+                    if (when == "closed") { (void)master.flush(); reconnect(link); }
+                    else CHECK_NOTHROW(link.flush());
+                    CHECK(replica->state() == Replica::State::Live);
+                    CHECK(r->text(theirs) == m.text(theirs));
+                    m.exec("UPDATE p SET v = 'last'; DELETE FROM p WHERE id = 2");
+                    CHECK_NOTHROW(link.flush());
+                    CHECK(r->text(theirs) == m.text(theirs));
+                    // What this database wrote itself is as the change left it.
+                    CHECK(r->text("SELECT * FROM p WHERE sqlpipe_origin = 'hub'") == own);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("received schema change: elsewhere, a row written here in the sender's part is still not the sender's to delete") {
+    const std::string table = "CREATE TABLE p (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT)";
+    for (std::string change : {"", "CREATE TABLE mine (id INTEGER PRIMARY KEY)", "CREATE INDEX p_v ON p (v)",
+                               "ALTER TABLE q ADD COLUMN w TEXT", "DROP TABLE q"}) {
+        CAPTURE(change);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(table + "; CREATE TABLE q (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL)");
+        m.exec("INSERT INTO p VALUES (1, 'pad', 'a'), (2, 'pad', 'b')");
+        ReplicaConfig in;
+        in.origin = Origin::fixed("pad");
+        in.table_filter = std::set<std::string>{"p", "q"};
+        Master master(m, {});
+        Replica replica(r, in);
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        r.exec("UPDATE p SET v = 'written here' WHERE id = 1");
+        r.exec(change);
+        m.exec("DELETE FROM p WHERE id = 1");
+        try { link.flush(); } catch (const Error&) {}
+        CHECK(r.text("SELECT v FROM p WHERE id = 1") == "written here\n");
+    }
+}
+
+TEST_CASE("received schema change: of channels that share a database, only the one whose table it was compares") {
+    DB ma, mb, r;
+    ma.exec("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES (1, 'a')");
+    mb.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO b VALUES (1, 'b')");
+    r.exec("CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT)");
+    ReplicaConfig ca, cb;
+    ca.table_filter = std::set<std::string>{"a"};
+    cb.table_filter = std::set<std::string>{"b"};
+    ca.seq_key = "seq_a";
+    cb.seq_key = "seq_b";
+    Master from_a(ma, {}), from_b(mb, {});
+    Replica to_a(r, ca), to_b(r, cb);
+    Link la{&from_a, &to_a, 0, {}}, lb{&from_b, &to_b, 0, {}};
+    la.converge();
+    lb.converge();
+    // One statement more than can be seen, so nothing can be shown of either:
+    // both compare. Seen in full, only a's table moved.
+    r.exec("DROP TABLE a; CREATE TABLE aa (id INTEGER PRIMARY KEY); ALTER TABLE aa RENAME TO a; ALTER TABLE a ADD COLUMN v TEXT");
+    ma.exec("INSERT INTO a VALUES (2, 'a2')");
+    mb.exec("INSERT INTO b VALUES (2, 'b2')");
+    la.flush();
+    lb.flush();
+    CHECK(la.rounds == 2);
+    CHECK(r.text("SELECT * FROM a") == ma.text("SELECT * FROM a"));
+    CHECK(r.text("SELECT * FROM b") == mb.text("SELECT * FROM b"));
+    const int before_a = la.rounds, before_b = lb.rounds;
+    r.exec("ALTER TABLE a ADD COLUMN w TEXT");
+    mb.exec("INSERT INTO b VALUES (3, 'b3')");
+    lb.flush();
+    CHECK(lb.rounds == before_b);
+    CHECK(to_b.state() == Replica::State::Live);
+    ma.exec("INSERT INTO a VALUES (3, 'a3')");
+    la.flush();
+    CHECK(la.rounds == before_a + 1);
+    CHECK(to_a.state() == Replica::State::Error);  // The tables differ, and this replica refuses changes.
+}
+
+TEST_CASE("received schema change: a store from before this was recorded compares once") {
+    TempFile file("upgrade");
+    DB m;
+    m.exec(kTables + kRows);
+    Master master(m, {});
+    for (int opened = 0; opened < 4; ++opened) {
+        DB r(file.path);
+        if (opened == 0) r.exec(kTables);
+        if (opened == 1) r.exec("DELETE FROM _sqlpipe_meta WHERE key LIKE '%_schema'");
+        Replica replica(r, {});
+        Link link{&master, &replica, 0, {}};
+        const auto says = claimed(replica);
+        CHECK(says == (opened == 0 ? 0 : opened == 1 ? -1 : master.current_seq()));
+        reconnect(link);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(link.rounds == (opened < 2 ? 1 : 0));
+        CHECK(r.all() == m.all());
+        m.exec("INSERT INTO a (v) VALUES ('more')");
+        link.flush();
+    }
+}
+
+TEST_CASE("received schema change: at either end of a peer, found at the next flush though the sender is quiet") {
+    for (const auto& change : on_the_receiver()) {
+        CAPTURE(change.name);
+        const std::string theirs = "CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT);";
+        DB c, s;
+        for (auto* db : {&c, &s}) db->exec(kTables + theirs);
+        c.exec(kRows);
+        s.exec("INSERT INTO s VALUES (1, 'back')");
+        PeerConfig cc, sc;
+        cc.owned_tables = {"a", "t", "z"};
+        sc.role = PeerRole::Server;
+        sc.approve_ownership = [](const std::set<std::string>&) { return true; };
+        Peer client(c, cc), server(s, sc);
+        auto talk = [&](std::vector<PeerOutMessage> msgs, bool to_server) {
+            for (int n = 0; !msgs.empty(); to_server = !to_server) {
+                REQUIRE(++n < 200);
+                std::vector<PeerOutMessage> next;
+                for (auto& o : msgs)
+                    for (auto& a : (to_server ? server : client).handle_message(o.msg).messages) next.push_back(a);
+                msgs = std::move(next);
+            }
+        };
+        talk(client.start(), true);
+        REQUIRE(s.all() == c.all());
+        s.exec(change.sql);
+        c.exec("DROP TABLE s; " + theirs);
+        talk(server.flush(), false);
+        talk(client.flush(), true);
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        CHECK(s.all() == c.all());
+        CHECK(c.text("SELECT v FROM s") == "back\n");
+        // And then there is nothing more to say.
+        CHECK(server.flush().empty());
+        CHECK(client.flush().empty());
+    }
+}
+
+TEST_CASE("received schema change: on a relay, its sinks end with the master's rows too") {
+    for (const auto& change : on_the_receiver()) {
+        CAPTURE(change.name);
+        DB m, mid, r;
+        for (auto* db : {&m, &mid, &r}) db->exec(kTables);
+        m.exec(kRows);
+        Master master(m, {});
+        Relay relay(mid);
+        Replica sink(r, {});
+        std::deque<Message> down;
+        relay.add_sink([&](const OutMessage& o) { down.push_back(Link::wire(o.msg)); });
+        auto drain = [&] {
+            for (int steps = 0; !down.empty(); ++steps) {
+                REQUIRE(steps < 200);
+                auto msg = std::move(down.front());
+                down.pop_front();
+                for (auto& up : sink.handle_message(msg).messages)
+                    for (auto& d : relay.handle_downstream(Link::wire(up.msg))) down.push_back(Link::wire(d.msg));
+            }
+        };
+        std::function<void(const std::vector<OutMessage>&)> upstream = [&](const auto& msgs) {
+            for (auto& o : msgs)
+                for (auto& up : relay.handle_upstream(Link::wire(o.msg)))
+                    upstream(master.handle_message(Link::wire(up.msg)));
+        };
+        upstream(master.handle_message(relay.hello().msg));
+        for (auto& d : relay.handle_downstream(sink.hello().msg)) down.push_back(Link::wire(d.msg));
+        drain();
+        REQUIRE(r.all() == m.all());
+        mid.exec(change.sql);
+        m.exec("INSERT INTO a (v) VALUES ('after')");
+        upstream(master.flush());
+        CHECK(mid.all() == m.all());
+        drain();
+        CHECK(sink.state() == Replica::State::Live);
+        CHECK(r.all() == m.all());
+    }
+}
+
+TEST_CASE("received schema change: looking for one writes nothing while there is none") {
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    m.exec(kRows);
+    Master master(m, {});
+    Replica replica(r, {});
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    m.exec("INSERT INTO a VALUES (2, 'a2')");
+    auto out = master.flush();
+    link.to_replica(out);
+    int commits = 0;
+    sqlite3_commit_hook(r, [](void* n) -> int { ++*static_cast<int*>(n); return 0; }, &commits);
+    link.to_replica(out);  // Had already.
+    (void)replica.hello();
+    replica.reset();
+    CHECK(commits == 0);
+}
+
+TEST_CASE("received schema change: each way of asking the master looks first") {
+    for (std::string way : {"hello", "converge", "reset, then hello"}) {
+        CAPTURE(way);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(kTables);
+        m.exec(kRows);
+        Master master(m, {});
+        Replica replica(r, {});
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        m.exec("INSERT INTO a VALUES (2, 'a2')");
+        link.flush();
+        r.exec("DROP TABLE t; " + kT + "; CREATE INDEX t_x ON t (x)");
+        if (way == "converge") {
+            CHECK(std::get<BucketHashesMsg>(replica.converge().at(0).msg).last_seq == -1);
+            continue;
+        }
+        if (way != "hello") replica.reset();
+        CHECK(claimed(replica) == -1);
+    }
+}

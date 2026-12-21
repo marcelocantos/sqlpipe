@@ -65,7 +65,8 @@ vars:
     type: bool
     initial: 'false'
     desc: >-
-      The rows have moved without the sequence: a partial diff was applied.
+      The rows have moved without the sequence: a partial diff was applied,
+      or a schema change here may have taken rows with it.
       Until a complete diff lands, `seq` no longer says what this replica
       holds, so it must not be offered to the master as a place to resume
       from (found by TLC, formal/Sync.tla: the master replayed queued
@@ -131,7 +132,7 @@ derived:
 externs:
   fresh_round: {type: round, nonzero: true, desc: a round id this replica has not used before}
   stored_seq: {type: seq, mirrors: seq, desc: the sequence stored in the database}
-  stored_dirty: {type: bool, mirrors: dirty, desc: 'the database records a partial diff with no complete diff after it'}
+  stored_dirty: {type: bool, mirrors: dirty, desc: 'the database records that the rows moved without the sequence, with no complete diff since'}
 
 # Database operations whose outcome picks the branch.
 effects:
@@ -192,6 +193,7 @@ events:
   call_hello: {desc: 'Replica::hello()'}
   call_converge: {desc: 'Replica::converge()'}
   call_reset: {desc: 'Replica::reset()'}
+  schema_moved: {desc: 'a schema change on this database may have moved the rows taken from the master, and the database now records that they no longer correspond to the sequence'}
   recv_hello: {desc: HelloMsg from the master}
   recv_need_buckets: {desc: NeedBucketsMsg}
   recv_diff_ready: {desc: DiffReadyMsg}
@@ -217,13 +219,17 @@ transitions:
     on: call_hello
     from: '*'
     to: Handshake
+    updates: {dirty: stored_dirty()}
     emits: [send_hello]
+    desc: >-
+      A schema change since may have moved the rows (see schema_moved). The
+      executor looked before this event, and the database says so.
 
   - name: converge_called
     on: call_converge
     from: '*'
     to: DiffBuckets
-    updates: {round: begin_round(), round_open: 'true'}
+    updates: {round: begin_round(), round_open: 'true', dirty: stored_dirty()}
     emits: [drop_held, send_bucket_hashes]
     desc: >-
       converge() starts a round from any state, Live included. A round
@@ -237,9 +243,33 @@ transitions:
     on: call_reset
     from: '*'
     to: Init
-    updates: {unpaired: '0', round: '0', round_open: 'false', seq: stored_seq()}
+    updates: {unpaired: '0', round: '0', round_open: 'false', seq: stored_seq(), dirty: stored_dirty()}
     emits: [drop_held]
     desc: Answers to the round the old link was running are now stale.
+
+  # ── A schema change on this side ────────────────────────────────────
+  - name: schema_moved
+    on: schema_moved
+    from: [DiffBuckets, DiffRows, Live]
+    to: DiffBuckets
+    updates: {round: begin_round(), round_open: 'true', dirty: 'true'}
+    emits: [drop_held, send_bucket_hashes]
+    log: {level: Info, text: 'a schema change here may have moved the rows; converging'}
+    desc: >-
+      A table this replica takes from the master was dropped, made again or
+      rebuilt here, by this program or another. Its rows went with it and the
+      sequence stayed, so a replica that was Live stayed Live without them,
+      and one that reconnected was answered from its sequence. A round under
+      way starts again: its hashes are of the rows that were.
+
+  - name: schema_moved_not_syncing
+    on: schema_moved
+    from: '*'
+    to: same
+    updates: {dirty: 'true'}
+    desc: >-
+      Nothing to start yet. What is offered to the master next is not the
+      sequence, and a Hello that names it does not make the replica Live.
 
   # ── HelloMsg ────────────────────────────────────────────────────────
   - name: hello_wrong_version
@@ -632,7 +662,7 @@ transitions:
     outcomes:
       resolved:
         to: DiffBuckets
-        updates: {round: begin_round(), round_open: 'true'}
+        updates: {round: begin_round(), round_open: 'true', dirty: stored_dirty()}
         emits: [drop_held, send_bucket_hashes]
         log: {level: Info, text: 'the master changed its schema; adopted, converging'}
       unresolved:
@@ -654,7 +684,7 @@ transitions:
     outcomes:
       resolved:
         to: DiffBuckets
-        updates: {round: begin_round(), round_open: 'true'}
+        updates: {round: begin_round(), round_open: 'true', dirty: stored_dirty()}
         emits: [drop_held, send_bucket_hashes]
         log: {level: Info, text: 'schema mismatch resolved; converging'}
       unresolved:
@@ -674,7 +704,7 @@ transitions:
     outcomes:
       resolved:
         to: Init
-        updates: {seq: stored_seq()}
+        updates: {seq: stored_seq(), dirty: stored_dirty()}
         log: {level: Info, text: 'schema mismatch resolved, resetting to Init'}
       unresolved:
         to: Error

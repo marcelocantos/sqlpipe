@@ -190,6 +190,7 @@ func TestSchemaChangesBetweenFlushesReachAnAdoptingReplica(t *testing.T) {
 		}
 		run(t, master, replica, []OutMessage{start}, nothing)
 	}
+	const again = `DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)`
 	for i, change := range []string{
 		// Captured, and then gone with what it was captured from.
 		`INSERT INTO gone VALUES (1); DELETE FROM gone; INSERT INTO t VALUES (2, 'x', 'y'); ALTER TABLE t DROP COLUMN b`,
@@ -222,6 +223,26 @@ func TestSchemaChangesBetweenFlushesReachAnAdoptingReplica(t *testing.T) {
 		}
 		if replica.State() != ReplicaLive || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: state %v, rows %v; the master has %v", change, replica.State(), got, want)
+		}
+		if i != 1 {
+			continue
+		}
+		// And the same under the replica: it asks for the rows again, and
+		// does not offer its sequence as what it holds.
+		mustExec(t, rDB, again)
+		start, err := replica.Hello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seq := start.Msg.(HelloMsg).LastSeq; seq != -1 {
+			t.Fatalf("offered sequence %d over a table made again", seq)
+		}
+		run(t, master, replica, []OutMessage{start}, nothing)
+		if got, err = rDB.Query(`SELECT * FROM t ORDER BY id`); err != nil {
+			t.Fatal(err)
+		}
+		if replica.State() != ReplicaLive || !reflect.DeepEqual(got, want) {
+			t.Fatalf("made again on the replica: state %v, rows %v; the master has %v", replica.State(), got, want)
 		}
 	}
 }

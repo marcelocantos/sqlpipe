@@ -182,7 +182,7 @@ struct World {
     bool alarm[kReplicas] = {};
     std::map<std::string, int> adv = {
         {"dups", 0}, {"losses", 0}, {"faults", 0}, {"resets", 0},
-        {"crashes", 0}, {"restarts", 0}, {"foreign", 0}, {"misses", 0}, {"schema", 0}};
+        {"crashes", 0}, {"restarts", 0}, {"foreign", 0}, {"ddl", 0}, {"misses", 0}, {"schema", 0}};
 
     // The code's round ids, as the model numbers them.
     std::map<std::uint64_t, int> round_alias;

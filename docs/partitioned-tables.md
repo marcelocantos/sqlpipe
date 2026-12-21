@@ -215,10 +215,20 @@ column's default, as the table stores it: what the same change made of the
 sender's own copy. It is never the hash of the row held here, so what this
 side wrote in a new column is refused like any other edit, even where SQL
 calls it equal to the default (1.0 and 1). So a row the hub drops while a pad is being upgraded is still
-dropped. Any other record goes. After a column is dropped or renamed that is
-all of them, and the next complete round records again every row that is the
-same on both sides. A row the master dropped or changed before that round is
-refused once.
+dropped. Any other record goes, and the next complete round records again
+every row that is the same on both sides.
+
+**When the change took a column's values away**, no row can be checked, though
+nobody wrote it, and refusing the sender's next edit of each would stop the
+channel. So a row that had a record gets one of itself as it stands. A column
+that is dropped or renamed shows this. One dropped and added again alike is
+found by its default standing in every row of the table, and only if more was
+done to the schema than can be seen (`detail::SchemaMark`, kept under
+`brought_schema`; a doubt waits before the columns in `brought:<table>` until
+some channel looks at that table). *What this gives up:* a row of the sender's
+part that was edited here before such a change is the sender's again after it.
+So is one in a table with a column nobody ever filled in, when a schema change
+that cannot be accounted for came by. Any other schema change keeps the edit.
 
 **What it decides:**
 

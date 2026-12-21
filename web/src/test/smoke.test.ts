@@ -407,6 +407,13 @@ watch.close();
   const rows = replicaDb.query('SELECT id FROM items').rows;
   assert(replica.state === ReplicaState.Live && rows.length === 1 && Number(rows[0][0]) === 77,
     `schema change: state ${replica.state}, rows ${rows.length}; want the one row the master has`);
+  // The same under the replica, which asks for the rows at the next message.
+  replicaDb.exec(`DROP TABLE items; ${schema}`);
+  masterDb.exec(`INSERT INTO items VALUES (79, 'more', 2)`);
+  deliver(master.flush());
+  const ids = replicaDb.query('SELECT id FROM items ORDER BY id').rows.map((r) => Number(r[0])).join();
+  assert(replica.state === ReplicaState.Live && ids === '77,79',
+    `schema change on the replica: state ${replica.state}, rows ${ids}; want 77,79`);
   masterDb.exec(`INSERT INTO items VALUES (78, 'x', 1); ALTER TABLE items DROP COLUMN value`);
   master.flush();
 }

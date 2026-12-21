@@ -701,6 +701,13 @@ messages both ways. A refusing one goes to `Error` with its data as it was.
 DDL needs no coordination with `flush()`, even dropping a table and making it again
 exactly as it was: replicas are told to compare. That costs a round, not a
 transfer of the table. DDL on tables the master does not carry costs nothing.
+On the replica's side it is the same: a carried table that was dropped, made again
+or rebuilt, by your code or another program, also while the replica was closed, is
+compared again rather than trusted. The replica finds it at its next `hello()`,
+`converge()`, `reset()` or message, and a `Peer` at its next `flush()`. If you run
+such DDL under a standalone `Replica` that is Live, call `converge()` after it:
+the master may have nothing to say for a while, and until then `state()` is still
+Live.
 
 ## Gotchas
 

@@ -1645,6 +1645,15 @@ public:
     Replica(Replica&&) noexcept;
     Replica& operator=(Replica&&) noexcept;
 
+    /// A schema change on this database that may have moved the rows taken
+    /// from the master (a table dropped and made again, a column dropped, a
+    /// rebuild), made by this program or another and also while no Replica
+    /// was open, is found here, in converge(), in handle_message() and in
+    /// Peer::flush(). The sequence is then no longer offered to the master,
+    /// and a replica that was syncing starts a round. Until one of these is
+    /// called state() says what it said: after such a change on a standalone
+    /// Replica whose master may be quiet, call converge().
+
     /// Generate the initial HelloMsg to send to the master.
     OutMessage hello() const;
 
@@ -1770,6 +1779,10 @@ public:
     SyncStatus sync_status() const;
 
 private:
+    friend class Peer;
+    /// handle_message()'s look at the schema, with no message.
+    std::vector<OutMessage> look_at_schema();
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
