@@ -14,6 +14,7 @@
 #include <set>
 #include <sqlite3.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace sqlpipe;
@@ -623,7 +624,7 @@ TEST_CASE("second review: nothing thrown leaves an entry point") {
 
 TEST_CASE("second review: a reconciliation that cannot write is an error code") {
     auto path = std::filesystem::temp_directory_path() /
-                ("sqlpipe-reconcile-" + std::to_string(std::rand()) + ".db");
+                ("sqlpipe-reconcile-" + std::to_string(::getpid()) + ".db");
     std::filesystem::remove(path);
     struct Remove {
         std::filesystem::path path;

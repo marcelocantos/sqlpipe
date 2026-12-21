@@ -618,8 +618,8 @@ TEST_CASE("integration: batched handle_messages reports every change for one not
 
 TEST_CASE("integration: crash recovery after aborted changeset") {
     // Use temporary file-backed databases.
-    std::string master_path = "/tmp/sqlpipe_test_master.db";
-    std::string replica_path = "/tmp/sqlpipe_test_replica.db";
+    std::string master_path = "/tmp/sqlpipe_test_master_" + std::to_string(::getpid()) + ".db";
+    std::string replica_path = "/tmp/sqlpipe_test_replica_" + std::to_string(::getpid()) + ".db";
     std::remove(master_path.c_str());
     std::remove(replica_path.c_str());
 

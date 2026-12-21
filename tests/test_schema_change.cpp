@@ -21,6 +21,7 @@
 #include <set>
 #include <sqlite3.h>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -353,7 +354,10 @@ TEST_CASE("schema change: in the middle of a round") {
 }
 
 TEST_CASE("schema change: made by another connection") {
-    const char* path = "test_schema_change_other.db";
+    // Of this process alone: another checkout, or a part of the suite run
+    // beside this one, must not remove it.
+    const std::string own = "test_schema_change_other_" + std::to_string(::getpid()) + ".db";
+    const char* path = own.c_str();
     for (bool resync : {true, false}) {
         for (const auto& change : kChanges) {
             CAPTURE(change.name);
@@ -1112,7 +1116,7 @@ Seq claimed(Replica& replica) { return std::get<HelloMsg>(replica.hello().msg).l
 struct TempFile {
     std::string path;
     explicit TempFile(const std::string& name)
-        : path("/tmp/sqlpipe_recv_" + name + "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".db") { gone(); }
+        : path("/tmp/sqlpipe_recv_" + std::to_string(::getpid()) + "_" + name + "_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".db") { gone(); }
     ~TempFile() { gone(); }
     void gone() const { for (const char* s : {"", "-wal", "-shm", "-journal"}) std::remove((path + s).c_str()); }
 };

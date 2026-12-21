@@ -1772,10 +1772,13 @@ SchemaMark SchemaMark::now(sqlite3* db, const std::string& database) {
             auto* t = sqlite3_column_text(stmt.get(), col);
             return std::string(t ? reinterpret_cast<const char*>(t) : "");
         };
+        // Made in place: GCC 13 ends the process when memory runs out while a
+        // Value is copied (tests/test_sixth_review.cpp, on Linux).
+        std::vector<Value> sql;
+        if (sqlite3_column_type(stmt.get(), 3) != SQLITE_NULL) sql.emplace_back(text(3));
         mark.entries_[text(0)].insert_or_assign(text(1), Entry{
             sqlite3_column_int64(stmt.get(), 4), sqlite3_column_int64(stmt.get(), 5),
-            text(2), sqlite3_column_type(stmt.get(), 3) == SQLITE_NULL
-                         ? 0 : hash_values({Value{text(3)}})});
+            text(2), sql.empty() ? 0 : hash_values(sql)});
     }
     return mark;
 }
