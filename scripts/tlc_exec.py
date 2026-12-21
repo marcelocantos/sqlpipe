@@ -157,6 +157,9 @@ def command_output(argv):
 
 
 def main():
+    # One line at a time, so a gate that waits on a long check says what it
+    # is waiting for (python3 -I ignores PYTHONUNBUFFERED).
+    sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
     ap.add_argument("--workers", type=int, required=True)
@@ -307,6 +310,7 @@ def main():
             f.write(f"{'reused' if u.name in reused_names else 'ran'} {u.kind} {u.name} {u.key[:12]}\n")
 
 
+HEARTBEAT = 120  # seconds between lines naming what is still running
 HEAVY = 120.0  # core-seconds at or above which a check is run alone, on every worker
 
 
@@ -362,6 +366,7 @@ def run_all(args, todo, budget, jar, common, commit, record_path, times_path):
     # shows within seconds); then the heavy ones, cheapest first, each alone.
     queue = sorted(todo, key=lambda u: (is_heavy(u, budget), u.est if is_heavy(u, budget) else -u.est))
     free = budget
+    last_beat = time.time()
     running = []  # (unit, Popen, started, workers)
     ran, failed = [], None
 
@@ -418,6 +423,10 @@ def run_all(args, todo, budget, jar, common, commit, record_path, times_path):
             while queue and free >= plan_workers(queue[0], budget)[0]:
                 launch(queue.pop(0))
             time.sleep(0.2)
+            if time.time() - last_beat >= HEARTBEAT and running:
+                last_beat = time.time()
+                print("tlc: still running: " + ", ".join(
+                    f"{u.name} ({time.time() - t0:.0f}s, {w}w)" for u, _, t0, w in running), flush=True)
             for item in list(running):
                 u, p, started, w = item
                 if p.poll() is None:
