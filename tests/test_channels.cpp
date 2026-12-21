@@ -662,10 +662,12 @@ TEST_CASE("channels: an on_conflict that throws rolls the apply back and reaches
              s = sqlite3_next_stmt(dst.handle(), s)) ++n;
         return n;
     };
-    const int statements_before = open_statements();
 
     // A local row in the way of the incoming one.
     dst.exec("INSERT INTO ack VALUES (1, 'mine')");
+    // Counted here: the Database keeps a few statements of its own from its
+    // first write.
+    const int statements_before = open_statements();
     src.exec("INSERT INTO ack VALUES (2, 'two')");
     src.exec("INSERT INTO ack VALUES (1, 'theirs')");
     auto msgs = upstream.flush();
