@@ -106,7 +106,10 @@ class TlcExec(unittest.TestCase):
                "--summary", os.path.join(self.root, "build", "summary")]
         if force:
             cmd.append("--force")
-        r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
+        # The gate's own settings are not the test's: `make gate-full` runs
+        # this with SQLPIPE_GATE_FORCE=1, which would force every run here.
+        base = {k: v for k, v in os.environ.items() if not k.startswith("SQLPIPE_")}
+        r = subprocess.run(cmd, capture_output=True, text=True, env={**base, **(env or {})})
         self.assertEqual(r.returncode, expect, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
