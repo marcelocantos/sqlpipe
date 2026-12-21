@@ -157,23 +157,26 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 
 	var clientSubs atomic.Int32
 	var serverSubs atomic.Int32
+	var cWatch, sWatch *sqlpipe.QueryWatch // set under the lock once both are live
+	notify := func(w *sqlpipe.QueryWatch, n *atomic.Int32) error {
+		if w == nil {
+			return nil
+		}
+		results, err := w.Notify()
+		n.Add(int32(len(results)))
+		return err
+	}
 	clientHandler := func(hr sqlpipe.PeerHandleResult) error {
 		cLock.Lock()
 		defer cLock.Unlock()
 		_ = client.State()
-		if len(hr.Subscriptions) > 0 {
-			clientSubs.Add(int32(len(hr.Subscriptions)))
-		}
-		return nil
+		return notify(cWatch, &clientSubs)
 	}
 	serverHandler := func(hr sqlpipe.PeerHandleResult) error {
 		sLock.Lock()
 		defer sLock.Unlock()
 		_ = server.State()
-		if len(hr.Subscriptions) > 0 {
-			serverSubs.Add(int32(len(hr.Subscriptions)))
-		}
-		return nil
+		return notify(sWatch, &serverSubs)
 	}
 
 	clientDone := make(chan error, 1)
@@ -212,13 +215,19 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 		t.Fatalf("peers not live: client=%d server=%d", cs, ss)
 	}
 	cLock.Lock()
-	_, err = client.Subscribe("SELECT id, val FROM t1 ORDER BY id")
+	cWatch, err = sqlpipe.NewQueryWatch(cDB)
+	if err == nil {
+		_, err = cWatch.Subscribe("SELECT id, val FROM t1 ORDER BY id")
+	}
 	cLock.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	sLock.Lock()
-	_, err = server.Subscribe("SELECT id, val FROM t2 ORDER BY id")
+	sWatch, err = sqlpipe.NewQueryWatch(sDB)
+	if err == nil {
+		_, err = sWatch.Subscribe("SELECT id, val FROM t2 ORDER BY id")
+	}
 	sLock.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -282,7 +291,7 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 	waitRows(cLock, cDB, "SELECT id, val FROM t1 ORDER BY id")
 	waitRows(sLock, sDB, "SELECT id, val FROM t2 ORDER BY id")
 	if clientSubs.Load() == 0 || serverSubs.Load() == 0 {
-		t.Fatalf("subscription callbacks did not run: client=%d server=%d", clientSubs.Load(), serverSubs.Load())
+		t.Fatalf("watch notifications did not arrive: client=%d server=%d", clientSubs.Load(), serverSubs.Load())
 	}
 
 	cMem.joinHold.Store(true)
@@ -326,6 +335,12 @@ func TestRunPeerSerializesJoinsAndReportsTransportFailure(t *testing.T) {
 	case <-serverDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("server RunPeer did not return after cancel")
+	}
+	if err := cWatch.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sWatch.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := client.Close(); err != nil {
 		t.Fatal(err)

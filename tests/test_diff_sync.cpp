@@ -301,7 +301,9 @@ TEST_CASE("convergence: stale DiffReady reports an interrupted round (T52)") {
             deliver(master.flush(), replica);
             REQUIRE(replica.current_seq() == 2);
             REQUIRE(replica.state() == Replica::State::Live);
-            replica.subscribe("SELECT val FROM t WHERE id = 1");
+            QueryWatch watch(target.db);
+            watch.subscribe("SELECT val FROM t WHERE id = 1");
+            watch.notify({});  // the initial result
 
             // The stale diff is one a master with restored history sends in
             // answer to the current round, so it carries that round's id.
@@ -323,7 +325,8 @@ TEST_CASE("convergence: stale DiffReady reports an interrupted round (T52)") {
             auto result = batch ? replica.handle_messages(stale)
                                 : replica.handle_message(stale.front());
             CHECK(result.changes.empty());
-            CHECK(result.subscriptions.empty());
+            // Nothing was applied, so the subscribed query's result is as it was.
+            CHECK(watch.notify({"t"}).empty());
             CHECK(replica.current_seq() == 2);
             CHECK(target.query_val("SELECT value FROM _sqlpipe_meta WHERE key = 'seq'") == "2");
             CHECK(target.query_val("SELECT val FROM t WHERE id = 1") == "current");

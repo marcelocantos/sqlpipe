@@ -143,7 +143,7 @@ func TestHandleResultCorpus(t *testing.T) {
 	if len(hr.Messages) != 2 || hr.Messages[0].Delivery != DeliveryReliable || hr.Messages[1].Delivery != DeliveryBestEffort {
 		t.Fatalf("messages: %+v", hr.Messages)
 	}
-	if hr.Messages[1].Msg.(AckMsg).Seq != 56 || hr.Subscriptions[0].ID != 42 {
+	if hr.Messages[1].Msg.(AckMsg).Seq != 56 || len(hr.Changes) != 0 {
 		t.Fatal(hr)
 	}
 }

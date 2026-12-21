@@ -179,18 +179,14 @@ type QueryFailure struct {
 
 // HandleResult is the return type for Replica.HandleMessage.
 type HandleResult struct {
-	Messages             []OutMessage
-	Changes              []ChangeEvent
-	Subscriptions        []QueryResult
-	SubscriptionFailures []QueryFailure
+	Messages []OutMessage
+	Changes  []ChangeEvent
 }
 
 // PeerHandleResult is the return type for Peer.HandleMessage.
 type PeerHandleResult struct {
-	Messages             []PeerOutMessage
-	Changes              []ChangeEvent
-	Subscriptions        []QueryResult
-	SubscriptionFailures []QueryFailure
+	Messages []PeerOutMessage
+	Changes  []ChangeEvent
 }
 
 // Config structs.
@@ -250,11 +246,6 @@ type ReplicaConfig struct {
 	// Drafting or Committed. Drain with EndPrediction (preferred).
 	// Default false: next HandleMessage auto-clears a committed prediction.
 	QueueWhilePredicting bool
-	// ScopeFromSubscriptions keeps the replica's scope equal to what its
-	// subscriptions read: each Converge asks for the union of ScopeOfQuery
-	// over the queries subscribed then. Serve the replica through a
-	// MasterView. SQLite engine only.
-	ScopeFromSubscriptions bool
 	// SchemaPolicy says what to do about a schema mismatch when
 	// OnSchemaMismatch is nil. The zero value refuses.
 	SchemaPolicy SchemaPolicy

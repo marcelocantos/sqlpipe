@@ -81,7 +81,6 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
 TEST_CASE("FFI corpus matches shared HandleResult encoder") {
     HandleResult hr;
     hr.messages = {{AckMsg{55}, Delivery::Reliable}, {AckMsg{56}, Delivery::BestEffort}};
-    hr.subscriptions = {{42, {"n", "label"}, {{int64_t{7}, std::string{"ok"}}}}};
     auto bytes = ffi::encode_handle_result(hr);
     const char* path = "go/sqlpipe/testdata/handle-result.json";
     if (std::getenv("SQLPIPE_WRITE_WIRE_CORPUS")) {

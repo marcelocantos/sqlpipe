@@ -134,12 +134,6 @@ export interface ReplicaConfig {
   onSchemaMismatch?: SchemaMismatchCallback;
   onLog?: LogCallback;
   /**
-   * Hold only what the subscriptions read: each converge() asks for the
-   * union of scopeOfQuery() over the queries subscribed then. The master
-   * must serve this replica through a MasterView.
-   */
-  scopeFromSubscriptions?: boolean;
-  /**
    * What to do when the master's schema differs from this database's and
    * onSchemaMismatch does not decide. The default refuses.
    */
@@ -221,7 +215,7 @@ export interface PeerConfig {
   schemaPolicy?: SchemaPolicy;
 }
 
-/** A subscription that failed to produce rows. */
+/** A watched query that failed to produce rows. */
 export interface QueryFailure {
   id: bigint;
   message: string;
@@ -231,14 +225,10 @@ export interface QueryFailure {
 export interface HandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];
-  subscriptions: QueryResult[];
-  subscriptionFailures?: QueryFailure[];
 }
 
 /** Result from Peer.handleMessage(). */
 export interface PeerHandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];
-  subscriptions: QueryResult[];
-  subscriptionFailures?: QueryFailure[];
 }

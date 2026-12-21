@@ -1112,42 +1112,50 @@ TEST_CASE("scoped: a query answers the same on the rows its scope admits") {
     }
 }
 
-TEST_CASE("scoped: a replica can hold exactly what its subscriptions read") {
+TEST_CASE("scoped: a replica can hold exactly what its scope queries read") {
     Pair p;
     Master master(p.m.db);
     MasterView view(master);
-    ReplicaConfig rc;
-    rc.scope_from_subscriptions = true;
-    Replica replica(p.r.db, rc);
+    Replica replica(p.r.db);
+    // The database-wide subscription reads the rows; the scope queries say
+    // which rows to hold. They are separate lists.
+    QueryWatch watch(p.r.db);
+    const std::string eu_sql = "SELECT name FROM customers WHERE region = 'EU' ORDER BY id";
+    const std::string big_sql = "SELECT id FROM orders WHERE total > 7.5";
 
-    // Nothing subscribed: nothing held.
+    // No queries: nothing held.
+    replica.set_scope_queries({});
     converge(view, replica);
     CHECK(replica.state() == Replica::State::Live);
     CHECK(p.r.count("customers") == 0);
 
-    auto eu = replica.subscribe("SELECT name FROM customers WHERE region = 'EU' ORDER BY id");
+    const auto eu = watch.subscribe(eu_sql);
+    replica.set_scope_queries({eu_sql});
     converge(view, replica);
     CHECK(p.r.dump("SELECT id FROM customers ORDER BY id") == "1|\n3|\n");
     CHECK(p.r.count("orders") == 0);
 
-    auto big = replica.subscribe("SELECT id FROM orders WHERE total > 7.5");
+    const auto big = watch.subscribe(big_sql);
+    replica.set_scope_queries({eu_sql, big_sql});
     converge(view, replica);
     CHECK(p.r.dump("SELECT id FROM orders ORDER BY id") == "13|\n14|\n");
 
+    watch.notify({});  // the results the watch was made with
+
     // Live: a new EU customer reaches the subscription; a US one is not sent.
     p.m.exec("INSERT INTO customers VALUES (5, 'Edsger', 'EU'), (6, 'Barbara', 'US')");
-    std::vector<QueryResult> seen;
+    std::set<std::string> changed;
     for (auto& m : view.filter(master.flush())) {
-        auto hr = replica.handle_message(wire(m.msg));
-        seen.insert(seen.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+        for (const auto& ev : replica.handle_message(wire(m.msg)).changes) changed.insert(ev.table);
     }
+    const auto seen = watch.notify(changed);
     REQUIRE(seen.size() == 1);
     CHECK(seen[0].id == eu);
     CHECK(seen[0].rows.size() == 3);
     CHECK(p.r.count("customers", "id = 6") == 0);
 
-    // Dropping a subscription drops its rows at the next converge.
-    replica.unsubscribe(eu);
+    // Dropping a query drops its rows at the next converge.
+    replica.set_scope_queries({big_sql});
     converge(view, replica);
     CHECK(p.r.count("customers") == 0);
     CHECK(p.r.count("orders") == 2);

@@ -16,17 +16,12 @@ public final class TruthReplica: @unchecked Sendable {
     /// - Parameters:
     ///   - dbPath: File path or ":memory:".
     ///   - queueWhilePredicting: Hold inbound truth during a gesture (freehand).
-    ///   - scopeFromSubscriptions: Hold only what the subscriptions read:
-    ///     each `converge()` asks for the union of `scopeOfQuery` over the
-    ///     queries subscribed then. The master must serve this replica
-    ///     through a `MasterView`.
     ///   - schemaPolicy: What to do when the master's schema differs from
     ///     this database's. The default refuses and changes nothing.
     ///   - protocolVersion: The protocol version to offer; 0 is the newest
     ///     this build speaks. Pass 7 to converge against a master older
     ///     than v0.38.0.
     public init(dbPath: String, queueWhilePredicting: Bool = true,
-                scopeFromSubscriptions: Bool = false,
                 schemaPolicy: SchemaPolicy = .refuse,
                 protocolVersion: UInt32 = 0) throws {
         let rc = sqlite3_open_v2(
@@ -51,7 +46,6 @@ public final class TruthReplica: @unchecked Sendable {
 
         var cfg = sqlpipe_replica_config()
         cfg.queue_while_predicting = queueWhilePredicting ? 1 : 0
-        cfg.scope_from_subscriptions = scopeFromSubscriptions ? 1 : 0
         cfg.schema_policy = schemaPolicy.rawValue
         cfg.protocol_version = protocolVersion
         var rep: OpaquePointer?
@@ -208,8 +202,9 @@ public final class TruthReplica: @unchecked Sendable {
         }
     }
 
-    /// The scope last set, or derived from the subscriptions; nil when the
-    /// replica holds everything.
+    /// The scope in effect: the last set, or derived by the last
+    /// `converge()` from `setScopeQueries`; nil when the replica holds
+    /// everything.
     public func scope() throws -> Scope? {
         guard let replica else { throw SqlpipeError.closed }
         var buf = sqlpipe_buf()
@@ -226,15 +221,22 @@ public final class TruthReplica: @unchecked Sendable {
         return try take(buf).map { try Scope(json: $0) } ?? Scope()
     }
 
-    public func subscribe(_ sql: String) throws -> UInt64 {
+    /// Hold exactly what these queries read: each `converge()` asks for the
+    /// union of `scopeOfQuery` over them, naming only tables this replica
+    /// replicates, and derives it again when the schema has changed. The
+    /// list replaces the one before and any scope set; `setScope` replaces
+    /// it in turn. An empty list holds nothing. Throws, changing nothing,
+    /// when a query's scope cannot be derived. The master must serve this
+    /// replica through a `MasterView`. To read the replica's rows, use a
+    /// `QueryWatch`: the two lists are independent.
+    public func setScopeQueries(_ queries: [String]) throws {
         guard let replica else { throw SqlpipeError.closed }
-        var id: UInt64 = 0
-        let err = sqlpipe_replica_subscribe(replica, sql, &id)
-        if err.code != 0 {
-            let msg = err.msg.flatMap { String(cString: $0) } ?? "unknown"
-            sqlpipe_free_error(err)
-            throw SqlpipeError.subscribeFailed(msg)
+        let cStrings = queries.map { strdup($0) }
+        defer { cStrings.forEach { free($0) } }
+        let pointers = cStrings.map { UnsafePointer($0) }
+        try pointers.withUnsafeBufferPointer { buf in
+            try check(sqlpipe_replica_set_scope_queries(replica, buf.baseAddress, buf.count),
+                      SqlpipeError.execFailed)
         }
-        return id
     }
 }

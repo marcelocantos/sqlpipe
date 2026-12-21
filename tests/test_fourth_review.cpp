@@ -12,6 +12,7 @@
 #include <sqlpipe.h>
 
 #include <cstdint>
+#include <set>
 #include <sqlite3.h>
 #include <string>
 #include <vector>
@@ -39,20 +40,42 @@ struct DB {
 
 Message wire(const Message& m) { return deserialize(serialize(m)); }
 
+// The replica applies a message, and a QueryWatch on its database, if
+// there is one, is notified of the tables the message changed, with the
+// changeset's rows when the message is a plain changeset. What the watch
+// told is returned; the replica's replies go to `replies`.
+std::vector<QueryResult> apply_and_notify(Replica& replica, QueryWatch* watch, const Message& msg,
+                                          std::vector<OutMessage>* replies = nullptr) {
+    const auto was_live = replica.state() == Replica::State::Live;
+    auto hr = replica.handle_message(msg);
+    if (replies) replies->insert(replies->end(), hr.messages.begin(), hr.messages.end());
+    if (!watch) return {};
+    std::set<std::string> tables;
+    for (const auto& ev : hr.changes) {
+        if (!ev.table.empty()) tables.insert(ev.table);
+    }
+    // Live again with no row changed (a schema adopted, a diff that found
+    // nothing): what is owed is evaluated.
+    if (tables.empty()) {
+        return !was_live && replica.state() == Replica::State::Live ? watch->notify({}) : std::vector<QueryResult>{};
+    }
+    const auto* cs = std::get_if<ChangesetMsg>(&msg);
+    return cs && !cs->scoped ? watch->notify(tables, cs->data) : watch->notify(tables);
+}
+
 // Everything the replica asks goes to the master, and everything the
 // master answers goes back, until neither has more to say. What the
-// replica's subscribers were told on the way is returned.
+// watch on the replica's database told on the way is returned.
 template <typename MasterSide>
 std::vector<QueryResult> pump(MasterSide& master, Replica& replica,
-                              std::vector<OutMessage> to_master) {
+                              std::vector<OutMessage> to_master, QueryWatch* watch = nullptr) {
     std::vector<QueryResult> told;
     for (int round = 0; round < 32 && !to_master.empty(); ++round) {
         std::vector<OutMessage> next;
         for (auto& out : to_master) {
             for (auto& reply : master.handle_message(wire(out.msg))) {
-                auto hr = replica.handle_message(wire(reply.msg));
-                told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
-                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+                auto results = apply_and_notify(replica, watch, wire(reply.msg), &next);
+                told.insert(told.end(), results.begin(), results.end());
             }
         }
         to_master = std::move(next);
@@ -69,8 +92,8 @@ struct Case {
     std::vector<std::string> writes;
 };
 
-// A replica subscribed to the query is told, after every write, what
-// SQLite now answers: rows and column names both.
+// A watch on the replica's database, subscribed to the query, is told,
+// after every write, what SQLite now answers: rows and column names both.
 void subscription_is_told(const Case& c) {
     CAPTURE(c.label);
     CAPTURE(c.sql);
@@ -81,13 +104,14 @@ void subscription_is_told(const Case& c) {
     Replica replica(r.db);
     pump(master, replica, replica.converge());
     REQUIRE(replica.state() == Replica::State::Live);
-    replica.subscribe(c.sql);
+    QueryWatch watch(r.db);
+    watch.subscribe(c.sql);
     QueryResult last;
     for (const auto& write : c.writes) {
         CAPTURE(write);
         m.exec(write);
         for (auto& out : master.flush()) {
-            for (auto& result : replica.handle_message(wire(out.msg)).subscriptions) {
+            for (auto& result : apply_and_notify(replica, &watch, wire(out.msg))) {
                 last = result;
             }
         }
@@ -244,9 +268,10 @@ TEST_CASE("fourth review: a recognised query is narrowed, and one that is not is
         pump(master, replica, replica.converge());
         REQUIRE(replica.state() == Replica::State::Live);
         Runs runs{sql};
-        replica.subscribe(sql);
+        QueryWatch watch(r.db);
+        watch.subscribe(sql);
         m.exec("INSERT INTO t VALUES(2,'bob')");
-        for (auto& out : master.flush()) replica.handle_message(wire(out.msg));
+        for (auto& out : master.flush()) apply_and_notify(replica, &watch, wire(out.msg));
         sqlite3_trace_v2(r.db, SQLITE_TRACE_STMT,
             [](unsigned, void* ctx, void*, void* text) {
                 auto& seen = *static_cast<Runs*>(ctx);
@@ -254,7 +279,7 @@ TEST_CASE("fourth review: a recognised query is narrowed, and one that is not is
                 return 0;
             }, &runs);
         m.exec(write);
-        for (auto& out : master.flush()) replica.handle_message(wire(out.msg));
+        for (auto& out : master.flush()) apply_and_notify(replica, &watch, wire(out.msg));
         sqlite3_trace_v2(r.db, 0, nullptr, nullptr);
         return runs.count;
     };
@@ -313,7 +338,8 @@ TEST_CASE("fourth review: a subscription follows a schema its replica adopts") {
         Replica replica(r.db, config);
         pump(master, replica, replica.converge());
         const std::string sql = "SELECT * FROM t";
-        replica.subscribe(sql);
+        QueryWatch watch(r.db);
+        watch.subscribe(sql);
         QueryResult last;
         auto send = [&](const std::string& statement) {
             CAPTURE(statement);
@@ -321,13 +347,12 @@ TEST_CASE("fourth review: a subscription follows a schema its replica adopts") {
             for (auto& result : pump(master, replica, [&] {
                     std::vector<OutMessage> to_master;
                     for (auto& out : master.flush()) {
-                        auto hr = replica.handle_message(wire(out.msg));
-                        for (auto& s : hr.subscriptions) last = s;
-                        to_master.insert(to_master.end(), hr.messages.begin(),
-                                         hr.messages.end());
+                        for (auto& s : apply_and_notify(replica, &watch, wire(out.msg), &to_master)) {
+                            last = s;
+                        }
                     }
                     return to_master;
-                }())) {
+                }(), &watch)) {
                 last = result;
             }
             const auto actual = query(r.db, sql);
@@ -394,7 +419,7 @@ TEST_CASE("fourth review: a schema change rebuilds every subscription, or says w
     CHECK(told[0].columns == std::vector<std::string>{"id", "value", "w"});
 }
 
-TEST_CASE("fourth review: a scope derived from subscriptions follows the schema") {
+TEST_CASE("fourth review: a scope derived from queries follows the schema") {
     const char* schema = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
                          "CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT);"
                          "CREATE VIEW vv AS SELECT id FROM t WHERE v='a'";
@@ -403,10 +428,8 @@ TEST_CASE("fourth review: a scope derived from subscriptions follows the schema"
     r.exec(schema);
     m.exec("INSERT INTO t VALUES(1,'a'),(2,'b'); INSERT INTO u VALUES(7,'a'),(8,'a')");
     const std::string sql = "SELECT id FROM vv";
-    ReplicaConfig config;
-    config.scope_from_subscriptions = true;
-    Replica replica(r.db, config);
-    replica.subscribe(sql);
+    Replica replica(r.db);
+    replica.set_scope_queries({sql});
     {
         Master master(m.db);
         MasterView view(master);

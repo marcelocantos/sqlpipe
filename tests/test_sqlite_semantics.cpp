@@ -584,6 +584,7 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
         // Now and then something temporary has a table's name: it hides
         // nothing, and nothing may be concluded from it.
         if (dice.chance(15)) rdb.exec(shadow_of(w.tables[dice.below(2)]));
+        QueryWatch watch(rdb.db);
 
         // One statement on the master, and everything it starts: the
         // changeset, and a round when the replica finds the schema moved.
@@ -596,7 +597,10 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
                 std::vector<OutMessage> next;
                 for (auto& out : to_replica) {
                     auto hr = replica.handle_message(wire(out.msg));
-                    told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+                    std::set<std::string> tables;
+                    for (const auto& ev : hr.changes) tables.insert(ev.table);
+                    auto results = watch.notify(tables);
+                    told.insert(told.end(), results.begin(), results.end());
                     for (auto& back : hr.messages) {
                         auto replies = master.handle_message(wire(back.msg));
                         next.insert(next.end(), replies.begin(), replies.end());
@@ -612,17 +616,14 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
         std::map<SubscriptionId, QueryResult> last;
         for (int i = 0; i < 5; ++i) {
             auto sql = make_query(dice, w);
-            queries[replica.subscribe(sql)] = sql;
+            queries[watch.subscribe(sql)] = sql;
         }
         std::string history;
-        // A subscription's first result comes with the first changeset
-        // after it. This one is a row no table has, so it is sent, and
-        // from here on every subscriber has been told something.
-        const std::string prime = "INSERT INTO " + quoted(w.one().name) + " (id) VALUES (1000)";
+        // Every subscriber is told its first result at once.
+        for (auto& result : watch.notify({})) last[result.id] = result;
         int ddl_left = 2;
         for (int step = 0; step < 24 && failures < 5; ++step) {
-            std::string write = step == 0 ? prime
-                : ddl_left > 0 && dice.chance(8) ? (--ddl_left, make_ddl(dice, w))
+            std::string write = ddl_left > 0 && dice.chance(8) ? (--ddl_left, make_ddl(dice, w))
                 : make_write(dice, w);
             history += write + ";\n";
             std::string thrown;
@@ -723,19 +724,24 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
         Replica replica(rdb.db);
         auto scope = scope_of_query(mdb.db, sql);
         replica.set_scope(scope);
-        // The scoped replica's own subscription to the query: a share of
+        // A watch on the scoped replica's database, subscribed to the query: a share of
         // a flush is rows as they now stand, not a record of the change.
         // And one to a query the scope was not derived from, which the
         // replica answers from the rows it holds: a row that leaves the
         // scope leaves that answer too, and the share's rows do not say
-        // so. Both are made before the replica converges, so each is
-        // owed its first result when the replica goes Live and is
-        // checked from then on.
-        auto sub = replica.subscribe(sql);
+        // so. Both are made before the replica converges and told their
+        // first result at once, and are checked from then on. The watch
+        // is notified of the tables each applied message changed.
+        QueryWatch watch(rdb.db);
+        auto sub = watch.subscribe(sql);
         std::optional<QueryResult> told;
         auto other_sql = make_query(dice, w);
-        auto other = replica.subscribe(other_sql);
+        auto other = watch.subscribe(other_sql);
         std::optional<QueryResult> other_told;
+        for (auto& result : watch.notify({})) {
+            if (result.id == sub) told = result;
+            if (result.id == other) other_told = result;
+        }
         // What the replica is sent, and whatever that starts (an ack, a
         // round when too many rows changed scope).
         auto exchange = [&](std::vector<OutMessage> to_replica) {
@@ -744,7 +750,9 @@ TEST_CASE("semantics: a replica scoped by a query answers it as the master does"
                 std::vector<OutMessage> next;
                 for (auto& m : to_replica) {
                     auto hr = replica.handle_message(wire(m.msg));
-                    for (auto& result : hr.subscriptions) {
+                    std::set<std::string> tables;
+                    for (const auto& ev : hr.changes) tables.insert(ev.table);
+                    for (auto& result : watch.notify(tables)) {
                         if (result.id == sub) told = result;
                         if (result.id == other) other_told = result;
                     }

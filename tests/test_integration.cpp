@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <sqlite3.h>
 #include <string>
 #include <unistd.h>
@@ -88,11 +89,29 @@ HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
                                resp.messages.begin(), resp.messages.end());
         result.changes.insert(result.changes.end(),
                               resp.changes.begin(), resp.changes.end());
-        result.subscriptions.insert(result.subscriptions.end(),
-                                    resp.subscriptions.begin(),
-                                    resp.subscriptions.end());
     }
     return result;
+}
+
+// Deliver messages to the replica, then fire a QueryWatch over its database
+// the way an applied message does: the tables named by the applied changes,
+// and, for a single live changeset, the changeset itself so predicate-aware
+// filtering applies. Returns what the watch published.
+std::vector<QueryResult> deliver_notify(const std::vector<OutMessage>& msgs,
+                                        Replica& handler, QueryWatch& watch) {
+    auto result = deliver(msgs, handler);
+    std::set<std::string> affected;
+    for (const auto& ev : result.changes) affected.insert(ev.table);
+    const Changeset* single = nullptr;
+    int changesets = 0;
+    for (const auto& m : msgs) {
+        if (auto* cs = std::get_if<ChangesetMsg>(&m.msg)) {
+            single = &cs->data;
+            ++changesets;
+        }
+    }
+    if (changesets == 1) return watch.notify(affected, *single);
+    return watch.notify(affected);
 }
 
 } // namespace
@@ -223,18 +242,20 @@ TEST_CASE("subscription: fires after live changeset") {
     handshake(master, replica);
 
     // Subscribe to a query on the replica.
-    auto sub_id = replica.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    watch.notify({});  // consume the initial (empty) result
 
     // Master inserts a row.
     master_db.exec("INSERT INTO t1 VALUES (1, 'hello')");
-    auto result = deliver(master.flush(), replica);
+    auto result = deliver_notify(master.flush(), replica, watch);
 
     // Subscription should fire with the updated result.
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
-    REQUIRE(result.subscriptions[0].rows.size() == 1);
-    CHECK(std::get<std::int64_t>(result.subscriptions[0].rows[0][0]) == 1);
-    CHECK(std::get<std::string>(result.subscriptions[0].rows[0][1]) == "hello");
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
+    REQUIRE(result[0].rows.size() == 1);
+    CHECK(std::get<std::int64_t>(result[0].rows[0][0]) == 1);
+    CHECK(std::get<std::string>(result[0].rows[0][1]) == "hello");
 }
 
 TEST_CASE("subscription: does not fire for unrelated table") {
@@ -247,18 +268,20 @@ TEST_CASE("subscription: does not fire for unrelated table") {
     Master master(master_db.db);
     Replica replica(replica_db.db);
 
-    // Subscribe before handshake — initial result fires on entering Live,
-    // not on subsequent data messages.
-    replica.subscribe("SELECT * FROM t1");
+    // Subscribe before handshake and consume the initial result, so
+    // later notifications carry only changes.
+    QueryWatch watch(replica_db.db);
+    watch.subscribe("SELECT * FROM t1");
+    watch.notify({});  // consume the initial result
 
     handshake(master, replica);
 
     // Change t2 only.
     master_db.exec("INSERT INTO t2 VALUES (1, 'x')");
-    auto result = deliver(master.flush(), replica);
+    auto result = deliver_notify(master.flush(), replica, watch);
 
     // Subscription should NOT fire (t1 is unrelated, initial already consumed).
-    CHECK(result.subscriptions.empty());
+    CHECK(result.empty());
 }
 
 TEST_CASE("subscription: multiple subscriptions, only relevant fires") {
@@ -271,20 +294,22 @@ TEST_CASE("subscription: multiple subscriptions, only relevant fires") {
     Master master(master_db.db);
     Replica replica(replica_db.db);
 
-    // Subscribe before handshake — initial results fire on entering Live,
-    // not on subsequent data messages.
-    auto sub1 = replica.subscribe("SELECT * FROM t1");
-    (void)replica.subscribe("SELECT * FROM t2");
+    // Subscribe before handshake and consume the initial results, so
+    // later notifications carry only changes.
+    QueryWatch watch(replica_db.db);
+    auto sub1 = watch.subscribe("SELECT * FROM t1");
+    (void)watch.subscribe("SELECT * FROM t2");
+    watch.notify({});
 
     handshake(master, replica);
 
     // Change t1 only.
     master_db.exec("INSERT INTO t1 VALUES (1, 'a')");
-    auto result = deliver(master.flush(), replica);
+    auto result = deliver_notify(master.flush(), replica, watch);
 
     // Only sub1 should fire.
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub1);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub1);
 }
 
 TEST_CASE("subscription: JOIN query fires on either table") {
@@ -298,27 +323,29 @@ TEST_CASE("subscription: JOIN query fires on either table") {
     Master master(master_db.db);
     Replica replica(replica_db.db);
 
-    // Subscribe before handshake — initial result fires on entering Live,
-    // not on subsequent data messages.
-    auto sub_id = replica.subscribe(
+    // Subscribe before handshake and consume the initial result, so
+    // later notifications carry only changes.
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(
         "SELECT u.name, o.item FROM users u JOIN orders o ON o.user_id = u.id");
+    watch.notify({});
 
     handshake(master, replica);
 
     // Insert into users only — JOIN still returns 0 rows (no orders yet),
     // so the subscription should NOT fire (result unchanged, initial already consumed).
     master_db.exec("INSERT INTO users VALUES (1, 'Alice')");
-    auto result = deliver(master.flush(), replica);
-    CHECK(result.subscriptions.empty());
+    auto result = deliver_notify(master.flush(), replica, watch);
+    CHECK(result.empty());
 
     // Insert into orders — now the JOIN produces a row, so it fires.
     master_db.exec("INSERT INTO orders VALUES (1, 1, 'widget')");
-    result = deliver(master.flush(), replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
-    CHECK(result.subscriptions[0].rows.size() == 1);
-    CHECK(std::get<std::string>(result.subscriptions[0].rows[0][0]) == "Alice");
-    CHECK(std::get<std::string>(result.subscriptions[0].rows[0][1]) == "widget");
+    result = deliver_notify(master.flush(), replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
+    CHECK(result[0].rows.size() == 1);
+    CHECK(std::get<std::string>(result[0].rows[0][0]) == "Alice");
+    CHECK(std::get<std::string>(result[0].rows[0][1]) == "widget");
 }
 
 TEST_CASE("subscription: unsubscribe prevents firing") {
@@ -330,13 +357,14 @@ TEST_CASE("subscription: unsubscribe prevents firing") {
     Replica replica(replica_db.db);
     handshake(master, replica);
 
-    auto sub_id = replica.subscribe("SELECT * FROM t1");
-    replica.unsubscribe(sub_id);
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT * FROM t1");
+    watch.unsubscribe(sub_id);
 
     master_db.exec("INSERT INTO t1 VALUES (1, 'a')");
-    auto result = deliver(master.flush(), replica);
+    auto result = deliver_notify(master.flush(), replica, watch);
 
-    CHECK(result.subscriptions.empty());
+    CHECK(result.empty());
 }
 
 TEST_CASE("subscription: suppressed when result unchanged") {
@@ -349,24 +377,26 @@ TEST_CASE("subscription: suppressed when result unchanged") {
     handshake(master, replica);
 
     // Subscribe to a filtered query.
-    (void)replica.subscribe("SELECT val FROM t1 WHERE id = 1");
+    QueryWatch watch(replica_db.db);
+    (void)watch.subscribe("SELECT val FROM t1 WHERE id = 1");
+    watch.notify({});  // consume the initial (empty) result
 
     // Insert matching row — subscription fires.
     master_db.exec("INSERT INTO t1 VALUES (1, 'hello')");
-    auto result = deliver(master.flush(), replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(std::get<std::string>(result.subscriptions[0].rows[0][0]) == "hello");
+    auto result = deliver_notify(master.flush(), replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(std::get<std::string>(result[0].rows[0][0]) == "hello");
 
     // Insert a different row (id=2) — t1 changed but the query result didn't.
     master_db.exec("INSERT INTO t1 VALUES (2, 'world')");
-    result = deliver(master.flush(), replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(master.flush(), replica, watch);
+    CHECK(result.empty());
 
     // Update the matching row — result changes, fires again.
     master_db.exec("UPDATE t1 SET val='goodbye' WHERE id=1");
-    result = deliver(master.flush(), replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(std::get<std::string>(result.subscriptions[0].rows[0][0]) == "goodbye");
+    result = deliver_notify(master.flush(), replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(std::get<std::string>(result[0].rows[0][0]) == "goodbye");
 }
 
 TEST_CASE("integration: replica reset preserves subscriptions") {
@@ -381,12 +411,14 @@ TEST_CASE("integration: replica reset preserves subscriptions") {
     CHECK(replica.state() == Replica::State::Live);
 
     // Subscribe and deliver a row.
-    auto sub_id = replica.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    watch.notify({});  // consume the initial (empty) result
 
     master_db.exec("INSERT INTO t1 VALUES (1, 'hello')");
-    auto result = deliver(master.flush(), replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
+    auto result = deliver_notify(master.flush(), replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
 
     // Simulate disconnect: reset replica and re-handshake.
     replica.reset();
@@ -401,12 +433,13 @@ TEST_CASE("integration: replica reset preserves subscriptions") {
     CHECK(replica.state() == Replica::State::Live);
     CHECK(replica_db.count("t1") == 2);
 
-    // Subscription survived the reset — verify by triggering a new change.
+    // The watch is on the database, so it survived the reset — verify by
+    // triggering a new change.
     master_db.exec("INSERT INTO t1 VALUES (3, 'again')");
-    result = deliver(master.flush(), replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
-    CHECK(result.subscriptions[0].rows.size() == 3);
+    result = deliver_notify(master.flush(), replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
+    CHECK(result[0].rows.size() == 3);
 }
 
 TEST_CASE("integration: diff sync progress callbacks") {
@@ -541,7 +574,7 @@ TEST_CASE("integration: replica schema migration hook resolves mismatch") {
     CHECK(replica.state() == Replica::State::Live);
 }
 
-TEST_CASE("integration: batched handle_messages defers subscriptions") {
+TEST_CASE("integration: batched handle_messages reports every change for one notify") {
     DB master_db, replica_db;
     master_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
     replica_db.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
@@ -550,7 +583,9 @@ TEST_CASE("integration: batched handle_messages defers subscriptions") {
     Replica replica(replica_db.db);
     handshake(master, replica);
 
-    replica.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    QueryWatch watch(replica_db.db);
+    watch.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    watch.notify({});  // consume the initial (empty) result
 
     // Generate 3 separate changesets.
     master_db.exec("INSERT INTO t1 VALUES (1, 'a')");
@@ -572,9 +607,13 @@ TEST_CASE("integration: batched handle_messages defers subscriptions") {
     CHECK(result.changes.size() == 3);
     CHECK(replica_db.count("t1") == 3);
 
-    // Subscription should fire exactly once with all 3 rows.
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 3);
+    // One notify over the batch's changed tables fires the subscription
+    // exactly once with all 3 rows.
+    std::set<std::string> affected;
+    for (const auto& ev : result.changes) affected.insert(ev.table);
+    auto fired = watch.notify(affected);
+    REQUIRE(fired.size() == 1);
+    CHECK(fired[0].rows.size() == 3);
 }
 
 TEST_CASE("integration: crash recovery after aborted changeset") {
@@ -708,7 +747,9 @@ TEST_CASE("integration: subscriptions fire after diff sync with no changes") {
     Replica replica2(replica_db.db);
 
     // Subscribe BEFORE the handshake.
-    auto sub_id = replica2.subscribe("SELECT count(*) AS cnt FROM t1");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT count(*) AS cnt FROM t1");
+    watch.notify({});  // consume the initial result
 
     // Handshake — diff sync finds no differences ("all buckets match").
     // Use the handshake helper which drives the full exchange.
@@ -721,9 +762,12 @@ TEST_CASE("integration: subscriptions fire after diff sync with no changes") {
     auto msgs2 = master2.flush();
     REQUIRE(!msgs2.empty());
     auto result = replica2.handle_message(msgs2[0].msg);
-    REQUIRE(!result.subscriptions.empty());
-    CHECK(result.subscriptions[0].id == sub_id);
-    CHECK(std::get<int64_t>(result.subscriptions[0].rows[0][0]) == 2);
+    std::set<std::string> affected;
+    for (const auto& ev : result.changes) affected.insert(ev.table);
+    auto fired = watch.notify(affected);
+    REQUIRE(!fired.empty());
+    CHECK(fired[0].id == sub_id);
+    CHECK(std::get<int64_t>(fired[0].rows[0][0]) == 2);
 }
 
 TEST_CASE("prediction: confirmed by server (data matches)") {
@@ -1209,6 +1253,30 @@ TEST_CASE("chain: source → relay → sink using Relay class") {
     CHECK(sink_db.count("t1") == 3);
 }
 
+TEST_CASE("relay: a watch over the relay's database sees the upstream's rows") {
+    // Relay::subscribe is gone: subscribe on the relay's database. The
+    // relay applies upstream changes to that handle, so a QueryWatch over it
+    // fires for them, notified with the tables the relay tracks.
+    DB src_db, relay_db;
+    const char* schema = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)";
+    src_db.exec(schema);
+    relay_db.exec(schema);
+    Master source(src_db.db);
+    Relay relay(relay_db.db);
+    sync_handshake(source, relay);
+
+    QueryWatch watch(relay_db.db);
+    const auto id = watch.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    CHECK(watch.notify({"t1"}).size() == 1);  // the result it was made with
+
+    src_db.exec("INSERT INTO t1 VALUES (1, 'hello'), (2, 'world')");
+    for (auto& m : source.flush()) relay.handle_upstream(m.msg);
+    const auto fired = watch.notify({"t1"});
+    REQUIRE(fired.size() == 1);
+    CHECK(fired[0].id == id);
+    CHECK(fired[0].rows.size() == 2);
+}
+
 TEST_CASE("chain: late sink joins mid-chain via Relay") {
     DB src_db, relay_db, sink_db;
     const char* schema = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)";
@@ -1332,30 +1400,31 @@ TEST_CASE("integration: subscription with equality predicate skips unrelated cha
     sync_handshake(master, replica);
 
     // Subscribe to orders for client_id = 1.
-    auto sub_id = replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(
         "SELECT id, amount FROM orders WHERE client_id = 1");
 
     // Insert order for client_id = 1 — subscription should fire.
     master_db.exec("INSERT INTO orders VALUES (1, 1, 100.0)");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
-    CHECK(result.subscriptions[0].rows.size() == 1);
+    auto result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
+    CHECK(result[0].rows.size() == 1);
 
     // Insert order for client_id = 2 — subscription should NOT fire
     // because the predicate client_id = 1 doesn't match.
     master_db.exec("INSERT INTO orders VALUES (2, 2, 200.0)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert another order for client_id = 1 — subscription fires again.
     master_db.exec("INSERT INTO orders VALUES (3, 1, 300.0)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);
 }
 
 TEST_CASE("integration: subscription without predicate always re-evaluates") {
@@ -1370,20 +1439,21 @@ TEST_CASE("integration: subscription without predicate always re-evaluates") {
     sync_handshake(master, replica);
 
     // Subscribe without a WHERE clause — no predicates to extract.
-    auto sub_id = replica.subscribe("SELECT * FROM items");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT * FROM items");
 
     // Any insert should trigger.
     master_db.exec("INSERT INTO items VALUES (1, 'apple')");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
+    auto result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].id == sub_id);
 
     master_db.exec("INSERT INTO items VALUES (2, 'banana')");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);
 }
 
 TEST_CASE("integration: predicate on joined table filters correctly") {
@@ -1406,7 +1476,8 @@ TEST_CASE("integration: predicate on joined table filters correctly") {
     deliver(master.flush(), replica);
 
     // Subscribe to Alice's orders via join.
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT o.id, o.item FROM orders o "
         "JOIN client c ON o.client_id = c.id "
         "WHERE c.id = 1");
@@ -1414,25 +1485,25 @@ TEST_CASE("integration: predicate on joined table filters correctly") {
     // Insert order for Bob (client_id=2) — shouldn't fire.
     master_db.exec("INSERT INTO orders VALUES (10, 2, 'widget')");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
+    auto result = deliver_notify(msgs, replica, watch);
     // The predicate is on the client table (c.id = 1) but the change is
     // in orders. Since there's no predicate on the orders table, changes
     // to orders always trigger (conservative). This is correct — the query
     // joins against client, and the orders change could affect the join result.
     // The predicate only helps filter changes to the client table.
     // So this test verifies the subscription fires for orders changes.
-    CHECK(result.subscriptions.size() <= 1);
+    CHECK(result.size() <= 1);
 
     // Updating client Bob (id=2) should NOT fire — predicate c.id=1 filters it.
     master_db.exec("UPDATE client SET name='Robert' WHERE id=2");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Updating client Alice (id=1) SHOULD fire.
     master_db.exec("UPDATE client SET name='Alicia' WHERE id=1");
     msgs = master.flush();
-    result = deliver(msgs, replica);
+    result = deliver_notify(msgs, replica, watch);
     // The predicate matches (c.id = 1), so the subscription re-evaluates.
     // But since the orders table hasn't changed, the result hasn't changed.
     // Whether this fires depends on the hash comparison.
@@ -1462,45 +1533,43 @@ TEST_CASE("integration: transitive predicate propagation through join") {
     // Predicate: client.id = 1
     // Join: invoice.client_id = client.id
     // Derived: invoice.client_id = 1
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT i.id, i.total, c.name FROM invoice i "
         "JOIN client c ON i.client_id = c.id "
         "WHERE c.id = 1");
 
-    // Trigger initial subscription delivery with an unrelated change.
-    // The first notify after subscribe always evaluates (initial result).
-    master_db.exec("INSERT INTO invoice VALUES (99, 2, 1.0)");
-    auto init_msgs = master.flush();
-    auto init_result = deliver(init_msgs, replica);
-    REQUIRE(init_result.subscriptions.size() == 1);  // initial delivery
-    CHECK(init_result.subscriptions[0].rows.empty()); // no rows for client 1
+    // Consume the initial result.
+    auto init_result = watch.notify({});
+    REQUIRE(init_result.size() == 1);  // initial delivery
+    CHECK(init_result[0].rows.empty()); // no rows for client 1
 
     // Insert invoice for client 2 — should NOT fire because the
     // propagated predicate invoice.client_id = 1 doesn't match.
     master_db.exec("INSERT INTO invoice VALUES (100, 2, 500.0)");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    auto result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert invoice for client 1 — SHOULD fire.
     master_db.exec("INSERT INTO invoice VALUES (101, 1, 250.0)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 1);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 1);
 
     // Insert another invoice for client 1.
     master_db.exec("INSERT INTO invoice VALUES (102, 1, 750.0)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);
 
     // Change client 2's name — should NOT fire (predicate client.id=1).
     master_db.exec("UPDATE client SET name='Robert' WHERE id=2");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 }
 
 TEST_CASE("integration: predicate correctness — skipped re-eval implies identical result") {
@@ -1529,16 +1598,16 @@ TEST_CASE("integration: predicate correctness — skipped re-eval implies identi
     for (int i = 0; i < 4; ++i) deliver(master.flush(), replica);
 
     // Subscribe to Alice's invoices.
-    auto sub_id = replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(
         "SELECT i.id, i.amount, i.status FROM invoice i "
         "JOIN client c ON i.client_id = c.id "
         "WHERE c.id = 1");
 
-    // Get initial result.
-    master_db.exec("INSERT INTO invoice VALUES (99, 2, 0.01, 'x')");
-    auto init = deliver(master.flush(), replica);  // triggers initial eval
-    REQUIRE(init.subscriptions.size() == 1);
-    auto baseline = init.subscriptions[0];
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    auto baseline = init[0];
 
     // Now perform a series of operations that should NOT affect Alice's invoices.
     struct { const char* sql; const char* desc; } ops[] = {
@@ -1564,10 +1633,10 @@ TEST_CASE("integration: predicate correctness — skipped re-eval implies identi
         // Apply the operation.
         master_db.exec(op.sql);
         auto msgs = master.flush();
-        auto result = deliver(msgs, replica);
+        auto result = deliver_notify(msgs, replica, watch);
 
         // If the engine says no re-evaluation needed...
-        if (result.subscriptions.empty()) {
+        if (result.empty()) {
             // ...verify the query result is actually unchanged.
             auto after = sqlpipe::query(replica_db.db,
                 "SELECT i.id, i.amount, i.status FROM invoice i "
@@ -1580,9 +1649,9 @@ TEST_CASE("integration: predicate correctness — skipped re-eval implies identi
     // Verify operations that DO affect Alice's invoices are detected.
     master_db.exec("INSERT INTO invoice VALUES (20, 1, 500.0, 'new')");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);  // original + new
+    auto result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);  // original + new
 }
 
 TEST_CASE("integration: multi-column AND predicate — UPDATE to unrelated column") {
@@ -1609,35 +1678,34 @@ TEST_CASE("integration: multi-column AND predicate — UPDATE to unrelated colum
     for (int i = 0; i < 3; ++i) deliver(master.flush(), replica);
 
     // Subscribe: multi-column predicate on category AND status.
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT id, description FROM items "
         "WHERE category = 1 AND status = 'active'");
 
-    // Trigger initial.
-    master_db.exec("INSERT INTO items VALUES (99, 99, 'x', 'dummy')");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 1);  // only item 1
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 1);  // only item 1
 
     // UPDATE description of item 1 (column not in query) — should NOT fire.
     // The query doesn't reference 'description' at all.
     // Wait: the query's SELECT list includes 'description'. So it IS relevant.
     // Let's use a query that doesn't select description.
-    replica.unsubscribe(init.subscriptions[0].id);
-    replica.subscribe(
+    watch.unsubscribe(init[0].id);
+    watch.subscribe(
         "SELECT id FROM items WHERE category = 1 AND status = 'active'");
 
-    // Trigger initial for new subscription.
-    master_db.exec("INSERT INTO items VALUES (98, 99, 'x', 'dummy2')");
-    init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 1);  // item 1
+    // Consume the initial result.
+    init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 1);  // item 1
 
     // UPDATE description of item 1 — NOT in query's column set → skip.
     master_db.exec("UPDATE items SET description = 'updated' WHERE id = 1");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());  // column irrelevant
+    auto result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());  // column irrelevant
 
     // UPDATE status of item 1 from 'active' to 'pending'.
     // Multi-column predicate: category=1 AND status='active'.
@@ -1648,26 +1716,26 @@ TEST_CASE("integration: multi-column AND predicate — UPDATE to unrelated colum
     // provides category=1 for both old and new passes.
     master_db.exec("UPDATE items SET status = 'pending' WHERE id = 1");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.empty());  // no rows match now
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.empty());  // no rows match now
 
     // UPDATE category of item 2 from 2 to 1.
     // Old: (2, 'active') → category doesn't match → not in result.
     // New: (1, 'active') → both match → enters result.
     master_db.exec("UPDATE items SET category = 1 WHERE id = 2");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 1);  // item 2 now matches
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 1);  // item 2 now matches
 
     // UPDATE status of item 3 from 'deleted' to 'active'.
     // category=1 (matches), old status='deleted' (no), new status='active' (yes).
     master_db.exec("UPDATE items SET status = 'active' WHERE id = 3");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);  // items 2 and 3
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);  // items 2 and 3
 }
 
 TEST_CASE("integration: AND predicate correctness — result-changing operations") {
@@ -1690,34 +1758,34 @@ TEST_CASE("integration: AND predicate correctness — result-changing operations
     for (int i = 0; i < 2; ++i) deliver(master.flush(), replica);
 
     // Subscribe to orders that are active AND have amount > 100
-    auto sub_id = replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(
         "SELECT id, status, amount FROM orders WHERE status = 'active' AND amount > 100");
 
-    // Trigger initial evaluation
-    master_db.exec("INSERT INTO orders VALUES (99, 'dummy', 0.0)");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 0); // none match initially
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 0); // none match initially
 
     // Test operations that make rows enter the result
     master_db.exec("UPDATE orders SET amount = 120.0 WHERE id = 1"); // now matches both
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 1); // order 1 now matches
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 1); // order 1 now matches
 
     master_db.exec("UPDATE orders SET status = 'active' WHERE id = 2"); // now matches both
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    REQUIRE(result2.subscriptions.size() == 1);
-    CHECK(result2.subscriptions[0].rows.size() == 2); // both orders match
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    REQUIRE(result2.size() == 1);
+    CHECK(result2[0].rows.size() == 2); // both orders match
 
     // Test operation that makes a row exit the result
     master_db.exec("UPDATE orders SET status = 'pending' WHERE id = 1"); // no longer matches
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    REQUIRE(result3.subscriptions.size() == 1);
-    CHECK(result3.subscriptions[0].rows.size() == 1); // only order 2 matches
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    REQUIRE(result3.size() == 1);
+    CHECK(result3[0].rows.size() == 1); // only order 2 matches
 }
 
 TEST_CASE("integration: range predicate correctness — result changes") {
@@ -1738,33 +1806,33 @@ TEST_CASE("integration: range predicate correctness — result changes") {
     for (int i = 0; i < 3; ++i) deliver(master.flush(), replica);
 
     // Subscribe to expensive products (price > 100)
-    auto sub_id = replica.subscribe("SELECT id, price FROM products WHERE price > 100");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, price FROM products WHERE price > 100");
 
-    // Trigger initial evaluation
-    master_db.exec("INSERT INTO products VALUES (99, 0.0)");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 2); // products 2 and 3
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 2); // products 2 and 3
 
     // Test operations that change the result (crossing threshold)
     master_db.exec("UPDATE products SET price = 120.0 WHERE id = 1"); // below→above
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 3); // now includes product 1
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 3); // now includes product 1
 
     master_db.exec("UPDATE products SET price = 80.0 WHERE id = 2"); // above→below
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    REQUIRE(result2.subscriptions.size() == 1);
-    CHECK(result2.subscriptions[0].rows.size() == 2); // product 2 removed
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    REQUIRE(result2.size() == 1);
+    CHECK(result2[0].rows.size() == 2); // product 2 removed
 
     // Additional test: insert new product above threshold
     master_db.exec("INSERT INTO products VALUES (4, 300.0)"); // new above threshold
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    REQUIRE(result3.subscriptions.size() == 1);
-    CHECK(result3.subscriptions[0].rows.size() == 3); // added product 4
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    REQUIRE(result3.size() == 1);
+    CHECK(result3[0].rows.size() == 3); // added product 4
 }
 
 TEST_CASE("integration: IN-list predicate correctness — membership changes") {
@@ -1786,32 +1854,32 @@ TEST_CASE("integration: IN-list predicate correctness — membership changes") {
     for (int i = 0; i < 4; ++i) deliver(master.flush(), replica);
 
     // Subscribe to active or pending tasks
-    auto sub_id = replica.subscribe("SELECT id, status FROM tasks WHERE status IN ('active', 'pending')");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, status FROM tasks WHERE status IN ('active', 'pending')");
 
-    // Trigger initial evaluation
-    master_db.exec("INSERT INTO tasks VALUES (99, 'dummy')");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 2); // tasks 1 and 2
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 2); // tasks 1 and 2
 
     // Test operations that change membership
     master_db.exec("UPDATE tasks SET status = 'done' WHERE id = 1"); // active→done (exit)
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 1); // only task 2
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 1); // only task 2
 
     master_db.exec("UPDATE tasks SET status = 'active' WHERE id = 3"); // done→active (enter)
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    REQUIRE(result2.subscriptions.size() == 1);
-    CHECK(result2.subscriptions[0].rows.size() == 2); // tasks 2 and 3
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    REQUIRE(result2.size() == 1);
+    CHECK(result2[0].rows.size() == 2); // tasks 2 and 3
 
     master_db.exec("INSERT INTO tasks VALUES (5, 'pending')"); // insert new in list
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    REQUIRE(result3.subscriptions.size() == 1);
-    CHECK(result3.subscriptions[0].rows.size() == 3); // added task 5
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    REQUIRE(result3.size() == 1);
+    CHECK(result3[0].rows.size() == 3); // added task 5
 }
 
 TEST_CASE("integration: IS NULL predicate correctness — nullability changes") {
@@ -1833,33 +1901,33 @@ TEST_CASE("integration: IS NULL predicate correctness — nullability changes") 
     for (int i = 0; i < 4; ++i) deliver(master.flush(), replica);
 
     // Subscribe to active items (not deleted)
-    auto sub_id = replica.subscribe("SELECT id, name FROM items WHERE deleted_at IS NULL");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, name FROM items WHERE deleted_at IS NULL");
 
-    // Trigger initial evaluation
-    master_db.exec("INSERT INTO items VALUES (99, 'dummy', 'deleted')");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 2); // items 1 and 2
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 2); // items 1 and 2
 
     // Test operations that change nullability
     master_db.exec("UPDATE items SET deleted_at = '2023-03-01' WHERE id = 1"); // NULL→not NULL
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 1); // only item 2
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 1); // only item 2
 
     master_db.exec("UPDATE items SET deleted_at = NULL WHERE id = 3"); // not NULL→NULL
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    REQUIRE(result2.subscriptions.size() == 1);
-    CHECK(result2.subscriptions[0].rows.size() == 2); // items 2 and 3
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    REQUIRE(result2.size() == 1);
+    CHECK(result2[0].rows.size() == 2); // items 2 and 3
 
     // Test insert with null
     master_db.exec("INSERT INTO items VALUES (5, 'item5', NULL)"); // insert active item
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    REQUIRE(result3.subscriptions.size() == 1);
-    CHECK(result3.subscriptions[0].rows.size() == 3); // added item 5
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    REQUIRE(result3.size() == 1);
+    CHECK(result3[0].rows.size() == 3); // added item 5
 }
 
 TEST_CASE("integration: multi-table propagation correctness — result changes") {
@@ -1890,51 +1958,51 @@ TEST_CASE("integration: multi-table propagation correctness — result changes")
     deliver(master.flush(), replica);
 
     // Subscribe to posts by active users (JOIN query)
-    auto sub_id = replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(
         "SELECT p.id, p.content, u.name FROM posts p "
         "JOIN users u ON p.user_id = u.id WHERE u.active = 1");
 
-    // Trigger initial evaluation (dummy post is for Alice, so it matches too).
-    master_db.exec("INSERT INTO posts VALUES (99, 1, 'dummy')");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 3); // Alice's 2 posts + dummy
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 2); // Alice's 2 posts
 
     // Test operations that change the result
     master_db.exec("UPDATE users SET active = 0 WHERE id = 1"); // deactivate Alice
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 0); // no active users' posts
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 0); // no active users' posts
 
     // Activate Bob — predicate matches (new active=1), but Bob has no posts.
     // Query result is still 0 rows (same as before), so subscription
     // doesn't fire (hash unchanged). This is correct.
     master_db.exec("UPDATE users SET active = 1 WHERE id = 2");
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    CHECK(result2.subscriptions.empty());
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    CHECK(result2.empty());
 
     // Add a post for Bob — now there's a result change.
     master_db.exec("INSERT INTO posts VALUES (3, 2, 'Bob says hi')");
     auto msgs2b = master.flush();
-    auto result2b = deliver(msgs2b, replica);
-    REQUIRE(result2b.subscriptions.size() == 1);
-    CHECK(result2b.subscriptions[0].rows.size() == 1); // Bob's post
+    auto result2b = deliver_notify(msgs2b, replica, watch);
+    REQUIRE(result2b.size() == 1);
+    CHECK(result2b[0].rows.size() == 1); // Bob's post
 
     // Add a post for Alice (inactive) — result doesn't change (still
     // just Bob's post), so subscription doesn't fire.
     master_db.exec("INSERT INTO posts VALUES (4, 1, 'New post')");
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    CHECK(result3.subscriptions.empty()); // result unchanged
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    CHECK(result3.empty()); // result unchanged
 
     // Add another post for Bob — result changes.
     master_db.exec("INSERT INTO posts VALUES (5, 2, 'Bob again')");
     auto msgs4 = master.flush();
-    auto result4 = deliver(msgs4, replica);
-    REQUIRE(result4.subscriptions.size() == 1);
-    CHECK(result4.subscriptions[0].rows.size() == 2); // Bob's 2 posts
+    auto result4 = deliver_notify(msgs4, replica, watch);
+    REQUIRE(result4.size() == 1);
+    CHECK(result4[0].rows.size() == 2); // Bob's 2 posts
 }
 
 TEST_CASE("integration: BETWEEN predicate correctness — boundary crossings") {
@@ -1957,32 +2025,32 @@ TEST_CASE("integration: BETWEEN predicate correctness — boundary crossings") {
     for (int i = 0; i < 5; ++i) deliver(master.flush(), replica);
 
     // Subscribe to events in the middle range (10-20 inclusive)
-    auto sub_id = replica.subscribe("SELECT id, seq, data FROM events WHERE seq BETWEEN 10 AND 20");
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe("SELECT id, seq, data FROM events WHERE seq BETWEEN 10 AND 20");
 
-    // Trigger initial evaluation
-    master_db.exec("INSERT INTO events VALUES (99, 0, 'dummy')");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 3); // events 2, 3, 4
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 3); // events 2, 3, 4
 
     // Test operations that cross boundaries
     master_db.exec("UPDATE events SET seq = 12 WHERE id = 1"); // below→inside
     auto msgs1 = master.flush();
-    auto result1 = deliver(msgs1, replica);
-    REQUIRE(result1.subscriptions.size() == 1);
-    CHECK(result1.subscriptions[0].rows.size() == 4); // added event 1
+    auto result1 = deliver_notify(msgs1, replica, watch);
+    REQUIRE(result1.size() == 1);
+    CHECK(result1[0].rows.size() == 4); // added event 1
 
     master_db.exec("UPDATE events SET seq = 8 WHERE id = 2"); // inside→below
     auto msgs2 = master.flush();
-    auto result2 = deliver(msgs2, replica);
-    REQUIRE(result2.subscriptions.size() == 1);
-    CHECK(result2.subscriptions[0].rows.size() == 3); // removed event 2
+    auto result2 = deliver_notify(msgs2, replica, watch);
+    REQUIRE(result2.size() == 1);
+    CHECK(result2[0].rows.size() == 3); // removed event 2
 
     master_db.exec("INSERT INTO events VALUES (6, 18, 'new')"); // insert inside range
     auto msgs3 = master.flush();
-    auto result3 = deliver(msgs3, replica);
-    REQUIRE(result3.subscriptions.size() == 1);
-    CHECK(result3.subscriptions[0].rows.size() == 4); // added event 6
+    auto result3 = deliver_notify(msgs3, replica, watch);
+    REQUIRE(result3.size() == 1);
+    CHECK(result3[0].rows.size() == 4); // added event 6
 }
 
 TEST_CASE("integration: update moves row in/out of predicate scope") {
@@ -2003,30 +2071,32 @@ TEST_CASE("integration: update moves row in/out of predicate scope") {
     deliver(master.flush(), replica);
 
     // Subscribe to category 1.
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT id, name FROM items WHERE category = 1");
 
-    // Trigger initial evaluation.
+    // Consume the initial result, then add a row in scope.
+    watch.notify({});
     master_db.exec("INSERT INTO items VALUES (3, 1, 'gamma')");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
+    auto result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
 
     // Move item 2 FROM category 2 TO category 1 — the old value (2) doesn't
     // match but the new value (1) does, so subscription must fire.
     master_db.exec("UPDATE items SET category = 1 WHERE id = 2");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 3);  // alpha, beta, gamma
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 3);  // alpha, beta, gamma
 
     // Move item 1 FROM category 1 TO category 2 — the old value (1) matches,
     // so subscription must fire (row leaving scope).
     master_db.exec("UPDATE items SET category = 2 WHERE id = 1");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);  // beta, gamma
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);  // beta, gamma
 }
 
 TEST_CASE("integration: OR equality predicates merged to IN-list") {
@@ -2047,34 +2117,34 @@ TEST_CASE("integration: OR equality predicates merged to IN-list") {
 
     // Subscribe using OR of equalities: status = 'active' OR status = 'pending'.
     // This should be merged into InList(status, {'active', 'pending'}).
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT id, val FROM items WHERE status = 'active' OR status = 'pending'");
 
-    // Trigger initial delivery.
-    master_db.exec("INSERT INTO items VALUES (99, 'deleted', 0)");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.size() == 3);  // items 1, 2, 4
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.size() == 3);  // items 1, 2, 4
 
     // Insert deleted item — should NOT fire (not in {active, pending}).
     master_db.exec("INSERT INTO items VALUES (5, 'deleted', 50)");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    auto result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert active item — SHOULD fire.
     master_db.exec("INSERT INTO items VALUES (6, 'active', 60)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 4);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 4);
 
     // Insert pending item — SHOULD fire.
     master_db.exec("INSERT INTO items VALUES (7, 'pending', 70)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 5);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 5);
 }
 
 TEST_CASE("integration: NOT IN predicate") {
@@ -2087,40 +2157,40 @@ TEST_CASE("integration: NOT IN predicate") {
     sync_handshake(master, replica);
 
     // Subscribe to items NOT IN ('deleted', 'archived').
-    replica.subscribe(
+    QueryWatch watch(replica_db.db);
+    watch.subscribe(
         "SELECT id, val FROM items WHERE status NOT IN ('deleted', 'archived')");
 
-    // Trigger initial delivery.
-    master_db.exec("INSERT INTO items VALUES (99, 'deleted', 0)");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
-    CHECK(init.subscriptions[0].rows.empty());  // deleted item not in result
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
+    CHECK(init[0].rows.empty());  // no items yet
 
     // Insert an active item — SHOULD fire (not in exclusion list).
     master_db.exec("INSERT INTO items VALUES (1, 'active', 10)");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 1);
+    auto result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 1);
 
     // Insert a deleted item — should NOT fire.
     master_db.exec("INSERT INTO items VALUES (2, 'deleted', 20)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert an archived item — should NOT fire.
     master_db.exec("INSERT INTO items VALUES (3, 'archived', 30)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert a pending item — SHOULD fire.
     master_db.exec("INSERT INTO items VALUES (4, 'pending', 40)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].rows.size() == 2);  // active + pending
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].rows.size() == 2);  // active + pending
 }
 
 TEST_CASE("integration: three-valued NULL semantics in predicates") {
@@ -2134,25 +2204,25 @@ TEST_CASE("integration: three-valued NULL semantics in predicates") {
     sync_handshake(master, replica);
 
     // Subscribe to val = 1.
-    replica.subscribe("SELECT id FROM items WHERE val = 1");
+    QueryWatch watch(replica_db.db);
+    watch.subscribe("SELECT id FROM items WHERE val = 1");
 
-    // Trigger initial.
-    master_db.exec("INSERT INTO items VALUES (99, 99)");
-    auto init = deliver(master.flush(), replica);
-    REQUIRE(init.subscriptions.size() == 1);
+    // Consume the initial result.
+    auto init = watch.notify({});
+    REQUIRE(init.size() == 1);
 
     // Insert a row with NULL val — should NOT fire.
     // SQL: NULL = 1 → NULL → row not in result.
     master_db.exec("INSERT INTO items VALUES (1, NULL)");
     auto msgs = master.flush();
-    auto result = deliver(msgs, replica);
-    CHECK(result.subscriptions.empty());
+    auto result = deliver_notify(msgs, replica, watch);
+    CHECK(result.empty());
 
     // Insert a row with val = 1 — SHOULD fire.
     master_db.exec("INSERT INTO items VALUES (2, 1)");
     msgs = master.flush();
-    result = deliver(msgs, replica);
-    REQUIRE(result.subscriptions.size() == 1);
+    result = deliver_notify(msgs, replica, watch);
+    REQUIRE(result.size() == 1);
 }
 
 TEST_CASE("relay keeps the upstream sequence across reopen") {

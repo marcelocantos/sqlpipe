@@ -150,14 +150,7 @@ export function decodeHandleResult(buf: Uint8Array): HandleResult {
   const changes: ChangeEvent[] = [];
   for (let i = 0; i < changeCount; i++) changes.push(decodeChangeEvent(r));
 
-  const subCount = r.u32();
-  const subscriptions: QueryResult[] = [];
-  for (let i = 0; i < subCount; i++) subscriptions.push(decodeQueryResult(r));
-
-  const subscriptionFailures = decodeQueryFailures(r);
-  return subscriptionFailures.length > 0
-    ? { messages, changes, subscriptions, subscriptionFailures }
-    : { messages, changes, subscriptions };
+  return { messages, changes };
 }
 
 /** Decode a PeerHandleResult buffer. */
@@ -171,12 +164,5 @@ export function decodePeerHandleResult(buf: Uint8Array): PeerHandleResult {
   const changes: ChangeEvent[] = [];
   for (let i = 0; i < changeCount; i++) changes.push(decodeChangeEvent(r));
 
-  const subCount = r.u32();
-  const subscriptions: QueryResult[] = [];
-  for (let i = 0; i < subCount; i++) subscriptions.push(decodeQueryResult(r));
-
-  const subscriptionFailures = decodeQueryFailures(r);
-  return subscriptionFailures.length > 0
-    ? { messages, changes, subscriptions, subscriptionFailures }
-    : { messages, changes, subscriptions };
+  return { messages, changes };
 }

@@ -5,6 +5,9 @@
 
 #include <sqlite3.h>
 
+#include <set>
+#include <variant>
+
 using namespace sqlpipe;
 
 namespace {
@@ -289,24 +292,37 @@ TEST_CASE("query watch: a row that fails a comparison can still change the resul
                  "UPDATE customers SET region = 'US' WHERE id = 3"}}) {
         std::string what = c.what;
         CAPTURE(what);
-        auto id = replica.subscribe(c.sql);
-        // The first result arrives with the next applied change.
+        QueryWatch watch(r.db);
+        auto id = watch.subscribe(c.sql);
+        watch.notify({});  // the initial result
+        // Apply what the master flushed, then notify the watch with the
+        // changeset, as the replica's own notification did.
+        auto apply = [&] {
+            std::vector<QueryResult> out;
+            for (auto& om : master.flush()) {
+                auto hr = replica.handle_message(om.msg);
+                std::set<std::string> tables;
+                for (const auto& ev : hr.changes) tables.insert(ev.table);
+                const auto* cs = std::get_if<ChangesetMsg>(&om.msg);
+                auto results = cs ? watch.notify(tables, cs->data)
+                                  : watch.notify(tables);
+                out.insert(out.end(), results.begin(), results.end());
+            }
+            return out;
+        };
         m.exec("UPDATE customers SET name = name WHERE id = 2");
         m.exec("INSERT INTO orders VALUES (NULL, NULL, 0.0)");
-        for (auto& om : master.flush()) replica.handle_message(om.msg);
+        apply();
         auto before = query(r.db, c.sql).rows;
 
         m.exec(c.write);
         std::vector<QueryResult> fired;
-        for (auto& om : master.flush()) {
-            for (auto& s : replica.handle_message(om.msg).subscriptions) {
-                if (s.id == id) fired.push_back(s);
-            }
+        for (auto& s : apply()) {
+            if (s.id == id) fired.push_back(s);
         }
         auto after = query(r.db, c.sql).rows;
         REQUIRE(after != before);  // the write did change the answer
         CHECK(fired.size() == 1);
         if (fired.size() == 1) CHECK(fired[0].rows == after);
-        replica.unsubscribe(id);
     }
 }

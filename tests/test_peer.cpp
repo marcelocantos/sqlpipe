@@ -5,6 +5,8 @@
 
 #include <sqlite3.h>
 
+#include <optional>
+
 using namespace sqlpipe;
 
 namespace {
@@ -675,35 +677,39 @@ TEST_CASE("peer: owned_tables glob patterns") {
 }
 
 TEST_CASE("peer: subscribe receives updates through handle_message") {
-    DB client_db, server_db;
     const char* schema =
         "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT);"
         "CREATE TABLE t2 (id INTEGER PRIMARY KEY, val TEXT)";
-    client_db.exec(schema);
-    server_db.exec(schema);
+    Database client_db(":memory:", schema);
+    Database server_db(":memory:", schema);
 
     PeerConfig client_cfg;
     client_cfg.owned_tables = {"t1"};
-    Peer client(client_db.db, client_cfg);
+    Peer client = client_db.peer(client_cfg);
 
     PeerConfig server_cfg;
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership =
         [](const std::set<std::string>&) { return true; };
-    Peer server(server_db.db, server_cfg);
+    Peer server = server_db.peer(server_cfg);
 
     sync_handshake(client, server);
     CHECK(client.state() == Peer::State::Live);
 
     // Client subscribes to t2 (server-owned, replicated to client).
-    auto sub_id = client.subscribe("SELECT count(*) AS cnt FROM t2");
+    std::vector<QueryResult> results;
+    std::optional<Subscription> sub = client_db.subscribe(
+        "SELECT count(*) AS cnt FROM t2",
+        [&](const QueryResult& r) { results.push_back(r); });
+    REQUIRE(results.size() == 1);  // the initial (empty) result
+    CHECK(std::get<int64_t>(results[0].rows[0][0]) == 0);
 
     // Server inserts into t2 and flushes.
     server_db.exec("INSERT INTO t2 VALUES (1, 'hello')");
     auto msgs = server.flush();
     CHECK(!msgs.empty());
 
-    // Client handles the changeset — subscription should fire.
+    // Client handles the changeset: the database fires the subscription.
     PeerHandleResult result;
     for (auto& m : msgs) {
         auto r = client.handle_message(m.msg);
@@ -711,26 +717,18 @@ TEST_CASE("peer: subscribe receives updates through handle_message") {
             r.messages.begin(), r.messages.end());
         result.changes.insert(result.changes.end(),
             r.changes.begin(), r.changes.end());
-        result.subscriptions.insert(result.subscriptions.end(),
-            r.subscriptions.begin(), r.subscriptions.end());
     }
 
     CHECK(result.changes.size() == 1);
-    CHECK(result.subscriptions.size() == 1);
-    CHECK(result.subscriptions[0].id == sub_id);
-    CHECK(std::get<int64_t>(result.subscriptions[0].rows[0][0]) == 1);
+    REQUIRE(results.size() == 2);
+    CHECK(std::get<int64_t>(results[1].rows[0][0]) == 1);
 
     // Unsubscribe and verify no more notifications.
-    client.unsubscribe(sub_id);
+    sub.reset();
     server_db.exec("INSERT INTO t2 VALUES (2, 'world')");
     msgs = server.flush();
-    PeerHandleResult result2;
-    for (auto& m : msgs) {
-        auto r = client.handle_message(m.msg);
-        result2.subscriptions.insert(result2.subscriptions.end(),
-            r.subscriptions.begin(), r.subscriptions.end());
-    }
-    CHECK(result2.subscriptions.empty());
+    for (auto& m : msgs) client.handle_message(m.msg);
+    CHECK(results.size() == 2);
 }
 
 TEST_CASE("peer schema mismatch does not finish the handshake in Diffing") {

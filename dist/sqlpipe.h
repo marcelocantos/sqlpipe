@@ -692,7 +692,6 @@ public:
 
 private:
     friend class Database;
-    friend class Replica;
     friend const char* query_watch_state(const QueryWatch&) noexcept;
     SubscriptionId register_query(const std::string& sql, SubscribeOptions options);
     struct Impl;
@@ -1385,9 +1384,11 @@ struct ReplicaConfig {
     ConflictCallback on_conflict = nullptr;
 
     /// Called after a message from the master changed rows, with the tables
-    /// it touched, once the change is committed. `Database::replica` sets
-    /// this so the Database's subscriptions fire; set it yourself to learn
-    /// of applied changes without reading every HandleResult.
+    /// it touched, once the change is committed. A replica that reaches Live
+    /// with no row changed (it adopted a schema, or a diff found nothing to
+    /// fetch) names every table it tracks. `Database::replica` sets this so
+    /// the Database's subscriptions fire; set it yourself to learn of
+    /// applied changes without reading every HandleResult.
     ChangesCallback on_changes = nullptr;
 
     /// If set, only manage these tables during diff sync.
@@ -1419,14 +1420,6 @@ struct ReplicaConfig {
     /// another connection commits, the schema changes, or the round runs
     /// inside an open transaction. false reads every row every round.
     bool incremental_hashes = true;
-
-    /// Keep the replica's scope equal to what its subscriptions read: each
-    /// converge() asks for the union of scope_of_query() over the queries
-    /// subscribed at that moment, so after subscribe() or unsubscribe(),
-    /// converge() fetches the rows now needed and drops the rest. With no
-    /// subscriptions the replica holds nothing. Needs a master that serves
-    /// this replica through a MasterView.
-    bool scope_from_subscriptions = false;
 
     /// Protocol version to offer first. A master that refuses it is offered
     /// kBaseProtocolVersion without the application doing anything. Set to
@@ -1478,8 +1471,6 @@ enum class SyncStatus : std::uint8_t {
 struct HandleResult {
     std::vector<OutMessage>   messages;       ///< Tagged protocol responses to send back.
     std::vector<ChangeEvent>  changes;        ///< Row-level changes applied this call.
-    std::vector<QueryResult>  subscriptions;  ///< Invalidated subscription results.
-    std::vector<QueryFailure> subscription_failures = {}; ///< Query errors in the same batch.
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): converge() is the delivery; add no application acks, retries or backoff on top.
@@ -1527,29 +1518,10 @@ public:
     /// Process an incoming message from the master.
     HandleResult handle_message(const Message& msg);
 
-    /// Process multiple messages, deferring subscription evaluation until
+    /// Process multiple messages, announcing the changes (on_changes) once
     /// all are applied. More efficient than calling handle_message() in a
     /// loop when processing a burst of messages.
     HandleResult handle_messages(std::span<const Message> msgs);
-
-    /// Subscribe to a SQL query. Returns the subscription ID.
-    /// This subscription belongs to this channel: it is evaluated only
-    /// when this replica applies a change. For a query whose result also
-    /// depends on local writes or on other channels (tables other
-    /// Replicas bring in, tables Masters publish), subscribe on the
-    /// database instead: Database::subscribe, or QueryWatch over the
-    /// handle, which fire for a change from any channel or local write.
-    /// The initial result and subsequent updates arrive via
-    /// HandleResult::subscriptions — subscribe does not evaluate the query.
-    /// Before Live state, evaluation is deferred until sync completes.
-    /// After Live, the subscription is evaluated on the next handle_message.
-    SubscriptionId subscribe(const std::string& sql);
-
-    /// The same, with bound parameters and row deltas (see SubscribeOptions).
-    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);
-
-    /// Remove a subscription.
-    void unsubscribe(SubscriptionId id);
 
     /// Begin an optimistic prediction. Creates a SQLite SAVEPOINT.
     /// Only one prediction can be active at a time.
@@ -1606,7 +1578,20 @@ public:
     /// engine only.
     void set_scope(std::optional<Scope> scope);
 
-    /// The scope last set, or derived from the subscriptions.
+    /// Hold exactly what these queries read: each converge() asks for the
+    /// union of scope_of_query() over them, naming only tables this replica
+    /// replicates (its table_filter, if it has one), and derives it again
+    /// when the schema has changed. The list replaces the one before and
+    /// any scope set; set_scope() replaces it in turn. An empty list holds
+    /// nothing. Throws, changing nothing, when a query's scope cannot be
+    /// derived. Takes effect with the next converge(), like set_scope. To
+    /// query the replica's rows, subscribe on the database
+    /// (Database::subscribe, or QueryWatch over the handle): the two lists
+    /// are independent. SQLite engine only.
+    void set_scope_queries(std::vector<std::string> queries);
+
+    /// The scope in effect: the last set, or derived by the last converge()
+    /// from set_scope_queries().
     const std::optional<Scope>& scope() const;
 
     /// Last remote sequence observed from the master. `nullopt` until a
@@ -1629,9 +1614,6 @@ public:
 
     /// `state()` grouped for callers that should not treat Live as freshness.
     SyncStatus sync_status() const;
-
-    /// Active query registrations on this replica. Unchanged by writes.
-    std::size_t subscription_count() const;
 
 private:
     struct Impl;
@@ -1740,8 +1722,6 @@ inline std::vector<PeerOutMessage> tagged(std::vector<PeerMessage> msgs) {
 struct PeerHandleResult {
     std::vector<PeerOutMessage> messages;       ///< Tagged protocol responses.
     std::vector<ChangeEvent>    changes;        ///< Row-level changes applied.
-    std::vector<QueryResult>    subscriptions;  ///< Invalidated subscription results.
-    std::vector<QueryFailure>   subscription_failures = {}; ///< Query errors in the same batch.
 };
 
 // Principle 2, stable identity (docs/principles.md): each side owns tables of facts keyed by stable identity, never by list position.
@@ -1775,20 +1755,8 @@ public:
     /// Process an incoming PeerMessage from the remote peer.
     PeerHandleResult handle_message(const PeerMessage& msg);
 
-    /// Subscribe to a SQL query on the replica side. Returns the
-    /// subscription ID. Results arrive via PeerHandleResult::subscriptions.
-    /// It is evaluated only for changes from the remote peer and does not
-    /// survive reset(). For a query over this side's own tables too, or
-    /// over other channels, use Database::subscribe (with Database::peer).
-    SubscriptionId subscribe(const std::string& sql);
-
-    /// Remove a subscription.
-    void unsubscribe(SubscriptionId id);
-
     /// Reset to Init for reconnection. Call start() again to re-handshake.
-    /// Table ownership is preserved. Subscriptions are not: they belong to
-    /// the internal Replica, which this destroys. Subscribe again after
-    /// start(); there is no subscription cache to repair by polling.
+    /// Table ownership is preserved.
     void reset();
 
     /// Peer lifecycle state.
@@ -1804,10 +1772,6 @@ public:
 
     /// `state()` grouped the same way as `Replica::sync_status`.
     SyncStatus sync_status() const;
-
-    /// Registrations on the internal replica. Zero after `reset()` until
-    /// the caller subscribes again.
-    std::size_t subscription_count() const;
 
     /// The tables this peer owns (mastering).
     const std::set<std::string>& owned_tables() const noexcept;
@@ -1885,13 +1849,6 @@ public:
     /// Handle an incoming message from a downstream sink (handshake).
     /// Returns tagged response messages to send back to that sink.
     std::vector<OutMessage> handle_downstream(const Message& msg);
-
-    /// Subscribe to a query (on the replica side). Evaluated only for
-    /// upstream changes; see Replica::subscribe for the database-wide form.
-    SubscriptionId subscribe(const std::string& sql);
-
-    /// Remove a subscription.
-    void unsubscribe(SubscriptionId id);
 
     /// Reset for reconnection to upstream.
     void reset();

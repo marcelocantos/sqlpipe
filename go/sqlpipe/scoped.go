@@ -56,8 +56,33 @@ func (r *Replica) SetScope(scope *Scope) error {
 	return convertError(C.sqlpipe_replica_set_scope(r.ptr, text))
 }
 
-// Scope returns the scope last set, or derived from the subscriptions; nil
-// when the replica holds everything.
+// SetScopeQueries makes the replica hold exactly what these queries read:
+// each Converge asks for the union of ScopeOfQuery over them, naming only
+// tables the replica replicates, and derives it again when the schema has
+// changed. The list replaces the one before and any scope set; SetScope
+// replaces it in turn. An empty list holds nothing. On error nothing is
+// changed. It takes effect at the next Converge; serve the replica through a
+// MasterView. To read the replica's rows, subscribe on the database
+// (QueryWatch): the two lists are independent. SQLite engine only.
+func (r *Replica) SetScopeQueries(queries []string) error {
+	cs := make([]*C.char, len(queries))
+	for i, q := range queries {
+		cs[i] = C.CString(q)
+	}
+	defer func() {
+		for _, c := range cs {
+			C.free(unsafe.Pointer(c))
+		}
+	}()
+	var first **C.char
+	if len(cs) > 0 {
+		first = &cs[0]
+	}
+	return convertError(C.sqlpipe_replica_set_scope_queries(r.ptr, first, C.size_t(len(cs))))
+}
+
+// Scope returns the scope in effect: the last set, or derived by the last
+// Converge from SetScopeQueries; nil when the replica holds everything.
 func (r *Replica) Scope() (*Scope, error) {
 	var buf C.sqlpipe_buf
 	if err := convertError(C.sqlpipe_replica_scope(r.ptr, &buf)); err != nil {

@@ -226,6 +226,19 @@ console.log(`converge: ${lateRows} rows without a handshake, and a lost row repa
     "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'");
   assert(JSON.stringify(derived) === JSON.stringify(scope), `scoped: derived ${JSON.stringify(derived)}`);
 
+  // The queries a replica holds data for, in place of a scope.
+  scopedReplica.setScope(null);
+  scopedReplica.setScopeQueries([
+    "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"]);
+  pump([scopedReplica.converge()]);
+  assert(JSON.stringify(scopedReplica.scope) === JSON.stringify(scope),
+    `scoped: scope from queries ${JSON.stringify(scopedReplica.scope)}`);
+  assert(ids('customers') === '2,3' && ids('orders') === '12,13,20', 'scoped: queries did not scope the rows');
+  let badQuery = false;
+  try { scopedReplica.setScopeQueries(['SELECT * FROM nowhere']); } catch (e) { badQuery = e instanceof SqlpipeError; }
+  assert(badQuery, 'scoped: a query that cannot be derived was accepted');
+  assert(JSON.stringify(scopedReplica.scope) === JSON.stringify(scope), 'scoped: a refused query changed the scope');
+
   // Every kind of value survives the JSON form.
   const values: Scope = { tables: [{ table: 't', anyOf: [{
     terms: [{ column: 'a', op: 'in', values: [-7, 2.5, { real: 3 }, "it's", 9007199254740993n, new Uint8Array([0, 255])] }],

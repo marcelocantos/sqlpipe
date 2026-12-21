@@ -186,6 +186,27 @@ final class SqlpipeTests: XCTestCase {
             "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'")
         XCTAssertEqual(derived, scope)
 
+        // The queries a replica holds data for, in place of a scope: the next
+        // converge derives the scope from them.
+        let query = "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"
+        try replica.setScope(nil)
+        try replica.setScopeQueries([query])
+        try converge()
+        XCTAssertEqual(try replica.scope(), scope)
+        XCTAssertEqual(ids("customers"), [2, 3])
+        XCTAssertEqual(ids("orders"), [12, 13, 20])
+        XCTAssertThrowsError(try replica.setScopeQueries(["SELECT * FROM nowhere"]))
+        XCTAssertEqual(try replica.scope(), scope, "a refused query changes nothing")
+
+        // One way to subscribe: a watch on the replica's database sees what
+        // replication writes to it.
+        let watch = try QueryWatch(replica: replica)
+        let initial = try watch.subscribe("SELECT count(*) AS n FROM orders")
+        XCTAssertEqual(initial.rows, [[.integer(3)]])
+        try write("INSERT INTO orders VALUES (30, 3, 1.0)")
+        let updates = try watch.notify()
+        XCTAssertEqual(updates.map(\.rows), [[[.integer(4)]]])
+
         // nil goes back to everything.
         try replica.setScope(nil)
         try converge()

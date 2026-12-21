@@ -28,9 +28,42 @@ API surface complexity:
 
 The clock starts from the last breaking change to the interaction surface.
 
-Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
+Current surface: over 100 items → 4 months. Last breaking change: the
+removal of per-channel subscriptions, the next minor after v0.41.0
 (2026-12-21). What an existing caller has to change (since v0.38.0):
 
+- **Per-channel subscriptions are removed.** There is one way to
+  subscribe: on the database, through `Database::subscribe` or a
+  `QueryWatch` over the handle. Nothing in a per-channel form is kept;
+  each use has a database-wide replacement. This is the one break in the
+  next minor; the Live-entry notification below changes behaviour
+  without breaking a call.
+
+  | Removed | Replace with |
+  |---|---|
+  | C++ `Replica::subscribe`, `unsubscribe`, `subscription_count` (and the same on `Peer`, `Relay`) | `QueryWatch watch(db)` over the handle, then `watch.subscribe(sql)`; or `Database::subscribe` with `Database::replica()` / `Database::peer()` |
+  | `HandleResult::subscriptions`, `PeerHandleResult::subscriptions`, `subscription_failures` | call `watch.notify(tables)` (tables from `result.changes`) when `changes` is not empty, and read `watch.failures()`; `Database::subscribe` needs no call |
+  | `ReplicaConfig::scope_from_subscriptions` | `Replica::set_scope_queries(queries)`; the scope is derived at the next `converge()`, as before |
+  | C API `sqlpipe_replica_subscribe`, `_unsubscribe`, `sqlpipe_peer_subscribe`, `_unsubscribe`; field `scope_from_subscriptions` in `sqlpipe_replica_config` | `sqlpipe_query_watch_*` over the handle; `sqlpipe_replica_set_scope_queries` |
+  | Wasm exports `sqlpipe_replica_subscribe`, `_unsubscribe`, `sqlpipe_peer_subscribe`, `_unsubscribe`; the `scope_from_subscriptions` positional argument of `sqlpipe_replica_new` | `QueryWatch` over the handle; `sqlpipe_replica_set_scope_queries` |
+  | Go `Replica.Subscribe`, `Peer.Subscribe` and `Unsubscribe`; `HandleResult.Subscriptions`, `SubscriptionFailures`; `ReplicaConfig.ScopeFromSubscriptions` | `NewQueryWatch(db)`, `Subscribe`, then `Notify()` when `len(hr.Changes) > 0`; `Replica.SetScopeQueries` |
+  | Swift `SyncPeer.subscribe`, `unsubscribe`; `HandleResult.subscriptions`, `subscriptionFailures`; `TruthReplica.subscribe`, `scopeFromSubscriptions:` | `QueryWatch(peer:)` or `QueryWatch(replica:)` (new), `notify()` when `hasChanges`; `TruthReplica.setScopeQueries` |
+  | TypeScript `Replica.subscribe`, `Peer.subscribe` and `unsubscribe`; `subscriptions`, `subscriptionFailures` on handle results; the `scopeFromSubscriptions` option | `QueryWatch` over the handle, `notify(tables)` with the tables of `changes`; `Replica.setScopeQueries` |
+
+  - The FFI `HandleResult` framing loses its subscription section and
+    failure trailer: `[u32 msg_count][messages][u32 change_count][changes]`.
+    A hand-written decoder over the C API must stop reading after the
+    changes; `go/sqlpipe/testdata/handle-result.json` carries the new bytes.
+  - `ReplicaConfig::on_changes` now also fires when a replica reaches Live
+    with no row changed (it adopted a schema, or a diff found nothing to
+    fetch), with every table the replica tracks. The per-channel path
+    evaluated its queries on that entry; `Database::subscribe` did not, and
+    now does. A callback that assumed `changes` is never empty on that
+    path must tolerate it.
+  - Swift gained `QueryWatch` and `SyncPeer.sqliteHandle`.
+  - The Go, Swift and TypeScript Postgres engines have no database-wide
+    subscribe (they never had a per-channel one that worked there beyond
+    one Go test); C++ keeps `QueryWatch(PGconn*)` and `Database::postgres`.
 - Channels on one database are held to rules a database that has one
   incoming and one outgoing channel never met (SQLite connections only;
   nothing is checked on the Postgres engine). Each refusal is an `Error`
@@ -64,8 +97,7 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
   A conflict callback that throws aborts and rolls back the apply, and
   its exception reaches the caller once SQLite has returned.
 - `Database::subscribe` fires for a change from any channel made through
-  `replica()` or `peer()` and for local writes, over any mix of tables;
-  per-channel `subscribe` still runs only for that channel's changes.
+  `replica()` or `peer()` and for local writes, over any mix of tables.
 - A replica refuses a schema mismatch by default (`SchemaPolicy::Refuse`);
   adopting the master's schema is opt-in (`SchemaPolicy::Adopt`).
 - A master's sequence is no longer a count of changesets. It takes a number
@@ -178,13 +210,13 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
   `scope_of_query` gives every replicated table, whole. A subscription
   that called such a function used to keep an answer the function had
   since changed, and its scope left out the rows the function read.
-- A scope a replica derives from its subscriptions
-  (`scope_from_subscriptions`) names only tables the replica replicates:
+- A scope a replica derives from its scope queries
+  (`set_scope_queries`) names only tables the replica replicates:
   those its `table_filter` leaves it, or every table that can be
   replicated. A table of the replica's own that a subscribed query
-  reads is left out, as it has no rows to ask the master for. A
-  `subscribe` whose scope cannot be derived throws and registers
-  nothing.
+  reads is left out, as it has no rows to ask the master for.
+  `set_scope_queries` with a query whose scope cannot be derived throws
+  and changes nothing.
 - The catalogue is read by `PRAGMA` statement on `main`. An application
   table named as a pragma's table form (`pragma_table_list`,
   `pragma_table_xinfo`, `pragma_index_list`, `pragma_function_list`, ...)
@@ -217,7 +249,7 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
   is never left silently stale. A subscription that reads a database
   other than main is prepared again at every notification, since what
   is attached under a name can be replaced without a trace. A replica's
-  scopes derived from subscriptions are derived again under the new
+  scopes derived from scope queries are derived again under the new
   schema, and a query that no longer prepares keeps its tables whole.
 - A batch-wide failure (a locked file, an interrupt, an allocation
   failure, an unreadable schema or a failed snapshot close) aborts the
@@ -229,12 +261,8 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
   retry, or on an explicit full `Database::notify()`.
 - Query-local errors are data in a successful notification. Native
   `QueryWatch::failures()` exposes them from the most recent publication.
-  Native `Replica::handle_message` and the Peer handle result return
-  `subscription_failures` alongside healthy results, changes and replies.
-  Go exposes `Failures()` on its watch and `SubscriptionFailures` in
-  handle results. Swift exposes `subscriptionFailures` in handle results.
-  The web binding exposes `QueryWatch.failures` and `subscriptionFailures`
-  on handle results. Batch-wide failures still throw or return an error
+  Go exposes `Failures()` on its watch, Swift exposes `failures` on its
+  `QueryWatch`, and the web binding exposes `QueryWatch.failures`. Batch-wide failures still throw or return an error
   through the binding.
 - A SQLite function that returns a normal `sqlite3_result_error` is
   query-local, even if the error is transient. Retry is driven by
@@ -427,8 +455,8 @@ Snapshot as of v0.41.0. Items annotated with stability assessments.
 | `HashStats` | `rows_hashed, full_scans` | **Fluid** (new) |
 | `Scope`, `TableScope`, `ScopeClause`, `ScopeTerm`, `ScopeFollow`, `ScopeOp` | Scoped replication (docs/scoped-replication.md) | **Fluid** (new) |
 | `MasterViewConfig` | `limit, fixed` | **Fluid** (new) |
-| `HandleResult` | `messages: vector<OutMessage>, changes, subscriptions` | **Fluid** (carried `vector<Message>` v0.17.0–v0.23.0) |
-| `PeerHandleResult` | `messages: vector<PeerOutMessage>, changes, subscriptions` | **Fluid** (carried `vector<PeerMessage>` v0.17.0–v0.23.0) |
+| `HandleResult` | `messages: vector<OutMessage>, changes` | **Fluid** (carried `vector<Message>` v0.17.0–v0.23.0; `subscriptions` removed) |
+| `PeerHandleResult` | `messages: vector<PeerOutMessage>, changes` | **Fluid** (carried `vector<PeerMessage>` v0.17.0–v0.23.0; `subscriptions` removed) |
 | `PeerMessage` | `sender_role, payload` | **Stable** |
 | `OutMessage` | `msg: Message, delivery: Delivery` | **Fluid** (introduced v0.15.0, removed v0.17.0, reinstated v0.24.0) |
 | `PeerOutMessage` | `msg: PeerMessage, delivery: Delivery` | **Fluid** (introduced v0.15.0, removed v0.17.0, reinstated v0.24.0) |
@@ -457,7 +485,7 @@ Snapshot as of v0.41.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
-| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version` and `schema_policy` are new) |
+| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version` and `schema_policy` are new) |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
@@ -516,9 +544,6 @@ class Replica {
     std::vector<OutMessage> converge();
     HandleResult handle_message(const Message& msg);
     HandleResult handle_messages(std::span<const Message> msgs);
-    SubscriptionId subscribe(const std::string& sql);
-    SubscriptionId subscribe(const std::string& sql, SubscribeOptions options);  // new
-    void unsubscribe(SubscriptionId id);
     void begin_prediction();
     void commit_prediction();
     HandleResult end_prediction();
@@ -529,12 +554,12 @@ class Replica {
     Seq current_seq() const noexcept;
     HashStats hash_stats() const;
     void set_scope(std::optional<Scope> scope);
+    void set_scope_queries(std::vector<std::string> queries);  // new; replaces scope_from_subscriptions
     const std::optional<Scope>& scope() const;
     std::optional<Seq> observed_remote_seq() const;
     SchemaVersion schema_version() const;
     State state() const noexcept;
     SyncStatus sync_status() const;
-    std::size_t subscription_count() const;
 };
 ```
 
@@ -554,12 +579,9 @@ class Peer {
     std::vector<PeerOutMessage> start();
     std::vector<PeerOutMessage> flush();
     PeerHandleResult handle_message(const PeerMessage& msg);
-    SubscriptionId subscribe(const std::string& sql);
-    void unsubscribe(SubscriptionId id);
     void reset();
     State state() const noexcept;
     SyncStatus sync_status() const;
-    std::size_t subscription_count() const;
     const std::set<std::string>& owned_tables() const noexcept;
     const std::set<std::string>& remote_tables() const noexcept;
 };
@@ -581,8 +603,6 @@ class Relay {
     OutMessage hello();
     std::vector<OutMessage> handle_upstream(const Message& msg);
     std::vector<OutMessage> handle_downstream(const Message& msg);
-    SubscriptionId subscribe(const std::string& sql);
-    void unsubscribe(SubscriptionId id);
     void reset();
 };
 ```

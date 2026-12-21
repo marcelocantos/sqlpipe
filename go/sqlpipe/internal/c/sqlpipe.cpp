@@ -13376,18 +13376,18 @@ struct Replica::Impl {
     /// Set when this replica is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgReplicaState> pg;
     ReplicaConfig  config;
-    QueryWatch     watch;
     detail::BucketCache bucket_cache;
     /// The rows this replica holds, when that is not all of them. It still
     /// reports every row of every table it tracks in a round: its rows are
     /// its claim, and the master answers with what to add and what to
     /// drop, so a table the scope stops listing is emptied.
     std::optional<Scope>  scope;
-    /// What each subscription reads (ReplicaConfig::scope_from_subscriptions),
-    /// its query, and the schema the scopes were derived under: a scope
-    /// names columns, and ALTER TABLE changes what a query reads.
-    std::map<SubscriptionId, Scope> subscription_scopes;
-    std::map<SubscriptionId, std::string> subscription_queries;
+    /// The queries the scope is derived from (Replica::set_scope_queries),
+    /// the scope each reads, and the schema those scopes were derived
+    /// under: a scope names columns, and ALTER TABLE changes what a query
+    /// reads. Empty when the scope is not derived from queries.
+    std::optional<std::vector<std::string>> scope_queries;
+    std::vector<Scope> query_scopes;
     std::optional<detail::SchemaGeneration> scopes_derived_under;
 
     detail::SchemaGeneration schema_cookie() const { return detail::schema_generation(db); }
@@ -13407,26 +13407,27 @@ struct Replica::Impl {
     }
 
     /// Throws with nothing changed.
-    void derive_scope(SubscriptionId id, const std::string& sql) {
+    void derive_scopes(std::vector<std::string> queries) {
         auto generation = schema_cookie();
-        auto derived = scope_of(sql);
-        if (subscription_scopes.empty()) scopes_are_of(std::move(generation));
-        subscription_scopes[id] = std::move(derived);
-        subscription_queries[id] = sql;
+        std::vector<Scope> derived;
+        derived.reserve(queries.size());
+        for (const auto& sql : queries) derived.push_back(scope_of(sql));
+        scope_queries = std::move(queries);
+        query_scopes = std::move(derived);
+        scopes_are_of(std::move(generation));
     }
 
     /// The scopes, derived again if the schema has changed since. A query
     /// the schema no longer prepares keeps its tables, whole: the wide
-    /// answer, while the subscription itself reports the failure at the
-    /// next notify.
+    /// answer.
     void refresh_scopes() {
         auto now = schema_cookie();
         if (scopes_derived_under == now) return;
-        for (const auto& [id, sql] : subscription_queries) {
+        for (std::size_t i = 0; i < scope_queries->size(); ++i) {
             try {
-                subscription_scopes[id] = scope_of(sql);
+                query_scopes[i] = scope_of((*scope_queries)[i]);
             } catch (const Error&) {
-                for (auto& table : subscription_scopes[id].tables) {
+                for (auto& table : query_scopes[i].tables) {
                     table.any_of = {ScopeClause{}};
                 }
             }
@@ -13483,7 +13484,7 @@ struct Replica::Impl {
     bool held_full_logged = false;
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
-        : db(db_), config(std::move(cfg)), watch(db_) {
+        : db(db_), config(std::move(cfg)) {
         if (!protocol_supported(config.protocol_version)) {
             throw Error(ErrorCode::ProtocolError,
                         "unsupported ReplicaConfig::protocol_version: " +
@@ -13498,7 +13499,7 @@ struct Replica::Impl {
 #ifndef EMSCRIPTEN
 #ifdef SQLPIPE_HAVE_POSTGRES
     Impl(PGconn* conn, ReplicaConfig cfg)
-        : db(nullptr), config(cfg), watch(conn) {
+        : db(nullptr), config(cfg) {
         pg = std::make_unique<PgReplicaState>(conn, std::move(cfg));
         config = pg->config;
         // The one version this engine speaks. Being below
@@ -14239,12 +14240,10 @@ struct Replica::Impl {
                 pg->buckets(), machine::replica_claimed_seq(v),
                 v.wire_version, pg->fingerprint(), v.round, {}}});
         }
-        if (config.scope_from_subscriptions) {
+        if (scope_queries) {
             refresh_scopes();
             Scope wanted;
-            for (const auto& [id, s] : subscription_scopes) {
-                wanted = scope_union(wanted, s);
-            }
+            for (const auto& s : query_scopes) wanted = scope_union(wanted, s);
             scope = std::move(wanted);
         }
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
@@ -14511,33 +14510,27 @@ struct Replica::Impl {
     }
 
     /// Tell the application which tables a message changed (on_changes).
-    void announce(const HandleResult& result) {
-        if (!config.on_changes || result.changes.empty()) return;
+    /// A replica that reaches Live without a row changing (a schema it
+    /// adopted, a diff that found nothing to fetch) names every table it
+    /// tracks: what a query over them reads may still have changed.
+    void announce(const HandleResult& result, State before) {
+        if (!config.on_changes) return;
         std::set<std::string> tables;
         for (const auto& ev : result.changes) {
             if (!ev.table.empty()) tables.insert(ev.table);
         }
+        if (tables.empty() && result.changes.empty() &&
+            before != State::Live && state == State::Live) {
+            const auto tracked = tracked_set();
+            tables.insert(tracked.begin(), tracked.end());
+        }
         if (!tables.empty()) config.on_changes(tables);
     }
 
-    /// One message from the master. When changeset_for_notify is set and
-    /// the message is a live changeset that was applied, it receives that
-    /// blob so the single-message path can pass it to QueryWatch::notify.
-    /// The batch path leaves it null and notifies by affected table only.
-    HandleResult visit_master_message(const Message& msg,
-                                      const Changeset** changeset_for_notify = nullptr) {
+    /// One message from the master.
+    HandleResult visit_master_message(const Message& msg) {
         auto [event, in] = classify(msg);
-        auto result = dispatch(event, in, &msg);
-        // A scoped share is not a record of what changed: it carries rows
-        // as they now stand and names the ones that left, so nothing in
-        // it says what a row was before. Subscriptions are narrowed only
-        // by a changeset that does.
-        if (changeset_for_notify &&
-            last_transition == machine::ReplicaTransition::changeset_apply &&
-            !std::get<ChangesetMsg>(msg).scoped) {
-            *changeset_for_notify = &std::get<ChangesetMsg>(msg).data;
-        }
-        return result;
+        return dispatch(event, in, &msg);
     }
 };
 
@@ -14601,39 +14594,9 @@ HandleResult Replica::handle_message(const Message& msg) {
                     "prediction auto-rolled back (server response)");
     }
 
-    auto prev_state = impl_->state;
-    // For predicate-aware notify. A Postgres changeset is not in SQLite's
-    // format, so that engine notifies by table.
-    const Changeset* changeset_data = nullptr;
-    auto result = impl_->visit_master_message(
-        msg, impl_->pg ? nullptr : &changeset_data);
-
-    // Evaluate subscriptions only when Live — never during handshake or
-    // diff sync, where schema may be incomplete or data in flux.
-    if (impl_->state == State::Live && !impl_->watch.empty()) {
-        if (!result.changes.empty()) {
-            std::set<std::string> affected;
-            for (const auto& ev : result.changes) {
-                if (!ev.table.empty()) affected.insert(ev.table);
-            }
-            if (changeset_data) {
-                result.subscriptions = impl_->watch.notify(
-                    affected, *changeset_data);
-            } else {
-                result.subscriptions = impl_->watch.notify(affected);
-            }
-        } else if (prev_state != State::Live) {
-            // Just entered Live (e.g., diff sync found no differences).
-            // Force-evaluate all subscriptions so clients that subscribed
-            // before sync get current data.
-            const auto tracked = impl_->tracked_set();
-            result.subscriptions = impl_->watch.notify(
-                std::set<std::string>(tracked.begin(), tracked.end()));
-        }
-        result.subscription_failures.swap(impl_->watch.impl_->failures);
-    }
-
-    impl_->announce(result);
+    const auto before = impl_->state;
+    auto result = impl_->visit_master_message(msg);
+    impl_->announce(result, before);
     return result;
 }
 
@@ -14642,19 +14605,15 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
         HandleResult combined;
+        const auto before = impl_->state;
         for (const auto& msg : msgs) {
             auto r = handle_message(msg);
             combined.messages.insert(combined.messages.end(),
                 r.messages.begin(), r.messages.end());
             combined.changes.insert(combined.changes.end(),
                 r.changes.begin(), r.changes.end());
-            combined.subscriptions.insert(combined.subscriptions.end(),
-                r.subscriptions.begin(), r.subscriptions.end());
-            combined.subscription_failures.insert(combined.subscription_failures.end(),
-                std::make_move_iterator(r.subscription_failures.begin()),
-                std::make_move_iterator(r.subscription_failures.end()));
         }
-        impl_->announce(combined);
+        impl_->announce(combined, before);
         return combined;
     }
 #endif
@@ -14674,9 +14633,8 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
         impl_->prediction = Impl::PredictionState::None;
     }
-    auto prev_state = impl_->state;
+    const auto before = impl_->state;
     HandleResult combined;
-    std::set<std::string> affected;
 
     for (const auto& msg : msgs) {
         auto result = impl_->visit_master_message(msg);
@@ -14684,57 +14642,13 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         combined.messages.insert(combined.messages.end(),
                                  result.messages.begin(),
                                  result.messages.end());
-        for (const auto& ev : result.changes) {
-            if (!ev.table.empty()) affected.insert(ev.table);
-        }
         combined.changes.insert(combined.changes.end(),
                                 result.changes.begin(),
                                 result.changes.end());
     }
 
-    // Evaluate subscriptions only when Live.
-    if (impl_->state == State::Live && !impl_->watch.empty()) {
-        if (!affected.empty()) {
-            combined.subscriptions = impl_->watch.notify(affected);
-        } else if (prev_state != State::Live) {
-            auto all_tables = detail::get_tracked_tables(
-                impl_->db, impl_->filter());
-            std::set<std::string> all(all_tables.begin(), all_tables.end());
-            combined.subscriptions = impl_->watch.notify(all);
-        }
-    }
-
-    combined.subscription_failures.swap(impl_->watch.impl_->failures);
-    impl_->announce(combined);
+    impl_->announce(combined, before);
     return combined;
-}
-
-SubscriptionId Replica::subscribe(const std::string& sql) {
-    return subscribe(sql, SubscribeOptions{});
-}
-
-SubscriptionId Replica::subscribe(const std::string& sql,
-                                  SubscribeOptions options) {
-    auto id = impl_->watch.subscribe(sql, std::move(options));
-    if (impl_->config.scope_from_subscriptions && impl_->db) {
-        // A bound parameter's value is not in the text, so such a query
-        // gets its tables whole.
-        try {
-            impl_->derive_scope(id, sql);
-        } catch (...) {
-            // A subscription with no scope would be evaluated over rows
-            // nobody asked the master for. It is registered or it is not.
-            impl_->watch.unsubscribe(id);
-            throw;
-        }
-    }
-    return id;
-}
-
-void Replica::unsubscribe(SubscriptionId id) {
-    impl_->watch.unsubscribe(id);
-    impl_->subscription_scopes.erase(id);
-    impl_->subscription_queries.erase(id);
 }
 
 void Replica::begin_prediction() {
@@ -14862,6 +14776,16 @@ void Replica::set_scope(std::optional<Scope> scope) {
                     "a scope is not supported on the Postgres engine");
     }
     impl_->scope = std::move(scope);
+    impl_->scope_queries.reset();
+    impl_->query_scopes.clear();
+}
+
+void Replica::set_scope_queries(std::vector<std::string> queries) {
+    if (!impl_->db) {
+        throw Error(ErrorCode::InvalidState,
+                    "a scope is not supported on the Postgres engine");
+    }
+    impl_->derive_scopes(std::move(queries));
 }
 
 const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
@@ -14884,10 +14808,6 @@ SyncStatus Replica::sync_status() const {
     case State::Error: return SyncStatus::Failed;
     }
     return SyncStatus::Failed;
-}
-
-std::size_t Replica::subscription_count() const {
-    return impl_->watch.subscription_count();
 }
 
 SchemaVersion Replica::schema_version() const {
@@ -15282,8 +15202,6 @@ struct Peer::Impl {
                         om.delivery});
                 }
                 out.changes = std::move(hr.changes);
-                out.subscriptions = std::move(hr.subscriptions);
-                out.subscription_failures = std::move(hr.subscription_failures);
                 if (failed(reports_failure(msg->payload))) {
                     return O::failed;
                 }
@@ -15427,22 +15345,6 @@ PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
                            &msg);
 }
 
-SubscriptionId Peer::subscribe(const std::string& sql) {
-    if (!impl_->replica) {
-        throw Error(ErrorCode::InvalidState,
-                    "subscribe() requires replica to be initialized");
-    }
-    return impl_->replica->subscribe(sql);
-}
-
-void Peer::unsubscribe(SubscriptionId id) {
-    if (!impl_->replica) {
-        throw Error(ErrorCode::InvalidState,
-                    "unsubscribe() requires replica to be initialized");
-    }
-    impl_->replica->unsubscribe(id);
-}
-
 void Peer::reset() {
     impl_->dispatch(machine::PeerEvent::call_reset, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
@@ -15459,11 +15361,6 @@ SyncStatus Peer::sync_status() const {
     case State::Error: return SyncStatus::Failed;
     }
     return SyncStatus::Failed;
-}
-
-std::size_t Peer::subscription_count() const {
-    if (!impl_->replica) return 0;
-    return impl_->replica->subscription_count();
 }
 
 const std::set<std::string>& Peer::owned_tables() const noexcept {
@@ -15585,14 +15482,6 @@ std::vector<OutMessage> Relay::handle_upstream(const Message& msg) {
 
 std::vector<OutMessage> Relay::handle_downstream(const Message& msg) {
     return impl_->master.handle_message(msg);
-}
-
-SubscriptionId Relay::subscribe(const std::string& sql) {
-    return impl_->replica.subscribe(sql);
-}
-
-void Relay::unsubscribe(SubscriptionId id) {
-    impl_->replica.unsubscribe(id);
 }
 
 void Relay::reset() {

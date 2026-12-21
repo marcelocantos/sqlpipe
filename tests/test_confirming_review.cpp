@@ -658,7 +658,8 @@ TEST_CASE("second review: a reconciliation that cannot write is an error code") 
 // catalogue_column in dist/sqlpipe.cpp), and what is keyed by a name is a
 // detail::NameMap.
 //
-// The reviewer's reproduction, as an ordinary subscription on a replica:
+// The reviewer's reproduction, as an ordinary subscription on a QueryWatch
+// over the replica's database, notified as the replica applies:
 // each write changes the result and touches no row with id 1.
 TEST_CASE("second review: a table joined to itself under two spellings is one table") {
     const char* sql = "SELECT b.id FROM users a JOIN USERS b ON a.region = b.region "
@@ -673,17 +674,24 @@ TEST_CASE("second review: a table joined to itself under two spellings is one ta
         Master master(mdb.db);
         Replica replica(rdb.db);
         REQUIRE(pump(master, replica, replica.converge()).error.empty());
+        QueryWatch watch(rdb.db);
         auto deliver = [&](const std::string& statement) {
             mdb.exec(statement);
             std::vector<QueryResult> told;
             for (auto& out : master.flush()) {
-                auto hr = replica.handle_message(wire(out.msg));
-                told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+                const Message msg = wire(out.msg);
+                auto hr = replica.handle_message(msg);
+                std::set<std::string> tables;
+                for (const auto& ev : hr.changes) tables.insert(ev.table);
+                if (tables.empty()) continue;
+                const auto* cs = std::get_if<ChangesetMsg>(&msg);
+                auto results = cs && !cs->scoped ? watch.notify(tables, cs->data) : watch.notify(tables);
+                told.insert(told.end(), results.begin(), results.end());
             }
             return told;
         };
         deliver("INSERT INTO users VALUES (1, 'eu'), (2, 'eu'), (3, 'us')");
-        replica.subscribe(sql);
+        watch.subscribe(sql);
         // The first changeset after subscribing brings the first result.
         REQUIRE(deliver("INSERT INTO users VALUES (9, 'zz')").size() == 1);
 

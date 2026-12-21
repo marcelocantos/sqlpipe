@@ -261,8 +261,8 @@ func TestScopedViewLimitAndFixed(t *testing.T) {
 	}
 }
 
-func TestScopeOfQueryAndSubscriptions(t *testing.T) {
-	p := newScopedPair(t, MasterViewConfig{}, ReplicaConfig{ScopeFromSubscriptions: true})
+func TestScopeOfQueryAndScopeQueries(t *testing.T) {
+	p := newScopedPair(t, MasterViewConfig{}, ReplicaConfig{})
 	scope, err := ScopeOfQuery(p.mDB,
 		"SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'")
 	if err != nil {
@@ -275,12 +275,18 @@ func TestScopeOfQueryAndSubscriptions(t *testing.T) {
 		t.Error("ScopeOfQuery accepted a query on a missing table")
 	}
 
-	// Nothing subscribed: nothing held.
+	// No queries: nothing held.
+	if err := p.replica.SetScopeQueries(nil); err != nil {
+		t.Fatal(err)
+	}
 	p.converge()
 	p.same("customers", "0")
-	if _, err := p.replica.Subscribe(
-		"SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"); err != nil {
+	if err := p.replica.SetScopeQueries([]string{
+		"SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"}); err != nil {
 		t.Fatal(err)
+	}
+	if err := p.replica.SetScopeQueries([]string{"SELECT * FROM nowhere"}); err == nil {
+		t.Error("SetScopeQueries accepted a query on a missing table")
 	}
 	p.converge()
 	p.same("customers", euCustomers)

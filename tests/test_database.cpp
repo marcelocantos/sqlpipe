@@ -679,9 +679,9 @@ TEST_CASE("database: sqldeep joins follow declared foreign keys") {
     CHECK(text(r.rows[0][0]) == R"({"name":"ada","notes":[{"body":"vip"}]})");
 }
 
-TEST_CASE("database and replica subscriptions can deliver row deltas") {
+TEST_CASE("database and query watch subscriptions can deliver row deltas") {
     // 🎯T114: the mode is reachable through Database::subscribe and
-    // Replica::subscribe.
+    // QueryWatch::subscribe.
     const char* ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)";
     Database source(":memory:", ddl);
     Database target(":memory:", ddl);
@@ -694,10 +694,13 @@ TEST_CASE("database and replica subscriptions can deliver row deltas") {
     std::vector<QueryDelta> seen;
     auto sub = target.subscribe("SELECT id, val FROM t ORDER BY id", keyed,
                                 [&](const QueryResult& r) { seen.push_back(*r.delta); });
-    auto replica_sub = replica.subscribe("SELECT id, val FROM t ORDER BY id", keyed);
+    QueryWatch watch(target.handle());
+    auto watch_sub = watch.subscribe("SELECT id, val FROM t ORDER BY id", keyed);
+    watch.notify({});  // initial result
 
     source.exec("INSERT INTO t VALUES (1, 'one')");
     sync_handshake(master, replica);
+    watch.notify({"t"});
     source.exec("UPDATE t SET val = 'ONE' WHERE id = 1");
     HandleResult last;
     for (const auto& out : master.flush()) last = replica.handle_message(out.msg);
@@ -707,8 +710,43 @@ TEST_CASE("database and replica subscriptions can deliver row deltas") {
     REQUIRE(seen[2].changed.size() == 1);
     CHECK(std::get<std::string>(seen[2].changed[0].second[1]) == "ONE");
 
-    REQUIRE(last.subscriptions.size() == 1);
-    CHECK(last.subscriptions[0].id == replica_sub);
-    REQUIRE(last.subscriptions[0].delta.has_value());
-    CHECK(last.subscriptions[0].delta->changed.size() == 1);
+    std::set<std::string> changed;
+    for (const auto& ev : last.changes) changed.insert(ev.table);
+    auto watched = watch.notify(changed);
+    REQUIRE(watched.size() == 1);
+    CHECK(watched[0].id == watch_sub);
+    REQUIRE(watched[0].delta.has_value());
+    CHECK(watched[0].delta->changed.size() == 1);
+}
+
+TEST_CASE("database: a replica that adopts a schema fires subscriptions though no row changed") {
+    // The per-channel subscription used to be evaluated when its replica
+    // reached Live, whatever the messages carried. The Database's
+    // subscriptions are told the same: a replica that reaches Live without
+    // a row changing names every table it tracks.
+    Database source(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)");
+    Database target(":memory:", "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
+    Master master(source.handle());
+    ReplicaConfig config;
+    config.schema_policy = SchemaPolicy::Adopt;
+    Replica replica = target.replica(config);
+
+    std::vector<std::size_t> columns;
+    auto sub = target.subscribe("SELECT * FROM t",
+                                [&](const QueryResult& r) { columns.push_back(r.columns.size()); });
+    REQUIRE(columns == std::vector<std::size_t>{2});
+
+    sync_handshake(master, replica);  // adopting resets the replica to Init
+    for (auto to_master = replica.converge(); !to_master.empty();) {
+        std::vector<OutMessage> next;
+        for (const auto& m : to_master) {
+            for (const auto& reply : master.handle_message(m.msg)) {
+                auto hr = replica.handle_message(reply.msg);
+                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(columns == std::vector<std::size_t>{2, 3});
 }
