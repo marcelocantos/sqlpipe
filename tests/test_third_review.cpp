@@ -77,14 +77,32 @@ struct DB {
 
 Message wire(const Message& m) { return deserialize(serialize(m)); }
 
+// The subscriptions' results after a replica applies a message, as the
+// replica once told them: a QueryWatch on its database is notified of the
+// tables the message changed, with the changeset's rows when the message
+// is a plain changeset.
+std::vector<QueryResult> apply_and_notify(Replica& replica, QueryWatch& watch, const Message& msg,
+                                          std::vector<OutMessage>* replies = nullptr) {
+    auto hr = replica.handle_message(msg);
+    if (replies) *replies = std::move(hr.messages);
+    std::set<std::string> tables;
+    for (const auto& ev : hr.changes) {
+        if (!ev.table.empty()) tables.insert(ev.table);
+    }
+    if (tables.empty()) return {};
+    const auto* cs = std::get_if<ChangesetMsg>(&msg);
+    return cs && !cs->scoped ? watch.notify(tables, cs->data) : watch.notify(tables);
+}
+
 // A master and a replica with one schema, Live, and the subscriptions'
 // results as a subscriber sees them.
 struct Subscribed {
     DB mdb, rdb;
     Master master;
     Replica replica;
+    QueryWatch watch;
     explicit Subscribed(const std::string& schema)
-        : master((mdb.exec(schema), mdb.db)), replica((rdb.exec(schema), rdb.db)) {
+        : master((mdb.exec(schema), mdb.db)), replica((rdb.exec(schema), rdb.db)), watch(rdb.db) {
         std::vector<OutMessage> to_master = replica.converge();
         while (!to_master.empty()) {
             std::vector<OutMessage> next;
@@ -102,8 +120,8 @@ struct Subscribed {
         mdb.exec(statement);
         std::vector<QueryResult> told;
         for (auto& out : master.flush()) {
-            auto hr = replica.handle_message(wire(out.msg));
-            told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
+            auto results = apply_and_notify(replica, watch, wire(out.msg));
+            told.insert(told.end(), results.begin(), results.end());
         }
         return told;
     }
@@ -121,7 +139,7 @@ TEST_CASE("third review: a subscription on a NOCASE column is told what SQLite m
                             "SELECT id FROM users WHERE name >= 'bob' AND name <= 'bob'"}) {
         CAPTURE(sql);
         Subscribed s("CREATE TABLE Users (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE)");
-        s.replica.subscribe(sql);
+        s.watch.subscribe(sql);
         REQUIRE(s.write("INSERT INTO Users (id, name) VALUES (9, 'other')").size() == 1);
 
         auto told = s.write("INSERT INTO Users (id, name) VALUES (1, 'BOB')");
@@ -151,7 +169,7 @@ TEST_CASE("third review: a subscription compares a literal as the column's affin
          }) {
         CAPTURE(c.sql);
         Subscribed s(c.schema);
-        s.replica.subscribe(c.sql);
+        s.watch.subscribe(c.sql);
         REQUIRE(s.write("INSERT INTO t VALUES (9, 'zz')").size() == 1);
         auto told = s.write(c.insert);
         REQUIRE(told.size() == 1);
@@ -169,7 +187,7 @@ TEST_CASE("third review: a subscription that reads a generated column is told wh
                                  "upper_name TEXT GENERATED ALWAYS AS (upper(name)) ") +
                      kind + ")");
         const char* sql = "SELECT id, upper_name FROM users";
-        s.replica.subscribe(sql);
+        s.watch.subscribe(sql);
         REQUIRE(s.write("INSERT INTO Users (id, name) VALUES (1, 'BOB')").size() == 1);
         auto told = s.write("UPDATE Users SET name = 'ROB' WHERE id = 1");
         REQUIRE(told.size() == 1);  // e9b20ea: not told
@@ -183,7 +201,7 @@ TEST_CASE("third review: a two-column comparison reads the columns a changeset c
     Subscribed s("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, "
                  "g TEXT GENERATED ALWAYS AS (a || '!') STORED, b TEXT)");
     const char* sql = "SELECT id FROM t WHERE a = 'x' AND b = 'y'";
-    s.replica.subscribe(sql);
+    s.watch.subscribe(sql);
     REQUIRE(s.write("INSERT INTO t (id, a, b) VALUES (1, 'x', 'n')").size() == 1);
     auto told = s.write("UPDATE t SET b = 'y' WHERE id = 1");
     REQUIRE(told.size() == 1);
@@ -255,7 +273,7 @@ TEST_CASE("third review: a table that only looks reserved replicates") {
         "CREATE TABLE \"xsqliftData\" (id INTEGER PRIMARY KEY, v TEXT);"
         "CREATE TABLE \"sqliteXrows\" (id INTEGER PRIMARY KEY, v TEXT);";
     Subscribed s(schema);
-    s.replica.subscribe("SELECT id FROM \"sqlite users\" WHERE v = 'a'");
+    s.watch.subscribe("SELECT id FROM \"sqlite users\" WHERE v = 'a'");
     for (const char* name : names) {
         s.write("INSERT INTO \"" + std::string(name) + "\" VALUES (1, 'a')");
     }
@@ -329,15 +347,17 @@ TEST_CASE("third review: a scoped replica's subscription is told when a row leav
     MasterView view(master);
     Replica replica(rdb.db);
     replica.set_scope(scope_of_query(mdb.db, "SELECT id FROM t WHERE w = 'x'"));
-    replica.subscribe(sql);
+    QueryWatch watch(rdb.db);
+    watch.subscribe(sql);
     std::vector<QueryResult> told;
     auto deliver = [&](std::vector<OutMessage> to_replica) {
         while (!to_replica.empty()) {
             std::vector<OutMessage> next;
             for (auto& out : to_replica) {
-                auto hr = replica.handle_message(wire(out.msg));
-                told.insert(told.end(), hr.subscriptions.begin(), hr.subscriptions.end());
-                for (auto& back : hr.messages) {
+                std::vector<OutMessage> backs;
+                auto results = apply_and_notify(replica, watch, wire(out.msg), &backs);
+                told.insert(told.end(), results.begin(), results.end());
+                for (auto& back : backs) {
                     auto replies = view.handle_message(wire(back.msg));
                     next.insert(next.end(), replies.begin(), replies.end());
                 }

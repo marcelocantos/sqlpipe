@@ -111,6 +111,103 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertEqual(replica.query("SELECT value FROM items WHERE id = 1")?.first?["value"] as? String, "a")
     }
 
+    /// Master and replica, with each result the replica returns handed to
+    /// `after` as the documented loop does: `hasChanges(in:)`, then notify.
+    private func run(_ master: Master, _ replica: TruthReplica, _ first: Data,
+                     after: (Data?) throws -> Void) throws {
+        var toMaster = [first]
+        for _ in 0..<32 {
+            if toMaster.isEmpty { return }
+            var next: [Data] = []
+            for message in toMaster {
+                for reply in messages(in: try master.handleMessage(message)) {
+                    let response = replica.handleMessage(reply)
+                    try after(response)
+                    next += messages(in: response)
+                }
+            }
+            toMaster = next
+        }
+        XCTFail("the exchange did not quiesce")
+    }
+
+    // One rule says when to notify a watch: when the result has changes. A
+    // replica that adopts a schema writes no row, yet SELECT * over the
+    // table now returns another column.
+    func testAdoptedSchemaIsAChangeThatNotifiesAWatch() throws {
+        let master = try Master(
+            dbPath: ":memory:", schema: "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false, schemaPolicy: .adopt)
+        try replica.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)")
+        let watch = try QueryWatch(replica: replica)
+        let initial = try watch.subscribe("SELECT * FROM t")
+        XCTAssertEqual(initial.columns.count, 2)
+
+        var told: [[String]] = []
+        func after(_ response: Data?) throws {
+            if try TruthReplica.hasChanges(in: response) {
+                for update in try watch.notify() { told.append(update.columns) }
+            }
+        }
+        try run(master, replica, try XCTUnwrap(replica.hello()).dropLast(), after: after)
+        // Adopting reset the replica to Init: a round brings it Live.
+        try run(master, replica, try XCTUnwrap(replica.converge()).dropLast(), after: after)
+        XCTAssertEqual(told.count, 1, "the new shape is told once: \(told)")
+        XCTAssertEqual(told.first?.count, 3)
+        XCTAssertEqual(replica.query("SELECT count(*) AS n FROM t")?.first?["n"] as? Int64, 0)
+    }
+
+    func testResyncThatFindsNothingReportsNothing() throws {
+        let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+        let master = try Master(dbPath: ":memory:", schema: schema)
+        try master.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        try replica.execute(schema)
+        var changed = 0
+        func after(_ response: Data?) throws {
+            if try TruthReplica.hasChanges(in: response) { changed += 1 }
+        }
+        try run(master, replica, try XCTUnwrap(replica.converge()).dropLast(), after: after)
+        XCTAssertGreaterThan(changed, 0, "the first round brings rows")
+        changed = 0
+        for _ in 0..<3 {
+            try run(master, replica, try XCTUnwrap(replica.converge()).dropLast(), after: after)
+        }
+        XCTAssertEqual(changed, 0, "an identical resync reports nothing")
+    }
+
+    // A buffer shorter than its framing says is an error, not zeros.
+    func testWireReadersFailVisiblyPastTheBuffer() throws {
+        let short: [UInt8] = [1, 2, 3]
+        try short.withUnsafeBufferPointer { bytes in
+            var offset = 0
+            XCTAssertThrowsError(try readU32(bytes, offset: &offset))
+            XCTAssertThrowsError(try readU64(bytes, offset: &offset))
+            XCTAssertEqual(offset, 0, "a failed read moves nothing")
+            offset = 3
+            XCTAssertThrowsError(try readU8(bytes, offset: &offset))
+        }
+        // [u32 msgs = 0][u32 changes = 1]["t"][op][no pk flags, no values]
+        func result(op: UInt8) -> [UInt8] {
+            [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 116, op, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        }
+        for op: UInt8 in [1, 2, 3, 4] {
+            try result(op: op).withUnsafeBufferPointer { bytes in
+                XCTAssertEqual(try decodeHandleResult(bytes).changeCount, 1)
+            }
+        }
+        for op: UInt8 in [0, 5, 255] {
+            try result(op: op).withUnsafeBufferPointer { bytes in
+                XCTAssertThrowsError(try decodeHandleResult(bytes), "op \(op)")
+            }
+        }
+        var truncated = result(op: 4)
+        truncated.removeLast(5)
+        try truncated.withUnsafeBufferPointer { bytes in
+            XCTAssertThrowsError(try decodeHandleResult(bytes))
+        }
+    }
+
     // 🎯T128: a replica that holds part of the database, served through a
     // MasterView. The oracle is SQL on the master.
     func testScopedReplicaHoldsItsScope() throws {
@@ -185,6 +282,27 @@ final class SqlpipeTests: XCTestCase {
         let derived = try replica.scopeOfQuery(
             "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'")
         XCTAssertEqual(derived, scope)
+
+        // The queries a replica holds data for, in place of a scope: the next
+        // converge derives the scope from them.
+        let query = "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"
+        try replica.setScope(nil)
+        try replica.setScopeQueries([query])
+        try converge()
+        XCTAssertEqual(try replica.scope(), scope)
+        XCTAssertEqual(ids("customers"), [2, 3])
+        XCTAssertEqual(ids("orders"), [12, 13, 20])
+        XCTAssertThrowsError(try replica.setScopeQueries(["SELECT * FROM nowhere"]))
+        XCTAssertEqual(try replica.scope(), scope, "a refused query changes nothing")
+
+        // One way to subscribe: a watch on the replica's database sees what
+        // replication writes to it.
+        let watch = try QueryWatch(replica: replica)
+        let initial = try watch.subscribe("SELECT count(*) AS n FROM orders")
+        XCTAssertEqual(initial.rows, [[.integer(3)]])
+        try write("INSERT INTO orders VALUES (30, 3, 1.0)")
+        let updates = try watch.notify()
+        XCTAssertEqual(updates.map(\.rows), [[[.integer(4)]]])
 
         // nil goes back to everything.
         try replica.setScope(nil)
@@ -289,6 +407,67 @@ final class SqlpipeTests: XCTestCase {
         defer { sqlite3_finalize(stmt) }
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
         XCTAssertEqual(String(cString: sqlite3_column_text(stmt, 0)), "hello")
+    }
+
+    // The same rule through SyncPeer, as the quick start writes it: notify
+    // when `result.hasChanges`. The server's table has a column the client's
+    // lacks; the client adopts it, and no row is written.
+    func testPeerAdoptingASchemaHasChangesAndNotifiesAWatch() throws {
+        let client = try SyncPeer(dbPath: ":memory:", ownedTables: ["client_items"], schemaPolicy: .adopt)
+        defer { client.close() }
+        try client.execute("CREATE TABLE client_items(id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE server_items(id INTEGER PRIMARY KEY, value TEXT)")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE client_items(id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE server_items(id INTEGER PRIMARY KEY, value TEXT, extra TEXT)", nil, nil, nil), SQLITE_OK)
+        var config = sqlpipe_peer_config()
+        config.approve_ownership = { _, _, _ in 1 }
+        var server: OpaquePointer?
+        XCTAssertEqual(sqlpipe_peer_new(db, config, &server).code, 0)
+        defer { sqlpipe_peer_free(server) }
+
+        let watch = try QueryWatch(peer: client)
+        let initial = try watch.subscribe("SELECT * FROM server_items")
+        XCTAssertEqual(initial.columns.count, 2)
+        var told: [[String]] = []
+
+        func send(_ initial: Data?) throws {
+            var pending = initial
+            for _ in 0..<32 {
+                guard let data = pending, !data.isEmpty else { return }
+                var response = Data()
+                var offset = 0
+                while offset < data.count {
+                    let length = data.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian) } + 4
+                    var buf = sqlpipe_buf()
+                    let error = data.withUnsafeBytes { raw in
+                        sqlpipe_peer_handle_message(server, raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self), length, &buf)
+                    }
+                    XCTAssertEqual(error.code, 0)
+                    if error.code != 0 { sqlpipe_free_error(error); throw SqlpipeError.closed }
+                    defer { sqlpipe_free_buf(buf) }
+                    let packed = Data(bytes: buf.data!, count: buf.len)
+                    let count = packed.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+                    var pos = 4
+                    for _ in 0..<count {
+                        let n = packed.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: pos, as: UInt32.self).littleEndian) } + 4
+                        response.append(packed[pos..<pos+n]); pos += n+1
+                    }
+                    offset += length
+                }
+                // The documented loop: notify when the result has changes.
+                let result = client.handleMessage(response)
+                if result.hasChanges {
+                    for update in try watch.notify() { told.append(update.columns) }
+                }
+                pending = result.response
+            }
+            XCTFail("the exchange did not quiesce")
+        }
+        try send(client.start())
+        XCTAssertEqual(client.query("SELECT count(*) AS n FROM pragma_table_info('server_items')")?.first?["n"] as? Int64, 3)
+        XCTAssertEqual(told.count, 1, "the new shape is told once: \(told)")
+        XCTAssertEqual(told.first?.count, 3)
     }
 
     func testExplainSqldeepObjectProjection() throws {

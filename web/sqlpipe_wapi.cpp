@@ -459,7 +459,6 @@ int sqlpipe_replica_new(
     sqlpipe_progress_fn on_progress, int progress_ctx,
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
-    int scope_from_subscriptions,
     int schema_policy, int protocol_version,
     sqlpipe_replica** out, sqlpipe_error* err) {
     *out = nullptr;
@@ -470,7 +469,6 @@ int sqlpipe_replica_new(
             on_progress, progress_ctx,
             on_schema_mismatch, schema_mismatch_ctx,
             on_log, log_ctx);
-        config.scope_from_subscriptions = scope_from_subscriptions != 0;
         if (schema_policy != 0) config.schema_policy = sqlpipe::SchemaPolicy::Adopt;
         if (protocol_version != 0) {
             config.protocol_version = static_cast<std::uint32_t>(protocol_version);
@@ -513,6 +511,17 @@ int sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json, sqlpip
         r->impl.set_scope(scope_json
             ? std::optional<sqlpipe::Scope>(sqlpipe::scope_from_json(scope_json))
             : std::nullopt);
+    });
+}
+
+// The queries are an array of count C strings.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_replica_set_scope_queries(
+    sqlpipe_replica* r, const char** sqls, size_t count, sqlpipe_error* err) {
+    return guard(err, [&] {
+        std::vector<std::string> queries;
+        for (size_t i = 0; i < count; ++i) queries.emplace_back(sqls[i]);
+        r->impl.set_scope_queries(std::move(queries));
     });
 }
 
@@ -613,22 +622,6 @@ int sqlpipe_replica_handle_message(
 }
 
 EMSCRIPTEN_KEEPALIVE
-int sqlpipe_replica_subscribe(
-    sqlpipe_replica* r, const char* sql,
-    uint64_t* out_id, sqlpipe_error* err) {
-    return guard(err, [&] {
-        *out_id = r->impl.subscribe(sql);
-    });
-}
-
-EMSCRIPTEN_KEEPALIVE
-int sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id, sqlpipe_error* err) {
-    return guard(err, [&] {
-        r->impl.unsubscribe(id);
-    });
-}
-
-EMSCRIPTEN_KEEPALIVE
 int sqlpipe_replica_reset(sqlpipe_replica* r, sqlpipe_error* err) {
     return guard(err, [&] {
         r->impl.reset();
@@ -710,22 +703,6 @@ int sqlpipe_peer_handle_message(
             std::span<const uint8_t>(msg_data, msg_len));
         auto phr = p->impl.handle_message(msg);
         *out = to_buf(encode_peer_handle_result(phr));
-    });
-}
-
-EMSCRIPTEN_KEEPALIVE
-int sqlpipe_peer_subscribe(
-    sqlpipe_peer* p, const char* sql,
-    uint64_t* out_id, sqlpipe_error* err) {
-    return guard(err, [&] {
-        *out_id = p->impl.subscribe(sql);
-    });
-}
-
-EMSCRIPTEN_KEEPALIVE
-int sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id, sqlpipe_error* err) {
-    return guard(err, [&] {
-        p->impl.unsubscribe(id);
     });
 }
 

@@ -143,7 +143,48 @@ func TestHandleResultCorpus(t *testing.T) {
 	if len(hr.Messages) != 2 || hr.Messages[0].Delivery != DeliveryReliable || hr.Messages[1].Delivery != DeliveryBestEffort {
 		t.Fatalf("messages: %+v", hr.Messages)
 	}
-	if hr.Messages[1].Msg.(AckMsg).Seq != 56 || hr.Subscriptions[0].ID != 42 {
+	if hr.Messages[1].Msg.(AckMsg).Seq != 56 || len(hr.Changes) != 0 {
 		t.Fatal(hr)
+	}
+}
+
+// A table whose shape changed is a change event of op OpSchema with no
+// values: what a replica that adopted a schema reports.
+func TestHandleResultSchemaCorpus(t *testing.T) {
+	raw, err := os.ReadFile("testdata/handle-result-schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values []int
+	if err = json.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, len(values))
+	for i, v := range values {
+		b[i] = byte(v)
+	}
+	hr, err := decodeHandleResultBytes(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hr.Changes) != 1 {
+		t.Fatalf("changes: %+v", hr.Changes)
+	}
+	ev := hr.Changes[0]
+	if ev.Table != "t" || ev.Op != OpSchema || len(ev.PKFlags) != 0 || len(ev.OldValues) != 0 || len(ev.NewValues) != 0 {
+		t.Fatalf("change: %+v", ev)
+	}
+	// A byte this decoder does not know is an error, not an event to pass on.
+	for _, op := range []byte{0, 5, 255} {
+		bad := append([]byte(nil), b...)
+		// [u32 msgs][ack frame: 4+9... ][u32 changes][u32 len][t][op]
+		i := len(bad) - 1 - 12 // the op byte: before three empty u32 counts
+		if bad[i] != byte(OpSchema) {
+			t.Fatalf("op byte not where expected: %v", bad)
+		}
+		bad[i] = op
+		if _, err := decodeHandleResultBytes(bad); err == nil {
+			t.Fatalf("change op %d accepted", op)
+		}
 	}
 }

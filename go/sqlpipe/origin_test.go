@@ -116,6 +116,42 @@ func originRows(t *testing.T, db *Database, sql string) string {
 	return out.String()
 }
 
+// originWatch is a subscription on a database, whichever channel or local
+// write changes what it reads.
+type originWatch struct{ watch *QueryWatch }
+
+func newOriginWatch(t *testing.T, db *Database, sql string) *originWatch {
+	t.Helper()
+	w, err := NewQueryWatch(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	if _, err := w.Subscribe(sql); err != nil {
+		t.Fatal(err)
+	}
+	return &originWatch{w}
+}
+
+// wants checks that the query's answer changed since the last look and now
+// has n rows, or, for n = 0, that it did not change.
+func (o *originWatch) wants(t *testing.T, n int) {
+	t.Helper()
+	results, err := o.watch.Notify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		if len(results) != 0 {
+			t.Fatalf("told of %+v, want nothing", results)
+		}
+		return
+	}
+	if len(results) != 1 || len(results[0].Rows) != n {
+		t.Fatalf("told of %+v, want one result of %d rows", results, n)
+	}
+}
+
 // TestOriginsJevonsShape: two pads and a hub share one table, each pad
 // writing its own rows and receiving the other's.
 func TestOriginsJevonsShape(t *testing.T) {
@@ -140,7 +176,14 @@ func TestOriginsJevonsShape(t *testing.T) {
 		}
 	}
 
+	// One query, on the database, over what both channels bring the hub and
+	// one over what the Fold writes and takes back.
+	const watched = "SELECT sqlpipe_origin_device, slot, value FROM pad_state ORDER BY id"
+	onHub, onFold := newOriginWatch(t, hub, watched), newOriginWatch(t, fold.db, watched)
+	onHub.wants(t, 0)
+
 	fold.set(t, "dictation", "on")
+	onFold.wants(t, 1) // the Fold's own write
 	pippa.set(t, "page", "3")
 	for _, p := range pads {
 		if err := originRound(p.in, p.up.HandleMessage); err != nil {
@@ -153,6 +196,8 @@ func TestOriginsJevonsShape(t *testing.T) {
 		}
 	}
 	check("fold|dictation|on;pippa|page|3;")
+	onHub.wants(t, 2)
+	onFold.wants(t, 2)
 
 	// Live: up from each pad, then down to both.
 	for _, p := range pads {
@@ -166,6 +211,7 @@ func TestOriginsJevonsShape(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		onHub.wants(t, map[string]int{"fold": 3, "pippa": 4}[p.name]) // each channel
 	}
 	flushed, err := out.Flush()
 	if err != nil {
@@ -183,6 +229,7 @@ func TestOriginsJevonsShape(t *testing.T) {
 		}
 	}
 	check("fold|dictation|on;fold|zoom|2;pippa|page|3;pippa|zoom|2;")
+	onFold.wants(t, 4) // Pippa's row, through the hub, beside its own
 
 	// Each pad can read that the hub has taken it.
 	const grants = "SELECT sqlpipe_origin, channel, tbl, origin, state FROM sqlpipe_origin_grant ORDER BY channel"

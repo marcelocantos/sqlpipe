@@ -237,7 +237,6 @@ sqlpipe::ReplicaConfig to_replica_config(sqlpipe_replica_config cfg) {
     if (cfg.seq_key) rc.seq_key = cfg.seq_key;
     if (cfg.bucket_size > 0) rc.bucket_size = cfg.bucket_size;
     rc.queue_while_predicting = cfg.queue_while_predicting != 0;
-    rc.scope_from_subscriptions = cfg.scope_from_subscriptions != 0;
     if (cfg.schema_policy != 0) rc.schema_policy = sqlpipe::SchemaPolicy::Adopt;
     if (cfg.protocol_version != 0) rc.protocol_version = cfg.protocol_version;
     if (cfg.on_progress) {
@@ -494,19 +493,6 @@ sqlpipe_error sqlpipe_replica_handle_messages(
     });
 }
 
-sqlpipe_error sqlpipe_replica_subscribe(
-    sqlpipe_replica* r, const char* sql, uint64_t* out) {
-    return guard([&] {
-        *out = r->impl.subscribe(sql);
-    });
-}
-
-sqlpipe_error sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id) {
-    return guard([&] {
-        r->impl.unsubscribe(id);
-    });
-}
-
 sqlpipe_error sqlpipe_replica_converge(sqlpipe_replica* r, sqlpipe_buf* out) {
     return guard([&] {
         auto msgs = r->impl.converge();
@@ -530,6 +516,15 @@ sqlpipe_error sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_js
         r->impl.set_scope(scope_json
             ? std::optional<sqlpipe::Scope>(sqlpipe::scope_from_json(scope_json))
             : std::nullopt);
+    });
+}
+
+sqlpipe_error sqlpipe_replica_set_scope_queries(
+    sqlpipe_replica* r, const char* const* sqls, size_t count) {
+    return guard([&] {
+        std::vector<std::string> queries;
+        for (size_t i = 0; i < count; ++i) queries.emplace_back(sqls[i]);
+        r->impl.set_scope_queries(std::move(queries));
     });
 }
 
@@ -681,19 +676,6 @@ sqlpipe_error sqlpipe_peer_handle_message(
             std::span<const uint8_t>(msg_data, msg_len));
         auto phr = p->impl.handle_message(msg);
         *out = to_buf(encode_peer_handle_result(phr));
-    });
-}
-
-sqlpipe_error sqlpipe_peer_subscribe(
-    sqlpipe_peer* p, const char* sql, uint64_t* out) {
-    return guard([&] {
-        *out = p->impl.subscribe(sql);
-    });
-}
-
-sqlpipe_error sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id) {
-    return guard([&] {
-        p->impl.unsubscribe(id);
     });
 }
 

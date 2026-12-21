@@ -15,14 +15,14 @@ public enum SQLValue: Sendable, Equatable {
     case blob(Data)
 }
 
-/// A subscription query result decoded from sqlpipe's binary format.
+/// A query result decoded from sqlpipe's binary format.
 public struct QueryResult: Sendable {
     public let id: UInt64
     public let columns: [String]
     public let rows: [[SQLValue]]
 }
 
-/// A subscription whose query failed to produce rows.
+/// A watched query that failed to produce rows.
 public struct QueryFailure: Sendable {
     public let id: UInt64
     public let message: String
@@ -32,11 +32,11 @@ public struct QueryFailure: Sendable {
 public struct HandleResult: Sendable {
     /// Response data to send back (serialized PeerMessages, no count prefix).
     public let response: Data?
-    /// Whether any data changes were applied to the local replica.
+    /// Whether the message changed anything a query can see: rows applied,
+    /// or a table whose shape changed (a schema the peer adopted, which
+    /// writes no row). When true, call `QueryWatch.notify()`; when false
+    /// there is nothing to notify. That is the whole rule.
     public let hasChanges: Bool
-    /// Updated subscription query results.
-    public let subscriptions: [QueryResult]
-    public let subscriptionFailures: [QueryFailure]
 }
 
 /// Peer connection state.
@@ -68,6 +68,9 @@ public enum SqlpipeError: LocalizedError, Sendable {
     case peerCreateFailed(String)
     case execFailed(String)
     case subscribeFailed(String)
+    /// A result buffer from the library does not parse. It is a fault in
+    /// the library or in this binding, never data: nothing is guessed from it.
+    case malformedResult(String)
     case closed
 
     public var errorDescription: String? {
@@ -76,6 +79,7 @@ public enum SqlpipeError: LocalizedError, Sendable {
         case .peerCreateFailed(let msg): return "Failed to create peer: \(msg)"
         case .execFailed(let msg): return "SQL exec failed: \(msg)"
         case .subscribeFailed(let msg): return "Subscribe failed: \(msg)"
+        case .malformedResult(let msg): return "Malformed result: \(msg)"
         case .closed: return "SyncPeer is closed"
         }
     }
@@ -201,16 +205,14 @@ public final class SyncPeer: @unchecked Sendable {
         return stripCountAndDelivery(buf)
     }
 
-    /// Handle an incoming binary message. Returns response + changes + subscriptions.
+    /// Handle an incoming binary message. Returns response + whether it changed rows.
     public func handleMessage(_ data: Data) -> HandleResult {
         guard let peer else {
-            return HandleResult(response: nil, hasChanges: false, subscriptions: [], subscriptionFailures: [])
+            return HandleResult(response: nil, hasChanges: false)
         }
 
         var allResponse = Data()
         var anyChanges = false
-        var allSubscriptions: [QueryResult] = []
-        var allFailures: [QueryFailure] = []
 
         data.withUnsafeBytes { rawBuf in
             let bytes = rawBuf.bindMemory(to: UInt8.self)
@@ -231,11 +233,16 @@ public final class SyncPeer: @unchecked Sendable {
                 if err.code != 0 {
                     logError(err, "handleMessage")
                 } else {
-                    let decoded = decodePeerHandleResult(outBuf)
-                    if let resp = decoded.messages { allResponse.append(resp) }
-                    if decoded.changeCount > 0 { anyChanges = true }
-                    allSubscriptions.append(contentsOf: decoded.subscriptions)
-                    allFailures.append(contentsOf: decoded.subscriptionFailures)
+                    do {
+                        let decoded = try decodePeerHandleResult(outBuf)
+                        if let resp = decoded.messages { allResponse.append(resp) }
+                        if decoded.changeCount > 0 { anyChanges = true }
+                    } catch {
+                        // The message was applied; what it changed is unknown.
+                        // Say so, and tell the caller to notify.
+                        logContext?.handler(.error, "SyncPeer.handleMessage: \(error.localizedDescription)")
+                        anyChanges = true
+                    }
                 }
                 sqlpipe_free_buf(outBuf)
                 offset += total
@@ -244,9 +251,7 @@ public final class SyncPeer: @unchecked Sendable {
 
         return HandleResult(
             response: allResponse.isEmpty ? nil : allResponse,
-            hasChanges: anyChanges,
-            subscriptions: allSubscriptions,
-            subscriptionFailures: allFailures
+            hasChanges: anyChanges
         )
     }
 
@@ -260,26 +265,9 @@ public final class SyncPeer: @unchecked Sendable {
         return stripCountAndDelivery(buf)
     }
 
-    /// Subscribe to a SQL query. Returns the subscription ID.
-    /// Results arrive via HandleResult.subscriptions.
-    public func subscribe(_ sql: String) throws -> UInt64 {
-        guard let peer else { throw SqlpipeError.closed }
-        var subID: UInt64 = 0
-        let err = sqlpipe_peer_subscribe(peer, sql, &subID)
-        if err.code != 0 {
-            let msg = err.msg.flatMap { String(cString: $0) } ?? "unknown"
-            sqlpipe_free_error(err)
-            throw SqlpipeError.subscribeFailed(msg)
-        }
-        return subID
-    }
-
-    /// Unsubscribe from a subscription.
-    public func unsubscribe(_ id: UInt64) {
-        guard let peer else { return }
-        let err = sqlpipe_peer_unsubscribe(peer, id)
-        if err.code != 0 { logError(err, "unsubscribe") }
-    }
+    /// Raw sqlite3* of the local database, for `QueryWatch` (see
+    /// `QueryWatch(peer:)`) and other advanced use.
+    public var sqliteHandle: OpaquePointer? { db }
 
     /// Execute SQL on the local database (for client-owned tables).
     public func execute(_ sql: String) throws {
@@ -356,143 +344,9 @@ public final class SyncPeer: @unchecked Sendable {
 
     // MARK: - Binary decoding
 
-    private struct DecodedPeerHandleResult {
-        let messages: Data?
-        let changeCount: Int
-        let subscriptions: [QueryResult]
-        let subscriptionFailures: [QueryFailure]
-    }
-
-    private func decodePeerHandleResult(_ buf: sqlpipe_buf) -> DecodedPeerHandleResult {
-        guard let data = buf.data, buf.len > 0 else {
-            return DecodedPeerHandleResult(messages: nil, changeCount: 0, subscriptions: [], subscriptionFailures: [])
-        }
-        let bytes = UnsafeBufferPointer(start: data, count: buf.len)
-        var offset = 0
-
-        // Messages are encoded as [u32 count][[4B len][payload][u8 delivery]]...
-        // We strip the delivery bytes and concatenate the raw wire messages.
-        let msgCount = readU32(bytes, offset: &offset)
-        var responseData: Data?
-        if msgCount > 0 {
-            var msgs = Data()
-            for _ in 0..<msgCount {
-                guard offset + 4 <= bytes.count else { break }
-                let msgStart = offset
-                let msgLen = readU32(bytes, offset: &offset)
-                offset += Int(msgLen)
-                let msgEnd = offset
-                // Copy the wire message (4B length prefix + payload).
-                msgs.append(Data(bytes: bytes.baseAddress!.advanced(by: msgStart),
-                                 count: msgEnd - msgStart))
-                // Skip the delivery hint byte.
-                offset += 1
-            }
-            responseData = msgs
-        }
-
-        let changeCount = readU32(bytes, offset: &offset)
-        for _ in 0..<changeCount { skipChangeEvent(bytes, offset: &offset) }
-
-        let subCount = readU32(bytes, offset: &offset)
-        var subs: [QueryResult] = []
-        for _ in 0..<subCount {
-            if let qr = decodeQueryResult(bytes, offset: &offset) {
-                subs.append(qr)
-            }
-        }
-
-        var failures: [QueryFailure] = []
-        if offset + 4 <= bytes.count {
-            let count = readU32(bytes, offset: &offset)
-            for _ in 0..<count {
-                guard offset + 12 <= bytes.count else { break }
-                let id = readU64(bytes, offset: &offset)
-                failures.append(QueryFailure(id: id, message: readString(bytes, offset: &offset)))
-            }
-        }
-        return DecodedPeerHandleResult(
-            messages: responseData, changeCount: Int(changeCount), subscriptions: subs,
-            subscriptionFailures: failures)
-    }
-
-    private func decodeQueryResult(
-        _ bytes: UnsafeBufferPointer<UInt8>, offset: inout Int
-    ) -> QueryResult? {
-        guard offset + 12 <= bytes.count else { return nil }
-        let id = readU64(bytes, offset: &offset)
-        let colCount = readU32(bytes, offset: &offset)
-        var columns: [String] = []
-        for _ in 0..<colCount { columns.append(readString(bytes, offset: &offset)) }
-        let rowCount = readU32(bytes, offset: &offset)
-        var rows: [[SQLValue]] = []
-        for _ in 0..<rowCount {
-            var row: [SQLValue] = []
-            for _ in 0..<colCount { row.append(readValue(bytes, offset: &offset)) }
-            rows.append(row)
-        }
-        return QueryResult(id: id, columns: columns, rows: rows)
-    }
-
-    private func readValue(
-        _ bytes: UnsafeBufferPointer<UInt8>, offset: inout Int
-    ) -> SQLValue {
-        guard offset < bytes.count else { return .null }
-        let tag = bytes[offset]; offset += 1
-        switch tag {
-        case 0x01: return .integer(readI64(bytes, offset: &offset))
-        case 0x02: return .real(Double(bitPattern: readU64(bytes, offset: &offset)))
-        case 0x03: return .text(readString(bytes, offset: &offset))
-        case 0x04:
-            let len = readU32(bytes, offset: &offset)
-            guard offset + Int(len) <= bytes.count else { return .null }
-            let data = Data(bytes: bytes.baseAddress!.advanced(by: offset), count: Int(len))
-            offset += Int(len)
-            return .blob(data)
-        default: return .null
-        }
-    }
-
-    private func skipChangeEvent(
-        _ bytes: UnsafeBufferPointer<UInt8>, offset: inout Int
-    ) {
-        _ = readString(bytes, offset: &offset)
-        offset += 1
-        let pkCount = readU32(bytes, offset: &offset)
-        offset += Int(pkCount)
-        let oldCount = readU32(bytes, offset: &offset)
-        for _ in 0..<oldCount { _ = readValue(bytes, offset: &offset) }
-        let newCount = readU32(bytes, offset: &offset)
-        for _ in 0..<newCount { _ = readValue(bytes, offset: &offset) }
-    }
-
-    // MARK: - Primitive readers (little-endian)
-
-    private func readU32(_ b: UnsafeBufferPointer<UInt8>, offset: inout Int) -> UInt32 {
-        guard offset + 4 <= b.count else { return 0 }
-        let v = UInt32(b[offset]) | (UInt32(b[offset+1]) << 8)
-            | (UInt32(b[offset+2]) << 16) | (UInt32(b[offset+3]) << 24)
-        offset += 4; return v
-    }
-
-    private func readU64(_ b: UnsafeBufferPointer<UInt8>, offset: inout Int) -> UInt64 {
-        guard offset + 8 <= b.count else { return 0 }
-        var v: UInt64 = 0
-        for i in 0..<8 { v |= UInt64(b[offset + i]) << (i * 8) }
-        offset += 8; return v
-    }
-
-    private func readI64(_ b: UnsafeBufferPointer<UInt8>, offset: inout Int) -> Int64 {
-        Int64(bitPattern: readU64(b, offset: &offset))
-    }
-
-    private func readString(_ b: UnsafeBufferPointer<UInt8>, offset: inout Int) -> String {
-        let len = readU32(b, offset: &offset)
-        guard offset + Int(len) <= b.count else { return "" }
-        let str = String(bytes: UnsafeBufferPointer(
-            start: b.baseAddress!.advanced(by: offset), count: Int(len)),
-            encoding: .utf8) ?? ""
-        offset += Int(len); return str
+    private func decodePeerHandleResult(_ buf: sqlpipe_buf) throws -> (messages: Data?, changeCount: Int) {
+        guard let data = buf.data, buf.len > 0 else { return (nil, 0) }
+        return try decodeHandleResult(UnsafeBufferPointer(start: data, count: buf.len))
     }
 
     // MARK: - Helpers
@@ -504,40 +358,28 @@ public final class SyncPeer: @unchecked Sendable {
         guard let data = buf.data, buf.len > 4 else { return nil }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
         var offset = 0
-
-        let count = readU32(bytes, offset: &offset)
-        guard count > 0 else { return nil }
-
-        var result = Data()
-        for _ in 0..<count {
-            guard offset + 4 <= bytes.count else { break }
-            let msgStart = offset
-            let msgLen = readU32(bytes, offset: &offset)
-            offset += Int(msgLen)
-            let msgEnd = offset
-            result.append(Data(bytes: bytes.baseAddress!.advanced(by: msgStart),
-                               count: msgEnd - msgStart))
-            // Skip the delivery hint byte.
-            offset += 1
+        do {
+            let count = try readU32(bytes, offset: &offset)
+            var result = Data()
+            for _ in 0..<count {
+                let start = offset
+                let len = try readU32(bytes, offset: &offset)
+                guard Int(len) <= bytes.count - offset - 1 else { throw truncated("a message") }
+                offset += Int(len)
+                result.append(Data(bytes: bytes.baseAddress!.advanced(by: start),
+                                   count: offset - start))
+                offset += 1  // the delivery hint
+            }
+            return result.isEmpty ? nil : result
+        } catch {
+            logContext?.handler(.error, "SyncPeer: \(error.localizedDescription)")
+            return nil
         }
-        return result.isEmpty ? nil : result
     }
 
     private func logError(_ err: sqlpipe_error, _ ctx: String) {
         let msg = err.msg.flatMap { String(cString: $0) } ?? "code \(err.code)"
         logContext?.handler(.error, "SyncPeer.\(ctx) failed: \(msg)")
         sqlpipe_free_error(err)
-    }
-
-    private func transpile(_ input: String) -> String {
-        var error: UnsafeMutablePointer<CChar>?
-        var errLine: Int32 = 0
-        var errCol: Int32 = 0
-        guard let result = sqldeep_transpile(input, &error, &errLine, &errCol) else {
-            if let error { sqldeep_free(error) }
-            return input
-        }
-        defer { sqldeep_free(result) }
-        return String(cString: result)
     }
 }

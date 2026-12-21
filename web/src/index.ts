@@ -388,7 +388,6 @@ export class Replica {
           registerProgressCb(M, config.onProgress, this.fns), 0,
           registerSchemaMismatchCb(M, config.onSchemaMismatch, this.fns), 0,
           registerLogCb(M, config.onLog, this.fns), 0,
-          config.scopeFromSubscriptions ? 1 : 0,
           config.schemaPolicy === 'adopt' ? 1 : 0,
           config.protocolVersion ?? 0,
           outPtr, this.errPtr);
@@ -416,7 +415,29 @@ export class Replica {
     checkError(this.M, this.errPtr);
   }
 
-  /** The scope last set, or derived from the subscriptions; null when the replica holds everything. */
+  /**
+   * Hold exactly what these queries read: each converge() asks for the
+   * union of scopeOfQuery() over them, naming only tables this replica
+   * replicates, and derives it again when the schema has changed. The list
+   * replaces the one before and any scope set; setScope() replaces it in
+   * turn. An empty list holds nothing. Throws, changing nothing, when a
+   * query's scope cannot be derived. The master must serve this replica
+   * through a MasterView. To read the replica's rows, use a QueryWatch: the
+   * two lists are independent.
+   */
+  setScopeQueries(queries: string[]): void {
+    withStack(this.M, () => {
+      const [arrPtr, count] = allocStringArray(this.M, queries);
+      try {
+        this.M._sqlpipe_replica_set_scope_queries(this.ptr, arrPtr, count, this.errPtr);
+      } finally {
+        this.M._free(arrPtr);
+      }
+    });
+    checkError(this.M, this.errPtr);
+  }
+
+  /** The scope in effect: the last set, or derived by the last converge() from setScopeQueries(); null when the replica holds everything. */
   get scope(): Scope | null {
     this.M._sqlpipe_replica_scope(this.ptr, this.bufPtr, this.errPtr);
     checkError(this.M, this.errPtr);
@@ -461,32 +482,7 @@ export class Replica {
     }
   }
 
-  /** Subscribe to a SQL query. Returns the subscription ID.
-   *  Results arrive via HandleResult.subscriptions. */
-  subscribe(sql: string): bigint {
-    const idPtr = this.M._malloc(8);
-    try {
-      withStack(this.M, () => {
-        this.M._sqlpipe_replica_subscribe(
-          this.ptr, this.M.stringToUTF8OnStack(sql), idPtr, this.errPtr);
-      });
-      checkError(this.M, this.errPtr);
-      // Read uint64 as two 32-bit halves (little-endian).
-      const lo = this.M.getValue(idPtr, 'i32') >>> 0;
-      const hi = this.M.getValue(idPtr + 4, 'i32') >>> 0;
-      return BigInt(lo) | (BigInt(hi) << 32n);
-    } finally {
-      this.M._free(idPtr);
-    }
-  }
-
-  /** Remove a subscription. */
-  unsubscribe(id: bigint): void {
-    this.M._sqlpipe_replica_unsubscribe(this.ptr, id, this.errPtr);
-    checkError(this.M, this.errPtr);
-  }
-
-  /** Reset to Init state for reconnection. Subscriptions are preserved. */
+  /** Reset to Init state for reconnection. */
   reset(): void {
     this.M._sqlpipe_replica_reset(this.ptr, this.errPtr);
     checkError(this.M, this.errPtr);
@@ -589,30 +585,6 @@ export class Peer {
     }
   }
 
-  /** Subscribe to a query on the replica side. Returns subscription ID.
-   *  Results arrive via PeerHandleResult.subscriptions. */
-  subscribe(sql: string): bigint {
-    const idPtr = this.M._malloc(8);
-    try {
-      withStack(this.M, () => {
-        this.M._sqlpipe_peer_subscribe(
-          this.ptr, this.M.stringToUTF8OnStack(sql), idPtr, this.errPtr);
-      });
-      checkError(this.M, this.errPtr);
-      const lo = this.M.getValue(idPtr, 'i32') >>> 0;
-      const hi = this.M.getValue(idPtr + 4, 'i32') >>> 0;
-      return BigInt(lo) | (BigInt(hi) << 32n);
-    } finally {
-      this.M._free(idPtr);
-    }
-  }
-
-  /** Remove a subscription. */
-  unsubscribe(id: bigint): void {
-    this.M._sqlpipe_peer_unsubscribe(this.ptr, id, this.errPtr);
-    checkError(this.M, this.errPtr);
-  }
-
   reset(): void {
     this.M._sqlpipe_peer_reset(this.ptr, this.errPtr);
     checkError(this.M, this.errPtr);
@@ -685,7 +657,12 @@ export class QueryWatch {
     checkError(this.M, this.errPtr);
   }
 
-  /** Re-evaluate subscriptions affected by changes to the given tables. */
+  /**
+   * Re-evaluate subscriptions affected by changes to the given tables: the
+   * tables of a HandleResult's `changes`, whenever that is not empty (a
+   * `Schema` change re-evaluates every subscription, whatever tables it
+   * names).
+   */
   notify(tables: string[]): QueryResult[] {
     const [arrPtr, count] = allocStringArray(this.M, tables);
     try {

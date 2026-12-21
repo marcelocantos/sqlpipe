@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <random>
+#include <set>
 #include <sqlite3.h>
 #include <string>
 #include <vector>
@@ -40,6 +41,21 @@ struct DB {
 };
 
 Message wire(const Message& m) { return deserialize(serialize(m)); }
+
+// The replica applies a message, and the QueryWatch on its database is
+// notified of the tables the message changed, with the changeset's rows
+// when the message is a plain changeset. What the watch told is returned.
+std::vector<QueryResult> apply_and_notify(Replica& replica, QueryWatch& watch, const Message& msg) {
+    auto hr = replica.handle_message(msg);
+    // The documented rule, and only it: notify when changes is not empty.
+    // Not a second guard on the tables: a result that changed something
+    // must name a table, and if one did not, the watch should hear of it.
+    if (hr.changes.empty()) return {};
+    std::set<std::string> tables;
+    for (const auto& ev : hr.changes) tables.insert(ev.table);
+    const auto* cs = std::get_if<ChangesetMsg>(&msg);
+    return cs && !cs->scoped ? watch.notify(tables, cs->data) : watch.notify(tables);
+}
 
 template <typename MasterSide>
 void pump(MasterSide& master, Replica& replica, std::vector<OutMessage> to_master) {
@@ -99,8 +115,8 @@ struct Case {
     Setup setup = kNoSetup;
 };
 
-// A replica subscribed to the query is told, after every write, what
-// SQLite now answers: rows, in SQLite's order, and column names.
+// A watch on the replica's database, subscribed to the query, is told,
+// after every write, what SQLite now answers: rows, in SQLite's order, and column names.
 void subscription_is_told(const Case& c) {
     CAPTURE(c.label);
     CAPTURE(c.sql);
@@ -113,13 +129,14 @@ void subscription_is_told(const Case& c) {
     Replica replica(r.db);
     pump(master, replica, replica.converge());
     REQUIRE(replica.state() == Replica::State::Live);
-    replica.subscribe(c.sql);
+    QueryWatch watch(r.db);
+    watch.subscribe(c.sql);
     QueryResult last;
     for (const auto& write : c.writes) {
         CAPTURE(write);
         m.exec(write);
         for (auto& out : master.flush()) {
-            for (auto& result : replica.handle_message(wire(out.msg)).subscriptions) {
+            for (auto& result : apply_and_notify(replica, watch, wire(out.msg))) {
                 last = result;
             }
         }
@@ -147,9 +164,10 @@ int runs_for(const std::string& schema, const std::string& sql, const std::strin
     pump(master, replica, replica.converge());
     REQUIRE(replica.state() == Replica::State::Live);
     Runs runs{sql};
-    replica.subscribe(sql);
+    QueryWatch watch(r.db);
+    watch.subscribe(sql);
     m.exec("INSERT INTO t VALUES(2,'bob',2)");
-    for (auto& out : master.flush()) replica.handle_message(wire(out.msg));
+    for (auto& out : master.flush()) apply_and_notify(replica, watch, wire(out.msg));
     sqlite3_trace_v2(r.db, SQLITE_TRACE_STMT,
         [](unsigned, void* ctx, void*, void* text) {
             auto& seen = *static_cast<Runs*>(ctx);
@@ -157,7 +175,7 @@ int runs_for(const std::string& schema, const std::string& sql, const std::strin
             return 0;
         }, &runs);
     m.exec(write);
-    for (auto& out : master.flush()) replica.handle_message(wire(out.msg));
+    for (auto& out : master.flush()) apply_and_notify(replica, watch, wire(out.msg));
     sqlite3_trace_v2(r.db, 0, nullptr, nullptr);
     return runs.count;
 }

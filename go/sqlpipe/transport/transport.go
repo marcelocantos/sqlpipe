@@ -59,7 +59,7 @@ type Link struct {
 	t Transport
 
 	// OwnerLock optionally serializes the runner's native calls with
-	// application DB access and subscription registration. Every runner
+	// application DB access and QueryWatch registration. Every runner
 	// (RunMaster, RunReplica, RunPeer) holds it around each call into its
 	// Master, Replica or Peer. Configure it before running, and use the same
 	// lock for every access to that object and its database. Handlers run
@@ -69,15 +69,19 @@ type Link struct {
 
 	// OnPeerInitialized optionally runs once per RunPeer invocation, after the
 	// replica is initialized and before that step's messages are sent. It runs
-	// outside OwnerLock, so it may acquire that lock to Subscribe and query a
-	// local snapshot. That snapshot is not convergence evidence; subscriptions
-	// are reevaluated when the replica reaches Live, even without changes.
+	// outside OwnerLock, so it may acquire that lock to subscribe a QueryWatch
+	// and query a local snapshot. That snapshot is not convergence evidence;
+	// QueryWatch.Notify after the handler's changes keeps it current.
 	// Errors terminate the runner. The hook must not wait for link progress.
 	OnPeerInitialized func() error
 
 	// OnPeerUpdate runs under OwnerLock after each successful received message.
-	// Database watches may notify when state is Live, and defer otherwise.
-	// Errors terminate the link even for best-effort messages.
+	// It is told the peer's state, not what the message changed. To notify
+	// a QueryWatch, use the handler given to RunReplica or RunPeer: it runs
+	// whenever the result's Changes is not empty (rows applied, or a
+	// table's shape changed), which is the whole rule for QueryWatch.Notify;
+	// take OwnerLock around the call. Errors terminate the link even for
+	// best-effort messages.
 	OnPeerUpdate func(sqlpipe.PeerState) error
 
 	// ReConvergeInterval controls how often the replica re-probes while
@@ -249,7 +253,7 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 // or refused datagram is dropped.
 //
 // handler is called, outside OwnerLock, for each HandleResult that
-// contains changes or subscription updates. Cancel ctx to stop the link.
+// contains changes. Cancel ctx to stop the link.
 // Both receivers are joined before return.
 func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler ReplicaHandler) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -318,7 +322,7 @@ func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler Repli
 					return err
 				}
 			}
-			if handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0 || len(hr.SubscriptionFailures) > 0) {
+			if handler != nil && len(hr.Changes) > 0 {
 				if err := handler(hr); err != nil {
 					return err
 				}
@@ -333,11 +337,11 @@ type PeerHandler func(hr sqlpipe.PeerHandleResult) error
 // RunPeer runs a bidirectional peer replication protocol over the
 // transport. Pass a fresh or Reset peer; only Reset after the previous runner
 // has returned. Each new run invokes OnPeerInitialized again, allowing fresh
-// subscriptions after Reset. For client peers, it initiates the handshake. For server
+// watches after Reset. For client peers, it initiates the handshake. For server
 // peers, it waits for the client's hello.
 //
 // flushCh should emit whenever the peer has new local data to flush.
-// handler is called for each PeerHandleResult with changes or subscriptions.
+// handler is called for each PeerHandleResult with changes.
 // Receive-channel errors terminate the link; malformed BestEffort payloads
 // are dropped. Handlers may acquire OwnerLock but must not wait for later
 // link progress.
@@ -448,7 +452,7 @@ func (l *Link) RunPeer(ctx context.Context, p *sqlpipe.Peer, isClient bool, flus
 			if err := send(result.Messages); err != nil {
 				return err
 			}
-			if handler != nil && (len(result.Changes) > 0 || len(result.Subscriptions) > 0) {
+			if handler != nil && len(result.Changes) > 0 {
 				if err := handler(result); err != nil {
 					return err
 				}

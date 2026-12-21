@@ -3,7 +3,7 @@
 > Design principles: [principles.md](principles.md), principle 2 and 4: a scope is a view of the shared facts, not a subscription to a message stream.
 
 A replica normally holds every row of every table it tracks. A **scope**
-lets it hold part of the database: the rows its subscriptions read, the
+lets it hold part of the database: the rows a set of queries reads, the
 rows one user may see, or a set the server fixes. The master sends such a
 replica only those rows, live and in diffs.
 
@@ -103,7 +103,7 @@ replicated table, whole: the function may read any of them.
 
 The list is not the rule: a shape that is not recognised is left whole
 whether or not it appears here. A replica whose scope is derived from
-its subscriptions derives it again when the schema changes.
+its scope queries derives it again when the schema changes.
 
 The result is always a superset of what the query needs: the query gives
 the same answer on the rows its scope admits as on the whole database
@@ -180,14 +180,14 @@ chunked, carries the rows.
 | | How |
 |---|---|
 | The replica | `Replica::set_scope(scope)`, then `converge()` |
-| The replica's subscriptions | `ReplicaConfig::scope_from_subscriptions`: each `converge()` asks for the union of `scope_of_query` over the queries subscribed then, naming only tables the replica replicates (its `table_filter`, if it has one) |
+| The replica's queries | `Replica::set_scope_queries(queries)`: each `converge()` asks for the union of `scope_of_query` over the queries set then, naming only tables the replica replicates (its `table_filter`, if it has one) |
 | The server, as an upper bound | `MasterViewConfig::limit`: whatever the replica asks for is ANDed with it, and a follow in the request reads the limited parent |
 | The server alone | `MasterViewConfig::fixed`: the replica's own scope is ignored |
 
 These are one mechanism. A server-defined set of queries and a client's
-ad hoc subscriptions differ only in who writes the scope.
+ad hoc queries differ only in who writes the scope.
 
-Adding or removing a subscription, or changing the scope in any way, is
+Setting the queries, or changing the scope in any way, is
 served by the next `converge()`: it fetches the rows now in scope and
 deletes the rest. It compares the whole scope, not only the part that
 changed; rows already held are not sent again.
@@ -238,9 +238,9 @@ an integer beyond 2^53, or `{"blob": "hex"}`.
 
 | | Scope | Replica | Master side |
 |---|---|---|---|
-| Go | `sqlpipe.Scope` | `Replica.SetScope`, `Replica.Scope`, `ReplicaConfig.ScopeFromSubscriptions`, `ScopeOfQuery` | `NewMasterView`, `MasterView.HandleMessage`, `MasterView.Filter` |
-| Swift | `Scope` | `TruthReplica.setScope`, `scope()`, `scopeOfQuery`, `scopeFromSubscriptions:` | `Master`, `MasterView` |
-| TypeScript | `Scope` | `Replica.setScope`, `Replica.scope`, `scopeFromSubscriptions`, `Sqlpipe.scopeOfQuery` | `Sqlpipe.createMasterView`, `MasterView.handleMessage`, `MasterView.filter` |
+| Go | `sqlpipe.Scope` | `Replica.SetScope`, `Replica.SetScopeQueries`, `Replica.Scope`, `ScopeOfQuery` | `NewMasterView`, `MasterView.HandleMessage`, `MasterView.Filter` |
+| Swift | `Scope` | `TruthReplica.setScope`, `setScopeQueries`, `scope()`, `scopeOfQuery` | `Master`, `MasterView` |
+| TypeScript | `Scope` | `Replica.setScope`, `Replica.setScopeQueries`, `Replica.scope`, `Sqlpipe.scopeOfQuery` | `Sqlpipe.createMasterView`, `MasterView.handleMessage`, `MasterView.filter` |
 
 The Go WebSocket server serves each connection through its own view when
 `ws.Server.View` is set: it is called with the upgrade request and

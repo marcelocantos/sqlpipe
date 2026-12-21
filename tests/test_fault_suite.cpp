@@ -3,7 +3,9 @@
 //
 // Public-API fault suite (T41). Oracles are a committed write log replayed
 // onto an independent database, and direct queries of the replica. The
-// subscription cache is never the expected payload.
+// subscription cache is never the expected payload. Subscriptions here are
+// the database-wide form: a QueryWatch over the replica's database, notified
+// with the tables its applied changes name.
 
 #include <doctest.h>
 #include <sqlpipe.h>
@@ -14,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -145,9 +148,6 @@ HandleResult pump(Master& master, Replica& replica,
                                 hr.messages.begin(), hr.messages.end());
             all.changes.insert(all.changes.end(),
                                hr.changes.begin(), hr.changes.end());
-            all.subscriptions.insert(all.subscriptions.end(),
-                                     hr.subscriptions.begin(),
-                                     hr.subscriptions.end());
             to_master.insert(to_master.end(),
                              hr.messages.begin(), hr.messages.end());
         }
@@ -155,9 +155,16 @@ HandleResult pump(Master& master, Replica& replica,
     return all;
 }
 
-const QueryResult& last_for(const HandleResult& hr, SubscriptionId id) {
+std::set<std::string> tables_of(const std::vector<ChangeEvent>& changes) {
+    std::set<std::string> tables;
+    for (const auto& ev : changes) tables.insert(ev.table);
+    return tables;
+}
+
+const QueryResult& last_for(const std::vector<QueryResult>& subs,
+                            SubscriptionId id) {
     const QueryResult* found = nullptr;
-    for (const auto& sub : hr.subscriptions) {
+    for (const auto& sub : subs) {
         if (sub.id == id) found = &sub;
     }
     REQUIRE(found != nullptr);
@@ -199,13 +206,15 @@ TEST_CASE("fault-suite: recovery matches the write log and a direct query") {
     CHECK_FALSE(replica.observed_remote_seq().has_value());
 
     const char* sql = kWatchSql;
-    auto sub_id = replica.subscribe(sql);
-    CHECK(replica.subscription_count() == 1);
+    QueryWatch watch(replica_db.db);
+    auto sub_id = watch.subscribe(sql);
+    CHECK(watch.subscription_count() == 1);
     // Not live yet: the caller still has to drive the handshake.
     CHECK(replica.state() == Replica::State::Init);
     pump(master, replica, {replica.hello()});
     REQUIRE(replica.state() == Replica::State::Live);
     CHECK(replica.sync_status() == SyncStatus::Live);
+    watch.notify({});  // consume the initial (empty) result
 
     WriteLog log;
     log.commit(master_db, shadow, "INSERT INTO t VALUES (1, 'a')");
@@ -214,16 +223,16 @@ TEST_CASE("fault-suite: recovery matches the write log and a direct query") {
     HandleResult hr;
     for (const auto& msg : master.flush()) {
         auto part = replica.handle_message(msg.msg);
-        hr.subscriptions.insert(hr.subscriptions.end(),
-                                part.subscriptions.begin(),
-                                part.subscriptions.end());
+        hr.changes.insert(hr.changes.end(),
+                          part.changes.begin(), part.changes.end());
     }
+    auto fired = watch.notify(tables_of(hr.changes));
     REQUIRE(replica.observed_remote_seq().has_value());
     CHECK(*replica.observed_remote_seq() == master.current_seq());
 
     CHECK(dump(replica_db.db, sql) == log.replay(kSchema));
     CHECK(dump(replica_db.db, sql) == dump(shadow.db, sql));
-    expect_query(last_for(hr, sub_id), replica_db.db, sql);
+    expect_query(last_for(fired, sub_id), replica_db.db, sql);
 
     log.commit(master_db, shadow, "UPDATE t SET v = 'B' WHERE id = 2");
     log.commit(master_db, shadow, "DELETE FROM t WHERE id = 3");
@@ -239,14 +248,15 @@ TEST_CASE("fault-suite: recovery matches the write log and a direct query") {
     replica.reset();
     CHECK(replica.sync_status() == SyncStatus::Unsynchronized);
     CHECK_FALSE(replica.observed_remote_seq().has_value());
-    CHECK(replica.subscription_count() == 1);
+    CHECK(watch.subscription_count() == 1);
 
     hr = pump(master, replica, {replica.hello()});
+    fired = watch.notify(tables_of(hr.changes));
     REQUIRE(replica.state() == Replica::State::Live);
     CHECK(replica.current_seq() == master.current_seq());
     CHECK(dump(replica_db.db, sql) == dump(shadow.db, sql));
     CHECK(dump(replica_db.db, sql) == log.replay(kSchema));
-    expect_query(last_for(hr, sub_id), replica_db.db, sql);
+    expect_query(last_for(fired, sub_id), replica_db.db, sql);
 
     // One further live write, no application refresh.
     log.commit(master_db, shadow, "INSERT INTO t VALUES (5, 'e')");
@@ -254,13 +264,13 @@ TEST_CASE("fault-suite: recovery matches the write log and a direct query") {
     HandleResult followed;
     for (const auto& msg : more) {
         auto part = replica.handle_message(msg.msg);
-        followed.subscriptions.insert(followed.subscriptions.end(),
-                                      part.subscriptions.begin(),
-                                      part.subscriptions.end());
+        followed.changes.insert(followed.changes.end(),
+                                part.changes.begin(), part.changes.end());
     }
     CHECK(dump(replica_db.db, sql) == dump(shadow.db, sql));
-    expect_query(last_for(followed, sub_id), replica_db.db, sql);
-    CHECK(replica.subscription_count() == 1);
+    expect_query(last_for(watch.notify(tables_of(followed.changes)), sub_id),
+                 replica_db.db, sql);
+    CHECK(watch.subscription_count() == 1);
     CHECK(replica.prediction_queue_size() == 0);
 }
 
@@ -294,22 +304,23 @@ TEST_CASE("fault-suite: unchanged sequence reconnect and endpoint restart") {
     replica_db.reopen();
     Master master2(master_db.db);
     Replica replica2(replica_db.db);
-    auto sub = replica2.subscribe(kWatchSql);
-    auto hr = pump(master2, replica2, {replica2.hello()});
+    QueryWatch watch(replica_db.db);
+    auto sub = watch.subscribe(kWatchSql);
+    pump(master2, replica2, {replica2.hello()});
     REQUIRE(replica2.state() == Replica::State::Live);
     CHECK(dump(replica_db.db, kWatchSql) == log.replay(kSchema));
-    expect_query(last_for(hr, sub), replica_db.db, kWatchSql);
+    expect_query(last_for(watch.notify({}), sub), replica_db.db, kWatchSql);
 
     log.commit(master_db, shadow, "INSERT INTO t VALUES (2, 'after-restart')");
     HandleResult followed;
     for (const auto& msg : master2.flush()) {
         auto part = replica2.handle_message(msg.msg);
-        followed.subscriptions.insert(followed.subscriptions.end(),
-                                      part.subscriptions.begin(),
-                                      part.subscriptions.end());
+        followed.changes.insert(followed.changes.end(),
+                                part.changes.begin(), part.changes.end());
     }
     CHECK(dump(replica_db.db, kWatchSql) == dump(shadow.db, kWatchSql));
-    expect_query(last_for(followed, sub), replica_db.db, kWatchSql);
+    expect_query(last_for(watch.notify(tables_of(followed.changes)), sub),
+                 replica_db.db, kWatchSql);
 }
 
 TEST_CASE("fault-suite: interrupted apply does not commit partial state or seq") {
@@ -561,9 +572,11 @@ TEST_CASE("fault-suite: slow consumer gets the latest result and registrations s
     shadow.exec(kSchema);
     Master master(master_db.db);
     Replica replica(replica_db.db);
-    auto id = replica.subscribe(kWatchSql);
+    QueryWatch watch(replica_db.db);
+    auto id = watch.subscribe(kWatchSql);
     pump(master, replica, {replica.hello()});
     REQUIRE(replica.state() == Replica::State::Live);
+    watch.notify({});  // consume the initial (empty) result
 
     WriteLog log;
     std::vector<OutMessage> held;
@@ -578,36 +591,37 @@ TEST_CASE("fault-suite: slow consumer gets the latest result and registrations s
     held.insert(held.end(), three.begin(), three.end());
     // Paused consumer: the library has not buffered subscription payloads.
     CHECK(held.size() == 3);
-    CHECK(replica.subscription_count() == 1);
+    CHECK(watch.subscription_count() == 1);
     CHECK(replica.prediction_queue_size() == 0);
 
     std::vector<Message> batch;
     batch.reserve(held.size());
     for (auto& msg : held) batch.push_back(std::move(msg.msg));
     auto hr = replica.handle_messages(batch);
-    REQUIRE(hr.subscriptions.size() == 1);
-    expect_query(hr.subscriptions[0], replica_db.db, kWatchSql);
-    CHECK(hr.subscriptions[0].id == id);
-    CHECK(hr.subscriptions[0].rows.size() == 3);
+    auto fired = watch.notify(tables_of(hr.changes));
+    REQUIRE(fired.size() == 1);
+    expect_query(fired[0], replica_db.db, kWatchSql);
+    CHECK(fired[0].id == id);
+    CHECK(fired[0].rows.size() == 3);
     CHECK(dump(replica_db.db, kWatchSql) == log.replay(kSchema));
-    CHECK(replica.subscription_count() == 1);
+    CHECK(watch.subscription_count() == 1);
 
     for (int i = 0; i < 20; ++i) {
-        auto extra = replica.subscribe("SELECT count(*) FROM t");
-        replica.unsubscribe(extra);
+        auto extra = watch.subscribe("SELECT count(*) FROM t");
+        watch.unsubscribe(extra);
     }
-    CHECK(replica.subscription_count() == 1);
-    replica.unsubscribe(id);
-    CHECK(replica.subscription_count() == 0);
+    CHECK(watch.subscription_count() == 1);
+    watch.unsubscribe(id);
+    CHECK(watch.subscription_count() == 0);
     log.commit(master_db, shadow, "INSERT INTO t VALUES (4, 'd')");
     for (const auto& msg : master.flush()) {
         auto part = replica.handle_message(msg.msg);
-        CHECK(part.subscriptions.empty());
+        CHECK(watch.notify(tables_of(part.changes)).empty());
     }
-    CHECK(replica.subscription_count() == 0);
+    CHECK(watch.subscription_count() == 0);
 }
 
-TEST_CASE("fault-suite: database close and peer replacement do not keep a stale subscription") {
+TEST_CASE("fault-suite: database close does not keep a stale subscription") {
     auto path = make_path("db");
     int calls = 0;
     std::optional<Subscription> sub;
@@ -624,7 +638,9 @@ TEST_CASE("fault-suite: database close and peer replacement do not keep a stale 
     sub.reset();
     CHECK(calls == calls_after_close);
     std::remove(path.c_str());
+}
 
+TEST_CASE("fault-suite: a watch over a peer's database follows a reconnect") {
     FileDB client_db("c"), server_db("s");
     const char* peer_schema =
         "CREATE TABLE local_t (id INTEGER PRIMARY KEY, v TEXT);"
@@ -645,35 +661,29 @@ TEST_CASE("fault-suite: database close and peer replacement do not keep a stale 
     server_db.exec("INSERT INTO remote_t VALUES (1, 'old')");
     for (const auto& msg : server.flush()) client.handle_message(msg.msg);
 
-    auto stale = client.subscribe("SELECT id, v FROM remote_t ORDER BY id");
-    CHECK(client.subscription_count() == 1);
+    QueryWatch watch(client_db.db);
+    auto id = watch.subscribe("SELECT id, v FROM remote_t ORDER BY id");
+    CHECK(watch.subscription_count() == 1);
+    watch.notify({});  // consume the initial result
     client.reset();
     server.reset();
     CHECK(client.sync_status() == SyncStatus::Unsynchronized);
-    CHECK(client.subscription_count() == 0);
-    CHECK_THROWS_AS(client.subscribe("SELECT id, v FROM remote_t ORDER BY id"),
-                    Error);
 
     server_db.exec("INSERT INTO remote_t VALUES (2, 'new')");
     sync_handshake(client, server);
     REQUIRE(client.state() == Peer::State::Live);
-    auto id = client.subscribe("SELECT id, v FROM remote_t ORDER BY id");
-    CHECK(client.subscription_count() == 1);
     server_db.exec("INSERT INTO remote_t VALUES (3, 'live')");
-    PeerHandleResult hr;
+    std::vector<ChangeEvent> changes;
     for (const auto& msg : server.flush()) {
         auto part = client.handle_message(msg.msg);
-        hr.subscriptions.insert(hr.subscriptions.end(),
-                                part.subscriptions.begin(),
-                                part.subscriptions.end());
+        changes.insert(changes.end(), part.changes.begin(), part.changes.end());
     }
-    REQUIRE_FALSE(hr.subscriptions.empty());
-    expect_query(last_for(
-        HandleResult{{}, {}, hr.subscriptions}, id),
+    auto fired = watch.notify(tables_of(changes));
+    REQUIRE_FALSE(fired.empty());
+    expect_query(last_for(fired, id),
         client_db.db, "SELECT id, v FROM remote_t ORDER BY id");
     CHECK(dump(client_db.db, "SELECT id, v FROM remote_t ORDER BY id") ==
           "1|old\n2|new\n3|live\n");
-    (void)stale;
 }
 
 TEST_CASE("fault-suite: sqldeep subscription matches a direct query after handshake") {
@@ -748,6 +758,7 @@ struct DelayedDatagramExchange {
     bool awaiting_delayed_need[2] = {};
     int reorders = 0;
     int live_invalid_state = 0;
+    QueryWatch* watches[2] = {};
     std::vector<QueryResult> subscriptions[2];
 
     void enqueue(int dest, const std::vector<PeerOutMessage>& msgs) {
@@ -789,9 +800,11 @@ struct DelayedDatagramExchange {
                     }
                 }
             }
-            subscriptions[dest].insert(subscriptions[dest].end(),
-                                       hr.subscriptions.begin(),
-                                       hr.subscriptions.end());
+            if (watches[dest]) {
+                auto fired = watches[dest]->notify(tables_of(hr.changes));
+                subscriptions[dest].insert(subscriptions[dest].end(),
+                                           fired.begin(), fired.end());
+            }
             enqueue(1 - dest, hr.messages);
         }
         return reliable[0].empty() && reliable[1].empty() &&
@@ -834,8 +847,14 @@ TEST_CASE("fault-suite: delayed NeedBuckets after DiffReady still converges") {
     REQUIRE(server.state() == Peer::State::Live);
     CHECK(wire.live_invalid_state == 0);
 
-    auto client_sub = client.subscribe("SELECT id, v FROM server_t ORDER BY id");
-    auto server_sub = server.subscribe("SELECT id, v FROM client_t ORDER BY id");
+    QueryWatch client_watch(client_db.db);
+    QueryWatch server_watch(server_db.db);
+    auto client_sub = client_watch.subscribe("SELECT id, v FROM server_t ORDER BY id");
+    auto server_sub = server_watch.subscribe("SELECT id, v FROM client_t ORDER BY id");
+    client_watch.notify({});  // consume the initial results
+    server_watch.notify({});
+    wire.watches[0] = &client_watch;
+    wire.watches[1] = &server_watch;
 
     WriteLog client_log;
     WriteLog server_log;

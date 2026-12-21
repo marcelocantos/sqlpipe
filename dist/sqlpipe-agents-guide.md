@@ -217,7 +217,6 @@ auto hello = replica.hello();                  // OutMessage; send hello.msg to 
 HandleResult r = replica.handle_message(incoming);
 // r.messages      — vector<OutMessage> protocol responses
 // r.changes       — per-row ChangeEvents applied this call
-// r.subscriptions — invalidated query subscription results
 replica.current_seq();
 replica.schema_version();
 replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (or Error)
@@ -232,11 +231,12 @@ replica.state();  // Init → Handshake → DiffBuckets → DiffRows → Live (o
 // Preferred reconnect: converge() — no HelloMsg required
 auto buckets = replica.converge();             // vector<OutMessage> (BucketHashesMsg)
 
-// Query subscriptions: subscribe returns an id, not a result set.
-auto id = replica.subscribe("SELECT * FROM t1 ORDER BY id");
-// Results arrive later on HandleResult::subscriptions (not at subscribe()).
-replica.unsubscribe(id);
-replica.reset();              // return to Init; subscriptions preserved
+// There is no per-channel subscribe. To watch a query over what the replica
+// applies, subscribe on the database: Database::subscribe (with
+// db.replica()), or a QueryWatch over the handle, notified with the tables
+// of r.changes whenever r.changes is not empty (rows applied, or a schema
+// adopted: OpType::Schema). A message that changed nothing has none.
+replica.reset();              // return to Init
 // (also rolls back any prediction and drops any queued inbound messages)
 ```
 
@@ -252,9 +252,8 @@ replica.reset();              // return to Init; subscriptions preserved
 ### Recovery, health, and query failure
 
 Reconnect the transport, call `reset()`, then `hello()` or `converge()`
-for a Replica, or `start()` for a Peer. Replica reset preserves query
-subscriptions. Peer reset destroys its internal Replica and subscriptions;
-subscribe again after `start()`.
+for a Replica, or `start()` for a Peer. Subscriptions live on the database
+(`Database::subscribe`, `QueryWatch`), so neither reset touches them.
 
 `Replica::sync_status()` and `Peer::sync_status()` return `SyncStatus`:
 `Unsynchronized`, `Synchronizing`, `Live`, or `Failed`. `Live` means the
@@ -263,11 +262,10 @@ handshake completed, not that the data is fresh. Compare the Replica's
 unknown until a remote message supplies progress. The caller detects
 transport disconnects and stalls; the core has no timeout.
 
-`subscription_count()` reports active registrations on Database,
-QueryWatch, Replica, and Peer. Delivery is synchronous and may coalesce
-intermediate results into the latest state. Query-local errors appear in
-`QueryWatch::failures()` or the Replica or Peer handle result's
-`subscription_failures` alongside healthy results. When the failed
+`subscription_count()` reports active registrations on Database and
+QueryWatch. Delivery is synchronous and may coalesce intermediate results
+into the latest state. Query-local errors appear in `QueryWatch::failures()`
+alongside healthy results. When the failed
 query's tables or schema change, its first successful result is delivered
 even if the rows match its last good result. A batch-wide fault throws
 without publishing and owes every subscription an evaluation. The watch
@@ -382,7 +380,7 @@ sandbox collides with the next gesture.
 | End on gesture complete (pen-up); drain acks | Leave queue mode open indefinitely |
 | Sequentialize gestures (or batch into one envelope) | Expect two concurrent predictions |
 | Send intent on the Master path separately | Put intent rows inside the prediction savepoint on a shared DB |
-| Use subscriptions for paint (`subscribe` on truth) | Rely on durable “tentative” columns for closed-loop UX |
+| Use subscriptions for paint (`QueryWatch` or `Database::subscribe` on truth) | Rely on durable “tentative” columns for closed-loop UX |
 | Call `end_prediction()` when `queue_while_predicting` | Assume `handle_message` will clear the sandbox in queue mode |
 
 **API surface (Replica)**
@@ -397,7 +395,7 @@ bool queues_while_predicting() const;
 ```
 
 Tests: `tests/test_prediction_queue.cpp` (ordering, Drafting vs Committed,
-batch `handle_messages`, subscriptions on drain, reset drops queue, seq
+batch `handle_messages`, QueryWatch on drain, reset drops queue, seq
 continuity).
 
 ### Peer (bidirectional)
@@ -513,8 +511,7 @@ for (auto& om : peer_msgs) {
 ### Key types
 
 - `OutMessage` — `.msg` (`Message`) + `.delivery` (`Reliable` / `BestEffort`)
-- `HandleResult` — `.messages` (`vector<OutMessage>`), `.changes` (row events),
-  `.subscriptions` (invalidated query results)
+- `HandleResult` — `.messages` (`vector<OutMessage>`), `.changes` (row events)
 - `QueryResult` — `.id` (SubscriptionId), `.columns`, `.rows`
 - `Message` — variant of: `HelloMsg`, `ChangesetMsg`, `AckMsg`, `ErrorMsg`,
   `BucketHashesMsg`, `NeedBucketsMsg`, `RowHashesMsg`, `DiffReadyMsg`
@@ -576,9 +573,12 @@ send(view.filter(master.flush()));    // every flush, in order
 - `scope_union(a, b)` drops a follow that would close a cycle.
 - A master keeps bucket hashes per (table, predicate): an unchanged
   scoped round hashes no rows (`master.hash_stats()`).
-- `ReplicaConfig::scope_from_subscriptions = true` — each `converge()`
-  asks for the union of `scope_of_query` over the current subscriptions.
-  Call `converge()` after `subscribe()` / `unsubscribe()`.
+- `Replica::set_scope_queries(queries)` — each `converge()` asks for the
+  union of `scope_of_query` over those queries, naming only tables the
+  replica replicates, derived again when the schema changes. It replaces
+  the list before and any `set_scope`; an empty list holds nothing. It is
+  not a subscription: subscribe on the database to read the rows. Call
+  `converge()` after changing the list.
 - A bad scope (unknown table or column, cyclic follows) is answered with
   `ErrorMsg{ProtocolError}` for that round. Names are checked and quoted
   and values written as literals; a scope is never spliced into SQL.
@@ -614,7 +614,7 @@ follow: it holds the changeset, starts a round (the `BucketHashesMsg` is in
 ### Go wrapper (`go/sqlpipe`)
 
 ```
-go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.41.0
+go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.42.0
 ```
 
 Self-contained CGo module (vendored SQLite with session/preupdate + FTS5).
@@ -634,6 +634,18 @@ _ = db.Exec("CREATE VIRTUAL TABLE docs USING fts5(content)")
 ```
 
 Also: `Master` / `Replica` / `Peer` with the same wire protocol as C++.
+There is one way to subscribe, on the database: Go `NewQueryWatch(db)`,
+Swift `QueryWatch(peer:)` / `QueryWatch(replica:)`, TypeScript
+`sp.createQueryWatch(db)`. Subscribe, then notify the watch after local
+writes and after each `HandleMessage` result whose changes are not empty
+(Go `len(hr.Changes) > 0`, Swift `hasChanges`, TypeScript
+`changes.length > 0`): one rule, with no case for the replica's state. A
+change is a row, or a table whose shape changed (op `Schema`: a schema the
+replica adopted writes no row, yet `SELECT *` returns another column), and
+a result that changed nothing is empty. Go and Swift detect the changed
+tables themselves; TypeScript is given them, from `result.changes`. There
+is no `Replica.Subscribe` or `Peer.Subscribe`, and `HandleResult` carries
+no subscription results.
 Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
 Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
@@ -682,9 +694,11 @@ messages both ways. A refusing one goes to `Error` with its data as it was.
 - `Database` owns the `sqlite3*` handle. `Master`, `Replica`, and `Peer` do
   **not** — they borrow it and must not outlive the owning `Database` (or your
   own `sqlite3*`).
-- After replication operations (`handle_message`, `flush`), call `db.notify()`
-  (or `db.notify(tables)`) to fire any `Database` subscriptions — replication
-  bypasses the normal change-detection path.
+- A `Replica` or `Peer` made on a raw `db.handle()` does not know the
+  `Database`: after each `handle_message` whose `result.changes` is not empty
+  (rows, or a schema adopted), call `db.notify()` (or `db.notify(tables)`)
+  to fire its subscriptions. One made with `db.replica()` / `db.peer()` does
+  it itself.
 - sqldeep transpilation is automatic in all `Database` methods. Do not call
   `sqldeep_transpile()` on SQL that will also pass through `exec()`, `query()`,
   or `subscribe()` — it will be double-transpiled.
@@ -703,8 +717,10 @@ messages both ways. A refusing one goes to `Error` with its data as it was.
   The master's session already recorded their effects. Apply preserves the
   caller's authorizer and trigger-enable setting. Connections with TEMP
   triggers are refused: SQLite's disable switch leaves those triggers enabled.
-- Schema mismatch is an error (not auto-resolved). Migrate schemas before
-  connecting, or use `Database` which handles migration automatically.
+- A schema mismatch is an error by default, and nothing changes. Migrate
+  both sides before connecting (`Database` does it from the schema you give
+  it), or have the replica follow its master: `SchemaPolicy::Adopt` or
+  `on_schema_mismatch` (see "Schema mismatch" above).
   `sync_handshake` throws if two peers stop before both are Live, or if a
   master/replica exchange stops with the replica in Error. The hello
   fingerprint rewrite stays; bucket hashes still carry the real fingerprint.

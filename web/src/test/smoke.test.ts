@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-import { createSqlpipe, ReplicaState, LogLevel, SqlpipeError, scopeFromJSON, scopeToJSON } from '../index.js';
+import { createSqlpipe, ReplicaState, LogLevel, OpType, SqlpipeError, scopeFromJSON, scopeToJSON } from '../index.js';
 import type { Scope } from '../index.js';
 
 function assert(cond: boolean, msg: string): asserts cond {
@@ -226,6 +226,19 @@ console.log(`converge: ${lateRows} rows without a handshake, and a lost row repa
     "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'");
   assert(JSON.stringify(derived) === JSON.stringify(scope), `scoped: derived ${JSON.stringify(derived)}`);
 
+  // The queries a replica holds data for, in place of a scope.
+  scopedReplica.setScope(null);
+  scopedReplica.setScopeQueries([
+    "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'"]);
+  pump([scopedReplica.converge()]);
+  assert(JSON.stringify(scopedReplica.scope) === JSON.stringify(scope),
+    `scoped: scope from queries ${JSON.stringify(scopedReplica.scope)}`);
+  assert(ids('customers') === '2,3' && ids('orders') === '12,13,20', 'scoped: queries did not scope the rows');
+  let badQuery = false;
+  try { scopedReplica.setScopeQueries(['SELECT * FROM nowhere']); } catch (e) { badQuery = e instanceof SqlpipeError; }
+  assert(badQuery, 'scoped: a query that cannot be derived was accepted');
+  assert(JSON.stringify(scopedReplica.scope) === JSON.stringify(scope), 'scoped: a refused query changed the scope');
+
   // Every kind of value survives the JSON form.
   const values: Scope = { tables: [{ table: 't', anyOf: [{
     terms: [{ column: 'a', op: 'in', values: [-7, 2.5, { real: 3 }, "it's", 9007199254740993n, new Uint8Array([0, 255])] }],
@@ -296,19 +309,37 @@ watch.close();
   older.close();
 
   // A replica whose table lacks a column the master has: refused by
-  // default, adopted on request.
+  // default, adopted on request. Adopting writes no row, yet SELECT * now
+  // returns more columns: the result says so with a Schema change, and the
+  // documented rule (notify the watch when `changes` is not empty) is the
+  // whole of what a reader does.
   const narrow = 'CREATE TABLE items (id INTEGER PRIMARY KEY)';
   for (const policy of ['refuse', 'adopt'] as const) {
     const db = sp.openDatabase(':memory:');
     db.exec(narrow);
     const r = sp.createReplica(db, { schemaPolicy: policy });
+    const rw = sp.createQueryWatch(db);
+    rw.subscribe('SELECT * FROM items');
+    assert(rw.notify([]).length === 1, 'schemaPolicy: no initial result');
+    const told: number[] = [];
+    const ops: OpType[] = [];
+    let toldBeforeRows = 0;
     const round = () => {
       let out = [r.converge()];
       for (let i = 0; i < 16 && out.length > 0; i++) {
         const next = [];
         for (const m of out) {
           for (const reply of master.handleMessage(m.data)) {
-            next.push(...r.handleMessage(reply.data).messages);
+            const hr = r.handleMessage(reply.data);
+            next.push(...hr.messages);
+            if (hr.changes.length > 0) {
+              for (const c of hr.changes) ops.push(c.op);
+              const rows = ops.some(op => op !== OpType.Schema);
+              for (const res of rw.notify([...new Set(hr.changes.map(c => c.table))])) {
+                told.push(res.columns.length);
+                if (!rows) toldBeforeRows++;
+              }
+            }
           }
         }
         out = next;
@@ -320,12 +351,41 @@ watch.close();
     } else {
       round();
       assert(r.state === ReplicaState.Live, `schemaPolicy: adopt left the replica ${r.state}`);
+      // The first thing the watch is told is the new shape, before any row
+      // arrives; the rows the master holds follow and are told as rows.
+      assert(toldBeforeRows === 1, `schemaPolicy: told ${toldBeforeRows} times before any row arrived`);
+      assert(told.length >= 1 && told.every(n => n === 3),
+        `schemaPolicy: the watch was told ${JSON.stringify(told)} columns; want the new shape`);
+      assert(ops[0] === OpType.Schema && ops.filter(op => op === OpType.Schema).length === 1,
+        `schemaPolicy: adopting reported ${JSON.stringify(ops)}; want one Schema change, first`);
     }
+    rw.close();
     r.close();
     db.close();
   }
   at9.close();
   at7.close();
+}
+
+// A round that finds nothing reports nothing, however often it runs.
+{
+  let changes = 0;
+  for (let again = 0; again < 3; again++) {
+    let out = [replica.converge()];
+    for (let i = 0; i < 16 && out.length > 0; i++) {
+      const next = [];
+      for (const m of out) {
+        for (const reply of master.handleMessage(m.data)) {
+          const hr = replica.handleMessage(reply.data);
+          changes += hr.changes.length;
+          next.push(...hr.messages);
+        }
+      }
+      out = next;
+    }
+    assert(replica.state === ReplicaState.Live, `resync: replica is ${replica.state}`);
+  }
+  assert(changes === 0, `resync: an identical resync reported ${changes} changes`);
 }
 
 master.close();

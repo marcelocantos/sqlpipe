@@ -81,9 +81,29 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
 TEST_CASE("FFI corpus matches shared HandleResult encoder") {
     HandleResult hr;
     hr.messages = {{AckMsg{55}, Delivery::Reliable}, {AckMsg{56}, Delivery::BestEffort}};
-    hr.subscriptions = {{42, {"n", "label"}, {{int64_t{7}, std::string{"ok"}}}}};
     auto bytes = ffi::encode_handle_result(hr);
     const char* path = "go/sqlpipe/testdata/handle-result.json";
+    if (std::getenv("SQLPIPE_WRITE_WIRE_CORPUS")) {
+        std::ofstream(path) << nlohmann::json(bytes).dump() << "\n";
+    }
+    std::ifstream input(path);
+    REQUIRE(input.good());
+    nlohmann::json expected; input >> expected;
+    CHECK(nlohmann::json(bytes) == expected);
+}
+
+// A table whose shape changed is a change event of its own op, with no
+// values. The bindings decode this file; see TestHandleResultSchemaCorpus in
+// go/sqlpipe/wire_corpus_test.go.
+TEST_CASE("FFI corpus carries a Schema change") {
+    HandleResult hr;
+    hr.messages = {{AckMsg{55}, Delivery::Reliable}};
+    ChangeEvent schema;
+    schema.table = "t";
+    schema.op = OpType::Schema;
+    hr.changes.push_back(schema);
+    auto bytes = ffi::encode_handle_result(hr);
+    const char* path = "go/sqlpipe/testdata/handle-result-schema.json";
     if (std::getenv("SQLPIPE_WRITE_WIRE_CORPUS")) {
         std::ofstream(path) << nlohmann::json(bytes).dump() << "\n";
     }

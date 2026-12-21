@@ -506,11 +506,21 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
 - **Primary key**: every tracked table must have a single
   ascending `INTEGER PRIMARY KEY` (rowid alias). Descending, composite,
   and non-`INTEGER` keys → `ErrorCode::WithoutRowidTable`.
-- **Query subscriptions**: `Replica::subscribe(sql)` returns
-  `SubscriptionId` and does **not** evaluate. Results arrive on
-  `HandleResult::subscriptions`. `Database::subscribe` is different:
-  RAII `Subscription` + immediate callback. Shared engine is
-  `QueryWatch`.
+- **Query subscriptions**: one way, on the database. `Database::subscribe`
+  returns an RAII `Subscription` and calls back at once; for a raw handle
+  a `Replica`, `Peer` or `Relay` writes to, make a `QueryWatch` and call
+  `notify` when the handle result's `changes` is not empty. That is the one
+  rule in every API (C++, C, Go, Swift, TypeScript), with no case for the
+  replica's state: `changes` holds rows applied and, once, a table whose
+  shape changed (`OpType::Schema`: a schema the replica adopted writes no
+  row, yet `SELECT *` returns another column). A message that changed
+  nothing has an empty `changes` and calls `on_changes` not at all, so a
+  callback that converges again ends. The replica reports a schema change by
+  comparing each tracked table's shape before and after the step
+  (`Replica::Impl::schema_changed`); what the application altered itself
+  between messages is read in silently first. There is no per-channel
+  subscribe (removed in v0.42.0). A replica's scope comes from
+  `Replica::set_scope_queries`, not from subscriptions.
 - **Prediction**: Replica-only SAVEPOINT sandbox
   (`begin_prediction` / `commit_prediction` / `end_prediction`).
   Not on Wasm.
@@ -588,7 +598,7 @@ Add new tests to the file matching the component:
   subscriptions, sqldeep, Master/Replica + `notify()`
 - `test_protocol.cpp` — serialize round-trips, PeerMessage, LZ4, size caps
 - `test_master.cpp` — Master state, flush, on_flush, changeset queue
-- `test_replica.cpp` — Replica states, subscribe/unsubscribe
+- `test_replica.cpp` — Replica states
 - `test_integration.cpp` — live streaming, diff, subscriptions, Relay chain
 - `test_diff_sync.cpp` — schema mismatch, overlap, converge()
 - `test_peer.cpp` — ownership, bidirectional, reconnect, globs
@@ -723,7 +733,8 @@ skipped. Security scans are declared in `hygiene.yaml`.
   form.
 - A derived scope names only what the replica replicates
   (`detail::scope_of_query` with the replicated set, filter applied
-  first). A subscribe that cannot derive its scope is undone.
+  first). `set_scope_queries` with a query whose scope cannot be derived
+  changes nothing.
 - A subscription's analysis belongs to the schema it was made under.
   `QueryWatch` compares SQLite's schema cookies at every notify and
   rebuilds all subscriptions, all or none, when they move; a replica

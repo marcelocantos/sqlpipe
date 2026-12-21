@@ -210,9 +210,11 @@ which channel it came by.
 by table, the columns its hashes are of (`_sqlpipe_meta`, key
 `brought:<table>`). When a channel next looks at a table whose columns have
 changed, each record is checked against its row over the *old* columns. If
-that matches, and every added column holds its default, the row is what the
-sender's own copy became by the same change, and it is recorded anew over the
-new columns. So a row the hub drops while a pad is being upgraded is still
+that matches, the record becomes the hash of those values with each added
+column's default, as the table stores it: what the same change made of the
+sender's own copy. It is never the hash of the row held here, so what this
+side wrote in a new column is refused like any other edit, even where SQL
+calls it equal to the default (1.0 and 1). So a row the hub drops while a pad is being upgraded is still
 dropped. Any other record goes. After a column is dropped or renamed that is
 all of them, and the next complete round records again every row that is the
 same on both sides. A row the master dropped or changed before that round is

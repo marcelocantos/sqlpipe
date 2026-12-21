@@ -152,9 +152,6 @@ typedef struct {
     // When non-zero, inbound messages queue while a prediction is active
     // (Drafting or Committed). Drain with end_prediction / rollback_prediction.
     uint8_t                     queue_while_predicting;
-    // When non-zero, each converge asks for the union of scope_of_query
-    // over the queries subscribed then (ReplicaConfig::scope_from_subscriptions).
-    uint8_t                     scope_from_subscriptions;
     // What to do about a schema mismatch when no callback decides:
     // 0 refuses (the default), 1 adopts the master's schema
     // (ReplicaConfig::schema_policy).
@@ -235,8 +232,7 @@ void sqlpipe_replica_free(sqlpipe_replica* r);
 sqlpipe_error sqlpipe_replica_hello(sqlpipe_replica* r, sqlpipe_buf* out);
 
 // Returns encoded HandleResult:
-//   [u32 msg_count][msgs...][u32 change_count][changes...][u32 sub_count][subs...]
-// Query errors append [u32 failure_count][(u64 subscription_id, string message)...].
+//   [u32 msg_count][msgs...][u32 change_count][changes...]
 sqlpipe_error sqlpipe_replica_handle_message(
     sqlpipe_replica* r,
     const uint8_t* msg_data, size_t msg_len,
@@ -247,12 +243,6 @@ sqlpipe_error sqlpipe_replica_handle_messages(
     sqlpipe_replica* r,
     const uint8_t* msgs_buf, size_t msgs_buf_len,
     sqlpipe_buf* out);
-
-// Returns subscription ID via out parameter.
-sqlpipe_error sqlpipe_replica_subscribe(
-    sqlpipe_replica* r, const char* sql, uint64_t* out);
-
-sqlpipe_error sqlpipe_replica_unsubscribe(sqlpipe_replica* r, uint64_t id);
 
 sqlpipe_error sqlpipe_replica_converge(
     sqlpipe_replica* r, sqlpipe_buf* out);
@@ -265,8 +255,11 @@ sqlpipe_error sqlpipe_replica_converge(
 // Hold only the rows the scope admits; NULL goes back to holding
 // everything. Takes effect at the next converge.
 sqlpipe_error sqlpipe_replica_set_scope(sqlpipe_replica* r, const char* scope_json);
-// The scope last set or derived from the subscriptions, as JSON. An empty
-// buffer means the replica has no scope.
+// Hold what these queries read (sqlpipe::Replica::set_scope_queries).
+sqlpipe_error sqlpipe_replica_set_scope_queries(
+    sqlpipe_replica* r, const char* const* sqls, size_t count);
+// The scope in effect, as JSON. An empty buffer means the replica has no
+// scope.
 sqlpipe_error sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out);
 // The scope that holds every row `sql` can read (sqlpipe::scope_of_query).
 sqlpipe_error sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out);
@@ -317,13 +310,8 @@ void sqlpipe_peer_free(sqlpipe_peer* p);
 sqlpipe_error sqlpipe_peer_start(sqlpipe_peer* p, sqlpipe_buf* out);
 sqlpipe_error sqlpipe_peer_flush(sqlpipe_peer* p, sqlpipe_buf* out);
 
-// Subscribe to a query on the peer's replica side. Returns the subscription ID.
-sqlpipe_error sqlpipe_peer_subscribe(sqlpipe_peer* p, const char* sql, uint64_t* out);
-sqlpipe_error sqlpipe_peer_unsubscribe(sqlpipe_peer* p, uint64_t id);
-
 // Returns encoded PeerHandleResult:
-//   [u32 msg_count][pmsgs...][u32 change_count][changes...][u32 sub_count][subs...]
-// Query errors append the same optional trailer as HandleResult.
+//   [u32 msg_count][pmsgs...][u32 change_count][changes...]
 sqlpipe_error sqlpipe_peer_handle_message(
     sqlpipe_peer* p,
     const uint8_t* msg_data, size_t msg_len,
@@ -345,8 +333,12 @@ sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out);
 void sqlpipe_query_watch_free(sqlpipe_query_watch* watch);
 sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* watch, const char* sql, sqlpipe_buf* out);
 sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64_t id);
-// Encoded [u32 count][QueryResult...] for delivered results, followed by the
-// same optional query error trailer as HandleResult.
+// Encoded [u32 count][QueryResult...] for delivered results, then, when a
+// query failed, [u32 count][u64 id][string message]... (absent when none
+// did; HandleResult has no such trailer). It re-evaluates every
+// subscription when the schema changed since the last call, so a result
+// whose HandleResult carried a Schema change is picked up with no row
+// written: call it when that result's changes are not empty.
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 
 // ── Database utilities ──────────────────────────────────────────

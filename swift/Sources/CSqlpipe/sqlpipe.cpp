@@ -6553,10 +6553,10 @@ private:
             then.push_back(shape.substr(at, end - at));
         }
         if (then.empty()) return {};
-        auto is_strict = prepare(db, "SELECT strict FROM pragma_table_list(?) WHERE schema = 'main'");
-        bind_values(db, is_strict.get(), {table});
-        const bool strict = step_row(is_strict.get()) &&
-                            sqlite3_column_int(is_strict.get(), 0) != 0;
+        // schema, name, type, ncol, wr, strict.
+        bool strict = false;
+        auto listed = catalogue(db, "table_list", &table);
+        while (step_row(listed.get())) strict |= sqlite3_column_int(listed.get(), 5) != 0;
         // Each column as it is now: its place in `then`, or its default.
         std::vector<std::variant<std::size_t, Value>> now;
         std::set<std::string> names;
@@ -8712,7 +8712,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 // already has.
                 answer(ErrorMsg{ErrorCode::SchemaMismatch,
                     "schema mismatch: replica=" + detail::fingerprint_hex(theirs) +
-                    " master=" + detail::fingerprint_hex(fx.my_sv),
+                    " master=" + detail::fingerprint_hex(fx.my_sv) +
+                    ". Give the replica's tables the master's schema and converge "
+                    "again" + (pg ? "" : ", or let the replica do it: schema policy "
+                    "Adopt, or an on_schema_mismatch callback"),
                     fx.my_sv,
                     pg ? std::string()
                     : version >= kProtocolVersion
@@ -14830,7 +14833,6 @@ struct Replica::Impl {
     /// Set when this replica is on the Postgres engine; `db` is then null.
     std::unique_ptr<PgReplicaState> pg;
     ReplicaConfig  config;
-    QueryWatch     watch;
     detail::BucketCache bucket_cache;
     /// The rows this replica holds, when that is not all of them. It still
     /// reports every row of every table it tracks in a round: its rows are
@@ -14906,11 +14908,12 @@ struct Replica::Impl {
         std::optional<std::string> learned, offered, excepted;
         bool stale, kept = false;
     };
-    /// What each subscription reads (ReplicaConfig::scope_from_subscriptions),
-    /// its query, and the schema the scopes were derived under: a scope
-    /// names columns, and ALTER TABLE changes what a query reads.
-    std::map<SubscriptionId, Scope> subscription_scopes;
-    std::map<SubscriptionId, std::string> subscription_queries;
+    /// The queries the scope is derived from (Replica::set_scope_queries),
+    /// the scope each reads, and the schema those scopes were derived
+    /// under: a scope names columns, and ALTER TABLE changes what a query
+    /// reads. Empty when the scope is not derived from queries.
+    std::optional<std::vector<std::string>> scope_queries;
+    std::vector<Scope> query_scopes;
     std::optional<detail::SchemaGeneration> scopes_derived_under;
 
     detail::SchemaGeneration schema_cookie() const { return detail::schema_generation(db); }
@@ -14930,26 +14933,27 @@ struct Replica::Impl {
     }
 
     /// Throws with nothing changed.
-    void derive_scope(SubscriptionId id, const std::string& sql) {
+    void derive_scopes(std::vector<std::string> queries) {
         auto generation = schema_cookie();
-        auto derived = scope_of(sql);
-        if (subscription_scopes.empty()) scopes_are_of(std::move(generation));
-        subscription_scopes[id] = std::move(derived);
-        subscription_queries[id] = sql;
+        std::vector<Scope> derived;
+        derived.reserve(queries.size());
+        for (const auto& sql : queries) derived.push_back(scope_of(sql));
+        scope_queries = std::move(queries);
+        query_scopes = std::move(derived);
+        scopes_are_of(std::move(generation));
     }
 
     /// The scopes, derived again if the schema has changed since. A query
     /// the schema no longer prepares keeps its tables, whole: the wide
-    /// answer, while the subscription itself reports the failure at the
-    /// next notify.
+    /// answer.
     void refresh_scopes() {
         auto now = schema_cookie();
         if (scopes_derived_under == now) return;
-        for (const auto& [id, sql] : subscription_queries) {
+        for (std::size_t i = 0; i < scope_queries->size(); ++i) {
             try {
-                subscription_scopes[id] = scope_of(sql);
+                query_scopes[i] = scope_of((*scope_queries)[i]);
             } catch (const Error&) {
-                for (auto& table : subscription_scopes[id].tables) {
+                for (auto& table : query_scopes[i].tables) {
                     table.any_of = {ScopeClause{}};
                 }
             }
@@ -14986,6 +14990,28 @@ struct Replica::Impl {
     /// flag are as much the changeset as its blob (Astra review,
     /// 2026-12-14: holding only the blob lost a scoped delete).
     std::map<Seq, ChangesetMsg> held;
+
+    // ── Schema changes a query can see ──────────────────────────────
+    // Adopting a schema (or an on_schema_mismatch callback that alters the
+    // tables) changes what `SELECT *` returns without writing a row. The
+    // result of the step that did it says so: one ChangeEvent of op
+    // OpType::Schema per table whose columns, or view, changed. So "tell
+    // the application when changes is not empty" is the whole rule, with
+    // no case for a replica that reached Live, and a round that changed
+    // nothing reports nothing.
+    //
+    // `shapes` is each table's (and view's) shape as of PRAGMA
+    // schema_version `shapes_at`. A schema the application changed itself
+    // between messages is not this step's to report: it is read in again
+    // before the step. `owed_schema` holds what a step changed and its
+    // result did not deliver (the step threw).
+    std::map<std::string, std::string> shapes;
+    std::int64_t shapes_at = -1;
+    std::set<std::string> owed_schema;
+    /// A step is under way, or the last one ended by throwing where it
+    /// stood (an on_schema_mismatch that altered the tables and then threw):
+    /// what the schema became since is then owed, not the baseline.
+    bool shapes_open = false;
     /// A master far ahead of a replica that never goes Live must not grow
     /// this without limit. When one more arrives the highest is shed: the
     /// lowest are the ones that apply next (Hold in formal/Sync.tla).
@@ -15006,7 +15032,7 @@ struct Replica::Impl {
     bool held_full_logged = false;
 
     Impl(sqlite3* db_, ReplicaConfig cfg)
-        : db(db_), config(std::move(cfg)), watch(db_) {
+        : db(db_), config(std::move(cfg)) {
         if (!protocol_supported(config.protocol_version)) {
             throw Error(ErrorCode::ProtocolError,
                         "unsupported ReplicaConfig::protocol_version: " +
@@ -15021,7 +15047,7 @@ struct Replica::Impl {
 #ifndef EMSCRIPTEN
 #ifdef SQLPIPE_HAVE_POSTGRES
     Impl(PGconn* conn, ReplicaConfig cfg)
-        : db(nullptr), config(cfg), watch(conn) {
+        : db(nullptr), config(cfg) {
         pg = std::make_unique<PgReplicaState>(conn, std::move(cfg));
         config = pg->config;
         // The one version this engine speaks. Being below
@@ -15126,6 +15152,7 @@ struct Replica::Impl {
             detail::replica_probes()[db] = [this] { return probe(); };
             probe_registered = true;
         }
+        rebase_shapes();
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
     }
@@ -15896,6 +15923,82 @@ struct Replica::Impl {
                     config.seq_key, excepts() ? "was granted" : "bound", *origin_value());
     }
 
+    /// Each table this replica tracks, and each view when no filter limits
+    /// the tables, with a line that changes when a query over it could see
+    /// something else: the columns, their types and which are generated,
+    /// or the view's definition.
+    std::map<std::string, std::string> read_shapes() const {
+        std::map<std::string, std::string> out;
+        const detail::NameSet wanted =
+            filter() ? detail::name_set(*filter()) : detail::NameSet{};
+        auto stmt = detail::prepare(db,
+            "SELECT name, type, coalesce(sql, '') FROM sqlite_master "
+            "WHERE type IN ('table', 'view') ORDER BY name");
+        while (detail::step_row(stmt.get())) {
+            auto text = [&](int col) {
+                auto* t = sqlite3_column_text(stmt.get(), col);
+                return std::string(t ? reinterpret_cast<const char*>(t) : "");
+            };
+            const std::string name = text(0);
+            const bool view = text(1) == "view";
+            if (detail::reserved_table(name)) continue;
+            if (filter() && (view || !wanted.contains(name))) continue;
+            if (view) {
+                out[name] = "view " + text(2);
+                continue;
+            }
+            std::string line = "table";
+            for (const auto& c : detail::table_columns(db, name)) {
+                line += "|" + c.name + ":" + c.type + ":" +
+                        std::to_string(c.pk) + (c.generated ? ":g" : "");
+            }
+            out[name] = std::move(line);
+        }
+        return out;
+    }
+
+    std::int64_t schema_number() const {
+        auto stmt = detail::prepare(db, "PRAGMA schema_version");
+        if (!detail::step_row(stmt.get())) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+        }
+        return sqlite3_column_int64(stmt.get(), 0);
+    }
+
+    /// Take the shapes as they are, reporting nothing: the baseline.
+    void rebase_shapes() {
+        if (pg) return;
+        const auto at = schema_number();
+        if (at == shapes_at) return;
+        shapes = read_shapes();
+        shapes_at = at;
+    }
+
+    /// The tables whose shape differs from the baseline, which becomes
+    /// the schema as it is now.
+    std::set<std::string> schema_changed() {
+        std::set<std::string> changed;
+        if (pg) return changed;
+        const auto at = schema_number();
+        if (at == shapes_at) return changed;
+        auto now = read_shapes();
+        for (const auto& [name, shape] : now) {
+            auto was = shapes.find(name);
+            if (was == shapes.end() || was->second != shape) changed.insert(name);
+        }
+        for (const auto& [name, shape] : shapes) {
+            if (!now.contains(name)) changed.insert(name);
+        }
+        shapes = std::move(now);
+        shapes_at = at;
+        return changed;
+    }
+
+    void owe_schema() {
+        const auto changed = schema_changed();
+        owed_schema.insert(changed.begin(), changed.end());
+    }
+
     /// The tables this replica takes from the master, to look a name from
     /// a message or from the catalogue up in.
     detail::NameSet tracked_set() {
@@ -16239,10 +16342,13 @@ struct Replica::Impl {
         if (!patchset.empty()) {
             remove_rows_rewritten_by(patchset);
 
+            // No exception may cross SQLite: one from reading the row is
+            // kept, and rethrown once the apply has returned.
             struct Refusal {
                 bool seen = false;
                 ChangeEvent row;
                 int type = 0;
+                std::exception_ptr failure;
             } refusal;
             int rc = sqlite3changeset_apply(
                 db,
@@ -16250,12 +16356,16 @@ struct Replica::Impl {
                 const_cast<void*>(
                     static_cast<const void*>(patchset.data())),
                 nullptr,
-                [](void* ctx, int type, sqlite3_changeset_iter* iter) -> int {
+                [](void* ctx, int type, sqlite3_changeset_iter* iter) noexcept -> int {
                     auto* r = static_cast<Refusal*>(ctx);
                     if (!r->seen) {
                         r->seen = true;
                         r->type = type;
-                        r->row = detail::extract_event(iter);
+                        try {
+                            r->row = detail::extract_event(iter);
+                        } catch (...) {
+                            r->failure = std::current_exception();
+                        }
                     }
                     return SQLITE_CHANGESET_ABORT;
                 },
@@ -16263,6 +16373,7 @@ struct Replica::Impl {
 
             if (rc != SQLITE_OK) {
                 // TxGuard rolls back and restores foreign_keys.
+                if (refusal.failure) std::rethrow_exception(refusal.failure);
                 if (refusal.seen) throw diff_row_refused(refusal.row, refusal.type);
                 throw Error(ErrorCode::SqliteError,
                             std::string("diff patchset apply: ") +
@@ -16613,12 +16724,10 @@ struct Replica::Impl {
                 pg->buckets(), machine::replica_claimed_seq(v),
                 v.wire_version, pg->fingerprint(), v.round, {}}});
         }
-        if (config.scope_from_subscriptions) {
+        if (scope_queries) {
             refresh_scopes();
             Scope wanted;
-            for (const auto& [id, s] : subscription_scopes) {
-                wanted = scope_union(wanted, s);
-            }
+            for (const auto& s : query_scopes) wanted = scope_union(wanted, s);
             scope = std::move(wanted);
         }
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
@@ -16784,6 +16893,9 @@ struct Replica::Impl {
                           const machine::ReplicaInput& in,
                           const Message* msg) {
         using K = machine::ReplicaCmdKind;
+        if (shapes_open) owe_schema();
+        else rebase_shapes();
+        shapes_open = true;
         Fx fx{*this, msg, {}, {}};
         auto step = machine::replica_step_traced(state, vars, event, in, fx);
         const Seq seq_before = vars.seq;
@@ -16890,6 +17002,12 @@ struct Replica::Impl {
         // in). Their failures go to their own logs: this replica's result
         // must still reach its caller.
         detail::deliver_commits(db, /*rethrow=*/false);
+
+        // A schema this step changed, said once: in this result, or, if this
+        // step throws or was not a message's (converge() returns messages
+        // and no changes), in the next message's.
+        owe_schema();
+        shapes_open = false;
         if (raise) {
             // A refusal's result never reaches announce(), and the grant
             // table is what says why.
@@ -16905,6 +17023,15 @@ struct Replica::Impl {
                 }
             }
             std::rethrow_exception(raise);
+        }
+        if (msg) {
+            for (const auto& table : owed_schema) {
+                ChangeEvent ev;
+                ev.table = table;
+                ev.op = OpType::Schema;
+                out.changes.push_back(std::move(ev));
+            }
+            owed_schema.clear();
         }
 
         if (release) {
@@ -16936,10 +17063,13 @@ struct Replica::Impl {
         return out;
     }
 
-    /// Tell the application which tables a message changed (on_changes).
+    /// Tell the application which tables a message changed (on_changes):
+    /// the tables of `result.changes`, rows and schema alike. A message
+    /// that changed nothing, whatever state it left the replica in, says
+    /// nothing.
     void announce(const HandleResult& result) {
         const bool granted = std::exchange(grants_written, false);
-        if (!config.on_changes || (result.changes.empty() && !granted)) return;
+        if (!config.on_changes) return;
         std::set<std::string> tables;
         if (granted) tables.insert(detail::kGrantTable);
         for (const auto& ev : result.changes) {
@@ -16948,24 +17078,10 @@ struct Replica::Impl {
         if (!tables.empty()) config.on_changes(tables);
     }
 
-    /// One message from the master. When changeset_for_notify is set and
-    /// the message is a live changeset that was applied, it receives that
-    /// blob so the single-message path can pass it to QueryWatch::notify.
-    /// The batch path leaves it null and notifies by affected table only.
-    HandleResult visit_master_message(const Message& msg,
-                                      const Changeset** changeset_for_notify = nullptr) {
+    /// One message from the master.
+    HandleResult visit_master_message(const Message& msg) {
         auto [event, in] = classify(msg);
-        auto result = dispatch(event, in, &msg);
-        // A scoped share is not a record of what changed: it carries rows
-        // as they now stand and names the ones that left, so nothing in
-        // it says what a row was before. Subscriptions are narrowed only
-        // by a changeset that does.
-        if (changeset_for_notify &&
-            last_transition == machine::ReplicaTransition::changeset_apply &&
-            !std::get<ChangesetMsg>(msg).scoped) {
-            *changeset_for_notify = &std::get<ChangesetMsg>(msg).data;
-        }
-        return result;
+        return dispatch(event, in, &msg);
     }
 };
 
@@ -17033,38 +17149,7 @@ HandleResult Replica::handle_message(const Message& msg) {
                     "prediction auto-rolled back (server response)");
     }
 
-    auto prev_state = impl_->state;
-    // For predicate-aware notify. A Postgres changeset is not in SQLite's
-    // format, so that engine notifies by table.
-    const Changeset* changeset_data = nullptr;
-    auto result = impl_->visit_master_message(
-        msg, impl_->pg ? nullptr : &changeset_data);
-
-    // Evaluate subscriptions only when Live — never during handshake or
-    // diff sync, where schema may be incomplete or data in flux.
-    if (impl_->state == State::Live && !impl_->watch.empty()) {
-        if (!result.changes.empty()) {
-            std::set<std::string> affected;
-            for (const auto& ev : result.changes) {
-                if (!ev.table.empty()) affected.insert(ev.table);
-            }
-            if (changeset_data) {
-                result.subscriptions = impl_->watch.notify(
-                    affected, *changeset_data);
-            } else {
-                result.subscriptions = impl_->watch.notify(affected);
-            }
-        } else if (prev_state != State::Live) {
-            // Just entered Live (e.g., diff sync found no differences).
-            // Force-evaluate all subscriptions so clients that subscribed
-            // before sync get current data.
-            const auto tracked = impl_->tracked_set();
-            result.subscriptions = impl_->watch.notify(
-                std::set<std::string>(tracked.begin(), tracked.end()));
-        }
-        result.subscription_failures.swap(impl_->watch.impl_->failures);
-    }
-
+    auto result = impl_->visit_master_message(msg);
     impl_->announce(result);
     return result;
 }
@@ -17073,6 +17158,8 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
+        // handle_message announces each message's changes; announcing the
+        // sum again would tell the application every table twice.
         HandleResult combined;
         for (const auto& msg : msgs) {
             auto r = handle_message(msg);
@@ -17080,13 +17167,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
                 r.messages.begin(), r.messages.end());
             combined.changes.insert(combined.changes.end(),
                 r.changes.begin(), r.changes.end());
-            combined.subscriptions.insert(combined.subscriptions.end(),
-                r.subscriptions.begin(), r.subscriptions.end());
-            combined.subscription_failures.insert(combined.subscription_failures.end(),
-                std::make_move_iterator(r.subscription_failures.begin()),
-                std::make_move_iterator(r.subscription_failures.end()));
         }
-        impl_->announce(combined);
         return combined;
     }
 #endif
@@ -17106,9 +17187,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
         impl_->prediction = Impl::PredictionState::None;
     }
-    auto prev_state = impl_->state;
     HandleResult combined;
-    std::set<std::string> affected;
 
     for (const auto& msg : msgs) {
         auto result = impl_->visit_master_message(msg);
@@ -17116,57 +17195,13 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         combined.messages.insert(combined.messages.end(),
                                  result.messages.begin(),
                                  result.messages.end());
-        for (const auto& ev : result.changes) {
-            if (!ev.table.empty()) affected.insert(ev.table);
-        }
         combined.changes.insert(combined.changes.end(),
                                 result.changes.begin(),
                                 result.changes.end());
     }
 
-    // Evaluate subscriptions only when Live.
-    if (impl_->state == State::Live && !impl_->watch.empty()) {
-        if (!affected.empty()) {
-            combined.subscriptions = impl_->watch.notify(affected);
-        } else if (prev_state != State::Live) {
-            auto all_tables = detail::get_tracked_tables(
-                impl_->db, impl_->filter());
-            std::set<std::string> all(all_tables.begin(), all_tables.end());
-            combined.subscriptions = impl_->watch.notify(all);
-        }
-    }
-
-    combined.subscription_failures.swap(impl_->watch.impl_->failures);
     impl_->announce(combined);
     return combined;
-}
-
-SubscriptionId Replica::subscribe(const std::string& sql) {
-    return subscribe(sql, SubscribeOptions{});
-}
-
-SubscriptionId Replica::subscribe(const std::string& sql,
-                                  SubscribeOptions options) {
-    auto id = impl_->watch.subscribe(sql, std::move(options));
-    if (impl_->config.scope_from_subscriptions && impl_->db) {
-        // A bound parameter's value is not in the text, so such a query
-        // gets its tables whole.
-        try {
-            impl_->derive_scope(id, sql);
-        } catch (...) {
-            // A subscription with no scope would be evaluated over rows
-            // nobody asked the master for. It is registered or it is not.
-            impl_->watch.unsubscribe(id);
-            throw;
-        }
-    }
-    return id;
-}
-
-void Replica::unsubscribe(SubscriptionId id) {
-    impl_->watch.unsubscribe(id);
-    impl_->subscription_scopes.erase(id);
-    impl_->subscription_queries.erase(id);
 }
 
 void Replica::begin_prediction() {
@@ -17294,6 +17329,16 @@ void Replica::set_scope(std::optional<Scope> scope) {
                     "a scope is not supported on the Postgres engine");
     }
     impl_->scope = std::move(scope);
+    impl_->scope_queries.reset();
+    impl_->query_scopes.clear();
+}
+
+void Replica::set_scope_queries(std::vector<std::string> queries) {
+    if (!impl_->db) {
+        throw Error(ErrorCode::InvalidState,
+                    "a scope is not supported on the Postgres engine");
+    }
+    impl_->derive_scopes(std::move(queries));
 }
 
 const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
@@ -17316,10 +17361,6 @@ SyncStatus Replica::sync_status() const {
     case State::Error: return SyncStatus::Failed;
     }
     return SyncStatus::Failed;
-}
-
-std::size_t Replica::subscription_count() const {
-    return impl_->watch.subscription_count();
 }
 
 SchemaVersion Replica::schema_version() const {
@@ -17714,8 +17755,6 @@ struct Peer::Impl {
                         om.delivery});
                 }
                 out.changes = std::move(hr.changes);
-                out.subscriptions = std::move(hr.subscriptions);
-                out.subscription_failures = std::move(hr.subscription_failures);
                 if (failed(reports_failure(msg->payload))) {
                     return O::failed;
                 }
@@ -17859,22 +17898,6 @@ PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
                            &msg);
 }
 
-SubscriptionId Peer::subscribe(const std::string& sql) {
-    if (!impl_->replica) {
-        throw Error(ErrorCode::InvalidState,
-                    "subscribe() requires replica to be initialized");
-    }
-    return impl_->replica->subscribe(sql);
-}
-
-void Peer::unsubscribe(SubscriptionId id) {
-    if (!impl_->replica) {
-        throw Error(ErrorCode::InvalidState,
-                    "unsubscribe() requires replica to be initialized");
-    }
-    impl_->replica->unsubscribe(id);
-}
-
 void Peer::reset() {
     impl_->dispatch(machine::PeerEvent::call_reset, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
@@ -17891,11 +17914,6 @@ SyncStatus Peer::sync_status() const {
     case State::Error: return SyncStatus::Failed;
     }
     return SyncStatus::Failed;
-}
-
-std::size_t Peer::subscription_count() const {
-    if (!impl_->replica) return 0;
-    return impl_->replica->subscription_count();
 }
 
 const std::set<std::string>& Peer::owned_tables() const noexcept {
@@ -18017,14 +18035,6 @@ std::vector<OutMessage> Relay::handle_upstream(const Message& msg) {
 
 std::vector<OutMessage> Relay::handle_downstream(const Message& msg) {
     return impl_->master.handle_message(msg);
-}
-
-SubscriptionId Relay::subscribe(const std::string& sql) {
-    return impl_->replica.subscribe(sql);
-}
-
-void Relay::unsubscribe(SubscriptionId id) {
-    impl_->replica.unsubscribe(id);
 }
 
 void Relay::reset() {

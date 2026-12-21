@@ -108,12 +108,13 @@ func startPeer(t *testing.T, ctx context.Context, f *filePeer, tr transport.Tran
 	go func() { done <- link.RunPeer(ctx, f.peer, client, flush, h) }()
 	return done
 }
-func TestRunPeerFileOwnersAndSubscriptionCallbacks(t *testing.T) {
+func TestRunPeerFileOwnersAndWatchCallbacks(t *testing.T) {
 	c, s := openFilePeer(t, true), openFilePeer(t, false)
 	cf, sf := make(chan struct{}, 1), make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(t.Context())
 	a, b := newOrderedPair(ctx)
 	var subscriptions atomic.Int32
+	var watch *sqlpipe.QueryWatch // set under c.mu once both are live
 	handler := func(hr sqlpipe.PeerHandleResult) error {
 		// Reenter the owner lock: the callback cannot run under that lock.
 		c.mu.Lock()
@@ -121,15 +122,34 @@ func TestRunPeerFileOwnersAndSubscriptionCallbacks(t *testing.T) {
 		if _, err := c.db.Query("SELECT COUNT(id) FROM s_rows"); err != nil {
 			return err
 		}
-		subscriptions.Add(int32(len(hr.Subscriptions)))
+		if watch != nil {
+			results, err := watch.Notify()
+			if err != nil {
+				return err
+			}
+			subscriptions.Add(int32(len(results)))
+		}
 		return nil
 	}
 	cd := startPeer(t, ctx, c, a, true, cf, handler)
 	sd := startPeer(t, ctx, s, b, false, sf, nil)
-	t.Cleanup(func() { cancel(); <-cd; <-sd })
+	t.Cleanup(func() {
+		cancel()
+		<-cd
+		<-sd
+		if watch != nil {
+			c.mu.Lock()
+			watch.Close()
+			c.mu.Unlock()
+		}
+	})
 	awaitPeer(t, "both live", func() bool { return c.live() && s.live() })
 	c.mu.Lock()
-	_, err := c.peer.Subscribe("SELECT id, val FROM s_rows ORDER BY id")
+	var err error
+	watch, err = sqlpipe.NewQueryWatch(c.db)
+	if err == nil {
+		_, err = watch.Subscribe("SELECT id, val FROM s_rows ORDER BY id")
+	}
 	c.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -361,9 +381,9 @@ func TestRunPeerJoinsReceiversOnErrorAndCancellation(t *testing.T) {
 	}
 }
 
-// Both runs begin with identical replicas, so their initial subscription
-// notifications must come from entering Live, not a changed-row shortcut.
-func TestRunPeerSubscriptionBootstrapAndReconnect(t *testing.T) {
+// A watch made in OnPeerInitialized, before the peer is Live, answers at
+// once and then follows the peer's incoming rows, on every run of the link.
+func TestRunPeerWatchBootstrapAndReconnect(t *testing.T) {
 	c, s := openFilePeer(t, true), openFilePeer(t, false)
 	for run := 0; run < 2; run++ {
 		func() {
@@ -371,10 +391,18 @@ func TestRunPeerSubscriptionBootstrapAndReconnect(t *testing.T) {
 			defer cancel()
 			a, b := newOrderedPair(ctx)
 			var done []chan error
+			var watches [2]*sqlpipe.QueryWatch
 			defer func() {
 				cancel()
 				for _, d := range done {
 					<-d
+				}
+				for i, w := range watches {
+					if w != nil {
+						[]*filePeer{c, s}[i].mu.Lock()
+						w.Close()
+						[]*filePeer{c, s}[i].mu.Unlock()
+					}
 				}
 			}()
 			var hooks [2]atomic.Int32
@@ -396,26 +424,32 @@ func TestRunPeerSubscriptionBootstrapAndReconnect(t *testing.T) {
 					if side.f.peer.State() == sqlpipe.PeerLive {
 						return errors.New("bootstrap arrived after Live")
 					}
-					if _, err := side.f.peer.Subscribe("SELECT id FROM " + side.table); err != nil {
+					w, err := sqlpipe.NewQueryWatch(side.f.db)
+					if err != nil {
 						return err
 					}
-					if _, err := side.f.db.Query("SELECT id FROM " + side.table); err != nil {
+					watches[i] = w
+					if _, err := w.Subscribe("SELECT id FROM " + side.table); err != nil {
 						return err
 					}
 					hooks[i].Add(1)
+					notified[i] <- struct{}{} // the initial result
 					return nil
 				}
 				d := make(chan error, 1)
 				done = append(done, d)
 				go func() {
 					d <- link.RunPeer(ctx, side.f.peer, side.client, flush[i], func(hr sqlpipe.PeerHandleResult) error {
-						if len(hr.Subscriptions) > 0 {
+						side.f.mu.Lock()
+						results, err := watches[i].Notify()
+						side.f.mu.Unlock()
+						if len(results) > 0 {
 							select {
 							case notified[i] <- struct{}{}:
 							case <-ctx.Done():
 							}
 						}
-						return nil
+						return err
 					})
 				}()
 			}

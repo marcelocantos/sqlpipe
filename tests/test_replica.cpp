@@ -301,33 +301,6 @@ TEST_CASE("replica: transitions through diff states to live") {
     CHECK(std::holds_alternative<AckMsg>(result.messages[0].msg));
 }
 
-TEST_CASE("replica: subscribe returns subscription id") {
-    DB d;
-    d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
-    d.exec("INSERT INTO t1 VALUES (1, 'a')");
-    d.exec("INSERT INTO t1 VALUES (2, 'b')");
-
-    Replica r(d.db);
-    auto sub_id = r.subscribe("SELECT id, val FROM t1 ORDER BY id");
-
-    // subscribe() returns a SubscriptionId (non-zero).
-    CHECK(sub_id == 1);
-}
-
-TEST_CASE("replica: unsubscribe stops delivery") {
-    DB d;
-    d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
-    Replica r(d.db);
-    auto sub_id = r.subscribe("SELECT * FROM t1");
-    r.unsubscribe(sub_id);
-
-    // No subscriptions left — even if we could trigger evaluation,
-    // there should be nothing to evaluate. Verify the ID is gone
-    // by subscribing again and getting a new ID.
-    auto sub_id2 = r.subscribe("SELECT * FROM t1");
-    CHECK(sub_id2 != sub_id);
-}
-
 std::string cell(sqlite3* db, const char* sql) {
     sqlite3_stmt* stmt = nullptr;
     REQUIRE(sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK);

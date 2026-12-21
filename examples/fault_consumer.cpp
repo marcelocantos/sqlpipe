@@ -53,9 +53,8 @@ std::string format_result(const QueryResult& result) {
     return out;
 }
 
-HandleResult pump(Master& master, Replica& replica,
-                  std::vector<OutMessage> to_master) {
-    HandleResult all;
+void pump(Master& master, Replica& replica,
+          std::vector<OutMessage> to_master) {
     for (int guard = 0; guard < 16 && !to_master.empty(); ++guard) {
         std::vector<OutMessage> to_replica;
         for (const auto& msg : to_master) {
@@ -65,14 +64,10 @@ HandleResult pump(Master& master, Replica& replica,
         to_master.clear();
         for (const auto& msg : to_replica) {
             auto hr = replica.handle_message(msg.msg);
-            all.subscriptions.insert(all.subscriptions.end(),
-                                     hr.subscriptions.begin(),
-                                     hr.subscriptions.end());
             to_master.insert(to_master.end(),
                              hr.messages.begin(), hr.messages.end());
         }
     }
-    return all;
 }
 
 } // namespace

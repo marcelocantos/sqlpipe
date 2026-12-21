@@ -88,10 +88,6 @@ func TestPostgresBindingLive(t *testing.T) {
 	if err := SyncHandshake(m, r); err != nil {
 		t.Fatal(err)
 	}
-	id, err := r.Subscribe("SELECT value FROM items ORDER BY id")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := m.Exec("INSERT INTO items VALUES (1, 'live')"); err != nil {
 		t.Fatal(err)
 	}
@@ -102,11 +98,8 @@ func TestPostgresBindingLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hr.Subscriptions) != 1 || hr.Subscriptions[0].ID != id {
-		t.Fatalf("missing subscription delivery: %+v", hr.Subscriptions)
-	}
-	rows := hr.Subscriptions[0].Rows
-	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "live" {
-		t.Fatalf("replicated rows = %#v", rows)
+	if len(hr.Changes) != 1 || hr.Changes[0].Table != "items" || len(hr.Changes[0].NewValues) != 2 ||
+		hr.Changes[0].NewValues[1] != "live" {
+		t.Fatalf("replicated changes = %#v", hr.Changes)
 	}
 }

@@ -299,8 +299,8 @@ type Client struct {
 	// its database from another goroutine, set Lock and hold it there.
 	Replica *sqlpipe.Replica
 
-	// Handler, if set, receives each result that carries changes or
-	// subscription updates. An error from it ends Run.
+	// Handler, if set, receives each result that carries changes. An
+	// error from it ends Run.
 	Handler func(sqlpipe.HandleResult) error
 
 	// Lock, if set, is held around every call into Replica.
@@ -484,7 +484,7 @@ func (c *Client) session(parent context.Context) (reachedLive bool, err error) {
 			if err := sendAll(ctx, conn, hr.Messages); err != nil {
 				return reachedLive, err
 			}
-			if c.Handler != nil && (len(hr.Changes) > 0 || len(hr.Subscriptions) > 0 || len(hr.SubscriptionFailures) > 0) {
+			if c.Handler != nil && len(hr.Changes) > 0 {
 				if err := c.Handler(hr); err != nil {
 					return reachedLive, errHandler{err}
 				}

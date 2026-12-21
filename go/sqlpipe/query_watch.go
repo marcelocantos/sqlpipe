@@ -67,9 +67,13 @@ func (w *QueryWatch) Unsubscribe(id SubscriptionID) error {
 }
 
 // Notify evaluates native dependencies against net changes since the previous
-// notification, including writes by replication. Call after a complete local
-// batch or after replication reaches Live, never during incomplete sync. An open
-// transaction defers notification; rollbacks and same-value writes emit nothing.
+// notification, including writes by replication, and re-evaluates every
+// subscription when the schema changed since. Call it after a complete local
+// batch, and after each Replica or Peer HandleMessage whose result has
+// len(Changes) > 0 (rows applied, or a table's shape changed: OpSchema).
+// That is the whole rule: a result with no Changes needs no call. An open
+// transaction defers notification; rollbacks and same-value writes emit
+// nothing.
 func (w *QueryWatch) Notify() ([]QueryResult, error) {
 	if w.ptr == nil {
 		return nil, fmt.Errorf("sqlpipe: query watch closed")

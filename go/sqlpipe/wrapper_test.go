@@ -278,7 +278,8 @@ func TestLiveStreamingEndToEnd(t *testing.T) {
 	}
 }
 
-func TestSubscriptions(t *testing.T) {
+// A QueryWatch over the replica's database sees what the replica applies.
+func TestQueryWatchAfterReplicaApplies(t *testing.T) {
 	for _, sqldeep := range []bool{false, true} {
 		query := "SELECT id, val FROM t1 ORDER BY id"
 		if sqldeep {
@@ -307,10 +308,19 @@ func TestSubscriptions(t *testing.T) {
 			}
 			defer r.Close()
 
-			// Subscribe before handshake — no evaluation yet.
-			subID, err := r.Subscribe(query)
+			// Watch before the handshake: the first result is the empty table.
+			watch, err := NewQueryWatch(rDB)
 			if err != nil {
 				t.Fatal(err)
+			}
+			defer watch.Close()
+			first, err := watch.Subscribe(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			subID := first.ID
+			if len(first.Rows) != 0 {
+				t.Fatalf("initial rows = %v, want none", first.Rows)
 			}
 
 			if err := SyncHandshake(m, r); err != nil {
@@ -325,16 +335,19 @@ func TestSubscriptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hr, err := r.HandleMessage(msgs[0].Msg)
-			if err != nil {
+			if _, err := r.HandleMessage(msgs[0].Msg); err != nil {
 				t.Fatal(err)
 			}
 
-			// Subscription should fire.
-			if len(hr.Subscriptions) != 1 {
-				t.Fatalf("expected 1 subscription update, got %d", len(hr.Subscriptions))
+			// The watch fires.
+			updates, err := watch.Notify()
+			if err != nil {
+				t.Fatal(err)
 			}
-			sub := hr.Subscriptions[0]
+			if len(updates) != 1 {
+				t.Fatalf("expected 1 subscription update, got %d", len(updates))
+			}
+			sub := updates[0]
 			if sub.ID != subID {
 				t.Errorf("subscription id = %d, want %d", sub.ID, subID)
 			}
@@ -347,7 +360,7 @@ func TestSubscriptions(t *testing.T) {
 			}
 
 			// Unsubscribe.
-			if err := r.Unsubscribe(subID); err != nil {
+			if err := watch.Unsubscribe(subID); err != nil {
 				t.Fatal(err)
 			}
 
@@ -359,12 +372,15 @@ func TestSubscriptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			hr, err = r.HandleMessage(msgs[0].Msg)
+			if _, err := r.HandleMessage(msgs[0].Msg); err != nil {
+				t.Fatal(err)
+			}
+			updates, err = watch.Notify()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(hr.Subscriptions) != 0 {
-				t.Errorf("expected 0 subscription updates after unsubscribe, got %d", len(hr.Subscriptions))
+			if len(updates) != 0 {
+				t.Errorf("expected 0 subscription updates after unsubscribe, got %d", len(updates))
 			}
 
 		})
@@ -614,7 +630,8 @@ func TestMasterExecWithFlushCallback(t *testing.T) {
 	}
 }
 
-func TestPeerSubscribe(t *testing.T) {
+// A QueryWatch over a peer's database sees the tables the remote peer owns.
+func TestQueryWatchAfterPeerApplies(t *testing.T) {
 	for _, sqldeep := range []bool{false, true} {
 		query := "SELECT id, val FROM t1 ORDER BY id"
 		if sqldeep {
@@ -653,11 +670,17 @@ func TestPeerSubscribe(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Subscribe on client after handshake (t1 is owned by server).
-			subID, err := client.Subscribe(query)
+			// Watch on the client after the handshake (t1 is owned by server).
+			watch, err := NewQueryWatch(cDB)
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer watch.Close()
+			first, err := watch.Subscribe(query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			subID := first.ID
 
 			// Insert on server's t1, flush, apply on client.
 			if err := sDB.Exec("INSERT INTO t1 VALUES (1, 'x')"); err != nil {
@@ -670,11 +693,13 @@ func TestPeerSubscribe(t *testing.T) {
 
 			var gotSubs []QueryResult
 			for _, om := range sMsgs {
-				hr, err := client.HandleMessage(om.Msg)
-				if err != nil {
+				if _, err := client.HandleMessage(om.Msg); err != nil {
 					t.Fatal(err)
 				}
-				gotSubs = append(gotSubs, hr.Subscriptions...)
+			}
+			gotSubs, err = watch.Notify()
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			if len(gotSubs) != 1 {
@@ -692,7 +717,7 @@ func TestPeerSubscribe(t *testing.T) {
 			}
 
 			// Unsubscribe.
-			if err := client.Unsubscribe(subID); err != nil {
+			if err := watch.Unsubscribe(subID); err != nil {
 				t.Fatal(err)
 			}
 
@@ -705,13 +730,16 @@ func TestPeerSubscribe(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, om := range sMsgs {
-				hr, err := client.HandleMessage(om.Msg)
-				if err != nil {
+				if _, err := client.HandleMessage(om.Msg); err != nil {
 					t.Fatal(err)
 				}
-				if len(hr.Subscriptions) != 0 {
-					t.Errorf("expected 0 subscription updates after unsubscribe, got %d", len(hr.Subscriptions))
-				}
+			}
+			gotSubs, err = watch.Notify()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gotSubs) != 0 {
+				t.Errorf("expected 0 subscription updates after unsubscribe, got %d", len(gotSubs))
 			}
 
 		})

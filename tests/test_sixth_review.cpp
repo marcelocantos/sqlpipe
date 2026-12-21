@@ -537,10 +537,12 @@ TEST_CASE("round nine: replica delivers healthy subscriptions when another query
     Master master(m.db);
     MasterView view(master);
     Replica replica(r.db);
-    const auto healthy = replica.subscribe(kLookup);
-    const auto broken = replica.subscribe(bad_query);
+    QueryWatch watch(r.db);
+    const auto healthy = watch.subscribe(kLookup);
+    const auto broken = watch.subscribe(bad_query);
     CHECK(pump(view, replica, replica.converge()).empty());
     REQUIRE(replica.state() == Replica::State::Live);
+    watch.notify({});  // the initial results
 
     auto apply = [&](const char* sql, bool batched, bool fails, bool good) {
         m.exec(sql);
@@ -549,16 +551,19 @@ TEST_CASE("round nine: replica delivers healthy subscriptions when another query
         auto msg = wire(outbound.front().msg);
         auto out = batched ? replica.handle_messages(std::span<const Message>(&msg, 1))
                            : replica.handle_message(msg);
-        CHECK(out.subscription_failures.size() == (fails ? 1 : 0));
         CHECK_FALSE(out.changes.empty());
+        std::set<std::string> tables;
+        for (const auto& ev : out.changes) tables.insert(ev.table);
+        auto told = watch.notify(tables);
+        CHECK(watch.failures().size() == (fails ? 1 : 0));
         if (fails) {
-            REQUIRE(out.subscription_failures.size() == 1);
-            CHECK(out.subscription_failures.front().id == broken);
-            CHECK(out.subscription_failures.front().message.find("malformed JSON") != std::string::npos);
+            REQUIRE(watch.failures().size() == 1);
+            CHECK(watch.failures().front().id == broken);
+            CHECK(watch.failures().front().message.find("malformed JSON") != std::string::npos);
         }
-        REQUIRE(out.subscriptions.size() == 1);
-        CHECK(out.subscriptions.front().id == (good ? healthy : broken));
-        CHECK(out.subscriptions.front().rows == query(m.db, good ? kLookup : bad_query).rows);
+        REQUIRE(told.size() == 1);
+        CHECK(told.front().id == (good ? healthy : broken));
+        CHECK(told.front().rows == query(m.db, good ? kLookup : bad_query).rows);
     };
     apply("UPDATE t SET v = 2; UPDATE u SET doc = 'not json'", true, true, true);
     apply("UPDATE t SET v = 3", false, false, true);
@@ -749,10 +754,8 @@ TEST_CASE("sixth review: a table named as a pragma's table form hides no catalog
         m.exec("INSERT INTO p VALUES(1); INSERT INTO t VALUES(1, 1, 'a'), (2, 1, 'b')");
         Master master(m.db);
         MasterView view(master);
-        ReplicaConfig config;
-        config.scope_from_subscriptions = true;
-        Replica replica(r.db, config);
-        replica.subscribe("SELECT id, v FROM t WHERE id = 1");
+        Replica replica(r.db);
+        replica.set_scope_queries({"SELECT id, v FROM t WHERE id = 1"});
         auto to_master = replica.converge();
         REQUIRE(replica.scope());
         // One table, narrowed to the row: {"tables":[{"table":"t",...id = 1}]}.
@@ -794,9 +797,8 @@ TEST_CASE("sixth review: a derived scope names only tables the replica replicate
             MasterView view(master);
             ReplicaConfig config;
             config.table_filter = std::set<std::string>{"t"};
-            config.scope_from_subscriptions = true;
             Replica replica(r.db, config);
-            REQUIRE_NOTHROW(replica.subscribe(q.sql));
+            REQUIRE_NOTHROW(replica.set_scope_queries({q.sql}));
             auto to_master = replica.converge();
             REQUIRE(replica.scope());
             for (const auto& table : replica.scope()->tables) CHECK(table.table == "t");
@@ -808,21 +810,23 @@ TEST_CASE("sixth review: a derived scope names only tables the replica replicate
     }
 }
 
-TEST_CASE("sixth review: a subscribe whose scope cannot be derived registers nothing") {
+TEST_CASE("sixth review: a query whose scope cannot be derived changes nothing") {
     // No filter, and a table that cannot be replicated arrives after the
     // replica was made: what the replica replicates cannot be said.
     DB r;
     r.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)");
-    ReplicaConfig config;
-    config.scope_from_subscriptions = true;
-    Replica replica(r.db, config);
-    replica.subscribe("SELECT id FROM t");
+    Replica replica(r.db);
+    replica.set_scope_queries({"SELECT id FROM t"});
     r.exec("CREATE TABLE odd(k TEXT PRIMARY KEY)");
-    CHECK_THROWS_AS(replica.subscribe("SELECT id FROM t WHERE randomblob(1) IS NOT NULL"), Error);
-    CHECK(replica.subscription_count() == 1);
+    CHECK_THROWS_AS(replica.set_scope_queries(
+        {"SELECT id FROM t", "SELECT id FROM t WHERE randomblob(1) IS NOT NULL"}), Error);
     r.exec("DROP TABLE odd");
-    CHECK_NOTHROW(replica.subscribe("SELECT id FROM t WHERE randomblob(1) IS NOT NULL"));
-    CHECK(replica.subscription_count() == 2);
+    // The list before it still holds: one query, its table.
+    replica.converge();
+    REQUIRE(replica.scope());
+    CHECK(replica.scope()->tables.size() == 1);
+    CHECK_NOTHROW(replica.set_scope_queries(
+        {"SELECT id FROM t", "SELECT id FROM t WHERE randomblob(1) IS NOT NULL"}));
 }
 
 TEST_CASE("sixth review: a scope derived inside a transaction is derived again") {
@@ -830,11 +834,9 @@ TEST_CASE("sixth review: a scope derived inside a transaction is derived again")
     // was rolled back, and the next schema has its number.
     DB r;
     r.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)");
-    ReplicaConfig config;
-    config.scope_from_subscriptions = true;
-    Replica replica(r.db, config);
+    Replica replica(r.db);
     r.exec("BEGIN; ALTER TABLE t ADD COLUMN ghost INTEGER");
-    replica.subscribe("SELECT id FROM t WHERE ghost = 1");
+    replica.set_scope_queries({"SELECT id FROM t WHERE ghost = 1"});
     r.exec("ROLLBACK; ALTER TABLE t ADD COLUMN real INTEGER");
     replica.converge();
     REQUIRE(replica.scope());

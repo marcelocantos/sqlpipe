@@ -889,6 +889,17 @@ func (d *decoder) u32() uint32 {
 	return v
 }
 func (d *decoder) i32() int32 { return int32(d.u32()) }
+
+// op reads a ChangeEvent's op. A byte this decoder does not know is an
+// error, not an event to pass on: a buffer from a newer library must not
+// be read as if its events meant what the old ones did.
+func (d *decoder) op() OpType {
+	b := OpType(d.u8())
+	if d.err == nil && !b.valid() {
+		d.err = errorf(ErrProtocol, "handle result: unknown change op %d", uint8(b))
+	}
+	return b
+}
 func (d *decoder) u64() uint64 {
 	if !d.need(8) {
 		return 0
@@ -957,7 +968,7 @@ func (d *decoder) value() Value {
 func decodeChangeEvent(data []byte) ChangeEvent {
 	d := &decoder{data: data}
 	table := d.str()
-	op := OpType(d.u8())
+	op := d.op()
 	ncols := d.u32()
 	pkFlags := make([]bool, ncols)
 	for i := uint32(0); i < ncols; i++ {
@@ -1053,7 +1064,7 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 	var changes []ChangeEvent
 	for i := uint32(0); i < changeCount; i++ {
 		table := d.str()
-		op := OpType(d.u8())
+		op := d.op()
 		ncols := d.u32()
 		pkFlags := make([]bool, ncols)
 		for j := uint32(0); j < ncols; j++ {
@@ -1075,18 +1086,11 @@ func decodeHandleResultBytes(data []byte) (HandleResult, error) {
 		})
 	}
 
-	// Subscriptions.
-	subCount := d.u32()
-	var subs []QueryResult
-	for i := uint32(0); i < subCount; i++ {
-		subs = append(subs, decodeQueryResult(d))
-	}
-	failures := decodeQueryFailures(d)
 	if d.err != nil {
 		return HandleResult{}, d.err
 	}
 
-	return HandleResult{Messages: msgs, Changes: changes, Subscriptions: subs, SubscriptionFailures: failures}, nil
+	return HandleResult{Messages: msgs, Changes: changes}, nil
 }
 
 // decodePeerHandleResult decodes the binary PeerHandleResult encoding.
@@ -1122,7 +1126,7 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 	var changes []ChangeEvent
 	for i := uint32(0); i < changeCount; i++ {
 		table := d.str()
-		op := OpType(d.u8())
+		op := d.op()
 		ncols := d.u32()
 		pkFlags := make([]bool, ncols)
 		for j := uint32(0); j < ncols; j++ {
@@ -1144,18 +1148,11 @@ func decodePeerHandleResult(buf C.sqlpipe_buf) (PeerHandleResult, error) {
 		})
 	}
 
-	// Subscriptions.
-	subCount := d.u32()
-	var subs []QueryResult
-	for i := uint32(0); i < subCount; i++ {
-		subs = append(subs, decodeQueryResult(d))
-	}
-	failures := decodeQueryFailures(d)
 	if d.err != nil {
 		return PeerHandleResult{}, d.err
 	}
 
-	return PeerHandleResult{Messages: msgs, Changes: changes, Subscriptions: subs, SubscriptionFailures: failures}, nil
+	return PeerHandleResult{Messages: msgs, Changes: changes}, nil
 }
 
 // ── Callback handle management ──────────────────────────────────
@@ -1407,9 +1404,6 @@ func NewReplica(db *Database, config ReplicaConfig) (*Replica, error) {
 	}
 	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
 	cfg.protocol_version = C.uint32_t(config.ProtocolVersion)
-	if config.ScopeFromSubscriptions {
-		cfg.scope_from_subscriptions = 1
-	}
 
 	origin, freeOrigin := originToC(config.Origin, config.OriginColumns)
 	defer freeOrigin()
@@ -1482,8 +1476,8 @@ func (r *Replica) HandleMessage(msg Message) (HandleResult, error) {
 	return decodeHandleResult(buf)
 }
 
-// HandleMessages processes multiple messages, deferring subscription
-// evaluation until all are applied.
+// HandleMessages processes multiple messages and returns one result: the
+// messages to send and the changes of all of them, in order.
 func (r *Replica) HandleMessages(msgs []Message) (HandleResult, error) {
 	// Encode as [u32 count][msg1][msg2]...
 	var enc []byte
@@ -1500,30 +1494,6 @@ func (r *Replica) HandleMessages(msgs []Message) (HandleResult, error) {
 		return HandleResult{}, err
 	}
 	return decodeHandleResult(buf)
-}
-
-// Subscribe registers a query subscription. Returns the subscription ID.
-// Results arrive via HandleResult.Subscriptions — subscribe does not
-// evaluate the query. Before Live state, evaluation is deferred until
-// sync completes. After Live, the subscription is evaluated on the next
-// HandleMessage call.
-func (r *Replica) Subscribe(sql string) (SubscriptionID, error) {
-	tsql, err := transpile(sql)
-	if err != nil {
-		return 0, err
-	}
-	csql := C.CString(tsql)
-	defer C.free(unsafe.Pointer(csql))
-	var id C.uint64_t
-	if err := convertError(C.sqlpipe_replica_subscribe(r.ptr, csql, &id)); err != nil {
-		return 0, err
-	}
-	return SubscriptionID(id), nil
-}
-
-// Unsubscribe removes a subscription.
-func (r *Replica) Unsubscribe(id SubscriptionID) error {
-	return convertError(C.sqlpipe_replica_unsubscribe(r.ptr, C.uint64_t(id)))
 }
 
 // Reset returns to Init state for reconnection. It rolls back a
@@ -1553,7 +1523,7 @@ func (r *Replica) SchemaVersion() (SchemaVersion, error) {
 }
 
 // BeginPrediction opens a SAVEPOINT sandbox for optimistic local truth.
-// Subscriptions fire on predicted rows. Only one prediction at a time.
+// A QueryWatch notified meanwhile sees the predicted rows. Only one prediction at a time.
 func (r *Replica) BeginPrediction() error {
 	return convertError(C.sqlpipe_replica_begin_prediction(r.ptr))
 }
@@ -1677,27 +1647,6 @@ func (p *Peer) Flush() ([]PeerOutMessage, error) {
 		return nil, err
 	}
 	return decodePeerMessages(buf)
-}
-
-// Subscribe registers a query on the peer's replica side. Returns the
-// subscription ID. Results arrive via PeerHandleResult.Subscriptions.
-func (p *Peer) Subscribe(sql string) (SubscriptionID, error) {
-	tsql, err := transpile(sql)
-	if err != nil {
-		return 0, err
-	}
-	csql := C.CString(tsql)
-	defer C.free(unsafe.Pointer(csql))
-	var id C.uint64_t
-	if err := convertError(C.sqlpipe_peer_subscribe(p.ptr, csql, &id)); err != nil {
-		return 0, err
-	}
-	return SubscriptionID(id), nil
-}
-
-// Unsubscribe removes a subscription from the peer's replica side.
-func (p *Peer) Unsubscribe(id SubscriptionID) error {
-	return convertError(C.sqlpipe_peer_unsubscribe(p.ptr, C.uint64_t(id)))
 }
 
 // HandleMessage processes an incoming PeerMessage.

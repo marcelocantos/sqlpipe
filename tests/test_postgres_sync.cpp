@@ -158,9 +158,6 @@ HandleResult deliver(const std::vector<OutMessage>& msgs, Replica& handler) {
                                r.messages.begin(), r.messages.end());
         result.changes.insert(result.changes.end(),
                               r.changes.begin(), r.changes.end());
-        result.subscriptions.insert(result.subscriptions.end(),
-                                    r.subscriptions.begin(),
-                                    r.subscriptions.end());
     }
     return result;
 }
@@ -220,7 +217,6 @@ TEST_CASE("postgres stale DiffReady reports an interrupted round (T52)") {
             auto result = batch ? replica.handle_messages(stale)
                                 : replica.handle_message(stale.front());
             CHECK(result.changes.empty());
-            CHECK(result.subscriptions.empty());
             CHECK(replica.current_seq() == 2);
             CHECK(target.scalar("SELECT name FROM items WHERE id = 1") == "current");
             CHECK(target.count("items") == 2);
@@ -344,6 +340,42 @@ TEST_CASE("postgres live insert/update/delete (T34.3)") {
     master.exec("DELETE FROM items WHERE id = 1");
     deliver(master.flush(), replica);
     CHECK(replica_db.count("items") == 0);
+}
+
+TEST_CASE("postgres: a batch announces each message's tables once") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kItems);
+    replica_db.exec(kItems);
+
+    Master master(master_db.conn);
+    std::size_t announced = 0;
+    ReplicaConfig config;
+    config.on_changes = [&](const std::set<std::string>& tables) {
+        ++announced;
+        CHECK(tables == std::set<std::string>{"items"});
+    };
+    Replica replica(replica_db.conn, config);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    announced = 0;
+
+    std::vector<Message> batch;
+    for (int id = 1; id <= 2; ++id) {
+        master.exec(("INSERT INTO items (id, name, qty) VALUES (" + std::to_string(id) +
+                     ", 'x', 1)").c_str());
+        for (const auto& out : master.flush()) batch.push_back(out.msg);
+    }
+    REQUIRE(batch.size() == 2);
+    auto result = replica.handle_messages(batch);
+    CHECK(result.changes.size() == 2);
+    // Once per message that changed rows: the batch is not announced again
+    // on top of them.
+    CHECK(announced == 2);
 }
 
 TEST_CASE("postgres diff sync after disconnect (T34.3)") {
@@ -754,25 +786,34 @@ TEST_CASE("postgres: a replica's subscribers are told of the table that changed,
     Replica replica(replica_db.conn);
     handshake(master, replica);
     REQUIRE(replica.state() == Replica::State::Live);
-    auto quoted = replica.subscribe("SELECT id FROM \"Users\" ORDER BY id");
-    auto lower = replica.subscribe("SELECT id FROM users ORDER BY id");
-    auto bare = replica.subscribe("SELECT id FROM USERS ORDER BY id");
-
-    master.exec("INSERT INTO users (id, name) VALUES (1, 'a')");
-    auto first = deliver(master.flush(), replica).subscriptions;
+    QueryWatch watch(replica_db.conn);
+    auto quoted = watch.subscribe("SELECT id FROM \"Users\" ORDER BY id");
+    auto lower = watch.subscribe("SELECT id FROM users ORDER BY id");
+    auto bare = watch.subscribe("SELECT id FROM USERS ORDER BY id");
+    // What the watch tells of the tables a delivery changed.
+    auto told_of = [&](const HandleResult& hr) {
+        std::set<std::string> tables;
+        for (const auto& ev : hr.changes) tables.insert(ev.table);
+        return watch.notify(tables);
+    };
     std::set<SubscriptionId> got;
-    for (const auto& r : first) got.insert(r.id);
-    // The first notify also gives each new subscription its first result.
+    // Each new subscription's first result comes with the first notify.
+    for (const auto& r : watch.notify(std::set<std::string>{})) got.insert(r.id);
     CHECK(got == std::set<SubscriptionId>{quoted, lower, bare});
 
+    master.exec("INSERT INTO users (id, name) VALUES (1, 'a')");
+    got.clear();
+    for (const auto& r : told_of(deliver(master.flush(), replica))) got.insert(r.id);
+    CHECK(got == std::set<SubscriptionId>{lower, bare});
+
     master.exec("INSERT INTO \"Users\" (id, name) VALUES (5, 'q')");
-    auto second = deliver(master.flush(), replica).subscriptions;
+    auto second = told_of(deliver(master.flush(), replica));
     REQUIRE(second.size() == 1);
     CHECK(second[0].id == quoted);
 
     master.exec("INSERT INTO users (id, name) VALUES (2, 'b')");
     got.clear();
-    for (const auto& r : deliver(master.flush(), replica).subscriptions) got.insert(r.id);
+    for (const auto& r : told_of(deliver(master.flush(), replica))) got.insert(r.id);
     CHECK(got == std::set<SubscriptionId>{lower, bare});
 }
 

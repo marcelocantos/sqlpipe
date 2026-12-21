@@ -178,19 +178,22 @@ type QueryFailure struct {
 }
 
 // HandleResult is the return type for Replica.HandleMessage.
+//
+// Changes is what the call changed that a query can see: row changes
+// applied, and a table whose shape changed (OpSchema; a replica that adopts
+// a schema writes no row, but SELECT * over the table now returns another
+// column). Empty means nothing a query reads is different. The rule for a
+// QueryWatch is one line: call Notify when len(Changes) > 0.
 type HandleResult struct {
-	Messages             []OutMessage
-	Changes              []ChangeEvent
-	Subscriptions        []QueryResult
-	SubscriptionFailures []QueryFailure
+	Messages []OutMessage
+	Changes  []ChangeEvent
 }
 
-// PeerHandleResult is the return type for Peer.HandleMessage.
+// PeerHandleResult is the return type for Peer.HandleMessage. Changes is
+// as for HandleResult.
 type PeerHandleResult struct {
-	Messages             []PeerOutMessage
-	Changes              []ChangeEvent
-	Subscriptions        []QueryResult
-	SubscriptionFailures []QueryFailure
+	Messages []PeerOutMessage
+	Changes  []ChangeEvent
 }
 
 // Config structs.
@@ -215,7 +218,12 @@ type MasterConfig struct {
 	// or Peer on the same connection. When that call runs under a
 	// transport Link's OwnerLock, the lock is held: do not take it here,
 	// or the goroutine deadlocks. A write OnFlush makes through this
-	// Master goes out in its next changeset, not in a nested OnFlush.
+	// Master goes out in its next changeset, not in a nested OnFlush. If
+	// OnFlush opens a transaction and returns inside it, Masters on the
+	// connection not yet delivered wait until it ends. SQLite keeps one
+	// commit hook per connection and sqlpipe sets it here: a hook the
+	// application set before is replaced (logged at LogWarn), and one it
+	// sets afterwards stays and silences OnFlush.
 	OnFlush FlushCallback
 	// Origin says which rows this database writes: OriginFixed or
 	// OriginGranted. The Master then publishes only those, and Flush (or
@@ -259,11 +267,6 @@ type ReplicaConfig struct {
 	// Drafting or Committed. Drain with EndPrediction (preferred).
 	// Default false: next HandleMessage auto-clears a committed prediction.
 	QueueWhilePredicting bool
-	// ScopeFromSubscriptions keeps the replica's scope equal to what its
-	// subscriptions read: each Converge asks for the union of ScopeOfQuery
-	// over the queries subscribed then. Serve the replica through a
-	// MasterView. SQLite engine only.
-	ScopeFromSubscriptions bool
 	// SchemaPolicy says what to do about a schema mismatch when
 	// OnSchemaMismatch is nil. The zero value refuses.
 	SchemaPolicy SchemaPolicy

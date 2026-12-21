@@ -101,16 +101,22 @@ final class QuickStartTests: XCTestCase {
         let peer = try SyncPeer(dbPath: ":memory:", ownedTables: ["drafts"])
         try peer.execute(schema)
 
+        // Subscribe on the database, not the channel: the watch sees what
+        // this peer writes and what it replicates, however it arrives.
+        let watch = try QueryWatch(peer: peer)
+        _ = try watch.subscribe("SELECT body FROM notices ORDER BY id")
+
         // Transport is yours: `send` writes bytes to the other peer, and
         // whatever arrives from it goes to `receive`.
-        func receive(_ data: Data) {
+        func receive(_ data: Data) throws {
             let result = peer.handleMessage(data)
             if let response = result.response { send(response) }
-            for update in result.subscriptions { seen = update.rows }
+            if result.hasChanges {
+                for update in try watch.notify() { seen = update.rows }
+            }
         }
 
         if let hello = peer.start() { send(hello) }  // on connect
-        _ = try peer.subscribe("SELECT body FROM notices ORDER BY id")
 
         // Write to a table this peer owns, then flush to send the change.
         try peer.execute("INSERT INTO drafts VALUES (1, 'hello')")
@@ -124,7 +130,7 @@ final class QuickStartTests: XCTestCase {
                 outbox = []
                 for data in batch {
                     let reply = server.receive(data)
-                    if !reply.isEmpty { receive(reply) }
+                    if !reply.isEmpty { try! receive(reply) }
                 }
             }
             XCTFail("the exchange did not quiesce")
@@ -137,7 +143,7 @@ final class QuickStartTests: XCTestCase {
 
         // The server writes to a table it owns; the subscription sees it.
         server.execute("INSERT INTO notices VALUES (1, 'welcome')")
-        receive(server.flush())
+        try receive(server.flush())
         XCTAssertEqual(seen, [[.text("welcome")]])
         peer.close()
     }

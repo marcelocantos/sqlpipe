@@ -10,6 +10,7 @@
 #include <sqlite3.h>
 
 #include <memory>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -56,6 +57,12 @@ struct DB {
     }
 };
 
+std::set<std::string> changed_tables(const HandleResult& hr) {
+    std::set<std::string> tables;
+    for (const auto& ev : hr.changes) tables.insert(ev.table);
+    return tables;
+}
+
 const char* kSchema = "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)";
 
 struct Setup {
@@ -101,9 +108,6 @@ struct Setup {
                                      hr.messages.begin(), hr.messages.end());
             combined.changes.insert(combined.changes.end(),
                                     hr.changes.begin(), hr.changes.end());
-            combined.subscriptions.insert(combined.subscriptions.end(),
-                                          hr.subscriptions.begin(),
-                                          hr.subscriptions.end());
         }
         return combined;
     }
@@ -121,9 +125,6 @@ struct Setup {
                                      hr.messages.begin(), hr.messages.end());
             combined.changes.insert(combined.changes.end(),
                                     hr.changes.begin(), hr.changes.end());
-            combined.subscriptions.insert(combined.subscriptions.end(),
-                                          hr.subscriptions.begin(),
-                                          hr.subscriptions.end());
         }
         return combined;
     }
@@ -421,18 +422,20 @@ TEST_CASE("prediction queue: remote updates while predicting leave paint intact"
 
 TEST_CASE("prediction queue: subscriptions fire on drain not while queued") {
     Setup s;
-    auto sub = s.replica->subscribe("SELECT id, val FROM t1 ORDER BY id");
+    QueryWatch watch(s.replica_db.db);
+    auto sub = watch.subscribe("SELECT id, val FROM t1 ORDER BY id");
+    watch.notify({});  // initial result
 
     s.predict_insert_and_commit(1, "p");
-    // Local prediction may or may not notify via subscribe path (subscribe
-    // results arrive on handle_message). Queue a server insert.
+    // Queue a server insert: nothing is applied, so nothing to notify.
     auto queued = s.server_insert(2, "s");
-    CHECK(queued.subscriptions.empty());
+    CHECK(queued.changes.empty());
+    CHECK(watch.notify(changed_tables(queued)).empty());
 
     auto end = s.replica->end_prediction();
     // Drain applied server row; subscription should re-evaluate.
     bool saw_sub = false;
-    for (const auto& q : end.subscriptions) {
+    for (const auto& q : watch.notify(changed_tables(end))) {
         if (q.id == sub) {
             saw_sub = true;
             // After drain: prediction rolled back, only server row 2 unless
@@ -445,7 +448,9 @@ TEST_CASE("prediction queue: subscriptions fire on drain not while queued") {
 
 TEST_CASE("prediction queue: subscription sees full truth after multi-drain") {
     Setup s;
-    auto sub = s.replica->subscribe("SELECT COUNT(*) FROM t1");
+    QueryWatch watch(s.replica_db.db);
+    auto sub = watch.subscribe("SELECT COUNT(*) FROM t1");
+    watch.notify({});  // initial result
 
     s.predict_insert_and_commit(1, "a");
     s.server_insert(1, "a");
@@ -456,7 +461,7 @@ TEST_CASE("prediction queue: subscription sees full truth after multi-drain") {
     CHECK(s.replica_db.count("t1") == 3);
 
     bool saw = false;
-    for (const auto& q : end.subscriptions) {
+    for (const auto& q : watch.notify(changed_tables(end))) {
         if (q.id == sub) {
             saw = true;
             REQUIRE(!q.rows.empty());

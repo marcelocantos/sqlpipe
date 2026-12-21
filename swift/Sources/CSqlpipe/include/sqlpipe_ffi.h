@@ -127,9 +127,6 @@ inline Buf encode_handle_result(const sqlpipe::HandleResult& hr) {
     }
     put_u32(b, static_cast<uint32_t>(hr.changes.size()));
     for (auto& ce : hr.changes) encode_change_event(b, ce);
-    put_u32(b, static_cast<uint32_t>(hr.subscriptions.size()));
-    for (auto& qr : hr.subscriptions) encode_query_result(b, qr);
-    encode_query_failures(b, hr.subscription_failures);
     return b;
 }
 
@@ -144,9 +141,6 @@ inline Buf encode_peer_handle_result(const sqlpipe::PeerHandleResult& phr) {
     }
     put_u32(b, static_cast<uint32_t>(phr.changes.size()));
     for (auto& ce : phr.changes) encode_change_event(b, ce);
-    put_u32(b, static_cast<uint32_t>(phr.subscriptions.size()));
-    for (auto& qr : phr.subscriptions) encode_query_result(b, qr);
-    encode_query_failures(b, phr.subscription_failures);
     return b;
 }
 

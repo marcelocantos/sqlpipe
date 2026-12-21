@@ -1804,3 +1804,151 @@ TEST_CASE("origins: a refusal names how many rows, and the first few") {
     CHECK(has(error, "and 2 more"));
     CHECK(has(error, "another version of the row held here (key 102"));
 }
+
+// ── With what a result reports (🎯T153) ──────────────────────────────
+
+namespace {
+
+/// What a channel told the application, by result and by on_changes.
+struct Told {
+    std::vector<ChangeEvent> events;
+    std::vector<std::set<std::string>> tables;
+
+    ReplicaConfig config(ReplicaConfig rc) {
+        rc.on_changes = [this](const std::set<std::string>& t) { tables.push_back(t); };
+        return rc;
+    }
+    void round(Replica& r, MasterView& v) {
+        drive(r, v, r.converge());
+    }
+    void drive(Replica& r, MasterView& v, std::vector<OutMessage> to_master) {
+        for (int guard = 0; !to_master.empty() && guard < 100; ++guard) {
+            std::vector<OutMessage> next;
+            for (const auto& m : to_master) {
+                for (const auto& reply : v.handle_message(m.msg)) take(r, reply.msg, next);
+            }
+            to_master = std::move(next);
+        }
+    }
+    void take(Replica& r, const Message& m, std::vector<OutMessage>& next) {
+        auto hr = r.handle_message(m);
+        events.insert(events.end(), hr.changes.begin(), hr.changes.end());
+        next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+    }
+    std::string said() const {
+        std::string out;
+        for (const auto& ev : events) {
+            out += ev.table + (ev.op == OpType::Schema ? ":schema;" : ":row;");
+        }
+        return out;
+    }
+    void clear() { events.clear(); tables.clear(); }
+};
+
+} // namespace
+
+TEST_CASE("origins: a refused round reports nothing, and what follows reports only itself") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3'), (102, 'pippa', 'zoom', '1')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    Told told;
+    auto down = pad.replica(told.config(channel("down", Origin::except("fold"), kDown)));
+    told.round(down, back);
+    REQUIRE(told.said() == "pad_state:row;pad_state:row;");
+    int fired = 0;
+    auto sub = pad.subscribe("SELECT * FROM pad_state", [&](const QueryResult&) { ++fired; });
+    pad.exec("UPDATE pad_state SET value = 'draft' WHERE id = 101");
+    told.clear();
+    fired = 0;
+
+    // The round would drop 101, change 102 and add 103; 101 may be the only
+    // copy of what it says, so none of it happens and none of it is said.
+    mac.exec("DELETE FROM pad_state WHERE id = 101; UPDATE pad_state SET value = '2' WHERE id = 102;"
+             "INSERT INTO pad_state VALUES (103, 'pippa', 'tab', '1')");
+    for (int i = 0; i < 2; ++i) {
+        CHECK(has(thrown([&] { told.round(down, back); }), "key 101"));
+        CHECK(told.said() == "");
+        CHECK(told.tables.empty());
+        CHECK(fired == 0);
+        CHECK(text(pad, "SELECT id, value FROM pad_state ORDER BY id") == "101|draft;102|1;");
+    }
+    pad.exec("DELETE FROM pad_state WHERE id = 101");
+    fired = 0;
+    told.round(down, back);
+    CHECK(told.said() == "pad_state:row;pad_state:row;");
+    CHECK(told.tables == std::vector<std::set<std::string>>{{"pad_state"}});
+    CHECK(fired == 1);
+}
+
+TEST_CASE("origins: a schema adopted on a partitioned channel is reported, and proofs hold") {
+    // The hub adds columns, one in the middle of the table; the pad adopts.
+    const std::string rebuilt =
+        "CREATE TABLE n (id INTEGER PRIMARY KEY, sqlpipe_origin_device TEXT NOT NULL, "
+        "slot TEXT NOT NULL, hue REAL DEFAULT 1, value TEXT, "
+        "UNIQUE (sqlpipe_origin_device, slot));"
+        "INSERT INTO n (id, sqlpipe_origin_device, slot, value) SELECT * FROM pad_state;"
+        "DROP TABLE pad_state; ALTER TABLE n RENAME TO pad_state;";
+    const std::string added = "ALTER TABLE pad_state ADD COLUMN hue DEFAULT 1;";
+    for (const auto& ddl : {added, rebuilt}) {
+        for (const bool live : {true, false}) {
+            for (const bool own : {false, true}) {
+                CAPTURE(ddl);
+                CAPTURE(live);
+                CAPTURE(own);
+                Database mac{":memory:", kShared}, pad{":memory:", kShared};
+                mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3'), "
+                         "(102, 'pippa', 'zoom', '1'), (103, 'pippa', 'tab', '1')");
+                Master out{mac.handle(), hub_out()};
+                MasterView back{out, {}};
+                Told told;
+                auto rc = told.config(channel("down", Origin::except("fold"), kDown));
+                rc.schema_policy = SchemaPolicy::Adopt;
+                auto down = pad.replica(rc);
+                told.round(down, back);
+                REQUIRE(down.state() == Replica::State::Live);
+                if (own) pad.exec("UPDATE pad_state SET value = 'draft' WHERE id = 103");
+                told.clear();
+
+                // With the change, before any round on the new schema.
+                mac.exec(ddl);
+                mac.exec("DELETE FROM pad_state WHERE id = 101;"
+                         "UPDATE pad_state SET value = '2' WHERE id = 102;"
+                         "DELETE FROM pad_state WHERE id = 103");
+                const auto error = thrown([&] {
+                    if (live) {
+                        std::vector<OutMessage> next;
+                        for (const auto& m : back.filter(out.flush())) told.take(down, m.msg, next);
+                        told.drive(down, back, std::move(next));
+                    } else {
+                        (void)out.flush();
+                        told.round(down, back);  // adopts, and stops in Init
+                        told.round(down, back);
+                    }
+                });
+                const auto rows = text(pad, "SELECT id, value FROM pad_state ORDER BY id");
+                std::size_t schema = 0, changed = 0;
+                for (const auto& ev : told.events) {
+                    CHECK(ev.table == "pad_state");
+                    ++(ev.op == OpType::Schema ? schema : changed);
+                }
+                CHECK(schema == 1);  // it was adopted, whatever the round did
+                CHECK(text(pad, "SELECT count(*) FROM pragma_table_info('pad_state') "
+                                "WHERE name = 'hue'") == "1;");
+                if (own) {
+                    CHECK(has(error, "key 103"));
+                    CHECK(!has(error, "key 101"));
+                    CHECK(!has(error, "key 102"));
+                    CHECK(changed == 0);
+                    CHECK(rows == "101|3;102|1;103|draft;");
+                    CHECK(told.tables == std::vector<std::set<std::string>>{{"pad_state"}});
+                } else {
+                    CHECK(error == "");
+                    CHECK(down.state() == Replica::State::Live);
+                    CHECK(changed == 3);
+                    CHECK(rows == "102|2;");
+                }
+            }
+        }
+    }
+}

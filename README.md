@@ -89,8 +89,10 @@ The full statement, with the reasons and a worked example, is in
   (`changeset_queue_size`, default 64) for fast reconnect replay without
   full diff sync
 - **Predicate-aware query subscriptions** — register SQL queries on the
-  replica; receive updated result sets only when incoming changes match
-  extracted predicates. Queries are parsed via liteparser into relational
+  database (`Database::subscribe`, or a `QueryWatch` over any handle); receive
+  updated result sets only when changes match
+  extracted predicates. There is one way to subscribe: on the database, not
+  on a channel. Queries are parsed via liteparser into relational
   algebra; predicates are propagated through equijoins and evaluated by a
   bytecode VM. Supports equality, inequality, range, IS NULL, IN, NOT IN,
   BETWEEN, and OR-of-equalities.
@@ -187,8 +189,10 @@ auto r = db.query("SELECT {id, name} FROM items WHERE qty > 5");
 ### Replication with Database
 
 `Database` integrates cleanly with `Master` and `Replica` by exposing the
-underlying `sqlite3*` handle. After applying a changeset, call
-`replica_db.notify()` to fire subscriptions.
+underlying `sqlite3*` handle. A `Replica` made on that raw handle does not
+know the `Database`: when a `HandleResult` has `changes`, call
+`replica_db.notify()` to fire subscriptions. (A replica made with
+`replica_db.replica()` fires them itself; no call.)
 
 ```cpp
 Database master_db(":memory:", schema);
@@ -204,9 +208,11 @@ auto sub = replica_db.subscribe("SELECT count(*) FROM items",
 
 // Insert on master, flush, apply on replica.
 master_db.exec("INSERT INTO items VALUES (1, 'hello')");
-for (auto& om : master.flush())           // vector<OutMessage>
-    replica.handle_message(om.msg);       // handle_message takes Message
-replica_db.notify();  // fires subscriptions registered on replica_db
+for (auto& om : master.flush()) {         // vector<OutMessage>
+    auto result = replica.handle_message(om.msg);  // takes a Message
+    if (!result.changes.empty())          // rows applied, or a schema adopted
+        replica_db.notify();  // fires subscriptions registered on replica_db
+}
 ```
 
 ### Lower-level API (Master/Replica directly)
@@ -237,8 +243,9 @@ auto msgs = master.flush();  // vector<OutMessage> — {msg, delivery}
 for (auto& om : msgs) {
     auto result = replica.handle_message(om.msg);
     // result.messages      — vector<OutMessage> to send back
-    // result.changes       — per-row ChangeEvents
-    // result.subscriptions — updated query results
+    // result.changes       — what changed that a query can see: per-row
+    //                        ChangeEvents, and OpType::Schema for a table
+    //                        whose shape changed (see Query subscriptions)
 }
 // replica_db now has the row.
 ```
@@ -359,7 +366,7 @@ module factory when the `.wasm` file is hosted somewhere else.
 Add the repository as a package dependency and use the `Sqlpipe` product:
 
 ```swift
-.package(url: "https://github.com/marcelocantos/sqlpipe", from: "0.41.0")
+.package(url: "https://github.com/marcelocantos/sqlpipe", from: "0.42.0")
 ```
 
 (0.38.0 is the first release with the manifest at the repository root.)
@@ -373,16 +380,22 @@ prediction.
 let peer = try SyncPeer(dbPath: ":memory:", ownedTables: ["drafts"])
 try peer.execute(schema)
 
+// Subscribe on the database, not the channel: the watch sees what
+// this peer writes and what it replicates, however it arrives.
+let watch = try QueryWatch(peer: peer)
+_ = try watch.subscribe("SELECT body FROM notices ORDER BY id")
+
 // Transport is yours: `send` writes bytes to the other peer, and
 // whatever arrives from it goes to `receive`.
-func receive(_ data: Data) {
+func receive(_ data: Data) throws {
     let result = peer.handleMessage(data)
     if let response = result.response { send(response) }
-    for update in result.subscriptions { seen = update.rows }
+    if result.hasChanges {
+        for update in try watch.notify() { seen = update.rows }
+    }
 }
 
 if let hello = peer.start() { send(hello) }  // on connect
-_ = try peer.subscribe("SELECT body FROM notices ORDER BY id")
 
 // Write to a table this peer owns, then flush to send the change.
 try peer.execute("INSERT INTO drafts VALUES (1, 'hello')")
@@ -561,8 +574,7 @@ struct ReplicaConfig {
 
 struct HandleResult {
     std::vector<OutMessage>   messages;       // tagged protocol responses
-    std::vector<ChangeEvent>  changes;        // row-level changes applied
-    std::vector<QueryResult>  subscriptions;  // invalidated query results
+    std::vector<ChangeEvent>  changes;        // rows applied, or a table whose shape changed (OpType::Schema); empty = nothing a query reads is different
 };
 
 class Replica {
@@ -572,8 +584,6 @@ public:
     std::vector<OutMessage> converge();                    // stateless sync
     HandleResult handle_message(const Message& msg);
     HandleResult handle_messages(std::span<const Message> msgs);  // batched
-    SubscriptionId subscribe(const std::string& sql);
-    void unsubscribe(SubscriptionId id);
     void begin_prediction();       // optimistic local update (SAVEPOINT)
     void commit_prediction();      // done editing; await end or auto-clear
     HandleResult end_prediction(); // rollback + apply queued inbound
@@ -605,7 +615,6 @@ struct PeerConfig {
 struct PeerHandleResult {
     std::vector<PeerOutMessage> messages;
     std::vector<ChangeEvent>    changes;
-    std::vector<QueryResult>    subscriptions;
 };
 
 class Peer {
@@ -614,8 +623,6 @@ public:
     std::vector<PeerOutMessage> start();   // client initiates
     std::vector<PeerOutMessage> flush();
     PeerHandleResult handle_message(const PeerMessage& msg);
-    SubscriptionId subscribe(const std::string& sql);
-    void unsubscribe(SubscriptionId id);
     void reset();
     State state() const;  // Init, Negotiating, Diffing, Live, Error
     const std::set<std::string>& owned_tables() const;
@@ -634,29 +641,46 @@ public:
     OutMessage hello();                                // send to upstream
     std::vector<OutMessage> handle_upstream(const Message& msg);
     std::vector<OutMessage> handle_downstream(const Message& msg);
-    SubscriptionId subscribe(const std::string& sql);
-    void unsubscribe(SubscriptionId id);
     void reset();
 };
 ```
 
 ### Query subscriptions
 
-Register SQL queries on the replica to receive updated results when incoming
-changes match the query's predicates:
+There is one way to subscribe: on the database. `Database::subscribe` (and
+`Database::replica()` / `Database::peer()`) covers a replica's or peer's
+incoming tables; for a raw `sqlite3*` that a `Replica`, `Peer` or `Relay`
+writes to, use a `QueryWatch` over the handle.
+
+**One rule says when to notify: when the result's `changes` is not empty.**
+It is the same in C++, C, Go (`len(Changes) > 0`), Swift (`hasChanges`) and
+TypeScript (`changes.length > 0`), and it has no case for the replica's
+state. `changes` holds every change a query can see: the rows applied
+(`Insert`, `Update`, `Delete`) and a table whose shape changed (`Schema`,
+once, in the result of the message that adopted a schema: no row is
+written, yet `SELECT *` returns another column). A message that changed
+nothing, including a resync that found nothing and left the replica Live,
+has an empty `changes`, calls `on_changes` not at all, and needs no notify:
+a callback that responds to a change by converging again sees that round
+end.
 
 ```cpp
-auto id = replica.subscribe("SELECT id, val FROM t1 WHERE val > 10 ORDER BY id");
+QueryWatch watch(db);
+auto id = watch.subscribe("SELECT id, val FROM t1 WHERE val > 10 ORDER BY id");
+watch.notify({});  // the initial result: notify({}) evaluates everything owed
 
-// After applying a changeset:
+// After handling a message: notify when changes is not empty, naming
+// the tables it touched. Rows and a schema change alike.
 auto result = replica.handle_message(changeset_msg);
-for (const auto& sub : result.subscriptions) {
-    // sub.id      — which subscription fired
-    // sub.columns — column names
-    // sub.rows    — the full updated result set
+if (!result.changes.empty()) {
+    std::set<std::string> touched;
+    for (const auto& c : result.changes) touched.insert(c.table);
+    for (const auto& r : watch.notify(touched)) {
+        // r.id — which subscription fired; r.columns, r.rows — the full result
+    }
 }
 
-replica.unsubscribe(id);
+watch.unsubscribe(id);
 ```
 
 Predicates are extracted from WHERE clauses and propagated through equijoins.
@@ -733,7 +757,7 @@ prediction*. Edge-case tests: `tests/test_prediction_queue.cpp`.
 
 ### Scoped replication (a replica that holds part of the database)
 
-A replica can hold only the rows it needs: what its subscriptions read,
+A replica can hold only the rows it needs: what a set of queries reads,
 what one user may see, or a set the server fixes. On the master, give each
 such replica a `MasterView`:
 
@@ -757,8 +781,8 @@ inside the server's limit, and stays that way as rows are written, enter
 the scope or leave it. `scope_of_query(db, sql)` derives a scope from a
 query, following inner joins on a key (`JOIN customers c ON o.customer_id
 = c.id WHERE c.region = 'EU'` holds the orders of EU customers), and
-`ReplicaConfig::scope_from_subscriptions` keeps the scope equal
-to what the replica's subscriptions read. Changing the scope needs no
+`Replica::set_scope_queries` keeps the scope equal
+to what a list of queries reads. Changing the scope needs no
 change log: the next `converge()` fetches what is now in scope and deletes
 the rest, and hashes only the tables whose scope changed. Go, Swift and
 TypeScript have the same API, and Go's `ws.Server` gives each connection
@@ -835,16 +859,16 @@ and `QueryWatch` APIs on file-backed databases.
 A query that cannot prepare raises a subscription error. A runtime
 query error, such as malformed JSON, publishes a diagnostic for that
 subscription alongside any healthy results. Read it from
-`QueryWatch::failures()` or from the Replica or Peer handle result's
-`subscription_failures`. The failed query is evaluated again when a known
+`QueryWatch::failures()`. The failed query is evaluated again when a known
 dependency or the schema changes. Its first successful result is delivered
 even if it matches the last good one. Batch-wide failures such as an
 interrupt or a failed snapshot close throw and leave every subscription owed.
 
-`Replica::subscribe` registrations survive `Replica::reset()`. They do not
-survive `Peer::reset()`, which destroys the internal replica. After
-`Peer::reset()`, call `start()` (or let `sync_handshake` do it) and
-`subscribe` again. There is no cached payload to repair by polling.
+Subscriptions live on the database or watch, so `Replica::reset()` and
+`Peer::reset()` leave them registered. A watch keeps its last result, and
+the next `notify()`, called when a result has changes as above, reports what
+changed.
+There is no cached payload to repair by polling.
 
 Initial registration dispatches every result the watch publishes. A
 registration whose first evaluation fails is removed. A callback can write
@@ -860,13 +884,13 @@ Closing a `Database` drops its subscriptions.
 
 ### Slow consumers
 
-`QueryWatch::notify`, `Database` callbacks, and `Replica::handle_message`
+`QueryWatch::notify` and `Database` callbacks
 evaluate synchronously (backpressure). The library keeps no queue of
-subscription payloads. `subscription_count()` is the registration count; it
-does not grow with writes. `prediction_queue_size()` is the separate
+subscription payloads. `Database::subscription_count()` is the registration
+count; it does not grow with writes. `prediction_queue_size()` is the separate
 prediction hold, and it is zero unless `queue_while_predicting` is set.
 
-`Replica::handle_messages` applies a burst and evaluates once, so
+`Replica::handle_messages` applies a burst and notifies once, so
 intermediate results are omitted and the payload is the latest committed
 query result. Withholding messages in the caller's own transport buffer is
 the caller's bound, not a sqlpipe queue.
@@ -886,7 +910,7 @@ closure matches a direct query`), query prepare failure
 (`ErrorCode::QueryFailed`) and query-local `sqlite3_step` failure
 (diagnostic without partial rows, hash invalidated, repair delivers even
 if the original rows are restored), slow-consumer coalescing, cancellation,
-database close, and explicit peer resubscribe.
+database close, and a watch's registrations surviving a reset.
 Expected rows come from a replay of the committed write log. Expected
 payloads come from a direct query.
 
