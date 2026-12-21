@@ -4,9 +4,9 @@
 package sqlpipe
 
 const (
-	Version      = "0.40.0"
+	Version      = "0.41.0"
 	VersionMajor = 0
-	VersionMinor = 40
+	VersionMinor = 41
 	VersionPatch = 0
 )
 

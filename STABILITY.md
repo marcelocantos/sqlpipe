@@ -28,9 +28,44 @@ API surface complexity:
 
 The clock starts from the last breaking change to the interaction surface.
 
-Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
-(2026-12-12). What an existing caller has to change:
+Current surface: over 100 items → 4 months. Last breaking change: v0.41.0
+(2026-12-21). What an existing caller has to change (since v0.38.0):
 
+- Channels on one database are held to rules a database that has one
+  incoming and one outgoing channel never met (SQLite connections only;
+  nothing is checked on the Postgres engine). Each refusal is an `Error`
+  of kind `InvalidState` at the call that makes the channel, naming the
+  key or table:
+  - A `seq_key` is held by one channel on a connection. A Master and a
+    Replica share the default `"seq"`, so a database that carries both
+    must give one a key of its own (`MasterConfig::seq_key`,
+    `ReplicaConfig::seq_key`; Go `SeqKey`). A Master restarted on the
+    same key and `table_filter` shares it, as does a Replica made again
+    on the same key and tables.
+  - A table is written by at most one incoming channel. Two Replicas on a
+    connection whose `table_filter` tables overlap are refused; give each
+    its own `table_filter`. A Peer's incoming side is a Replica on
+    `"replica_seq"` filtered to the remote peer's tables, so it counts.
+  - A Replica with no `table_filter` writes every table, including ones
+    made later, so it is the only Replica on its connection. A second
+    incoming channel next to an unfiltered Replica is refused: give the
+    first a `table_filter`.
+- Every auto-flushing Master on a connection delivers after every commit
+  on it, not only after its own `exec()`. `on_flush` (Go `OnFlush`) may
+  therefore run inside another Master's `exec()`, `Database::exec()`, or
+  a Replica's or Peer's apply, and under a transport `Link`'s `OwnerLock`
+  that lock is held: take no lock `on_flush` shares with those calls. A
+  failure in it is rethrown by an `exec()` and logged from a Replica's
+  call. SQLite keeps one commit hook per connection and sqlpipe sets it
+  while any auto-flushing Master is on the connection, so a commit hook
+  the application set earlier is replaced (logged at `Warn`).
+- A log callback that throws no longer reaches the caller: sqlpipe logs
+  from places that cannot let an exception through, so the line is lost.
+  A conflict callback that throws aborts and rolls back the apply, and
+  its exception reaches the caller once SQLite has returned.
+- `Database::subscribe` fires for a change from any channel made through
+  `replica()` or `peer()` and for local writes, over any mix of tables;
+  per-channel `subscribe` still runs only for that channel's changes.
 - A replica refuses a schema mismatch by default (`SchemaPolicy::Refuse`);
   adopting the master's schema is opt-in (`SchemaPolicy::Adopt`).
 - A master's sequence is no longer a count of changesets. It takes a number
@@ -324,19 +359,19 @@ Current surface: over 100 items → 4 months. Last breaking change: v0.38.0
 - Wasm: `sqlpipe_replica_new` and `sqlpipe_peer_new` in the shim gained
   parameters.
 
-Eligible: 2027-04-12.
+Eligible: 2027-04-21.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.40.0. Items annotated with stability assessments.
+Snapshot as of v0.41.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.40.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.41.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
-| `SQLPIPE_VERSION_MINOR` | `40` | **Stable** |
+| `SQLPIPE_VERSION_MINOR` | `41` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
 | `SQLDEEP_VERSION` | `"0.23.0"` | **Stable** (bundled) |
 | `SQLIFT_VERSION` | `"0.19.0"` | **Stable** (bundled) |

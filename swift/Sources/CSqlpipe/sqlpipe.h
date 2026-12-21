@@ -4,9 +4,9 @@
 // Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md)
 #pragma once
 
-#define SQLPIPE_VERSION       "0.40.0"
+#define SQLPIPE_VERSION       "0.41.0"
 #define SQLPIPE_VERSION_MAJOR 0
-#define SQLPIPE_VERSION_MINOR 40
+#define SQLPIPE_VERSION_MINOR 41
 #define SQLPIPE_VERSION_PATCH 0
 
 // ── Bundled: sqldeep (query transpiler) ─────────────────────────
