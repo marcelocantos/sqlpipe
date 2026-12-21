@@ -1,7 +1,8 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Prototype for docs/schema-as-rows.md: a system channel of a fixed layout
+// Prototype for docs/schema-as-rows.md, first round (the table layout is an
+// older one; tests/test_two_pads.cpp has the present one): a system channel of a fixed layout
 // that carries the definitions of named schemas as rows, and a data channel
 // for each schema, travelling apart from it.
 //
