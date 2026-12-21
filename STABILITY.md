@@ -391,7 +391,9 @@ removal of per-channel subscriptions in v0.42.0
   `noexcept`.
 - `flush()` can return `ErrorMsg` entries among its messages, ahead of the
   changesets: `SchemaMismatch` when the master's schema changed, and
-  `ResyncNeeded` when another connection committed. A Live replica that
+  `ResyncNeeded` when another connection committed, when a schema change may
+  have taken rows with it, and once after a master is opened on a database an
+  earlier one used. A Live replica that
   refuses schema changes stops on the first, and a Peer fails on it.
 - The SQLite engine speaks protocol 9 and still serves 7; `kProtocolVersion`
   is 9. A replica refused at 9 offers 7 by itself over `hello()`. Over

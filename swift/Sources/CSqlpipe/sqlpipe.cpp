@@ -468,9 +468,13 @@ std::string get_table_create_sql(sqlite3* db, const std::string& table);
 
 /// Migrate the local schema to match the remote schema using sqlift.
 /// Returns true if migration succeeded, false on error.
+/// `tables_only`: the SQL is a protocol-7 master's, which names no indexes,
+/// views or triggers even where there are some. `shared`: tables that hold
+/// other senders' rows too.
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
-                         const LogCallback& on_log);
+                         const LogCallback& on_log, bool tables_only = false,
+                         const std::set<std::string>& shared = {});
 
 /// The schema a replica can adopt: the tracked tables with their indexes
 /// and triggers, and, when no filter limits the tables, the views.
@@ -1715,8 +1719,8 @@ std::int64_t SchemaMark::fewest_statements(const SchemaMark& later) const {
         for (const auto& [name, e] : of(later, type)) {
             // An automatic index comes with its table, and SQLite's own
             // tables with another statement.
-            if (e.sql.empty() || of(*this, type).contains(name) ||
-                name.starts_with("sqlite_")) continue;
+            const bool sqlites = reserved_table(name) && name.front() != '_';
+            if (e.sql.empty() || of(*this, type).contains(name) || sqlites) continue;
             ++made;
             if (e.root) new_roots.insert(e.root);
         }
@@ -2020,7 +2024,8 @@ private:
 
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
-                         const LogCallback& on_log) {
+                         const LogCallback& on_log, bool tables_only,
+                         const std::set<std::string>& shared) {
     int err_type = 0;
     char* err_msg = nullptr;
     auto refuse = [&](const std::string& why) {
@@ -2065,8 +2070,7 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
     const auto whole = current;
     NameSet their_views;
     for (const auto& [name, view] : section(desired, "views").items()) their_views.insert(name);
-    if (section(desired, "indexes").empty() && section(desired, "views").empty() &&
-        section(desired, "triggers").empty()) {
+    if (tables_only) {
         for (const char* kind : {"indexes", "views", "triggers"}) desired[kind] = section(current, kind);
         for (const auto& [name, view] : section(current, "views").items()) {
             if (read_text_meta(db, adopted_view_key(name))) their_views.insert(name);
@@ -2118,12 +2122,35 @@ bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
         section(desired, "triggers")[name] = trigger;
     }
 
-    char* plan = sqlift_diff(current.dump().c_str(), desired.dump().c_str(),
-                             &err_type, &err_msg);
-    if (!plan) return fail("cannot plan the migration");
-    const std::string planned = plan;
-    sqlift_free(plan);
-    const auto steps = nlohmann::json::parse(planned, nullptr, false);
+    std::string planned;
+    nlohmann::json steps;
+    for (bool again : {false, true}) {
+        char* plan = sqlift_diff(current.dump().c_str(), desired.dump().c_str(),
+                                 &err_type, &err_msg);
+        if (!plan) return fail("cannot plan the migration");
+        planned = plan;
+        sqlift_free(plan);
+        steps = nlohmann::json::parse(planned, nullptr, false);
+        // A new column whose default says who or when: sqlift will not guess
+        // it for rows already there. In a table that is all the master's any
+        // value will do, because the round that follows brings the master's.
+        // In a shared one it would stand, and be wrong: refused, by name.
+        bool filled = false;
+        for (const auto& op : steps.value("operations", nlohmann::json::array())) {
+            const auto table = op.value("object_name", "");
+            if (again || !op.contains("unfilled") ||
+                std::ranges::any_of(shared, [&](const auto& t) { return same_name(t, table); })) {
+                continue;
+            }
+            const auto names = op["unfilled"].get<std::vector<std::string>>();
+            for (auto& column : desired["tables"][table]["columns"]) {
+                if (std::ranges::find(names, column.value("name", "")) == names.end()) continue;
+                column["fill"] = column["default_value"];
+                filled = true;
+            }
+        }
+        if (!filled) break;
+    }
     const bool nothing_to_do = steps.is_object() && steps.contains("operations") &&
                                steps["operations"].empty();
 
@@ -5382,6 +5409,7 @@ enum class ReplicaTransition : std::uint8_t {
     hello_unexpected,
     need_stale,
     need_already_satisfied,
+    need_repeated,
     need_unexpected,
     need_untracked_table,
     need_all_match,
@@ -5430,6 +5458,7 @@ inline const char* transition_name(ReplicaTransition t) {
     case ReplicaTransition::hello_unexpected: return "hello_unexpected";
     case ReplicaTransition::need_stale: return "need_stale";
     case ReplicaTransition::need_already_satisfied: return "need_already_satisfied";
+    case ReplicaTransition::need_repeated: return "need_repeated";
     case ReplicaTransition::need_unexpected: return "need_unexpected";
     case ReplicaTransition::need_untracked_table: return "need_untracked_table";
     case ReplicaTransition::need_all_match: return "need_all_match";
@@ -5688,6 +5717,12 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
             step.vars.unpaired = ((v.unpaired > 0) ? (v.unpaired - 1) : 0);
             step.log_level = LogLevel::Info;
             step.log = "ignoring NeedBuckets already satisfied by DiffReady";
+            return step;
+        }
+        if ((state == S::DiffRows) && (msg.round != 0)) {
+            step.transition = ReplicaTransition::need_repeated;
+            step.log_level = LogLevel::Info;
+            step.log = "ignoring NeedBuckets already answered in this round";
             return step;
         }
         if (state == S::Init || state == S::Handshake || state == S::DiffRows || state == S::Error) {
@@ -8307,6 +8342,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// Rows the session had recorded are in no changeset (see stash_session),
     /// and the replicas already live have not been told.
     bool capture_lost = false;
+    /// A master ran on this database before, and no flush has said so yet.
+    bool reopened = false;
 
     // The tracked set changed. Keep rows committed against the old set.
     void note_schema() {
@@ -8404,10 +8441,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         // A change of schema that shows has been said above.
         const bool lost = std::exchange(capture_lost, false) && !schema_changed;
-        if (std::exchange(resync_due, false) || foreign_commit || lost) {
+        // A changeset past the mark shows a replica the gap by itself, and
+        // leaves alone the ones that have compared since the master started.
+        const bool says_reopened = std::exchange(reopened, false) && withheld.empty() &&
+                                   !schema_changed;
+        if (std::exchange(resync_due, false) || foreign_commit || lost || says_reopened) {
             SQLPIPE_LOG(config.on_log, LogLevel::Info, "{}; asking replicas to converge",
                         foreign_commit ? "another connection committed"
                         : lost ? "a schema change may have changed rows"
+                        : says_reopened ? "this master is new on its database, and rows may "
+                                          "have been written that the last one never sent"
                                : "an origin was granted");
             if (!served_base_version) {
                 out.push_back(tagged(Message{ErrorMsg{
@@ -8457,8 +8500,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // rows committed and never flushed (T53): this process cannot know.
         // The first master on a database has no such past, and a replica at
         // sequence 0 is never answered from its sequence.
+        // A replica may be Live still, on a link that outlived the last
+        // master, and the mark alone tells it nothing until the next write.
         if (detail::read_seq(db, started_key()) != 0) {
             mark_untracked_change();
+            reopened = true;
         } else {
             detail::write_seq(db, 1, started_key());
             untrusted_through = seq;
@@ -15613,6 +15659,12 @@ struct Replica::Impl {
     // ── Origin partitions (🎯T152) ──────────────────────────────────
 
     std::string origin_key() const { return "origin:" + config.seq_key; }
+    /// Tables that hold other senders' rows beside the ones this replica takes.
+    std::set<std::string> shared_tables() const {
+        std::set<std::string> out;
+        if (config.origin) for (const auto& t : origin_tables) out.insert(t.table);
+        return out;
+    }
     std::string origin_tables_key() const { return "origin_tables:" + config.seq_key; }
     std::string offer_key() const { return "origin_offer:" + config.seq_key; }
 
@@ -17142,7 +17194,8 @@ struct Replica::Impl {
                        !m.remote_schema_sql.empty()) {
                 resolved = detail::auto_migrate_schema(
                     self.db, m.remote_schema_sql, self.filter(),
-                    self.config.on_log);
+                    self.config.on_log,
+                    self.vars.wire_version == kBaseProtocolVersion, self.shared_tables());
                 // Adopted means the schemas now match, not that a
                 // migration ran. A replica whose table_filter leaves out a
                 // table the master replicates migrates what it has and
@@ -18894,6 +18947,10 @@ struct Operation {
     // NOT NULL, new FK or CHECK on an existing table, new NOT NULL column
     // without DEFAULT. Always tied to a RebuildTable op.
     bool data_dependent = false;
+    // Columns this op adds whose DEFAULT says something of the moment or the
+    // database it is evaluated in, and nothing of a row written before, with
+    // no fill given. apply() refuses the op if the table has rows.
+    std::vector<std::string> unfilled;
 };
 
 class MigrationPlan {
@@ -19902,6 +19959,22 @@ bool is_literal_default(const std::string& text) {
            !toks[0].is("CURRENT_DATE") && !toks[0].is("CURRENT_TIMESTAMP");
 }
 
+// Whether a DEFAULT gives the same value whenever and wherever it is
+// evaluated. SQLite holds a generated column to that, so it is asked, in a
+// database of its own. A function it does not know there is the
+// application's, and nobody can say what that returns.
+bool same_everywhere(const std::string& expr) {
+    if (expr.empty() || is_literal_default(expr)) return true;
+    sqlite3* scratch = nullptr;
+    const std::string sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, x AS (" + expr + "));"
+                            "INSERT INTO t (id) VALUES (1);"
+                            "CREATE TABLE seen AS SELECT x FROM t";
+    const bool same = sqlite3_open(":memory:", &scratch) == SQLITE_OK &&
+                      sqlite3_exec(scratch, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+    sqlite3_close(scratch);
+    return same;
+}
+
 // Check if a column can be added via simple ALTER TABLE ADD COLUMN.
 bool can_add_column(const Column& col, bool is_pg) {
     // SQLite restrictions on ADD COLUMN:
@@ -20835,6 +20908,14 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                     description += " " + v + ";";
                 description += "]";
             }
+            std::vector<std::string> unfilled;
+            for (const auto& col : desired_table.columns) {
+                const bool gained = std::none_of(
+                    current_table.columns.begin(), current_table.columns.end(),
+                    [&](const Column& c) { return c.name == col.name; });
+                if (gained && col.generated == GeneratedType::Normal && col.fill.empty() &&
+                    !same_everywhere(col.default_value)) unfilled.push_back(col.name);
+            }
             plan.ops_.push_back({
                 .type = OpType::RebuildTable,
                 .object_name = name,
@@ -20844,6 +20925,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                 .requires_rebuild = true,
                 .loosens_only = rebuild_is_pure_loosening(current_table, desired_table),
                 .data_dependent = data_dependent,
+                .unfilled = std::move(unfilled),
             });
         }
     }
@@ -21235,6 +21317,22 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         }
     }
 
+    // Rows written before the migration would be given a value that is not
+    // theirs: the time of the migration, or the name of this device. Whoever
+    // plans it must say what they are to have.
+    for (const auto& op : plan.operations()) {
+        if (op.unfilled.empty()) continue;
+        Statement any(db, "SELECT 1 FROM " + quote_id(op.object_name) + " LIMIT 1");
+        if (!any.step()) continue;
+        std::string columns;
+        for (const auto& c : op.unfilled) columns += (columns.empty() ? "'" : ", '") + c + "'";
+        throw BreakingChangeError(
+            "Table '" + op.object_name + "' has rows, and the DEFAULT of its new column " +
+            columns + " depends on when or where it is evaluated, so it says nothing of "
+            "them: " + op.description + ". Set the column's \"fill\" in the desired schema "
+            "to an SQL expression over the old row (the DEFAULT itself, if it will do).");
+    }
+
     // Check for drift. A stored hash from an older schema model cannot be
     // compared; it is replaced below.
     Schema current = extract(db);
@@ -21427,6 +21525,7 @@ std::string to_json(const MigrationPlan& plan) {
         jop["requires_rebuild"] = op.requires_rebuild;
         jop["loosens_only"] = op.loosens_only;
         jop["data_dependent"] = op.data_dependent;
+        if (!op.unfilled.empty()) jop["unfilled"] = op.unfilled;
         ops.push_back(std::move(jop));
     }
 
@@ -21521,6 +21620,15 @@ MigrationPlan from_json(const std::string& json_str) {
             if (!jop["data_dependent"].is_boolean())
                 throw JsonError("Operation 'data_dependent' must be boolean");
             op.data_dependent = jop["data_dependent"].get<bool>();
+        }
+        if (jop.contains("unfilled")) {
+            if (!jop["unfilled"].is_array())
+                throw JsonError("Operation 'unfilled' must be an array of strings");
+            for (const auto& c : jop["unfilled"]) {
+                if (!c.is_string())
+                    throw JsonError("Operation 'unfilled' must be an array of strings");
+                op.unfilled.push_back(c.get<std::string>());
+            }
         }
 
         // Validate SQL prefix matches OpType

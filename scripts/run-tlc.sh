@@ -428,4 +428,4 @@ check_mutant shed-behind-waits SyncSafety "Error: Invariant " \
     ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<>>, transition |-> "shed_behind"' \
                    '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "shed_behind"'
 
-echo "tlc: 21 configurations passed; 32 mutants failed as they must"
+echo "tlc: 21 configurations passed; 33 mutants failed as they must"

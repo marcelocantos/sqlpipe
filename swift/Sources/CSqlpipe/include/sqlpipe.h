@@ -730,7 +730,9 @@ enum class ErrorCode : int {
                         ///< healthy notify that returns no rows.
     ResyncNeeded,       ///< Not a failure: the master's rows changed outside
                         ///< its change capture (another connection
-                        ///< committed). A replica answers by converging.
+                        ///< committed, a table was dropped and made
+                        ///< again, an earlier master stopped before it
+                        ///< flushed). A replica answers by converging.
 };
 
 /// Exception thrown by sqlpipe operations.

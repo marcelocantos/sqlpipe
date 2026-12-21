@@ -596,7 +596,11 @@ another connection has committed to its database: change capture sees
 only the master's own connection, so those rows travel by diff. A replica
 that receives it converges by itself; forward its answer like any other
 message. Call `flush()` regularly even when this process writes nothing,
-or such rows wait for the next flush. A master that has just started
+or such rows wait for the next flush. The master sends it for two other
+reasons. A table was dropped and made again, or otherwise changed in a way
+that may have taken rows with it. Or a master was opened on a database that an
+earlier one used: its first `flush()` sends the notice if there is no changeset
+to send, for replicas whose link outlived the earlier one. A master that has just started
 treats a reconnecting replica the same way (it cannot know whether rows
 were committed and never flushed), so the first reconnect after a master
 restart costs a bucket comparison instead of a bare hello.

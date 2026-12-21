@@ -205,7 +205,7 @@ RULES = [
                          re.IGNORECASE),
         allowed={
             "dist/sqlpipe.cpp": ["table_columns", "foreign_keys", "foreign_key_violation",
-                                 "get_adoptable_schema_sql"],
+                                 "get_adoptable_schema_sql", "SchemaMark::now"],
         },
         remedy="read columns through detail::table_columns and foreign keys through "
                "detail::foreign_keys or detail::foreign_key_violation, and compare the "
@@ -672,6 +672,9 @@ std::optional<ForeignKeyViolation> foreign_key_violation(
 std::string get_adoptable_schema_sql(
         sqlite3* db, const std::set<std::string>* filter) {
     return "SELECT type, tbl_name, sql FROM sqlite_master";
+}
+SchemaMark SchemaMark::now(sqlite3* db) {
+    return prepare(db, "SELECT tbl_name FROM main.sqlite_master");
 }
 void collect_expr_columns(const LpNode* expr, const AliasMap& aliases) {
     auto table = resolve_table(aliases, expr->u.star.table);

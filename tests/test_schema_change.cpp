@@ -28,7 +28,8 @@ using namespace sqlpipe;
 namespace sqlpipe::detail {
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
-                         const LogCallback& on_log);
+                         const LogCallback& on_log, bool tables_only = false,
+                         const std::set<std::string>& shared = {});
 }
 
 namespace {
@@ -294,6 +295,10 @@ TEST_CASE("schema change: a replica at the master's sequence that reconnects bef
             if (replica.state() == Replica::State::Init) link.converge();
             CAPTURE(log);
             CHECK(replica.state() == Replica::State::Live);
+            // Rows written the ordinary way come with the flush; what the
+            // change did to rows, no flush would bring.
+            if (change.name != "a trigger that writes another table") CHECK(r.all() == m.all());
+            link.flush();
             CHECK(r.all() == m.all());
         }
     }
@@ -452,11 +457,34 @@ const std::string kV2 = "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, y TEXT)
 const std::string kV3 = "CREATE TABLE t (id INTEGER PRIMARY KEY, w TEXT, x TEXT, y TEXT);";
 
 /// Adopt `sql`, for the tables in `filter` or for all. What went wrong, or "".
-std::string adopt(sqlite3* db, const std::string& sql, std::optional<std::set<std::string>> filter) {
+std::string adopt(sqlite3* db, const std::string& sql, std::optional<std::set<std::string>> filter,
+                  bool tables_only = false) {
     std::string log;
-    const bool ok = detail::auto_migrate_schema(db, sql, filter ? &*filter : nullptr, keep_errors(log));
+    const bool ok = detail::auto_migrate_schema(db, sql, filter ? &*filter : nullptr, keep_errors(log),
+                                                tables_only);
     return ok ? "" : log.empty() ? "failed and did not say why" : log;
 }
+
+/// A virtual table with one column and no rows: the test build has no FTS5.
+int nothing_connect(sqlite3* db, void*, int, const char* const*, sqlite3_vtab** out, char**) {
+    *out = new sqlite3_vtab{};
+    return sqlite3_declare_vtab(db, "CREATE TABLE x (v)");
+}
+int nothing_gone(sqlite3_vtab* t) { delete t; return SQLITE_OK; }
+const sqlite3_module kNothing = [] {
+    sqlite3_module m{};
+    m.xCreate = m.xConnect = nothing_connect;
+    m.xDisconnect = m.xDestroy = nothing_gone;
+    m.xBestIndex = [](sqlite3_vtab*, sqlite3_index_info*) { return SQLITE_OK; };
+    m.xOpen = [](sqlite3_vtab*, sqlite3_vtab_cursor** c) { *c = new sqlite3_vtab_cursor{}; return SQLITE_OK; };
+    m.xClose = [](sqlite3_vtab_cursor* c) { delete c; return SQLITE_OK; };
+    m.xFilter = [](sqlite3_vtab_cursor*, int, const char*, int, sqlite3_value**) { return SQLITE_OK; };
+    m.xNext = [](sqlite3_vtab_cursor*) { return SQLITE_OK; };
+    m.xEof = [](sqlite3_vtab_cursor*) { return 1; };
+    m.xColumn = [](sqlite3_vtab_cursor*, sqlite3_context*, int) { return SQLITE_OK; };
+    m.xRowid = [](sqlite3_vtab_cursor*, sqlite3_int64*) { return SQLITE_OK; };
+    return m;
+}();
 
 std::string columns(const DB& db, const std::string& table) {
     return db.text("SELECT group_concat(name) FROM pragma_table_info('" + table + "')");
@@ -478,7 +506,7 @@ TEST_CASE("schema change: what is done to a table the channel does not carry is 
          "CREATE TRIGGER mine_ai AFTER INSERT ON mine BEGIN UPDATE mine SET v = (SELECT max(x) FROM t) WHERE id = new.id; END"},
         {"a table that refers to it", "",
          "CREATE TABLE mine (id INTEGER PRIMARY KEY, t INTEGER REFERENCES t (id) ON DELETE CASCADE); INSERT INTO mine VALUES (1, 1)"},
-        {"a full-text index", "", "CREATE VIRTUAL TABLE mine USING fts5 (v); INSERT INTO mine VALUES ('v')"},
+        {"a virtual table", "", "CREATE VIRTUAL TABLE mine USING empty_rows"},
         {"a table WITHOUT ROWID", "", "CREATE TABLE mine (k TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO mine VALUES ('k')"},
     };
     const std::set<std::string> only{"t"};
@@ -490,8 +518,7 @@ TEST_CASE("schema change: what is done to a table the channel does not carry is 
                 CAPTURE(had_it);
                 CAPTURE(in_transaction);
                 DB db;
-                try { db.exec("CREATE VIRTUAL TABLE probe USING fts5 (v); DROP TABLE probe"); }
-                catch (const std::exception&) { if (local.name == "a full-text index") continue; }
+                sqlite3_create_module(db, "empty_rows", &kNothing, nullptr);
                 db.exec("PRAGMA foreign_keys = ON");
                 db.exec(local.first);
                 if (had_it) db.exec(kV1);
@@ -647,14 +674,13 @@ TEST_CASE("schema change: a running replica adopts each version, whatever the ap
     }
 }
 
-TEST_CASE("schema change: a master that names no index, view or trigger costs the replica none of its own") {
-    // One on protocol 7 sends its tables only, and one that has none reads
-    // the same. The table is rebuilt, and what stands on it with it.
+TEST_CASE("schema change: a protocol-7 master, which names no index, view or trigger, costs the replica none of its own") {
+    // The table is rebuilt, and what stands on it with it.
     DB db;
     db.exec(kV2 + "CREATE INDEX t_x ON t (x); CREATE INDEX t_y ON t (y); CREATE VIEW s AS SELECT x FROM t;"
             "CREATE TABLE seen (id INTEGER PRIMARY KEY, x TEXT);"
             "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO seen (x) VALUES (new.x); END");
-    CHECK(adopt(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, w TEXT, x TEXT);", std::set<std::string>{"t"}) == "");
+    CHECK(adopt(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, w TEXT, x TEXT);", std::set<std::string>{"t"}, true) == "");
     CHECK(columns(db, "t") == "id,w,x\n");
     CHECK(db.text("SELECT name FROM sqlite_master WHERE name GLOB 't_*' ORDER BY name") == "t_ai\nt_x\n");
     db.exec("INSERT INTO t (x) VALUES ('new')");
@@ -896,4 +922,162 @@ TEST_CASE("schema change: a row of another origin is still refused when the sess
         CHECK(replica.state() == Replica::State::Live);
         CHECK(r.text("SELECT * FROM p") == "1|hub|mine\n");
     }
+}
+
+TEST_CASE("schema change: the last index, trigger or view the master drops goes, and is not tried again") {
+    // "None" is news from a master that names them, and no news from one on
+    // protocol 7 (the test above).
+    DB m, r;
+    m.exec(kV2 + "CREATE INDEX t_x ON t (x); CREATE VIEW s AS SELECT x FROM t;"
+           "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t VALUES (1, 'x', 'y')");
+    std::string log;
+    Master master(m, {});
+    Replica replica(r, adopting(&log));
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    if (replica.state() != Replica::State::Live) link.converge();
+    auto objects = [](const DB& db) {
+        return db.text("SELECT type, name FROM sqlite_master WHERE name GLOB '[st]*' AND "
+                       "name NOT GLOB 'sqlite*' ORDER BY name");
+    };
+    REQUIRE(objects(r) == objects(m));
+    // The fingerprint is of the tables, so what stands on them travels with
+    // the next change to one.
+    for (std::string drop : {"DROP TRIGGER t_ai", "DROP VIEW s", "DROP INDEX t_x"}) {
+        CAPTURE(drop);
+        m.exec(drop + "; ALTER TABLE t ADD COLUMN more" + std::to_string(link.rounds) + " TEXT;"
+               "INSERT INTO t (x) VALUES ('more')");
+        const int before = link.rounds;
+        link.flush();
+        CAPTURE(log);
+        CHECK(objects(r) == objects(m));
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.schema_version() == master.schema_version());
+        CHECK(link.rounds - before <= 1);
+        m.exec("INSERT INTO t (x) VALUES ('and more')");
+        const int settled = link.rounds;
+        link.flush();
+        CHECK(link.rounds == settled);
+        CHECK(r.text("SELECT * FROM t") == m.text("SELECT * FROM t"));
+    }
+}
+
+TEST_CASE("schema change: a default that says who or when is the master's to give, and in a shared table nobody's") {
+    const std::string v1 = "CREATE TABLE t (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT)";
+    const std::string v2 = "CREATE TABLE t (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT,"
+                           " at TEXT NOT NULL DEFAULT (strftime('%Y', 'now') || 'here'))";
+    for (bool shared : {false, true}) {
+        CAPTURE(shared);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(v1);
+        m.exec("INSERT INTO t VALUES (1, 'hub', 'a')");
+        ReplicaConfig in = adopting();
+        std::string log;
+        in.on_log = keep_errors(log);
+        if (shared) in.origin = Origin::except("pad");
+        Master master(m, {});
+        Replica replica(r, in);
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        if (shared) r.exec("INSERT INTO t VALUES (100, 'pad', 'mine')");
+        const auto before = r.all();
+        m.exec("ALTER TABLE t RENAME TO old; " + v2 + "; INSERT INTO t SELECT *, 'the hub''s' FROM old; DROP TABLE old");
+        try { link.flush(); } catch (const Error&) {}
+        CAPTURE(log);
+        if (shared) {
+            CHECK(replica.state() == Replica::State::Error);
+            CHECK(log.find("'at'") != std::string::npos);
+            CHECK(r.all() == before);
+        } else {
+            CHECK(replica.state() == Replica::State::Live);
+            CHECK(r.all() == m.all());
+        }
+    }
+}
+
+TEST_CASE("schema change: rows a table lost with it are found even when the notice is not delivered") {
+    // The notice is for replicas that hear it. One that does not meets the
+    // gap at the next changeset, as a protocol-7 replica always does.
+    for (const auto& change : same_again()) {
+        CAPTURE(change.name);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(kTables);
+        m.exec(kRows);
+        Master master(m, {});
+        Replica replica(r, {});
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        m.exec("INSERT INTO t VALUES (4, '4', '4')");
+        m.exec(change.sql);
+        m.exec("INSERT INTO a (v) VALUES ('after')");
+        auto down = master.flush();
+        std::erase_if(down, [](const OutMessage& o) { return std::holds_alternative<ErrorMsg>(o.msg); });
+        link.to_replica(down);
+        m.exec("INSERT INTO a (v) VALUES ('next')");
+        link.flush();
+        CHECK(r.all() == m.all());
+        CHECK(replica.current_seq() == master.current_seq());
+    }
+}
+
+TEST_CASE("a NeedBuckets that arrives twice in an open round is ignored") {
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    m.exec(kRows);
+    Master master(m, {});
+    Replica replica(r, {});
+    auto down = master.handle_message(replica.converge()[0].msg);
+    REQUIRE(down.size() == 1);
+    auto up = replica.handle_message(down[0].msg).messages;
+    CHECK(up.size() == 1);
+    CHECK(replica.handle_message(down[0].msg).messages.empty());
+    CHECK(replica.state() == Replica::State::DiffRows);
+    for (auto& d : master.handle_message(up[0].msg)) replica.handle_message(d.msg);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.all() == m.all());
+}
+
+// ── A Master opened again (Jevons upgrade review, 2026-12-21) ───────
+
+TEST_CASE("reopened master: a Live replica whose link stayed up is told at the next flush, not at the next write") {
+    for (bool tracked_write : {false, true}) {
+        CAPTURE(tracked_write);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(kTables);
+        m.exec(kRows);
+        std::optional<Master> master(std::in_place, m, MasterConfig{});
+        Replica replica(r, {});
+        Link link{&*master, &replica, 0, {}};
+        link.converge();
+        // Committed, and the process stops before it is flushed.
+        m.exec("INSERT INTO t VALUES (4, 'unsent', '')");
+        master.reset();
+        master.emplace(m, MasterConfig{});
+        link.master = &*master;
+        if (tracked_write) m.exec("INSERT INTO a (v) VALUES ('next')");
+        link.flush();
+        CHECK(r.all() == m.all());
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master->current_seq());
+        // Once.
+        const int rounds = link.rounds;
+        CHECK(master->flush().empty());
+        m.exec("INSERT INTO a (v) VALUES ('later')");
+        link.flush();
+        CHECK(link.rounds == rounds);
+    }
+    // A replica that has compared with the new master meets no second round
+    // when the first thing flushed is a write; and a first master says nothing.
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    { Master first(m, {}); CHECK(first.flush().empty()); }
+    Master master(m, {});
+    Replica replica(r, {});
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    const int rounds = link.rounds;
+    m.exec(kRows);
+    link.flush();
+    CHECK(link.rounds == rounds);
+    CHECK(r.all() == m.all());
 }

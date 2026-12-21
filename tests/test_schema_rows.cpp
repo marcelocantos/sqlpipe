@@ -1,7 +1,8 @@
 // Copyright 2026 The sqlpipe Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Prototype for docs/schema-as-rows.md: a system channel of a fixed layout
+// Prototype for docs/schema-as-rows.md, first round (the table layout is an
+// older one; tests/test_two_pads.cpp has the present one): a system channel of a fixed layout
 // that carries the definitions of named schemas as rows, and a data channel
 // for each schema, travelling apart from it.
 //
@@ -31,7 +32,8 @@ using namespace sqlpipe;
 namespace sqlpipe::detail {
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
-                         const LogCallback& on_log);
+                         const LogCallback& on_log, bool tables_only = false,
+                         const std::set<std::string>& shared = {});
 std::uint64_t hash_values(const std::vector<Value>& values);
 }
 

@@ -313,6 +313,10 @@ struct Operation {
     // NOT NULL, new FK or CHECK on an existing table, new NOT NULL column
     // without DEFAULT. Always tied to a RebuildTable op.
     bool data_dependent = false;
+    // Columns this op adds whose DEFAULT says something of the moment or the
+    // database it is evaluated in, and nothing of a row written before, with
+    // no fill given. apply() refuses the op if the table has rows.
+    std::vector<std::string> unfilled;
 };
 
 class MigrationPlan {
@@ -1321,6 +1325,22 @@ bool is_literal_default(const std::string& text) {
            !toks[0].is("CURRENT_DATE") && !toks[0].is("CURRENT_TIMESTAMP");
 }
 
+// Whether a DEFAULT gives the same value whenever and wherever it is
+// evaluated. SQLite holds a generated column to that, so it is asked, in a
+// database of its own. A function it does not know there is the
+// application's, and nobody can say what that returns.
+bool same_everywhere(const std::string& expr) {
+    if (expr.empty() || is_literal_default(expr)) return true;
+    sqlite3* scratch = nullptr;
+    const std::string sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, x AS (" + expr + "));"
+                            "INSERT INTO t (id) VALUES (1);"
+                            "CREATE TABLE seen AS SELECT x FROM t";
+    const bool same = sqlite3_open(":memory:", &scratch) == SQLITE_OK &&
+                      sqlite3_exec(scratch, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+    sqlite3_close(scratch);
+    return same;
+}
+
 // Check if a column can be added via simple ALTER TABLE ADD COLUMN.
 bool can_add_column(const Column& col, bool is_pg) {
     // SQLite restrictions on ADD COLUMN:
@@ -2254,6 +2274,14 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                     description += " " + v + ";";
                 description += "]";
             }
+            std::vector<std::string> unfilled;
+            for (const auto& col : desired_table.columns) {
+                const bool gained = std::none_of(
+                    current_table.columns.begin(), current_table.columns.end(),
+                    [&](const Column& c) { return c.name == col.name; });
+                if (gained && col.generated == GeneratedType::Normal && col.fill.empty() &&
+                    !same_everywhere(col.default_value)) unfilled.push_back(col.name);
+            }
             plan.ops_.push_back({
                 .type = OpType::RebuildTable,
                 .object_name = name,
@@ -2263,6 +2291,7 @@ MigrationPlan diff(const Schema& current, const Schema& desired) {
                 .requires_rebuild = true,
                 .loosens_only = rebuild_is_pure_loosening(current_table, desired_table),
                 .data_dependent = data_dependent,
+                .unfilled = std::move(unfilled),
             });
         }
     }
@@ -2654,6 +2683,22 @@ void apply(sqlite3* db, const MigrationPlan& plan, const ApplyOptions& opts) {
         }
     }
 
+    // Rows written before the migration would be given a value that is not
+    // theirs: the time of the migration, or the name of this device. Whoever
+    // plans it must say what they are to have.
+    for (const auto& op : plan.operations()) {
+        if (op.unfilled.empty()) continue;
+        Statement any(db, "SELECT 1 FROM " + quote_id(op.object_name) + " LIMIT 1");
+        if (!any.step()) continue;
+        std::string columns;
+        for (const auto& c : op.unfilled) columns += (columns.empty() ? "'" : ", '") + c + "'";
+        throw BreakingChangeError(
+            "Table '" + op.object_name + "' has rows, and the DEFAULT of its new column " +
+            columns + " depends on when or where it is evaluated, so it says nothing of "
+            "them: " + op.description + ". Set the column's \"fill\" in the desired schema "
+            "to an SQL expression over the old row (the DEFAULT itself, if it will do).");
+    }
+
     // Check for drift. A stored hash from an older schema model cannot be
     // compared; it is replaced below.
     Schema current = extract(db);
@@ -2846,6 +2891,7 @@ std::string to_json(const MigrationPlan& plan) {
         jop["requires_rebuild"] = op.requires_rebuild;
         jop["loosens_only"] = op.loosens_only;
         jop["data_dependent"] = op.data_dependent;
+        if (!op.unfilled.empty()) jop["unfilled"] = op.unfilled;
         ops.push_back(std::move(jop));
     }
 
@@ -2940,6 +2986,15 @@ MigrationPlan from_json(const std::string& json_str) {
             if (!jop["data_dependent"].is_boolean())
                 throw JsonError("Operation 'data_dependent' must be boolean");
             op.data_dependent = jop["data_dependent"].get<bool>();
+        }
+        if (jop.contains("unfilled")) {
+            if (!jop["unfilled"].is_array())
+                throw JsonError("Operation 'unfilled' must be an array of strings");
+            for (const auto& c : jop["unfilled"]) {
+                if (!c.is_string())
+                    throw JsonError("Operation 'unfilled' must be an array of strings");
+                op.unfilled.push_back(c.get<std::string>());
+            }
         }
 
         // Validate SQL prefix matches OpType
