@@ -330,9 +330,9 @@ def plan_workers(u, budget):
     if u.maxw == 1:
         # A recorded-run check: TLC parses tens of megabytes of recorded
         # behaviour into its spec, and ran out of memory at 2 GB and at 4 GB
-        # (5 minutes of collection, then Java's error). The JVM's own
-        # default stands unless SQLPIPE_TLC_HEAP is set.
-        return 1, heap
+        # (5 minutes of collection, then Java's error); 12 GB passes (12.3 GB
+        # resident, 100 s), where the JVM's default would allow 27 GB.
+        return 1, heap or "12g"
     if not is_heavy(u, budget):
         return 1, heap or "2g"
     return budget, heap or "4g"
@@ -398,7 +398,7 @@ def run_all(args, todo, budget, jar, common, commit, record_path, times_path):
         if p.returncode != 0 and u.kind == "pass":
             log += "\nTLC exited non-zero"
         if "OutOfMemoryError" in log or "Java ran out of memory" in log:
-            return (f"{u.name} ran out of heap (cap {plan_workers(u, budget_for_hint)[1] or 'default'}): "
+            return (f"{u.name} ran out of heap (cap {plan_workers(u, budget_for_hint)[1] }): "
                     "set SQLPIPE_TLC_HEAP=8g, or raise the default in scripts/tlc_exec.py"), log, None
         dur = time.time() - started
         if u.kind == "pass":
