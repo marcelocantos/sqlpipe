@@ -69,7 +69,13 @@ if [ -n "${SQLPIPE_GATE_FORCE:-}" ] && [ "$SQLPIPE_GATE_FORCE" != 0 ]; then
 fi
 echo "→ TLC: session machines model-checked, with mutants that must fail"
 rm -f build/tlc-summary.tlc
-cv tlc
+# A run that reuses everything needs no CPU, so it does not queue for the
+# rule's reservation; anything that has to run goes through cv.
+if /bin/bash scripts/run-tlc.sh --dry-run | grep -q 'dry run: 0 would run'; then
+    /bin/bash scripts/run-tlc.sh
+else
+    cv tlc
+fi
 tlc_reuse=$(head -1 build/tlc-summary.tlc)
 echo "✓ TLC ($tlc_reuse)"
 ran tlc
