@@ -14,6 +14,7 @@
 #include <sqlite3.h>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace sqlpipe;
