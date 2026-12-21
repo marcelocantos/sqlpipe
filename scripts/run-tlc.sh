@@ -13,6 +13,12 @@
 # Used by scripts/gate.sh. One configuration alone:
 #   scripts/run-tlc.sh SyncSafety
 #
+# A pass is reused when every input to it is byte-identical to one already
+# recorded, and the output says which were reused and from when. A
+# failure or an interrupted run is never recorded. SQLPIPE_GATE_FORCE=1 (or
+# --force) runs everything. Release gates should force: see
+# scripts/tlc_exec.py for what a result depends on, and AGENTS.md.
+#
 # The pattern, and the pinned TLC release, follow pigeon's
 # scripts/ci-run-tlc.sh.
 set -euo pipefail
@@ -22,14 +28,28 @@ jar="$formal/tla2tools.jar"
 
 # Use the recipe's CPU budget in cv's admission queue, TLC, and the JVM.
 rule=tlc
-if [[ "${1:-}" == --inner ]]; then
-    rule=inner
+force_all=0
+dry_run=0
+while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+        --inner) rule=inner ;;
+        --force) force_all=1 ;;
+        --dry-run) dry_run=1 ;;
+        *) echo "error: unknown option $1" >&2; exit 2 ;;
+    esac
     shift
-fi
+done
 workers="$(awk -v target="!$rule" '$1 == target' "$root/cvfile" |
     sed -nE 's/.*\[needs:[^]]*[[:blank:]]cpu=([1-9][0-9]*)([[:blank:]][^]]*)?\].*/\1/p')"
 if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
     echo "error: cvfile needs a single integer cpu reservation for !$rule" >&2
+    exit 1
+fi
+# SQLPIPE_TLC_WORKERS lowers it for a run on a busy machine (run it under
+# `cv -needs cpu=N`, so it queues with everything else).
+workers="${SQLPIPE_TLC_WORKERS:-$workers}"
+if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: SQLPIPE_TLC_WORKERS must be a positive integer" >&2
     exit 1
 fi
 echo "tlc: using $workers workers"
@@ -75,28 +95,18 @@ model_of() {
     esac
 }
 
-# tlc DIR CONFIG LOG: check the configuration's model in DIR under
-# DIR/CONFIG.cfg. TLC's exit status is not the result (it is non-zero for a
-# violation and for a crash alike), so the callers read the log.
-tlc() {
-    local dir="$1" config="$2" log="$3"
-    if ! java -XX:+UseParallelGC "-XX:ActiveProcessorCount=$workers" \
-        -cp "$jar" tlc2.TLC -deadlock -workers "$workers" \
-        -metadir "$work/states.$config.$$.$RANDOM" \
-        -config "$dir/$config.cfg" "$dir/$(model_of "$config").tla" >"$log" 2>&1; then
-        echo "TLC exited non-zero" >>"$log"
-    fi
-}
+# The checks below only declare themselves, into a plan that
+# scripts/tlc_exec.py runs: in parallel within this rule's CPU budget, and
+# reusing a pass whose every input is byte-identical to one it already has
+# (scripts/tlc_exec.py says what the inputs are). SQLPIPE_GATE_FORCE=1, or
+# --force, runs everything. TLC's exit status is not the result (it is
+# non-zero for a violation and for a crash alike), so the logs are read.
+plan="$work/plan"
+: >"$plan"
+declare_check() { printf '%s\0' "$@" >>"$plan"; }
 
 check_passes() {
-    local config="$1" log="$logs/$1.log"
-    tlc "$formal" "$config" "$log"
-    if ! grep -q "Model checking completed. No error has been found" "$log"; then
-        cat "$log" >&2
-        echo "error: TLC did not pass $config" >&2
-        exit 1
-    fi
-    echo "tlc: $config passed ($(grep -E 'distinct states found' "$log" | tail -1 | sed 's/^[^,]*, //;s/ found.*//'))"
+    declare_check pass "$1" "$1" "$(model_of "$1")" "" "" -deadlock 0 0 0
 }
 
 # check_mutant NAME CONFIG VERDICT MODULE FROM TO [MODULE FROM TO ...]:
@@ -106,37 +116,21 @@ check_passes() {
 check_mutant() {
     local name="$1" config="$2" verdict="$3"
     shift 3
-    local dir="$work/$name" log="$logs/$name.log"
-    mkdir -p "$dir"
-    cp "$formal"/Sync.tla "$formal"/ReplicaMachine.tla "$formal"/MasterMachine.tla \
-        "$formal"/Peer.tla "$formal"/PeerMachine.tla "$formal"/*Any.tla \
-        "$formal"/Notify.tla "$formal"/NotifyMachine.tla \
-        "$formal/$config.cfg" "$dir/"
-    while [[ $# -ge 3 ]]; do
-        local module="$1" from="$2" to="$3"
-        shift 3
-        if ! grep -qF -- "$from" "$dir/$module.tla"; then
-            echo "error: mutant $name: site not found in $module.tla: $from" >&2
-            exit 1
-        fi
-        FROM="$from" TO="$to" awk '
-            {
-                rest = $0; out = ""
-                while ((i = index(rest, ENVIRON["FROM"])) > 0) {
-                    out = out substr(rest, 1, i - 1) ENVIRON["TO"]
-                    rest = substr(rest, i + length(ENVIRON["FROM"]))
-                }
-                print out rest
-            }' "$dir/$module.tla" >"$dir/$module.tla.new"
-        mv "$dir/$module.tla.new" "$dir/$module.tla"
-    done
-    tlc "$dir" "$config" "$log"
-    if ! grep -qF -- "$verdict" "$log"; then
-        cat "$log" >&2
-        echo "error: mutant $name did not produce \"$verdict\": the run cannot go red" >&2
+    if (( $# == 0 || $# % 3 != 0 )); then
+        echo "error: mutant $name: edits come as MODULE FROM TO" >&2
         exit 1
     fi
-    echo "tlc: mutant $name fails as it must ($verdict)"
+    declare_check mutant "$name" "$config" "$(model_of "$config")" "$verdict" "" -deadlock 0 "$(( $# / 3 ))" 0 "$@"
+}
+
+# Run what was declared.
+execute_plan() {
+    local force=()
+    [[ "$force_all" == 1 ]] && force=(--force)
+    [[ "$dry_run" == 1 ]] && force+=(--dry-run)
+    python3 -I "$root/scripts/tlc_exec.py" --root "$root" --workers "$workers" --rule "$rule" \
+        --plan "$plan" --logs "$logs" \
+        --summary "$root/build/tlc-summary.$rule" ${force[@]+"${force[@]}"}
 }
 
 check_notify() {
@@ -165,6 +159,7 @@ if [[ $# -gt 0 ]]; then
     for config in "$@"; do
         if [[ "$config" == Notify ]]; then check_notify; else check_passes "$config"; fi
     done
+    execute_plan
     exit 0
 fi
 
@@ -424,4 +419,4 @@ check_mutant shed-behind-waits SyncSafety "Error: Invariant " \
     ReplicaMachine '[next |-> "DiffBuckets", vars |-> [v EXCEPT !.round = ((IF (v.wire_version >= 9) THEN fx.fresh_round ELSE 0)), !.round_open = TRUE], cmds |-> <<>>, transition |-> "shed_behind"' \
                    '[next |-> state, vars |-> v, cmds |-> <<>>, transition |-> "shed_behind"'
 
-echo "tlc: 21 configurations passed; 32 mutants failed as they must"
+execute_plan

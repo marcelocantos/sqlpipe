@@ -3,10 +3,14 @@
 # is an optional extra OS check.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
-.PHONY: gate gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm publish-npm-preflight
+.PHONY: gate gate-full gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm publish-npm-preflight
 
 gate:
 	/bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
+
+# A release gate: every TLC result is run again, none reused.
+gate-full:
+	SQLPIPE_GATE_FORCE=1 /bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
 
 gate-linux:
 	./scripts/gate-linux.sh

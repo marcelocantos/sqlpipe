@@ -47,7 +47,9 @@ unoptimised, the suite took eight times as long to run.
 convergence, and runs in the owner gate. Fuzz uses an instrumented core
 and a 60-second budget. `scripts/run-tlc.sh` model-checks the session
 machines and runs in the owner gate (Java required; it fetches a pinned
-`tla2tools.jar`).
+`tla2tools.jar`). A pass is reused when every input to it is byte-identical to
+one already recorded (see "TLC reuse" below); `SQLPIPE_GATE_FORCE=1 make gate`
+(or `make gate-full`) runs every check again.
 
 Logging is `SQLPIPE_LOG` → `LogCallback`.
 
@@ -638,6 +640,28 @@ and the named lossy convergence seed. It then checks Notify and its mutants
 under the same one-CPU reservation. Set `inner_models` to the affected
 models, or clear it when there are no model inputs to recheck. TLC logs
 from the gate and inner loop stay under `build/tlc-logs`.
+
+### TLC reuse
+
+`scripts/run-tlc.sh` declares each check (a configuration that must pass, a
+seeded mutant that must fail with a named verdict); `scripts/tlc_exec.py`
+runs them, a few at a time within the rule's CPU reservation, each in a
+scratch directory that holds only the files its result is keyed on: the
+modules TLC reads (the main module and what it EXTENDS or INSTANCEs, as
+mutated for a mutant) and the configuration; the jar's sha256, `java
+-version`, platform and `JAVA_TOOL_OPTIONS`-family variables; the flags that
+can change a verdict (`-deadlock`); the bytes of `tlc_exec.py`; and the check's
+own declaration. Results are in `<git common dir>/gate-cache/tlc`, shared by
+every worktree. Only a completed pass, or a mutant that failed with its
+verdict, is recorded; a failure or an interrupted run leaves nothing. The gate
+prints each reuse with the time and commit of the run it reuses, and the
+attestation ends `tlc=ran=N,reused=M,forced=F,oldest=...` (and `traces=...`
+for `scripts/check-traces.sh`, which keys its TLC runs on the recorded
+step and run files it feeds TLC). A model that reads files while it runs
+(`IOUtils`, `CSV*`, `Json*`, `IOEnv`) is refused, since the key could not see
+them. A release gate should run `make gate-full`: reuse is sound while the key
+is complete, a release is the one place where a gap in it would cost most, and
+a full run is a few minutes.
 
 There is no GitHub Actions workflow. The owner oracle is local `make gate`,
 which runs, in order: the docs and generated-code checks; TLC on the
