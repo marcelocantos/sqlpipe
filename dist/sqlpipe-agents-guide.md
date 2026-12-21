@@ -105,6 +105,52 @@ db.notify();           // scan all tracked tables
 db.notify({"t"});      // specific tables only
 ```
 
+Several incoming channels may share a table when each owns the rows of one
+origin: a text column of the shared schema named `sqlpipe_origin` or
+`sqlpipe_origin_*` that says which device wrote the row. A hub and one of
+its pads, each on its own device (SQLite engine, C++ and Go;
+docs/partitioned-tables.md in the repository):
+
+```cpp
+const std::string shared =
+    "CREATE TABLE pad_state (id INTEGER PRIMARY KEY, sqlpipe_origin_device TEXT NOT NULL,"
+    " slot TEXT NOT NULL, value TEXT);" + origin_tables_sql();
+const std::set<std::string> up_tables = {"pad_state", "sqlpipe_origin_claim"};
+const std::set<std::string> down_tables = {"pad_state", "sqlpipe_origin_claim",
+                                           "sqlpipe_origin_grant"};
+// The pad writes rows of its own origin and no others: flush() throws
+// while it has written, changed or deleted anyone else's.
+Database pad(":memory:", shared);
+MasterConfig up;
+up.seq_key = "up";
+up.table_filter = up_tables;
+up.origin = Origin::fixed("fold");
+Master pad_up(pad.handle(), up);
+ReplicaConfig back;                       // everyone else's rows
+back.seq_key = "down";
+back.table_filter = down_tables;
+back.origin = Origin::except("fold");
+Replica pad_down = pad.replica(back);
+// Ids are unique across origins, so work them out from what the row is about.
+pad.exec("INSERT INTO pad_state VALUES (" +
+         std::to_string(stable_row_id({"fold", "page"})) + ", 'fold', 'page', '1')");
+
+// The hub has one Replica per pad, all writing pad_state, and one Master
+// serving each pad through a MasterView, which leaves the pad's own rows out.
+Database hub(":memory:", shared);
+ReplicaConfig from_fold;
+from_fold.seq_key = "in_fold";
+from_fold.table_filter = up_tables;
+from_fold.origin = Origin::fixed("fold");  // or learn() it from the first rows
+from_fold.receiver = "hub";                // signs what sqlpipe_origin_grant says
+Replica hub_in = hub.replica(from_fold);
+MasterConfig out_all;
+out_all.seq_key = "out";
+out_all.table_filter = down_tables;
+Master hub_out(hub.handle(), out_all);
+MasterView to_fold(hub_out, {});
+```
+
 The schema DDL is declarative and covers tables, indexes, views and triggers.
 On open, `Database` migrates the file to match it:
 

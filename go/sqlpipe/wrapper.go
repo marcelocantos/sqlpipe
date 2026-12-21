@@ -1274,6 +1274,10 @@ func NewMaster(db *Database, config MasterConfig) (*Master, error) {
 		cfg.flush_ctx = h
 	}
 
+	origin, freeOrigin := originToC(config.Origin, config.OriginColumns)
+	defer freeOrigin()
+	cfg.origin = origin
+
 	if err := convertError(C.sqlpipe_master_new(db.db, cfg, &m.ptr)); err != nil {
 		m.handles.free()
 		return nil, err
@@ -1315,6 +1319,18 @@ func (m *Master) HandleMessage(msg Message) ([]OutMessage, error) {
 // CurrentSeq returns the latest sequence number.
 func (m *Master) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_master_current_seq(m.ptr))
+}
+
+// Origin returns the origin to write rows with, and whether there is one:
+// false when MasterConfig.Origin is nil, or has not been granted yet.
+func (m *Master) Origin() (string, bool, error) {
+	var has C.uint8_t
+	var buf C.sqlpipe_buf
+	if err := convertError(C.sqlpipe_master_origin(m.ptr, &has, &buf)); err != nil {
+		return "", false, err
+	}
+	defer C.sqlpipe_free_buf(buf)
+	return string(C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len))), has != 0, nil
 }
 
 // SchemaVersion returns the current schema fingerprint (opaque bytes). It
@@ -1393,6 +1409,15 @@ func NewReplica(db *Database, config ReplicaConfig) (*Replica, error) {
 	cfg.protocol_version = C.uint32_t(config.ProtocolVersion)
 	if config.ScopeFromSubscriptions {
 		cfg.scope_from_subscriptions = 1
+	}
+
+	origin, freeOrigin := originToC(config.Origin, config.OriginColumns)
+	defer freeOrigin()
+	cfg.origin = origin
+	if config.Receiver != "" {
+		receiver := C.CString(config.Receiver)
+		defer C.free(unsafe.Pointer(receiver))
+		cfg.receiver = receiver
 	}
 
 	if err := convertError(C.sqlpipe_replica_new(db.db, cfg, &r.ptr)); err != nil {

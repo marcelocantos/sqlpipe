@@ -5976,6 +5976,50 @@ struct PgReplicaState {
 // ── master.cpp ──────────────────────────────────────────────────
 namespace sqlpipe {
 
+std::string origin_tables_sql() {
+    return
+        "CREATE TABLE IF NOT EXISTS sqlpipe_origin_claim (\n"
+        "    id INTEGER PRIMARY KEY,\n"
+        "    sqlpipe_origin TEXT NOT NULL,\n"
+        "    tbl TEXT NOT NULL,\n"
+        "    col TEXT NOT NULL,\n"
+        "    UNIQUE (sqlpipe_origin, tbl)\n"
+        ");\n"
+        "CREATE TABLE IF NOT EXISTS sqlpipe_origin_grant (\n"
+        "    id INTEGER PRIMARY KEY,\n"
+        "    sqlpipe_origin TEXT NOT NULL,\n"
+        "    channel TEXT NOT NULL,\n"
+        "    tbl TEXT NOT NULL,\n"
+        "    col TEXT NOT NULL,\n"
+        "    origin TEXT NOT NULL,\n"
+        "    state TEXT NOT NULL CHECK (state IN ('bound', 'offered', 'refused')),\n"
+        "    reason TEXT NOT NULL,\n"
+        "    UNIQUE (sqlpipe_origin, channel, tbl, origin)\n"
+        ");\n";
+}
+
+std::int64_t stable_row_id(std::initializer_list<std::string_view> parts) {
+    return stable_row_id(std::span<const std::string_view>(parts.begin(), parts.size()));
+}
+
+std::int64_t stable_row_id(std::span<const std::string_view> parts) {
+    // FNV-1a, 64 bits, over each part's length (4 bytes, little-endian)
+    // and bytes, without the top bit. Part of the contract: every side
+    // must work out the same id.
+    std::uint64_t hash = 14695981039346656037ULL;
+    auto add = [&](std::uint8_t b) {
+        hash ^= b;
+        hash *= 1099511628211ULL;
+    };
+    for (auto part : parts) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            add(static_cast<std::uint8_t>(part.size() >> shift));
+        }
+        for (char c : part) add(static_cast<std::uint8_t>(c));
+    }
+    return static_cast<std::int64_t>(hash & 0x7fffffffffffffffULL);
+}
+
 // ── Channels on one connection ──────────────────────────────────
 //
 // One database carries any number of channels (T135, T151): each Master
@@ -5997,6 +6041,37 @@ namespace sqlpipe {
 // gives the part back. Claims are made on SQLite connections only: on the
 // Postgres engine nothing is claimed.
 namespace detail {
+
+/// The databases of a connection and the schema each has now: any DDL,
+/// ATTACH or DETACH changes it. What is analysed or prepared under one
+/// generation is stale under another.
+using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int>>;
+
+SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers = nullptr) {
+    SchemaGeneration generation;
+    auto databases = prepare(db, "PRAGMA database_list");
+    while (step_row(databases.get())) {
+        auto text = [&](int i) {
+            auto* t = sqlite3_column_text(databases.get(), i);
+            return std::string(t ? reinterpret_cast<const char*>(t) : "");
+        };
+        generation.emplace_back(text(1), text(2), 0);
+    }
+    if (readers) readers->reserve(generation.size());
+    for (auto& [name, file, version] : generation) {
+        auto stmt = prepare(db, ("PRAGMA " + quote_ident(name) + ".schema_version").c_str());
+        const bool row = step_row(stmt.get());
+        if (row) version = sqlite3_column_int(stmt.get(), 0);
+        if (readers) {
+            if (!row || sqlite3_txn_state(db, name.c_str()) != SQLITE_TXN_READ) {
+                throw Error(ErrorCode::QueryFailed,
+                            "subscriptions: could not pin the read snapshot for " + name);
+            }
+            readers->push_back(std::move(stmt));
+        }
+    }
+    return generation;
+}
 
 /// An auto-flushing Master as the connection sees it. committed() runs
 /// inside SQLite's commit hook, with the channels mutex held, and only
@@ -6023,19 +6098,370 @@ std::string fold_name(std::string s) {
     return s;
 }
 
+// ── Origins ─────────────────────────────────────────────────────
+//
+// What Master and Replica share about origin partitions (🎯T152,
+// docs/partitioned-tables.md): finding a table's origin column, reading
+// origins out of a changeset, and sqlpipe's own replicated tables.
+
+constexpr const char* kOriginColumn = "sqlpipe_origin";
+constexpr const char* kClaimTable = "sqlpipe_origin_claim";
+constexpr const char* kGrantTable = "sqlpipe_origin_grant";
+
+/// A table with an origin column, that column's place in a changeset, and
+/// the key's.
+struct OriginTable {
+    std::string table;
+    std::string column;
+    int         position = -1;
+    int         key_position = -1;
+    NameSet     columns;  ///< Every column the table has.
+};
+
+bool is_origin_metadata(const std::string& folded) {
+    return folded == kClaimTable || folded == kGrantTable;
+}
+
+bool table_exists(sqlite3* db, const std::string& name) {
+    auto stmt = prepare(db, "SELECT 1 FROM main.sqlite_master WHERE type = 'table' "
+                            "AND name = ? COLLATE NOCASE");
+    bind_values(db, stmt.get(), {name});
+    return step_row(stmt.get());
+}
+
+const OriginTable* find_origin(const std::vector<OriginTable>& tables, std::string_view name) {
+    for (const auto& t : tables) {
+        if (same_name(t.table, name)) return &t;
+    }
+    return nullptr;
+}
+
+/// The tables of `tracked` that have an origin column: the one `columns`
+/// (table → column) names, or one named `sqlpipe_origin` or starting
+/// `sqlpipe_origin_`. Throws for a table that has two, or whose column
+/// cannot say who owns a row.
+std::vector<OriginTable> find_origin_tables(
+        sqlite3* db, const std::vector<std::string>& tracked,
+        const std::map<std::string, std::string>& columns) {
+    std::vector<OriginTable> out;
+    for (const auto& table : tracked) {
+        const auto folded = fold_name(table);
+        std::optional<std::string> wanted;
+        for (const auto& [t, c] : columns) {
+            if (fold_name(t) == folded) wanted = c;
+        }
+        OriginTable found{table, {}, -1, -1, {}};
+        auto& names = found.columns;
+        for (const auto& col : table_columns(db, table)) {
+            names.insert(col.name);
+            if (col.pk) found.key_position = col.position;
+            const auto name = fold_name(col.name);
+            const bool match = wanted ? name == fold_name(*wanted)
+                                      : name == kOriginColumn ||
+                                        name.starts_with(std::string(kOriginColumn) + "_");
+            if (!match) continue;
+            if (!found.column.empty()) {
+                throw Error(ErrorCode::InvalidState,
+                            "table '" + table + "' has two origin columns ('" + found.column +
+                            "', '" + col.name + "'); name one in origin_columns");
+            }
+            // The database must compare origins as this code does, byte
+            // for byte, or it would call two origins one.
+            const char* collation = nullptr;
+            sqlite3_table_column_metadata(db, "main", table.c_str(), col.name.c_str(),
+                                          nullptr, &collation, nullptr, nullptr, nullptr);
+            if (col.generated || col.pk ||
+                    (collation && !same_name(collation, "BINARY"))) {
+                throw Error(ErrorCode::InvalidState,
+                            "origin column '" + col.name + "' of table '" + table +
+                            "' must be a stored column outside the primary key, "
+                            "with no collation of its own");
+            }
+            found.column = col.name;
+            found.position = col.position;
+        }
+        if (wanted && found.column.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "table '" + table + "' has no column '" + *wanted + "'");
+        }
+        std::vector<const char*> needed;
+        if (folded == kClaimTable) needed = {kOriginColumn, "tbl", "col"};
+        if (folded == kGrantTable) {
+            needed = {kOriginColumn, "channel", "tbl", "col", "origin", "state", "reason"};
+        }
+        for (const char* name : needed) {
+            if (!names.contains(std::string_view(name))) {
+                throw Error(ErrorCode::InvalidState,
+                            "table '" + table + "' is sqlpipe's and has no column '" + name +
+                            "'; create it with origin_tables_sql()");
+            }
+        }
+        if (!found.column.empty()) out.push_back(std::move(found));
+    }
+    return out;
+}
+
+/// One change of a changeset or patchset to a table with an origin.
+struct OriginChange {
+    const OriginTable*   table;
+    int                  op;
+    Value                key;
+    /// The origin before and after, where the change says: an update that
+    /// leaves the column alone, and a patchset's delete, say neither.
+    std::optional<Value> before, after;
+};
+
+/// Calls fn(iterator, change) for every change; `change` is null for a
+/// table that is not in `tables`.
+template <typename Fn>
+void each_change(const Changeset& data, const std::vector<OriginTable>& tables, Fn fn) {
+    if (data.empty()) return;
+    sqlite3_changeset_iter* raw = nullptr;
+    if (sqlite3changeset_start(&raw, static_cast<int>(data.size()),
+            const_cast<void*>(static_cast<const void*>(data.data()))) != SQLITE_OK) {
+        throw Error(ErrorCode::ProtocolError, "changeset: cannot read");
+    }
+    std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
+        iter(raw, sqlite3changeset_finalize);
+    int rc;
+    while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
+        const char* name = nullptr;
+        int ncol = 0, op = 0, indirect = 0;
+        sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
+        const auto* t = find_origin(tables, name ? name : "");
+        if (!t || t->position >= ncol || t->key_position >= ncol) {
+            fn(raw, static_cast<const OriginChange*>(nullptr));
+            continue;
+        }
+        auto get = [&](bool fresh, int c) -> std::optional<Value> {
+            sqlite3_value* v = nullptr;
+            int got = fresh ? sqlite3changeset_new(raw, c, &v) : sqlite3changeset_old(raw, c, &v);
+            if (got != SQLITE_OK || !v) return std::nullopt;
+            return to_value(v);
+        };
+        OriginChange change{t, op, {}, {}, {}};
+        if (auto k = get(op == SQLITE_INSERT, t->key_position)) change.key = *k;
+        if (op != SQLITE_INSERT) change.before = get(false, t->position);
+        if (op != SQLITE_DELETE) change.after = get(true, t->position);
+        fn(raw, &change);
+    }
+    if (rc != SQLITE_DONE) throw Error(ErrorCode::ProtocolError, "changeset: cannot read");
+}
+
+/// The origin of rows as this database holds them, by key.
+class HeldOrigins {
+public:
+    explicit HeldOrigins(sqlite3* db) : db_(db) {}
+    std::optional<Value> get(const OriginTable& t, const Value& key) {
+        auto& stmt = stmts_[t.table];
+        if (!stmt.get()) {
+            // Qualified: SQLite reads a bare quoted name that is no column
+            // (one renamed since) as a string, and would answer with it.
+            stmt = prepare(db_, ("SELECT o." + quote_ident(t.column) + " FROM main." +
+                                 quote_ident(t.table) + " AS o WHERE o.rowid = ?").c_str());
+        }
+        bind_values(db_, stmt.get(), {key});
+        std::optional<Value> out;
+        if (step_row(stmt.get())) out = to_value(sqlite3_column_value(stmt.get(), 0));
+        sqlite3_reset(stmt.get());
+        return out;
+    }
+
+private:
+    sqlite3* db_;
+    std::map<std::string, StmtGuard> stmts_;
+};
+
+std::string origin_text(const Origin& o) {
+    using K = Origin::Kind;
+    switch (o.kind) {
+    case K::Fixed: return "origin '" + o.value + "'";
+    case K::Except: return "every origin but '" + o.value + "'";
+    case K::ExceptGranted:
+        return "every origin but the one granted to channel '" + o.value + "'";
+    case K::Granted: return "the origin granted to channel '" + o.value + "'";
+    case K::Learn:
+    case K::Allocate: break;
+    }
+    return "an origin not yet learned";
+}
+
+/// `scope` (every table whole when null) with each table that has an
+/// origin column narrowed to the rows `term` gives for it, or to none
+/// where it gives nothing.
+template <typename Term>
+Scope narrow_to_origins(const Scope* scope, const std::vector<std::string>& tracked,
+                        const std::vector<OriginTable>& origins, Term term) {
+    Scope out;
+    if (scope) {
+        out = *scope;
+    } else {
+        for (const auto& table : tracked) out.whole(table);
+    }
+    for (auto& ts : out.tables) {
+        const auto* t = find_origin(origins, ts.table);
+        if (!t) continue;
+        std::optional<ScopeTerm> narrowed = term(*t);
+        if (!narrowed) ts.any_of.clear();
+        for (auto& clause : ts.any_of) clause.terms.push_back(*narrowed);
+    }
+    return out;
+}
+
+std::optional<std::string> read_text_meta(sqlite3* db, const std::string& key) {
+    if (!table_exists(db, "_sqlpipe_meta")) return std::nullopt;
+    auto stmt = prepare(db, "SELECT value FROM _sqlpipe_meta WHERE key = ?");
+    bind_values(db, stmt.get(), {key});
+    if (!step_row(stmt.get())) return std::nullopt;
+    auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+    return std::string(t ? t : "");
+}
+
+void write_text_meta(sqlite3* db, const std::string& key, const std::string& value) {
+    auto stmt = prepare(db,
+        "INSERT OR REPLACE INTO _sqlpipe_meta (key, value) VALUES (?, ?)");
+    bind_values(db, stmt.get(), {key, value});
+    step_done(db, stmt.get());
+}
+
+/// The origin a receiver has granted to its channel `channel`, as this
+/// database knows it: the one adopted before, or the one the grant table
+/// holds now, which is then kept. A sender's identity outlives the
+/// receiver that allocated it, so a later, different grant does not move
+/// it: its rows already carry the first one.
+std::optional<std::string> granted_origin(sqlite3* db, const std::string& channel) {
+    const auto key = "own_origin:" + channel;
+    if (auto kept = read_text_meta(db, key)) return kept;
+    if (!table_exists(db, kGrantTable)) return std::nullopt;
+    auto stmt = prepare(db,
+        "SELECT DISTINCT origin FROM main.sqlpipe_origin_grant "
+        "WHERE channel = ? AND state IN ('bound', 'offered') ORDER BY origin");
+    bind_values(db, stmt.get(), {channel});
+    if (!step_row(stmt.get())) return std::nullopt;
+    auto text = [&] {
+        auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+        return std::string(t ? t : "");
+    };
+    const auto value = text();
+    if (step_row(stmt.get())) {
+        throw Error(ErrorCode::InvalidState,
+                    "two receivers grant different origins to a channel named '" + channel +
+                    "' ('" + value + "', '" + text() + "'); name the channels apart");
+    }
+    stmt = StmtGuard{};
+    ensure_meta_table(db);
+    write_text_meta(db, key, value);
+    return value;
+}
+
 struct KeyHolder {
     bool master;
     std::string tables;  // the channel's table_filter, folded and written out ("*" = all)
     std::size_t holders; // live channels on this key (more than one in a restart)
 };
 
+/// Who writes a table, and which of its rows (🎯T152): an incoming channel
+/// or, when `local`, this database itself (the rows a Master with an origin
+/// sends as its own, the grants a receiver records).
+struct TableWriter {
+    enum class Shape {
+        Whole,      ///< Every row.
+        Partition,  ///< The rows `origin` admits, by `column` (folded).
+        Absent,     ///< The table does not exist yet; settled when it does.
+    };
+    std::string key;
+    bool        local = false;
+    Shape       shape = Shape::Whole;
+    std::string column;
+    Origin      origin;  ///< A learning channel's becomes Fixed once bound.
+    /// The columns the table had when this was worked out.
+    NameSet     columns = {};
+};
+
+/// Whether two partitions of one table can never hold the same row. A
+/// channel whose origin is not known yet is checked again when it is.
+bool origins_disjoint(const TableWriter& x, const TableWriter& y) {
+    using K = Origin::Kind;
+    const auto &a = x.origin, &b = y.origin;
+    auto unbound = [](const Origin& o) { return o.kind == K::Learn || o.kind == K::Allocate; };
+    auto except = [](const Origin& o) { return o.kind == K::Except || o.kind == K::ExceptGranted; };
+    if (unbound(a)) return !except(b);
+    if (unbound(b)) return !except(a);
+    if (a.kind == K::Fixed && b.kind == K::Fixed) return a.value != b.value;
+    if (a.kind == K::Fixed && b.kind == K::Except) return a.value == b.value;
+    if (a.kind == K::Except && b.kind == K::Fixed) return a.value == b.value;
+    // Before its grant has come, a relay's return path is beside its own
+    // Master, which learns the same grant a moment earlier or later.
+    if (a.kind == K::ExceptGranted) return y.local;
+    if (b.kind == K::ExceptGranted) return x.local;
+    return false;  // two Excepts overlap everywhere else
+}
+
+/// Why two channels cannot both write `table`, or nullopt.
+std::optional<std::string> writers_conflict(const std::string& table, const TableWriter& held,
+                                            const TableWriter& mine) {
+    using S = TableWriter::Shape;
+    auto who = [](const TableWriter& w) {
+        return (w.local ? "this database itself (on seq_key '" : "the incoming channel on seq_key '") +
+               w.key + (w.local ? "')" : "'");
+    };
+    if (held.local && mine.local) {
+        if (held.origin.value == mine.origin.value) return std::nullopt;
+        return "table '" + table + "': this database writes " + origin_text(held.origin) +
+               " on seq_key '" + held.key + "' and would write " + origin_text(mine.origin) +
+               " on seq_key '" + mine.key + "'; a database is one origin of a table";
+    }
+    if (held.shape == S::Whole && mine.shape == S::Whole) {
+        return "table '" + table + "' is already brought in by the incoming channel on "
+               "seq_key '" + held.key + "'; a table is written by at most one incoming "
+               "channel unless each owns a partition of it by origin (this one is on "
+               "seq_key '" + mine.key + "')";
+    }
+    if (held.shape == S::Whole || mine.shape == S::Whole) {
+        const auto& whole = held.shape == S::Whole ? held : mine;
+        const auto& part = held.shape == S::Whole ? mine : held;
+        return "table '" + table + "' is brought in whole by " + who(whole) +
+               " and by origin partition by " + who(part) +
+               "; channels that share a table must each own a partition of it";
+    }
+    // A column the table no longer has was renamed or dropped, and the
+    // other channel has not looked since. It does before it next writes,
+    // and is then compared with this one.
+    if (held.shape == S::Partition && mine.shape == S::Partition &&
+            held.column != mine.column && mine.columns.contains(held.column)) {
+        return "table '" + table + "' is partitioned on column '" + held.column + "' by " +
+               who(held) + " and on '" + mine.column + "' by " + who(mine);
+    }
+    if (!origins_disjoint(held, mine)) {
+        return "table '" + table + "': " + who(held) + " owns " + origin_text(held.origin) +
+               " and " + who(mine) + " would own " + origin_text(mine.origin) +
+               "; partitions of one table must not overlap";
+    }
+    return std::nullopt;
+}
+
+/// What a channel writes: folded table → how.
+using Writes = std::vector<std::pair<std::string, TableWriter>>;
+
+/// A Master that watches for rows this device writes outside its origin.
+/// Channels tell it which writes are theirs.
+class OriginWatcher {
+public:
+    virtual ~OriginWatcher() = default;
+    /// A channel is about to write (true), or has finished (false).
+    virtual void channel_writing(bool begin) noexcept = 0;
+    /// The rows it wrote, committed.
+    virtual void channel_wrote(const std::vector<ChangeEvent>& rows) noexcept = 0;
+};
+
 struct ConnectionChannels {
     std::map<std::string, KeyHolder> keys;  // seq_key → the channel holding it
-    std::map<std::string, std::string> written;  // folded table → seq_key of its replica
+    std::map<std::string, std::vector<TableWriter>> written;  // folded table → who writes it
     /// The seq_key of a replica with no table_filter: it writes every
     /// table there is or will be, so no other replica writes any.
     std::optional<std::string> writes_all;
     std::vector<AutoFlusher*> flushers;
+    std::vector<OriginWatcher*> watchers;
 };
 
 using ChannelsPtr = std::shared_ptr<ConnectionChannels>;
@@ -6184,34 +6610,115 @@ void write_and_deliver(sqlite3* db, Write&& write) {
     deliver_commits(db, /*rethrow=*/true);
 }
 
-/// A channel's hold on its seq_key and, for a replica, the tables it
-/// writes, for as long as it lives. A new channel in the same role, on the
-/// same key and the same table_filter, shares the old one's claim: that is
+/// A Master's place among the connection's OriginWatchers.
+class OriginWatchLink {
+public:
+    OriginWatchLink(sqlite3* db, OriginWatcher* watcher) : watcher_(watcher) {
+        std::lock_guard lock(channels_mutex());
+        ch_ = channels_of(db);
+        ch_->watchers.push_back(watcher);
+    }
+    ~OriginWatchLink() {
+        std::lock_guard lock(channels_mutex());
+        std::erase(ch_->watchers, watcher_);
+    }
+    OriginWatchLink(const OriginWatchLink&) = delete;
+    OriginWatchLink& operator=(const OriginWatchLink&) = delete;
+
+private:
+    ChannelsPtr ch_;
+    OriginWatcher* watcher_;
+};
+
+/// Around every write sqlpipe makes on a connection: what an incoming
+/// channel applies, and sqlpipe's own claims and grants. What is written
+/// outside one was written by the application, and a Master with an origin
+/// answers for it.
+class ChannelWrite {
+public:
+    explicit ChannelWrite(sqlite3* db) {
+        std::lock_guard lock(channels_mutex());
+        if (auto ch = find_channels(db)) watchers_ = ch->watchers;
+        for (auto* w : watchers_) w->channel_writing(true);
+    }
+    ~ChannelWrite() {
+        for (auto* w : watchers_) w->channel_writing(false);
+    }
+    void wrote(const std::vector<ChangeEvent>& rows) {
+        for (auto* w : watchers_) w->channel_wrote(rows);
+    }
+    ChannelWrite(const ChannelWrite&) = delete;
+    ChannelWrite& operator=(const ChannelWrite&) = delete;
+
+private:
+    std::vector<OriginWatcher*> watchers_;
+};
+
+/// The seq_key of the incoming channel that owns the rows of `table`
+/// (folded) whose origin is `value`, if there is one now.
+std::optional<std::string> incoming_owner(sqlite3* db, const std::string& table,
+                                          const Value& value) {
+    using K = Origin::Kind;
+    using S = TableWriter::Shape;
+    std::lock_guard lock(channels_mutex());
+    auto ch = find_channels(db);
+    if (!ch) return std::nullopt;
+    const auto* text = std::get_if<std::string>(&value);
+    bool listed = false;
+    if (auto it = ch->written.find(table); it != ch->written.end()) {
+        for (const auto& w : it->second) {
+            if (w.local) continue;
+            listed |= w.key == ch->writes_all;
+            if (w.shape == S::Whole) return w.key;
+            if (w.shape == S::Absent || !text) continue;
+            if (w.origin.kind == K::ExceptGranted ||
+                (w.origin.kind == K::Fixed && w.origin.value == *text) ||
+                (w.origin.kind == K::Except && w.origin.value != *text)) {
+                return w.key;
+            }
+        }
+    }
+    return listed ? std::nullopt : ch->writes_all;
+}
+
+/// A channel's hold on its seq_key and the rows it writes, for as long as
+/// it lives. A new channel in the same role, on the same key, the same
+/// table_filter and the same origin, shares the old one's claim: that is
 /// a restart (a replica made again to reconnect, as Peer::reset does), and
 /// the claim lasts until the last of them is gone. The same key with
 /// another role or other tables is a second channel and is refused. A
 /// replica with a table_filter claims the tables it names, whether they
 /// exist yet or not; one without claims every table, now and later, as it
-/// writes every table it finds when it applies a change.
+/// writes every table it finds when it applies a change, and so is the only
+/// replica on its connection whatever its origin. Replicas that own
+/// disjoint origins of a table share it. A Master claims no table, unless
+/// it has an origin: then the rows of that origin are this database's own,
+/// and no incoming channel may own them.
 class ChannelClaim {
 public:
+    /// `writes` is what the channel writes; without it, a replica writes
+    /// the tables in `filter` whole.
     ChannelClaim(sqlite3* db, const std::string& key,
-                 const std::set<std::string>* filter, bool master)
-        : key_(key) {
+                 const std::set<std::string>* filter, bool master,
+                 const Origin* origin = nullptr, std::optional<Writes> writes = {})
+        : key_(key), all_(!master && !filter) {
         // Everything that can fail runs before the state changes, and the
         // change undoes itself if it fails part way.
-        std::vector<std::string> claimed;
-        if (filter) {
-            for (const auto& t : *filter) claimed.push_back(fold_name(t));
-            std::sort(claimed.begin(), claimed.end());
-            claimed.erase(std::unique(claimed.begin(), claimed.end()), claimed.end());
-        }
         std::string signature = "*";
         if (filter) {
+            std::set<std::string> claimed;
+            for (const auto& t : *filter) claimed.insert(fold_name(t));
             signature.clear();
             for (const auto& t : claimed) signature += t + '\n';
+            if (!master && !writes) {
+                writes.emplace();
+                for (const auto& t : claimed) writes->emplace_back(t, TableWriter{key, {}, {}, {}, {}, {}});
+            }
         }
-        const bool all = !master && !filter;
+        if (origin) {
+            signature += "|" + std::to_string(static_cast<int>(origin->kind)) + ":" + origin->value;
+        }
+        if (!writes) writes.emplace();
         std::lock_guard lock(channels_mutex());
         ch_ = channels_of(db);
         auto& ch = *ch_;
@@ -6222,52 +6729,23 @@ public:
                 std::string("seq_key '") + key + "' is already used by another "
                 "channel on this database (" +
                 (k->second.master ? "an outgoing Master" : "an incoming Replica") +
-                (k->second.tables == signature ? "" : " of other tables") +
+                (k->second.tables == signature ? "" : " of other tables or another origin") +
                 "); give each channel its own seq_key");
         }
-        if (!master) {
-            auto refuse = [&](const std::string& table, const std::string& other) {
-                throw Error(ErrorCode::InvalidState,
-                    "table '" + table + "' is already brought in by the incoming "
-                    "channel on seq_key '" + other + "'" +
-                    (other == ch.writes_all ? " (no table_filter: every table)" : "") +
-                    "; a table is written by at most one incoming channel "
-                    "(this one is on seq_key '" + key + "'" +
-                    (all ? ", with no table_filter: every table" : "") + ")");
-            };
-            if (ch.writes_all && *ch.writes_all != key) {
-                refuse(claimed.empty() ? std::string("*") : claimed.front(),
-                       *ch.writes_all);
-            }
-            if (all) {
-                for (const auto& [t, other] : ch.written) {
-                    if (other != key) refuse(t, other);
-                }
-            }
-            for (const auto& t : claimed) {
-                if (auto it = ch.written.find(t); it != ch.written.end() &&
-                        it->second != key) {
-                    refuse(t, it->second);
-                }
-            }
-        }
-        const bool new_key = k == ch.keys.end();
-        std::vector<std::string> added;
-        try {
-            if (new_key) ch.keys.emplace(key, KeyHolder{master, signature, 1});
-            else ++k->second.holders;
-            if (!master) {
-                for (const auto& t : claimed) {
-                    if (ch.written.emplace(t, key).second) added.push_back(t);
-                }
-                if (all) ch.writes_all = key;
-            }
-        } catch (...) {
-            for (const auto& t : added) ch.written.erase(t);
-            if (new_key) ch.keys.erase(key);
-            else --k->second.holders;
-            throw;
-        }
+        auto next = replaced(*writes, ErrorCode::InvalidState);
+        std::string all = key;
+        if (k != ch.keys.end()) ++k->second.holders;
+        else ch.keys.emplace(key, KeyHolder{master, signature, 1});
+        ch.written.swap(next);
+        if (all_) ch.writes_all = std::move(all);
+    }
+    /// The channel now writes these instead: it has learned its origin, or
+    /// the schema changed. Throws with nothing changed when another
+    /// channel owns some of those rows.
+    void set_writes(const Writes& writes, ErrorCode refusal) {
+        std::lock_guard lock(channels_mutex());
+        auto next = replaced(writes, refusal);
+        ch_->written.swap(next);
     }
     ~ChannelClaim() {
         std::lock_guard lock(channels_mutex());
@@ -6275,20 +6753,78 @@ public:
         auto k = ch.keys.find(key_);
         if (k == ch.keys.end() || --k->second.holders > 0) return;
         ch.keys.erase(k);
-        std::erase_if(ch.written, [&](const auto& e) { return e.second == key_; });
+        for (auto w = ch.written.begin(); w != ch.written.end();) {
+            std::erase_if(w->second, [&](const auto& x) { return x.key == key_; });
+            w = w->second.empty() ? ch.written.erase(w) : std::next(w);
+        }
         if (ch.writes_all == key_) ch.writes_all.reset();
     }
     ChannelClaim(const ChannelClaim&) = delete;
     ChannelClaim& operator=(const ChannelClaim&) = delete;
 
 private:
+    /// Who writes what once this channel writes `mine`, or throws. The
+    /// caller holds channels_mutex.
+    std::map<std::string, std::vector<TableWriter>> replaced(const Writes& mine,
+                                                             ErrorCode refusal) const {
+        const auto& ch = *ch_;
+        const std::string every = " (no table_filter: every table)";
+        auto refuse_all = [&](const std::string& table, const std::string& other) {
+            throw Error(refusal,
+                "table '" + table + "' is already brought in by the incoming channel on "
+                "seq_key '" + other + "'" + (other == ch.writes_all ? every : "") +
+                "; an incoming channel with no table_filter writes every table, now and "
+                "later, so it is the only one on its connection (this one is on seq_key '" +
+                key_ + "'" + (all_ ? ", with no table_filter: every table" : "") + ")");
+        };
+        auto next = ch.written;
+        for (auto w = next.begin(); w != next.end();) {
+            std::erase_if(w->second, [&](const auto& x) { return x.key == key_; });
+            w = w->second.empty() ? next.erase(w) : std::next(w);
+        }
+        const bool incoming = all_ || std::ranges::any_of(mine, [](const auto& m) {
+            return !m.second.local; });
+        if (incoming && ch.writes_all && *ch.writes_all != key_) {
+            refuse_all(mine.empty() ? std::string("*") : mine.front().first, *ch.writes_all);
+        }
+        if (all_) {
+            // Tables it does not own by partition it owns whole.
+            for (const auto& [table, writers] : next) {
+                for (const auto& w : writers) {
+                    if (!w.local) refuse_all(table, w.key);
+                    if (std::ranges::any_of(mine, [&](const auto& m) {
+                            return m.first == table && !m.second.local; })) continue;
+                    if (auto why = writers_conflict(table, w, TableWriter{key_, {}, {}, {}, {}, {}})) {
+                        throw Error(refusal, *why);
+                    }
+                }
+            }
+        }
+        for (const auto& [table, w] : mine) {
+            bool shared = false;
+            for (const auto& held : next[table]) {
+                shared |= held.key == ch.writes_all;
+                if (auto why = writers_conflict(table, held, w)) throw Error(refusal, *why);
+            }
+            if (w.local && ch.writes_all && *ch.writes_all != key_ && !shared) {
+                if (auto why = writers_conflict(
+                        table, TableWriter{*ch.writes_all, {}, {}, {}, {}, {}}, w)) {
+                    throw Error(refusal, *why);
+                }
+            }
+            next[table].push_back(w);
+        }
+        return next;
+    }
+
     ChannelsPtr ch_;
     std::string key_;
+    bool all_;
 };
 
 } // namespace detail
 
-struct Master::Impl : detail::AutoFlusher {
+struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// This channel's seq_key (see ChannelClaim). Declared first, released last.
     std::optional<detail::ChannelClaim> claim;
     sqlite3*                 db = nullptr;
@@ -6350,15 +6886,20 @@ struct Master::Impl : detail::AutoFlusher {
         SchemaVersion schema;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
         /// The scope the bucket comparison used, when the round came
-        /// through a MasterView. The diff is built against the same one,
-        /// whatever the view's replica has asked for since.
+        /// through a MasterView or this master has an origin. The diff is
+        /// built against the same one, whatever the view's replica has
+        /// asked for since.
         std::optional<detail::ScopeSql> scope;
+        /// The round came through a MasterView: its replica holds part of
+        /// what this master publishes.
+        bool through_view = false;
     };
     std::map<RoundId, Round> rounds;
     std::uint64_t rounds_opened = 0;
     /// The scope of the replica whose message is being handled, set by a
-    /// MasterView for the length of the call.
+    /// MasterView for the length of the call; or this master's origin.
     const detail::ScopeSql* active_scope = nullptr;
+    bool through_view = false;
     /// A replica has offered the base protocol version to this master.
     bool served_base_version = false;
     /// A replica that vanishes mid-round leaves its round behind. Past this
@@ -6442,6 +6983,479 @@ struct Master::Impl : detail::AutoFlusher {
         if (probe_registered) detail::master_probes().erase(db);
     }
 
+    // ── Origin (🎯T152) ─────────────────────────────────────────────
+    // A Master with an origin sends only the rows of that origin, in
+    // changesets, buckets and diffs alike, and refuses to flush while the
+    // application has written rows here that are not its to write.
+
+    /// The tables with an origin column, now and as the capture session was
+    /// started on them.
+    std::vector<detail::OriginTable> origin_tables, captured_origins;
+    std::optional<detail::SchemaGeneration> origins_found_under;
+    /// The origin this database writes; empty until it has been granted.
+    std::optional<std::string> own_origin;
+    /// Records what the application writes to the origin tables, and not
+    /// what channels do (see ChannelWrite).
+    detail::SessionGuard local_writes;
+    bool channel_is_writing = false;
+    using RowAt = std::pair<std::string, std::int64_t>;  ///< Table, key.
+    struct Stray {
+        std::string why;
+        bool        channels = false;  ///< It was an incoming channel's row.
+    };
+    /// Rows the application wrote that are not this origin's to write, as
+    /// of the last look. local_writes goes on recording while there are
+    /// any, so a row put back as it was is no longer one.
+    std::map<RowAt, Stray> strays;
+    /// Those known from before local_writes last had to start again.
+    std::map<RowAt, Stray> carried_strays;
+    /// The grant table changed, or has not been looked at.
+    bool grants_unread = true;
+    /// Rows are published that no changeset has carried: replicas already
+    /// live are to be told to converge.
+    bool resync_due = false;
+
+    std::optional<ScopeTerm> origin_term(const detail::OriginTable& t) const {
+        if (!own_origin) return std::nullopt;
+        return ScopeTerm{t.column, ScopeOp::Eq, {*own_origin}};
+    }
+    bool is_own(const std::optional<Value>& v) const {
+        auto* text = v ? std::get_if<std::string>(&*v) : nullptr;
+        return text && own_origin && *text == *own_origin;
+    }
+
+    /// `limit` (nothing left out when null) within this master's origin.
+    Scope limit_to_origin(const Scope* limit) const {
+        return detail::narrow_to_origins(limit, detail::get_tracked_tables(db, filter()),
+            origin_tables, [&](const auto& t) { return origin_term(t); });
+    }
+
+    /// The rows of this origin's, as this database claims them.
+    detail::Writes origin_writes() const {
+        detail::Writes out;
+        if (!own_origin) return out;
+        for (const auto& t : origin_tables) {
+            out.emplace_back(detail::fold_name(t.table),
+                detail::TableWriter{config.seq_key, true, detail::TableWriter::Shape::Partition,
+                                    detail::fold_name(t.column), Origin::fixed(*own_origin),
+                                    t.columns});
+        }
+        return out;
+    }
+
+    void start_local_writes() {
+        local_writes = detail::SessionGuard{};
+        std::vector<std::string> tables;
+        for (const auto& t : origin_tables) tables.push_back(t.table);
+        local_writes = new_session(tables);
+        if (channel_is_writing) sqlite3session_enable(local_writes.get(), 0);
+    }
+
+    std::string own_text() const {
+        return own_origin ? "sends origin '" + *own_origin + "'"
+                          : "has no origin yet (" + detail::origin_text(*config.origin) + ")";
+    }
+
+    /// Work out `strays`. `written`, when given, receives every row the
+    /// application wrote.
+    void find_strays(std::set<RowAt>* written = nullptr) {
+        if (sqlite3session_isempty(local_writes.get())) {
+            strays = carried_strays;
+            return;
+        }
+        auto found = carried_strays;
+        detail::HeldOrigins held(db);
+        detail::each_change(extract_changeset(local_writes.get()), origin_tables,
+                            [&](auto*, const detail::OriginChange* c) {
+            const auto* key = c ? std::get_if<std::int64_t>(&c->key) : nullptr;
+            if (!key) return;
+            const RowAt at{c->table->table, *key};
+            if (written) written->insert(at);
+            // The row as it is, if it still is, and as it was before the
+            // application first wrote it.
+            const auto now = c->op == SQLITE_DELETE ? std::nullopt : held.get(*c->table, c->key);
+            const auto was = c->op == SQLITE_INSERT ? std::nullopt : c->before ? c->before : now;
+            const auto before = carried_strays.find(at);
+            std::optional<std::string> owner;
+            if (before == carried_strays.end()) {
+                if (was && !is_own(was)) {
+                    owner = detail::incoming_owner(db, detail::fold_name(c->table->table), *was);
+                }
+            } else if (before->second.channels) {
+                owner = "";
+            }
+            const std::string row = "table '" + c->table->table + "': this device ";
+            const std::string which = " the row with key " + detail::value_text(c->key);
+            const std::string channel = ", which belongs to " + (owner && !owner->empty()
+                ? "the incoming channel on seq_key '" + *owner + "'"
+                : std::string("an incoming channel"));
+            if (owner && now && is_own(now)) {
+                found[at] = {row + "took over" + which + channel +
+                             "; give it back its " + c->table->column, true};
+            } else if (owner && !now) {
+                found[at] = {row + "deleted" + which + channel +
+                             "; put it back, or converge that channel", true};
+            } else if (now && !is_own(now) && before != carried_strays.end() && owner) {
+                found.erase(at);  // Given back.
+            } else if (now && !is_own(now)) {
+                found[at] = {row + (owner ? "changed" : "wrote") + which + " as " +
+                             c->table->column + " = " + detail::value_text(*now) +
+                             ", but its Master on seq_key '" + config.seq_key + "' " +
+                             own_text(), owner.has_value()};
+            } else {
+                found.erase(at);
+            }
+        });
+        strays = std::move(found);
+        if (strays.empty()) {
+            carried_strays.clear();
+            start_local_writes();
+        }
+    }
+
+    /// Start local_writes again, keeping what is known.
+    void carry_strays() {
+        carried_strays = strays;
+        start_local_writes();
+    }
+
+    /// Nothing leaves while a stray is here: what the application wrote in
+    /// one transaction would leave in part.
+    void refuse_strays() {
+        find_strays();
+        if (strays.empty()) return;
+        throw Error(ErrorCode::InvalidState,
+                    "nothing sent: " + strays.begin()->second.why +
+                    (strays.size() > 1 ? " (and " + std::to_string(strays.size() - 1) +
+                                             " more)" : std::string()) +
+                    ". It goes with the rest once put right");
+    }
+
+    // ── detail::OriginWatcher
+    void channel_writing(bool begin) noexcept override {
+        channel_is_writing = begin;
+        if (local_writes.get()) sqlite3session_enable(local_writes.get(), begin ? 0 : 1);
+    }
+    void channel_wrote(const std::vector<ChangeEvent>& rows) noexcept override {
+        try {
+            for (const auto& ev : rows) {
+                if (detail::fold_name(ev.table) == detail::kGrantTable) grants_unread = true;
+            }
+            // A row a channel has written since is the channel's, whatever
+            // the application did to it before.
+            if (carried_strays.empty() && sqlite3session_isempty(local_writes.get())) return;
+            std::set<RowAt> written;
+            find_strays(&written);
+            if (strays.empty()) return;
+            bool touched = false;
+            for (const auto& ev : rows) {
+                const auto* t = detail::find_origin(origin_tables, ev.table);
+                if (!t) continue;
+                const auto& values = ev.op == OpType::Insert ? ev.new_values : ev.old_values;
+                const auto at = static_cast<std::size_t>(t->key_position);
+                if (at >= values.size()) continue;
+                if (auto* key = std::get_if<std::int64_t>(&values[at])) {
+                    touched |= written.contains({t->table, *key});
+                    touched |= strays.erase({t->table, *key}) != 0;
+                }
+            }
+            if (touched) carry_strays();
+        } catch (const std::exception& e) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "checking what this device wrote failed: {}", e.what());
+        } catch (...) {}
+    }
+
+    /// Bring the origin tables, the claim on them and the origin itself up
+    /// to the database as it is now. Throws with nothing changed.
+    void refresh_origins() {
+        if (!config.origin) return;
+        auto now = detail::schema_generation(db);
+        if (origins_found_under != now) {
+            bool lost = false;
+            if (local_writes.get()) {
+                try {
+                    find_strays();
+                } catch (const Error& e) {
+                    // What was recorded no longer fits the tables (a column
+                    // renamed). Judge the rows as they stand instead.
+                    lost = true;
+                    SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                                "schema changed under unflushed writes ({}); looking at every "
+                                "row of the origin tables", e.what());
+                }
+            }
+            auto before = std::move(origin_tables);
+            try {
+                origin_tables = detail::find_origin_tables(
+                    db, detail::get_tracked_tables(db, filter()), config.origin_columns);
+                claim->set_writes(origin_writes(), ErrorCode::InvalidState);
+            } catch (...) {
+                origin_tables = std::move(before);
+                throw;
+            }
+            std::erase_if(strays, [&](const auto& s) {
+                return !detail::find_origin(origin_tables, s.first.first); });
+            // Rows written to a new table before anything recorded them.
+            if (origins_found_under) {
+                for (const auto& t : origin_tables) {
+                    if (lost || !detail::find_origin(before, t.table)) find_strays_in(t);
+                }
+            }
+            carry_strays();
+            if (sqlite3_get_autocommit(db) == 0 && origins_found_under) {
+                // Read inside a transaction that may be rolled back.
+                origins_found_under->clear();
+            } else {
+                origins_found_under = std::move(now);
+            }
+            write_claims();
+        }
+        if (grants_unread) {
+            read_grants();
+            grants_unread = false;
+        }
+    }
+
+    void find_strays_in(const detail::OriginTable& t) {
+        auto stmt = detail::prepare(db, ("SELECT rowid, " + detail::quote_ident(t.column) +
+                                         " FROM main." + detail::quote_ident(t.table)).c_str());
+        while (detail::step_row(stmt.get())) {
+            const auto key = sqlite3_column_int64(stmt.get(), 0);
+            const auto origin = detail::to_value(sqlite3_column_value(stmt.get(), 1));
+            if (is_own(origin) ||
+                detail::incoming_owner(db, detail::fold_name(t.table), origin)) continue;
+            strays[{t.table, key}] = {"table '" + t.table + "': this device wrote the row with "
+                "key " + std::to_string(key) + " as " + t.column + " = " +
+                detail::value_text(origin) + ", but its Master on seq_key '" +
+                config.seq_key + "' " + own_text(), false};
+        }
+    }
+
+    /// What receivers say of this origin: take the one granted, and say
+    /// when one is refused.
+    void read_grants() {
+        if (!own_origin) {
+            if (auto granted = detail::granted_origin(db, config.origin->value)) {
+                own_origin = granted;
+                try {
+                    claim->set_writes(origin_writes(), ErrorCode::InvalidState);
+                } catch (...) {
+                    own_origin.reset();
+                    throw;
+                }
+                SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                            "granted origin '{}' (channel '{}')", *own_origin,
+                            config.origin->value);
+                // Rows of this origin are published from here on, and no
+                // changeset has carried those there already.
+                mark_untracked_change();
+                evict_rounds();
+                resync_due = true;
+                // Rows already written as this origin are no strays now.
+                std::erase_if(carried_strays, [&](const auto& s) {
+                    const auto* t = detail::find_origin(origin_tables, s.first.first);
+                    return !t || is_own(detail::HeldOrigins(db).get(*t, s.first.second));
+                });
+                write_claims();
+            }
+        }
+        if (!own_origin || !detail::table_exists(db, detail::kGrantTable)) return;
+        auto stmt = detail::prepare(db,
+            "SELECT sqlpipe_origin, channel, tbl, reason FROM main.sqlpipe_origin_grant "
+            "WHERE origin = ? AND state = 'refused' ORDER BY id");
+        detail::bind_values(db, stmt.get(), {*own_origin});
+        while (detail::step_row(stmt.get())) {
+            auto text = [&](int c) {
+                auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), c));
+                return std::string(t ? t : "");
+            };
+            if (config.origin->kind == Origin::Kind::Granted && text(1) != config.origin->value) {
+                continue;
+            }
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "receiver '{}' refuses origin '{}' of table '{}' on its channel '{}': {}",
+                        text(0), *own_origin, text(2), text(1), text(3));
+        }
+    }
+
+    /// Say in sqlpipe_origin_claim which tables this origin writes, and
+    /// stamping which column. Only what is not already so is written, and
+    /// the claims travel as any row of this origin does.
+    void write_claims() {
+        if (!own_origin || !detail::table_exists(db, detail::kClaimTable)) return;
+        if (!detail::find_origin(origin_tables, detail::kClaimTable)) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "the Master on seq_key '{}' has origin '{}' but its table_filter leaves "
+                        "out sqlpipe_origin_claim: its receiver is not told what it writes",
+                        config.seq_key, *own_origin);
+            return;
+        }
+        std::map<std::string, std::string> have;
+        {
+            auto stmt = detail::prepare(db,
+                "SELECT tbl, col FROM main.sqlpipe_origin_claim WHERE sqlpipe_origin = ?");
+            detail::bind_values(db, stmt.get(), {*own_origin});
+            while (detail::step_row(stmt.get())) {
+                have[reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0))] =
+                    reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1));
+            }
+        }
+        detail::ChannelWrite writing(db);
+        for (const auto& t : origin_tables) {
+            if (detail::is_origin_metadata(detail::fold_name(t.table))) continue;
+            auto it = have.find(t.table);
+            const bool same = it != have.end() && it->second == t.column;
+            if (it != have.end()) have.erase(it);
+            if (same) continue;
+            auto put = detail::prepare(db,
+                "INSERT INTO main.sqlpipe_origin_claim (id, sqlpipe_origin, tbl, col) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET col = excluded.col");
+            detail::bind_values(db, put.get(),
+                {stable_row_id({*own_origin, t.table}), *own_origin, t.table, t.column});
+            detail::step_done(db, put.get());
+        }
+        // A claim on a table that is gone is no longer so. One on a table
+        // another of this database's Masters sends is that Master's.
+        for (const auto& [table, column] : have) {
+            if (detail::table_exists(db, table)) continue;
+            auto del = detail::prepare(db,
+                "DELETE FROM main.sqlpipe_origin_claim WHERE sqlpipe_origin = ? AND tbl = ?");
+            detail::bind_values(db, del.get(), {*own_origin, table});
+            detail::step_done(db, del.get());
+        }
+    }
+
+    /// The part of a captured changeset that is about rows of this origin,
+    /// as the database stands now (the changeset has just been taken). A
+    /// row that came into the origin is an insert, and one that left it a
+    /// delete.
+    Changeset own_part(Changeset captured) {
+        if (!config.origin || captured.empty()) return captured;
+        struct Group {
+            sqlite3_changegroup* g = nullptr;
+            ~Group() { if (g) sqlite3changegroup_delete(g); }
+        } group;
+        auto check = [](int rc) {
+            if (rc != SQLITE_OK) {
+                throw Error(ErrorCode::SqliteError, "narrowing a changeset to its origin failed");
+            }
+        };
+        check(sqlite3changegroup_new(&group.g));
+        detail::HeldOrigins held(db);
+        bool narrowed = false;
+        detail::each_change(captured, captured_origins,
+                            [&](sqlite3_changeset_iter* it, const detail::OriginChange* c) {
+            bool was = true, now = true;
+            if (c) {
+                const bool stays = c->op == SQLITE_UPDATE && !c->after;
+                auto origin = stays ? held.get(*c->table, c->key) : std::nullopt;
+                was = c->op != SQLITE_INSERT && is_own(stays ? origin : c->before);
+                now = c->op != SQLITE_DELETE && is_own(stays ? origin : c->after);
+                narrowed |= c->op == SQLITE_UPDATE ? !(was && now) : !(was || now);
+            }
+            if (!was && !now) return;
+            if (!c || c->op != SQLITE_UPDATE || (was && now)) {
+                check(sqlite3changegroup_add_change(group.g, it));
+                return;
+            }
+            auto whole = whole_row(it, *c, now ? SQLITE_INSERT : SQLITE_DELETE);
+            check(sqlite3changegroup_add(group.g, static_cast<int>(whole.size()), whole.data()));
+        });
+        if (!narrowed) return captured;
+        int n = 0;
+        void* p = nullptr;
+        check(sqlite3changegroup_output(group.g, &n, &p));
+        Changeset out(static_cast<std::uint8_t*>(p), static_cast<std::uint8_t*>(p) + n);
+        sqlite3_free(p);
+        return out;
+    }
+
+    /// A changeset of one insert or delete of the whole row an update is
+    /// about: the row as it now is, or as it was. The format is the one
+    /// https://sqlite.org/session/changesetfmt documents.
+    Changeset whole_row(sqlite3_changeset_iter* it, const detail::OriginChange& c, int op) {
+        unsigned char* is_pk = nullptr;
+        int ncol = 0;
+        sqlite3changeset_pk(it, &is_pk, &ncol);
+        auto stmt = detail::prepare(db, ("SELECT " +
+            detail::writable_columns(db, c.table->table).names + " FROM main." +
+            detail::quote_ident(c.table->table) + " WHERE rowid = ?").c_str());
+        detail::bind_values(db, stmt.get(), {c.key});
+        if (!detail::step_row(stmt.get()) || sqlite3_column_count(stmt.get()) != ncol) {
+            throw Error(ErrorCode::SqliteError, "a captured row is not there");
+        }
+        Changeset out;
+        auto byte = [&](auto b) { out.push_back(static_cast<std::uint8_t>(b)); };
+        auto varint = [&](std::uint64_t v) {
+            std::uint8_t part[10];
+            int n = 0;
+            do { part[n++] = static_cast<std::uint8_t>(v & 0x7f); v >>= 7; } while (v);
+            while (n > 0) { --n; byte(part[n] | (n ? 0x80 : 0)); }
+        };
+        auto eight = [&](std::uint64_t v) {
+            for (int shift = 56; shift >= 0; shift -= 8) byte(v >> shift);
+        };
+        byte('T');
+        varint(static_cast<std::uint64_t>(ncol));
+        out.insert(out.end(), is_pk, is_pk + ncol);
+        for (char ch : c.table->table) byte(ch);
+        byte(0);
+        byte(op);
+        byte(0);
+        for (int i = 0; i < ncol; ++i) {
+            sqlite3_value* v = nullptr;
+            if (op == SQLITE_DELETE) sqlite3changeset_old(it, i, &v);
+            if (!v) v = sqlite3_column_value(stmt.get(), i);
+            const auto value = detail::to_value(v);
+            if (auto* x = std::get_if<std::int64_t>(&value)) {
+                byte(SQLITE_INTEGER);
+                eight(static_cast<std::uint64_t>(*x));
+            } else if (auto* d = std::get_if<double>(&value)) {
+                byte(SQLITE_FLOAT);
+                eight(std::bit_cast<std::uint64_t>(*d));
+            } else if (auto* s = std::get_if<std::string>(&value)) {
+                byte(SQLITE_TEXT);
+                varint(s->size());
+                out.insert(out.end(), s->begin(), s->end());
+            } else if (auto* b = std::get_if<std::vector<std::uint8_t>>(&value)) {
+                byte(SQLITE_BLOB);
+                varint(b->size());
+                out.insert(out.end(), b->begin(), b->end());
+            } else {
+                byte(SQLITE_NULL);
+            }
+        }
+        return out;
+    }
+
+    void init_origin() {
+        const auto& o = *config.origin;
+        using K = Origin::Kind;
+        if ((o.kind != K::Fixed && o.kind != K::Granted) || o.value.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "MasterConfig::origin is the one origin this database writes: "
+                        "Origin::fixed(value) or Origin::granted(channel), not empty");
+        }
+        for (const auto& [table, column] : config.origin_columns) {
+            const auto is = [&](const auto& t) {
+                return detail::fold_name(t) == detail::fold_name(table); };
+            if (std::ranges::none_of(tracked_tables, is) &&
+                !(filter() && std::ranges::any_of(*filter(), is))) {
+                throw Error(ErrorCode::InvalidState, "origin_columns names table '" + table +
+                            "', which this master does not publish");
+            }
+        }
+        if (o.kind == K::Fixed) own_origin = o.value;
+        else own_origin = detail::read_text_meta(db, "own_origin:" + o.value);
+    }
+
+    void evict_rounds() {
+        while (!rounds.empty()) {
+            step_round(rounds.begin()->first, machine::MasterEvent::evict, {}, nullptr);
+        }
+    }
+
     // Close what the session has recorded as the next changeset, now:
     // give it its sequence number and keep it for the next flush. A diff
     // built after this carries those rows at that same sequence, so the
@@ -6450,7 +7464,9 @@ struct Master::Impl : detail::AutoFlusher {
     void stash_session() {
         auto cs = extract_changeset(session.get());
         if (cs.empty()) return;
+        cs = own_part(std::move(cs));
         recreate_session();
+        if (cs.empty()) return;  // Nothing of this origin's: no sequence.
         seq++;
         detail::write_seq(db, seq, config.seq_key);
         enqueue_changeset(seq, cs);
@@ -6459,7 +7475,17 @@ struct Master::Impl : detail::AutoFlusher {
 
     // The tracked set changed. Keep rows committed against the old set.
     void note_schema() {
-        stash_session();
+        try {
+            stash_session();
+        } catch (const Error& e) {
+            if (!config.origin) throw;
+            // What was recorded can no longer be narrowed to this origin
+            // (its column was renamed). Replicas get the rows by diff.
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "schema changed under unflushed writes ({}); replicas converge",
+                        e.what());
+            mark_untracked_change();
+        }
         cached_sv = schema_now();
         scan_tables();
         recreate_session();
@@ -6491,6 +7517,12 @@ struct Master::Impl : detail::AutoFlusher {
 
     std::vector<OutMessage> emit_pending() {
         bucket_cache.trim();
+        if (config.origin) {
+            // Before anything is numbered or forgotten: a refused flush
+            // leaves everything for the next one.
+            refresh_origins();
+            refuse_strays();
+        }
         bool foreign_commit = false;
         if (config.resync_on_foreign_commit) {
             auto now = data_version();
@@ -6508,10 +7540,7 @@ struct Master::Impl : detail::AutoFlusher {
         // rounds, whose buckets were compared before it knew.
         if (foreign_commit || schema_changed) {
             mark_untracked_change();
-            while (!rounds.empty()) {
-                step_round(rounds.begin()->first, machine::MasterEvent::evict,
-                           {}, nullptr);
-            }
+            evict_rounds();
         }
         if (schema_changed) note_schema();
         stash_session();
@@ -6528,9 +7557,10 @@ struct Master::Impl : detail::AutoFlusher {
                 ErrorCode::SchemaMismatch, "master schema changed", cached_sv,
                 detail::get_adoptable_schema_sql(db, filter())}}));
         }
-        if (foreign_commit) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "another connection committed; asking replicas to converge");
+        if (foreign_commit || std::exchange(resync_due, false)) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info, "{}; asking replicas to converge",
+                        foreign_commit ? "another connection committed"
+                                       : "an origin was granted");
             if (!served_base_version) {
                 out.push_back(tagged(Message{ErrorMsg{
                     ErrorCode::ResyncNeeded,
@@ -6565,7 +7595,10 @@ struct Master::Impl : detail::AutoFlusher {
 
     void init() {
         scan_tables();
-        claim.emplace(db, config.seq_key, filter(), true);
+        if (config.origin) init_origin();
+        origin_tables = captured_origins;
+        claim.emplace(db, config.seq_key, filter(), true,
+                      config.origin ? &*config.origin : nullptr, origin_writes());
         detail::ensure_meta_table(db);
         seq = detail::read_seq(db, config.seq_key);
         cached_sv = schema_now();
@@ -6582,6 +7615,10 @@ struct Master::Impl : detail::AutoFlusher {
             untrusted_through = seq;
         }
 
+        if (config.origin) {
+            watch_link.emplace(db, this);
+            refresh_origins();
+        }
         if (config.on_flush) {
             flush_link.emplace(db, this, config.on_log);
         }
@@ -6596,16 +7633,20 @@ struct Master::Impl : detail::AutoFlusher {
     void scan_tables() {
         tracked_tables = detail::get_tracked_tables(db, filter(),
             config.on_log ? &config.on_log : nullptr);
+        if (config.origin) {
+            captured_origins = detail::find_origin_tables(db, tracked_tables,
+                                                          config.origin_columns);
+        }
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "tracking {} tables", tracked_tables.size());
     }
 
     void recreate_session() {
         session = detail::SessionGuard{};  // delete old
-        session = new_session();
+        session = new_session(tracked_tables);
     }
 
-    /// A capture session on the tracked tables, recording from now.
-    detail::SessionGuard new_session() {
+    /// A capture session on `tables`, recording from now.
+    detail::SessionGuard new_session(const std::vector<std::string>& tables) {
         sqlite3_session* raw = nullptr;
         int rc = sqlite3session_create(db, "main", &raw);
         if (rc != SQLITE_OK) {
@@ -6613,7 +7654,7 @@ struct Master::Impl : detail::AutoFlusher {
                         std::string("sqlite3session_create: ") + sqlite3_errmsg(db));
         }
         detail::SessionGuard made(raw);
-        for (const auto& t : tracked_tables) {
+        for (const auto& t : tables) {
             rc = sqlite3session_attach(raw, t.c_str());
             if (rc != SQLITE_OK) {
                 throw Error(ErrorCode::SqliteError,
@@ -7309,7 +8350,7 @@ struct Master::Impl : detail::AutoFlusher {
             case K::send_all_match: {
                 answer(NeedBucketsMsg{});
                 DiffReadyMsg none{seq, {}, {}};
-                none.scoped = active_scope != nullptr;
+                none.scoped = through_view;
                 answer(std::move(none));
                 break;
             }
@@ -7317,12 +8358,13 @@ struct Master::Impl : detail::AutoFlusher {
                 opened = Round{};
                 // Postgres needs none: rows written since sit in its outbox.
                 if (!pg) {
-                    opened->since = new_session();
+                    opened->since = new_session(tracked_tables);
                     opened->schema = schema_now();
                 }
                 opened->pending = fx.need.ranges;
                 opened->opened = ++rounds_opened;
                 if (active_scope) opened->scope = *active_scope;
+                opened->through_view = through_view;
                 SQLPIPE_LOG(config.on_log, LogLevel::Info,
                             "{} mismatched bucket ranges", fx.need.ranges.size());
                 break;
@@ -7331,14 +8373,14 @@ struct Master::Impl : detail::AutoFlusher {
                 break;
             case K::send_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes)};
-                diff.scoped = open && slot->second.scope.has_value();
+                diff.scoped = open && slot->second.through_view;
                 answer(std::move(diff));
                 break;
             }
             case K::send_partial_diff: {
                 DiffReadyMsg diff{seq, std::move(fx.patchset),
                                   std::move(fx.deletes), true};
-                diff.scoped = open && slot->second.scope.has_value();
+                diff.scoped = open && slot->second.through_view;
                 answer(std::move(diff));
                 break;
             }
@@ -7491,15 +8533,30 @@ struct Master::Impl : detail::AutoFlusher {
                                    const detail::ScopeSql* scope = nullptr) {
         struct Active {
             Impl& self;
-            ~Active() { self.active_scope = nullptr; }
+            ~Active() {
+                self.active_scope = nullptr;
+                self.through_view = false;
+            }
         } active{*this};
+        through_view = scope != nullptr;
+        // The rows of this master's origin are all it publishes, to every
+        // replica alike, so their sequence still says what they hold; a
+        // view's scope is one replica's, and does not.
+        std::optional<detail::ScopeSql> own;
+        if (config.origin && !scope) {
+            refresh_origins();
+            const auto limit = limit_to_origin(nullptr);
+            own = detail::ScopeCompiler(db, detail::get_tracked_tables(db, filter()),
+                                        &limit, nullptr).compile();
+            scope = &*own;
+        }
         active_scope = scope;
         if (pg && (std::holds_alternative<HelloMsg>(msg) ||
                    std::holds_alternative<BucketHashesMsg>(msg))) {
             pg_capture();
         }
         auto [event, in] = classify(msg);
-        if (scope) in.trusted = false;
+        if (through_view) in.trusted = false;
         if ((event == machine::MasterEvent::recv_hello ||
              event == machine::MasterEvent::recv_bucket_hashes) &&
             in.version < kProtocolVersion) {
@@ -7519,6 +8576,9 @@ struct Master::Impl : detail::AutoFlusher {
     }
 
     bool probe_registered = false;
+    /// This Master's place among those channels tell of their writes, when
+    /// it has an origin.
+    std::optional<detail::OriginWatchLink> watch_link;
     /// This Master's place on the connection's commit hook, when it
     /// auto-flushes. Declared last, so it is released first: no commit
     /// reaches a Master part way through destruction.
@@ -7534,6 +8594,10 @@ namespace sqlpipe {
 #ifndef EMSCRIPTEN
 Master::Master(PGconn* conn, const MasterConfig& config) {
 #ifdef SQLPIPE_HAVE_POSTGRES
+    if (config.origin) {
+        throw Error(ErrorCode::InvalidState,
+                    "MasterConfig::origin is not supported on the Postgres engine");
+    }
     impl_ = std::make_unique<Impl>();
     impl_->pg = std::make_unique<PgMasterState>(conn, config);
     impl_->config = config;
@@ -7616,9 +8680,15 @@ struct MasterView::Impl {
         auto& m = *master->impl_;
         const Scope* wanted = config.fixed ? &*config.fixed
                             : requested ? &*requested : nullptr;
+        const Scope* limit = config.limit ? &*config.limit : nullptr;
+        std::optional<Scope> own;
+        if (m.config.origin) {
+            m.refresh_origins();
+            own = m.limit_to_origin(limit);
+            limit = &*own;
+        }
         return detail::ScopeCompiler(
-            m.db, detail::get_tracked_tables(m.db, m.filter()),
-            config.limit ? &*config.limit : nullptr, wanted).compile();
+            m.db, detail::get_tracked_tables(m.db, m.filter()), limit, wanted).compile();
     }
 };
 
@@ -7664,6 +8734,11 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
     if (!impl_->scoped()) return flushed;
     return impl_->master->impl_->scoped_share(flushed, impl_->compile());
+}
+
+std::optional<std::string> Master::origin() {
+    if (impl_->db) impl_->refresh_origins();
+    return impl_->own_origin;
 }
 
 Seq Master::current_seq() const noexcept {
@@ -7743,37 +8818,6 @@ struct SchemaMap : NameMap<TableSchema> {
     /// no query that uses it is narrowed (AccountedShape).
     NameSet shadowed;
 };
-
-/// The databases of a connection and the schema each has now: any DDL,
-/// ATTACH or DETACH changes it. What is analysed or prepared under one
-/// generation is stale under another.
-using SchemaGeneration = std::vector<std::tuple<std::string, std::string, int>>;
-
-SchemaGeneration schema_generation(sqlite3* db, std::vector<StmtGuard>* readers = nullptr) {
-    SchemaGeneration generation;
-    auto databases = prepare(db, "PRAGMA database_list");
-    while (step_row(databases.get())) {
-        auto text = [&](int i) {
-            auto* t = sqlite3_column_text(databases.get(), i);
-            return std::string(t ? reinterpret_cast<const char*>(t) : "");
-        };
-        generation.emplace_back(text(1), text(2), 0);
-    }
-    if (readers) readers->reserve(generation.size());
-    for (auto& [name, file, version] : generation) {
-        auto stmt = prepare(db, ("PRAGMA " + quote_ident(name) + ".schema_version").c_str());
-        const bool row = step_row(stmt.get());
-        if (row) version = sqlite3_column_int(stmt.get(), 0);
-        if (readers) {
-            if (!row || sqlite3_txn_state(db, name.c_str()) != SQLITE_TXN_READ) {
-                throw Error(ErrorCode::QueryFailed,
-                            "subscriptions: could not pin the read snapshot for " + name);
-            }
-            readers->push_back(std::move(stmt));
-        }
-    }
-    return generation;
-}
 
 /// The affinity SQLite gives a column of this declared type
 /// (https://sqlite.org/datatype3.html, "Determination Of Column
@@ -13383,6 +14427,21 @@ struct Replica::Impl {
     /// its claim, and the master answers with what to add and what to
     /// drop, so a table the scope stops listing is emptied.
     std::optional<Scope>  scope;
+    /// The tables this replica owns one origin partition of (🎯T152), and
+    /// the schema they were found under (see refresh_origins).
+    std::vector<detail::OriginTable> origin_tables;
+    std::optional<detail::SchemaGeneration> origins_found_under;
+    /// The value a learning channel has bound, the one an allocating
+    /// channel offers until then, and the one a return path leaves to this
+    /// database once it has been granted.
+    std::optional<std::string> learned_origin, offered_origin, excepted_origin;
+    /// What of the sender's was refused since its rows were last taken,
+    /// by table and origin: the reason.
+    std::map<std::pair<std::string, std::string>, std::string> refusals;
+    /// sqlpipe_origin_grant may not say what is so (see record_grants).
+    bool grants_stale = true;
+    /// record_grants wrote since the application was last told.
+    bool grants_written = false;
     /// What each subscription reads (ReplicaConfig::scope_from_subscriptions),
     /// its query, and the schema the scopes were derived under: a scope
     /// names columns, and ALTER TABLE changes what a query reads.
@@ -13581,16 +14640,552 @@ struct Replica::Impl {
         // ROWID, or a non-INTEGER-PRIMARY-KEY that rowid-keyed diff sync cannot
         // handle safely) is rejected at construction rather than mid-handshake
         // (F1), and claim them before writing anything.
-        detail::get_tracked_tables(db, filter(),
+        auto tracked = detail::get_tracked_tables(db, filter(),
             config.on_log ? &config.on_log : nullptr);
-        claim.emplace(db, config.seq_key, filter(), false);
+        if (config.origin) {
+            check_origin_config(tracked);
+            // What this channel owned before, so that a restart claims it
+            // and not less.
+            if (learns()) learned_origin = detail::read_text_meta(db, origin_key());
+            origin_tables = detail::find_origin_tables(db, tracked, config.origin_columns);
+            claim.emplace(db, config.seq_key, filter(), false, &*config.origin,
+                          writes(learned_origin));
+        } else {
+            claim.emplace(db, config.seq_key, filter(), false);
+        }
         detail::ensure_meta_table(db);
+        if (config.origin) restore_origin();
         if (detail::world_probes) {
             detail::replica_probes()[db] = [this] { return probe(); };
             probe_registered = true;
         }
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "replica initialized at seq={}", vars.seq);
+    }
+
+    // ── Origin partitions (🎯T152) ──────────────────────────────────
+
+    std::string origin_key() const { return "origin:" + config.seq_key; }
+    std::string origin_tables_key() const { return "origin_tables:" + config.seq_key; }
+    std::string offer_key() const { return "origin_offer:" + config.seq_key; }
+
+    /// The sender's first rows bind this channel's origin.
+    bool learns() const {
+        return config.origin && (config.origin->kind == Origin::Kind::Learn ||
+                                 config.origin->kind == Origin::Kind::Allocate);
+    }
+    /// This channel owns every origin but one.
+    bool excepts() const {
+        return config.origin && (config.origin->kind == Origin::Kind::Except ||
+                                 config.origin->kind == Origin::Kind::ExceptGranted);
+    }
+    /// The value its origin is, or excepts; nullopt while that is not known.
+    std::optional<std::string> origin_value() const {
+        if (learns()) return learned_origin;
+        if (config.origin->kind == Origin::Kind::ExceptGranted) return excepted_origin;
+        return config.origin->value;
+    }
+
+    void check_origin_config(const std::vector<std::string>& tracked) const {
+        const auto& o = *config.origin;
+        if (o.kind == Origin::Kind::Granted) {
+            throw Error(ErrorCode::InvalidState,
+                        "Origin::granted() is what a Master sends as; a Replica takes "
+                        "Origin::except_granted()");
+        }
+        if (!learns() && o.value.empty()) {
+            throw Error(ErrorCode::InvalidState, "ReplicaConfig::origin has an empty value");
+        }
+        auto names = [&](const std::string& table) {
+            auto is = [&](const auto& t) {
+                return detail::fold_name(t) == detail::fold_name(table); };
+            return std::ranges::any_of(tracked, is) ||
+                   (filter() && std::ranges::any_of(*filter(), is));
+        };
+        for (const auto& [table, column] : config.origin_columns) {
+            if (!names(table)) {
+                throw Error(ErrorCode::InvalidState,
+                            "origin_columns names table '" + table +
+                            "', which this replica does not replicate");
+            }
+        }
+        // A table still to be created may have one. With none to come,
+        // the channel would own its tables whole without saying so.
+        const bool more_to_come = tracked.empty() ||
+            (filter() && filter()->size() > tracked.size());
+        if (detail::find_origin_tables(db, tracked, config.origin_columns).empty()) {
+            if (!more_to_come) {
+                throw Error(ErrorCode::InvalidState,
+                            "ReplicaConfig::origin is set but no table this replica "
+                            "replicates has an origin column (sqlpipe_origin, "
+                            "sqlpipe_origin_*, or one named in origin_columns)");
+            }
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "channel on seq_key '{}' has an origin and no table with an origin "
+                        "column yet", config.seq_key);
+        }
+        if (o.kind == Origin::Kind::Allocate &&
+            (config.receiver.empty() || !detail::table_exists(db, detail::kGrantTable))) {
+            throw Error(ErrorCode::InvalidState,
+                        "Origin::allocate() tells the sender its origin through "
+                        "sqlpipe_origin_grant: create that table (origin_tables_sql()) and "
+                        "set ReplicaConfig::receiver");
+        }
+    }
+
+    /// What this channel writes, were its origin `value`.
+    detail::Writes writes(const std::optional<std::string>& value) const {
+        using S = detail::TableWriter::Shape;
+        Origin origin = *config.origin;
+        if (value && learns()) origin = Origin::fixed(*value);
+        if (value && excepts()) origin = Origin::except(*value);
+        detail::Writes out;
+        auto add = [&](const std::string& table) {
+            const auto folded = detail::fold_name(table);
+            detail::TableWriter w{config.seq_key, false, S::Whole, {}, {}, {}};
+            if (const auto* t = detail::find_origin(origin_tables, table)) {
+                w.shape = S::Partition;
+                w.column = detail::fold_name(t->column);
+                w.columns = t->columns;
+            } else if (!detail::table_exists(db, table)) {
+                w.shape = S::Absent;
+            }
+            if (w.shape != S::Whole) w.origin = origin;
+            out.emplace_back(folded, std::move(w));
+        };
+        if (filter()) {
+            std::set<std::string> named;
+            for (const auto& t : *filter()) named.insert(detail::fold_name(t));
+            for (const auto& t : named) add(t);
+        } else {
+            for (const auto& t : origin_tables) add(t.table);
+        }
+        // The grants this side records are its own rows.
+        if (grants()) {
+            out.emplace_back(detail::kGrantTable,
+                             detail::TableWriter{config.seq_key, true, S::Partition,
+                                                 detail::kOriginColumn,
+                                                 Origin::fixed(config.receiver), {}});
+        }
+        return out;
+    }
+
+    /// Bring the origin tables up to the schema as it is now: a table made
+    /// since, or altered, is partitioned like the rest, and one this
+    /// channel may no longer write beside another's is refused. Everything
+    /// that reads origin_tables comes through here first. Throws with
+    /// nothing changed, and again on the next call, until it is resolved.
+    void refresh_origins() {
+        if (!config.origin) return;
+        if (config.origin->kind == Origin::Kind::ExceptGranted && !excepted_origin) {
+            except_origin(detail::granted_origin(db, config.origin->value));
+        }
+        auto now = schema_cookie();
+        if (origins_found_under == now) return;
+        auto before = std::move(origin_tables);
+        try {
+            origin_tables = detail::find_origin_tables(
+                db, detail::get_tracked_tables(db, filter()), config.origin_columns);
+            claim->set_writes(writes(origin_value()), ErrorCode::InvalidState);
+        } catch (...) {
+            origin_tables = std::move(before);
+            throw;
+        }
+        for (const auto& t : origin_tables) {
+            if (detail::find_origin(before, t.table)) continue;
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "channel on seq_key '{}' owns its partition of new table '{}' by '{}'",
+                        config.seq_key, t.table, t.column);
+        }
+        if (learned_origin || config.origin->kind == Origin::Kind::Fixed) record_tables();
+        grants_stale = true;
+        // A schema read inside a transaction may be rolled back.
+        if (sqlite3_get_autocommit(db) == 0) origins_found_under.reset();
+        else origins_found_under = std::move(now);
+    }
+
+    void except_origin(const std::optional<std::string>& granted) {
+        if (!granted) return;
+        claim->set_writes(writes(granted), ErrorCode::InvalidState);
+        excepted_origin = granted;
+    }
+
+    /// The grant a return path waits for is in the very rows it is about to
+    /// apply: take it from there, so that they are already judged by it.
+    void look_for_grant(const Changeset& data) {
+        if (config.origin->kind != Origin::Kind::ExceptGranted || excepted_origin) return;
+        const auto* t = detail::find_origin(origin_tables, detail::kGrantTable);
+        if (!t) return;
+        std::map<std::string, int> at;
+        for (const auto& c : detail::table_columns(db, t->table)) {
+            at[detail::fold_name(c.name)] = c.position;
+        }
+        std::optional<std::string> granted;
+        detail::each_change(data, {*t}, [&](auto* it, const detail::OriginChange* c) {
+            if (!c || c->op != SQLITE_INSERT) return;
+            auto get = [&](const char* name) -> std::string {
+                sqlite3_value* v = nullptr;
+                sqlite3changeset_new(it, at[name], &v);
+                auto value = detail::to_value(v);
+                auto* s = std::get_if<std::string>(&value);
+                return s ? *s : "";
+            };
+            if (get("channel") == config.origin->value && get("state") != "refused") {
+                granted = get("origin");
+            }
+        });
+        except_origin(granted);
+    }
+
+    /// Kept beside the binding: the tables it is of. The same device may
+    /// write other tables on another channel.
+    void record_tables() {
+        std::string tables = "\n";
+        for (const auto& t : origin_tables) tables += detail::fold_name(t.table) + "\n";
+        if (detail::read_text_meta(db, origin_tables_key()) != tables) {
+            detail::write_text_meta(db, origin_tables_key(), tables);
+        }
+    }
+
+    /// Refuse an origin another channel on this database has bound in a
+    /// table this one shares, live or not: a binding outlives the channel,
+    /// so a device that is offline keeps its key.
+    void require_origin_free(const std::string& value) {
+        auto stmt = detail::prepare(db,
+            "SELECT o.key, t.value FROM _sqlpipe_meta o LEFT JOIN _sqlpipe_meta t "
+            "ON t.key = 'origin_tables:' || substr(o.key, 8) "
+            "WHERE substr(o.key, 1, 7) = 'origin:' AND o.key <> ? AND o.value = ?");
+        detail::bind_values(db, stmt.get(), {origin_key(), value});
+        while (detail::step_row(stmt.get())) {
+            std::string key = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+            auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1));
+            const std::string tables = t ? t : "";
+            for (const auto& mine : origin_tables) {
+                if (tables.find("\n" + detail::fold_name(mine.table) + "\n") ==
+                    std::string::npos) continue;
+                throw Error(ErrorCode::ProtocolError,
+                            "origin '" + value + "' of table '" + mine.table +
+                            "' is bound to the channel on seq_key '" + key.substr(7) +
+                            "' on this database (this one is on '" + config.seq_key + "')");
+            }
+        }
+    }
+
+    /// At construction: a fixed origin is checked against the bindings
+    /// kept on this database and recorded, and a channel that allocates
+    /// makes the value it offers.
+    void restore_origin() {
+        const auto& o = *config.origin;
+        if (o.kind == Origin::Kind::Fixed) {
+            auto kept = detail::read_text_meta(db, origin_key());
+            if (kept && *kept != o.value) {
+                throw Error(ErrorCode::InvalidState,
+                            "the channel on seq_key '" + config.seq_key +
+                            "' is bound to origin '" + *kept + "', not '" + o.value +
+                            "'; renaming an origin means re-tagging its rows");
+            }
+            try {
+                require_origin_free(o.value);
+            } catch (const Error& e) {
+                throw Error(ErrorCode::InvalidState, e.what());
+            }
+            if (!kept) detail::write_text_meta(db, origin_key(), o.value);
+        } else if (o.kind == Origin::Kind::Allocate && !learned_origin) {
+            offered_origin = detail::read_text_meta(db, offer_key());
+            if (!offered_origin) {
+                offered_origin = new_uuid();
+                detail::write_text_meta(db, offer_key(), *offered_origin);
+            }
+        }
+        if (config.receiver.empty() && !excepts() &&
+            detail::table_exists(db, detail::kGrantTable)) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "channel on seq_key '{}' records no grants: ReplicaConfig::receiver "
+                        "is not set", config.seq_key);
+        }
+        refresh_origins();
+        record_grants();
+    }
+
+    static std::string new_uuid() {
+        std::random_device random;
+        std::string out;
+        static constexpr char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 32; ++i) {
+            if (i == 8 || i == 12 || i == 16 || i == 20) out += '-';
+            unsigned nibble = random() & 15;
+            if (i == 12) nibble = 4;
+            if (i == 16) nibble = 8 | (nibble & 3);
+            out += hex[nibble];
+        }
+        return out;
+    }
+
+    // ── Grants: which origin of which table this channel owns ───────
+
+    /// Whether this channel records grants: it owns one origin, has a name
+    /// to sign with, and the table is there.
+    bool grants() const {
+        return config.origin && !excepts() && !config.receiver.empty() &&
+               detail::table_exists(db, detail::kGrantTable);
+    }
+
+    /// Make the rows of sqlpipe_origin_grant that are about this channel
+    /// say what is so now. Facts, not replies: they are worked out from
+    /// the channel's state and only what differs is written, so a restart
+    /// writes nothing and a refusal goes when its cause does.
+    void record_grants() {
+        if (!grants_stale) return;
+        if (!grants()) {
+            grants_stale = false;
+            return;
+        }
+        struct Fact {
+            std::string col, state, reason;
+            bool operator==(const Fact&) const = default;
+        };
+        using Key = std::pair<std::string, std::string>;  // table, origin
+        std::map<Key, Fact> want;
+        const auto bound = origin_value();
+        if (auto value = bound ? bound : offered_origin) {
+            for (const auto& t : origin_tables) {
+                if (detail::is_origin_metadata(detail::fold_name(t.table))) continue;
+                want[{t.table, *value}] = {t.column, bound ? "bound" : "offered", ""};
+            }
+        }
+        // A sender that says it stamps another column than this side reads.
+        if (const auto* claims = detail::find_origin(origin_tables, detail::kClaimTable);
+            claims && bound) {
+            auto stmt = detail::prepare(db,
+                "SELECT tbl, col FROM main.sqlpipe_origin_claim WHERE sqlpipe_origin = ?");
+            detail::bind_values(db, stmt.get(), {*bound});
+            while (detail::step_row(stmt.get())) {
+                auto text = [&](int c) {
+                    auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), c));
+                    return std::string(t ? t : "");
+                };
+                const auto* t = detail::find_origin(origin_tables, text(0));
+                if (!t || detail::fold_name(t->column) == detail::fold_name(text(1))) continue;
+                want[{t->table, *bound}] = {t->column, "refused",
+                    "the sender stamps column '" + text(1) + "'; this side reads '" +
+                    t->column + "'"};
+            }
+        }
+        for (const auto& [key, reason] : refusals) {
+            const auto* t = detail::find_origin(origin_tables, key.first);
+            want[key] = {t ? t->column : "", "refused", reason};
+        }
+
+        std::map<Key, Fact> have;
+        {
+            auto stmt = detail::prepare(db,
+                "SELECT tbl, origin, col, state, reason FROM main.sqlpipe_origin_grant "
+                "WHERE sqlpipe_origin = ? AND channel = ?");
+            detail::bind_values(db, stmt.get(), {config.receiver, config.seq_key});
+            while (detail::step_row(stmt.get())) {
+                auto text = [&](int c) {
+                    auto* t = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), c));
+                    return std::string(t ? t : "");
+                };
+                have[{text(0), text(1)}] = {text(2), text(3), text(4)};
+            }
+        }
+        if (want != have) {
+            detail::ChannelWrite writing(db);
+            detail::exec(db, "SAVEPOINT sqlpipe_grants");
+            try {
+                for (const auto& [key, fact] : have) {
+                    if (want.contains(key)) continue;
+                    auto del = detail::prepare(db,
+                        "DELETE FROM main.sqlpipe_origin_grant WHERE id = ?");
+                    detail::bind_values(db, del.get(), {grant_id(key.first, key.second)});
+                    detail::step_done(db, del.get());
+                }
+                for (const auto& [key, fact] : want) {
+                    if (auto it = have.find(key); it != have.end() && it->second == fact) continue;
+                    auto put = detail::prepare(db,
+                        "INSERT INTO main.sqlpipe_origin_grant "
+                        "(id, sqlpipe_origin, channel, tbl, col, origin, state, reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                        "col = excluded.col, state = excluded.state, reason = excluded.reason");
+                    detail::bind_values(db, put.get(),
+                        {grant_id(key.first, key.second), config.receiver, config.seq_key,
+                         key.first, fact.col, key.second, fact.state, fact.reason});
+                    detail::step_done(db, put.get());
+                }
+                detail::exec(db, "RELEASE sqlpipe_grants");
+            } catch (...) {
+                sqlite3_exec(db, "ROLLBACK TO sqlpipe_grants; RELEASE sqlpipe_grants",
+                             nullptr, nullptr, nullptr);
+                throw;
+            }
+            grants_written = true;
+        }
+        grants_stale = false;
+    }
+
+    std::int64_t grant_id(const std::string& table, const std::string& origin) const {
+        return stable_row_id({config.receiver, config.seq_key, table, origin});
+    }
+
+    /// Refuse a sender's rows, and keep the reason for the grant table.
+    [[noreturn]] void refuse_origin(const std::string& table, const Value& origin,
+                                    const std::string& why) {
+        if (auto* text = std::get_if<std::string>(&origin)) {
+            refusals[{table, *text}] = why;
+            grants_stale = true;
+        }
+        throw Error(ErrorCode::ProtocolError, why);
+    }
+
+    /// The sender's rows were taken: nothing of it is refused now.
+    void rows_taken(const std::vector<ChangeEvent>& events) {
+        if (!refusals.empty()) {
+            refusals.clear();
+            grants_stale = true;
+        }
+        for (const auto& ev : events) {
+            if (detail::fold_name(ev.table) == detail::kClaimTable) grants_stale = true;
+        }
+    }
+
+    const detail::OriginTable* origin_table(std::string_view table) const {
+        return detail::find_origin(origin_tables, table);
+    }
+
+    /// The origin this channel owns, as a Scope term; nullopt for a
+    /// learning channel that has not bound one (it owns no rows yet).
+    std::optional<ScopeTerm> origin_term(const detail::OriginTable& t) const {
+        auto value = origin_value();
+        if (excepts()) {
+            if (!value) return ScopeTerm{t.column, ScopeOp::IsNotNull, {}};
+            return ScopeTerm{t.column, ScopeOp::Ne, {*value}};
+        }
+        if (!value) return std::nullopt;
+        return ScopeTerm{t.column, ScopeOp::Eq, {*value}};
+    }
+
+    /// The rows this channel owns: its partition of each origin table and
+    /// every row of the rest. For hashing, deleting and clearing.
+    /// To remove rows, a return path that does not know its own origin yet
+    /// owns none of the application's: some may be this database's, and
+    /// the master, which has not seen those, says to drop them. What it
+    /// leaves goes in the first round after the grant.
+    detail::ScopeSql owned_sql(bool to_remove = false) {
+        refresh_origins();
+        const bool unsure = to_remove && excepts() && !origin_value();
+        auto tracked = detail::get_tracked_tables(db, filter());
+        auto owned = detail::narrow_to_origins(nullptr, tracked, origin_tables,
+            [&](const auto& t) {
+                return unsure && !detail::is_origin_metadata(detail::fold_name(t.table))
+                    ? std::nullopt : origin_term(t);
+            });
+        return detail::ScopeCompiler(db, tracked, nullptr, &owned).compile();
+    }
+
+    /// The scope to send a master: the partition, within the replica's own
+    /// scope if it has one. nullopt when there is nothing to narrow (no
+    /// origin, or one not yet learned: the master must send what it has).
+    std::optional<Scope> wire_scope() {
+        refresh_origins();
+        if (!config.origin || !origin_value()) return scope;
+        return detail::narrow_to_origins(scope ? &*scope : nullptr,
+            detail::get_tracked_tables(db, filter()), origin_tables,
+            [&](const auto& t) { return origin_term(t); });
+    }
+
+    /// Whether `v` is an origin this channel owns, given the value it has
+    /// bound or is about to bind.
+    bool owns(const Value& v, const std::optional<std::string>& value) const {
+        auto* text = std::get_if<std::string>(&v);
+        if (!text) return false;
+        if (excepts()) return !value || *text != *value;
+        return value && *text == *value;
+    }
+
+    /// Refuse a changeset or patchset that writes a row of another origin,
+    /// or writes over or deletes one this channel does not own. A learning
+    /// channel binds the one origin the sender writes, the first time it
+    /// writes one. Runs in the check phase: a refusal changes no row the
+    /// sender sent.
+    void check_origins(const Changeset& data) {
+        if (!config.origin) return;
+        refresh_origins();
+        look_for_grant(data);
+        std::vector<detail::OriginChange> rows;
+        detail::each_change(data, origin_tables, [&](auto*, const detail::OriginChange* c) {
+            if (c) rows.push_back(*c);
+        });
+        if (rows.empty()) return;
+
+        // The value checked against: the one bound, or for a learning
+        // channel the one value the sender writes.
+        auto value = origin_value();
+        bool binding = false;
+        if (!value && learns()) {
+            for (const auto& r : rows) {
+                for (const auto& v : {r.after, r.before}) {
+                    auto* text = v ? std::get_if<std::string>(&*v) : nullptr;
+                    if (!text || text->empty()) continue;  // refused below
+                    if (!value) value = *text;
+                    else if (*value != *text) {
+                        refuse_origin(r.table->table, *v,
+                                      "the sender on seq_key '" + config.seq_key +
+                                      "' writes rows of several origins ('" + *value +
+                                      "', '" + *text + "') into table '" + r.table->table +
+                                      "'; a channel carries one origin");
+                    }
+                }
+            }
+            binding = value.has_value();
+        }
+        const auto mine = [&]() -> std::string {
+            if (excepts()) {
+                return detail::origin_text(value ? Origin::except(*value) : *config.origin);
+            }
+            return value ? "origin '" + *value + "'" : std::string("no origin yet");
+        };
+        // A return path is sent its own rows only by a master that does
+        // not know to leave them out.
+        const char* hint = excepts()
+            ? "; serve this replica through a MasterView, which leaves its own rows out" : "";
+        detail::HeldOrigins held_origins(db);
+        for (const auto& r : rows) {
+            const std::string what = std::string("table '") + r.table->table + "': the " +
+                (r.op == SQLITE_INSERT ? "insert" : r.op == SQLITE_DELETE ? "delete" : "update") +
+                " of key " + detail::value_text(r.key);
+            for (const auto& v : {r.after, r.before}) {
+                if (v && !owns(*v, value)) {
+                    refuse_origin(r.table->table, *v,
+                                  what + " has " + r.table->column + " = " +
+                                  detail::value_text(*v) + ", but the channel on seq_key '" +
+                                  config.seq_key + "' owns " + mine() + hint);
+                }
+            }
+            // The row it would write over or delete, as this database has it.
+            auto held = held_origins.get(*r.table, r.key);
+            if (held && !owns(*held, value)) {
+                refuse_origin(r.table->table, r.after ? *r.after : value ? Value{*value} : Value{},
+                              what + " would replace a row with " + r.table->column + " = " +
+                              detail::value_text(*held) + ", which the channel on seq_key '" +
+                              config.seq_key + "' does not own (it owns " + mine() + ")" + hint);
+            }
+        }
+        if (binding) {
+            try {
+                require_origin_free(*value);
+                claim->set_writes(writes(value), ErrorCode::ProtocolError);
+            } catch (const Error& e) {
+                refuse_origin(rows.front().table->table, *value, e.what());
+            }
+            detail::write_text_meta(db, origin_key(), *value);
+            learned_origin = value;
+            offered_origin.reset();
+            record_tables();
+            grants_stale = true;
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "channel on seq_key '{}' bound origin '{}'", config.seq_key, *value);
+        }
     }
 
     /// The tables this replica takes from the master, to look a name from
@@ -13613,6 +15208,7 @@ struct Replica::Impl {
     /// caller has checked the sequence and the tables.
     std::vector<ChangeEvent> apply_changeset_rows(const Changeset& data, Seq new_seq) {
         bucket_cache.trim();
+        detail::ChannelWrite writing(db);
         // The suppressor outlives the transaction guard so a rollback cannot
         // run the same user triggers the apply just skipped.
         detail::IgnoreTriggerWrites ignore_triggers(db);
@@ -13700,6 +15296,7 @@ struct Replica::Impl {
         detail::exec(db, "COMMIT");
         committed = true;
         observed_remote_seq = new_seq;
+        writing.wrote(events);
         return events;
     }
 
@@ -13825,6 +15422,7 @@ struct Replica::Impl {
     /// a later round and the last round checks them all.
     std::vector<ChangeEvent> apply_diff_rows(const DiffReadyMsg& m) {
         std::vector<ChangeEvent> events;
+        detail::ChannelWrite writing(db);
 
         // Save and disable foreign keys.
         auto fk_stmt = detail::prepare(db, "PRAGMA foreign_keys");
@@ -13864,12 +15462,21 @@ struct Replica::Impl {
                0, static_cast<std::int64_t>(m.deletes.size()) + 1);
 
         std::vector<ChangeEvent> deleted;
+        // A channel that owns one origin of a table deletes only rows of
+        // that origin: a row the sender says to drop that belongs to another
+        // channel (a scoped share's "gone") is not this channel's to drop.
+        std::optional<detail::ScopeSql> owned;
+        if (config.origin) owned = owned_sql(/*to_remove=*/true);
         // Delete rows by rowid.
         for (const auto& td : m.deletes) {
             if (td.rowids.empty()) continue;
             auto columns = detail::writable_columns(db, td.table);
+            std::string only;
+            if (owned && origin_table(td.table)) {
+                only = " AND (" + owned->where.at(td.table) + ")";
+            }
             std::string sel_sql = "SELECT " + columns.names + " FROM " +
-                detail::quote_ident(td.table) + " WHERE rowid = ?";
+                detail::quote_ident(td.table) + " WHERE rowid = ?" + only;
             for (auto rid : td.rowids) {
                 // Query the row before deleting to collect change events.
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
@@ -13891,7 +15498,7 @@ struct Replica::Impl {
 
                 std::string del_sql =
                     "DELETE FROM " + detail::quote_ident(td.table) +
-                    " WHERE rowid = ?";
+                    " WHERE rowid = ?" + only;
                 auto del_stmt = detail::prepare(db, del_sql.c_str());
                 sqlite3_bind_int64(del_stmt.get(), 1, rid);
                 detail::step_done(db, del_stmt.get());
@@ -13980,6 +15587,7 @@ struct Replica::Impl {
             detail::exec(db, "PRAGMA foreign_keys = ON");
         }
         if (!m.partial) observed_remote_seq = m.seq;
+        writing.wrote(events);
         return events;
     }
 
@@ -13988,6 +15596,7 @@ struct Replica::Impl {
     /// Reported as deletes, as a diff's deletes are.
     std::vector<ChangeEvent> clear_replicated_rows() {
         std::vector<ChangeEvent> events;
+        detail::ChannelWrite writing(db);
         auto fk_stmt = detail::prepare(db, "PRAGMA foreign_keys");
         bool fk_was_on = detail::step_row(fk_stmt.get()) &&
                          sqlite3_column_int(fk_stmt.get(), 0) != 0;
@@ -14007,10 +15616,15 @@ struct Replica::Impl {
         detail::IgnoreTriggerWrites ignore_triggers(db);
         if (fk_was_on) detail::exec(db, "PRAGMA foreign_keys = OFF");
         detail::exec(db, "BEGIN");
+        // A channel that owns one origin of a table clears only its rows.
+        std::optional<detail::ScopeSql> owned;
+        if (config.origin) owned = owned_sql(/*to_remove=*/true);
         for (const auto& table : detail::get_tracked_tables(db, filter())) {
             auto columns = detail::writable_columns(db, table);
+            std::string only;
+            if (owned && origin_table(table)) only = " WHERE " + owned->where.at(table);
             auto rows = detail::prepare(db, ("SELECT " + columns.names + " FROM " +
-                                             detail::quote_ident(table)).c_str());
+                                             detail::quote_ident(table) + only).c_str());
             while (detail::step_row(rows.get())) {
                 ChangeEvent ev;
                 ev.table = table;
@@ -14023,7 +15637,7 @@ struct Replica::Impl {
                 events.push_back(std::move(ev));
             }
             rows = detail::StmtGuard{};
-            detail::exec(db, ("DELETE FROM " + detail::quote_ident(table)).c_str());
+            detail::exec(db, ("DELETE FROM " + detail::quote_ident(table) + only).c_str());
         }
         // Foreign keys are off for the deletes, so no ON DELETE action
         // runs. A row of a table this replica does not replicate that
@@ -14046,6 +15660,7 @@ struct Replica::Impl {
         detail::write_seq(db, 1, dirty_key());
         detail::exec(db, "COMMIT");
         committed = true;
+        writing.wrote(events);
         return events;
     }
 
@@ -14089,6 +15704,8 @@ struct Replica::Impl {
             }
             try {
                 events = apply();
+                auto* diff = std::get_if<DiffReadyMsg>(msg);
+                if (self.config.origin && !(diff && diff->partial)) self.rows_taken(events);
             } catch (const detail::RowsRejected&) {
                 error = std::current_exception();
                 if constexpr (requires { Outcome::rejected; }) return Outcome::rejected;
@@ -14110,7 +15727,7 @@ struct Replica::Impl {
                     [&] { return self.pg->apply_diff(m); });
             }
             return guarded<machine::ReplicaApplyDiffOutcome>(
-                [&] { self.check_diff_tables(m); },
+                [&] { self.check_diff_tables(m); self.check_origins(m.patchset); },
                 [&] { return self.apply_diff_rows(m); });
         }
 
@@ -14122,7 +15739,7 @@ struct Replica::Impl {
                     [&] { return self.pg->apply_diff(m); });
             }
             return guarded<machine::ReplicaApplyPartialDiffOutcome>(
-                [&] { self.check_diff_tables(m); },
+                [&] { self.check_diff_tables(m); self.check_origins(m.patchset); },
                 [&] { return self.apply_diff_rows(m); });
         }
 
@@ -14139,14 +15756,17 @@ struct Replica::Impl {
                 DiffReadyMsg rows{m.seq, m.data, m.deletes};
                 rows.scoped = true;
                 return guarded<machine::ReplicaApplyChangesetOutcome>(
-                    [&] { self.check_diff_tables(rows); },
+                    [&] { self.check_diff_tables(rows); self.check_origins(rows.patchset); },
                     [&] {
                         self.bucket_cache.trim();
                         return self.apply_diff_rows(rows);
                     });
             }
             return guarded<machine::ReplicaApplyChangesetOutcome>(
-                [&] { detail::require_tables(m.data, self.tracked_set(), "changeset"); },
+                [&] {
+                    detail::require_tables(m.data, self.tracked_set(), "changeset");
+                    self.check_origins(m.data);
+                },
                 [&] { return self.apply_changeset_rows(m.data, m.seq); });
         }
 
@@ -14248,8 +15868,14 @@ struct Replica::Impl {
             scope = std::move(wanted);
         }
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
-        auto buckets = bucket_cache.all(
-            db, filter(), config.bucket_size, config.incremental_hashes);
+        // A channel that owns one origin of a table compares only those
+        // rows: the rest belong to other channels, and a master told of
+        // them would answer by deleting them.
+        auto buckets = config.origin
+            ? bucket_cache.scoped(db, filter(), owned_sql(), config.bucket_size,
+                                  config.incremental_hashes)
+            : bucket_cache.all(db, filter(), config.bucket_size,
+                               config.incremental_hashes);
         report(DiffPhase::ComputingBuckets, {},
                static_cast<std::int64_t>(buckets.size()),
                static_cast<std::int64_t>(buckets.size()));
@@ -14259,16 +15885,18 @@ struct Replica::Impl {
         BucketHashesMsg msg{
             std::move(buckets), machine::replica_claimed_seq(v),
             v.wire_version, sv, v.round, {}};
-        if (scope) {
-            if (v.wire_version < kProtocolVersion) {
-                throw Error(ErrorCode::InvalidState,
-                            "a scope needs protocol version " +
-                            std::to_string(kProtocolVersion) +
-                            "; this session runs at " +
-                            std::to_string(v.wire_version));
-            }
-            msg.scope = scope;
+        if (scope && v.wire_version < kProtocolVersion) {
+            throw Error(ErrorCode::InvalidState,
+                        "a scope needs protocol version " +
+                        std::to_string(kProtocolVersion) +
+                        "; this session runs at " +
+                        std::to_string(v.wire_version));
         }
+        // The partition goes too, when the session can carry it, so a
+        // master serving this replica through a MasterView sends only it.
+        // An older session relies on the master holding only that origin;
+        // anything else it sends is refused by check_origins.
+        if (v.wire_version >= kProtocolVersion) msg.scope = wire_scope();
         return tagged(Message{std::move(msg)});
     }
 
@@ -14280,13 +15908,21 @@ struct Replica::Impl {
         }
         RowHashesMsg rh;
         rh.round = round;
+        std::optional<detail::ScopeSql> owned;
+        if (config.origin) owned = owned_sql();
         std::int64_t ranges_done = 0;
         auto ranges_total = static_cast<std::int64_t>(m.ranges.size());
         for (const auto& range : m.ranges) {
             report(DiffPhase::ComputingRowHashes, range.table,
                    ranges_done, ranges_total);
+            const std::string* only = nullptr;
+            if (owned && origin_table(range.table)) {
+                if (auto w = owned->where.find(range.table); w != owned->where.end()) {
+                    only = &w->second;
+                }
+            }
             auto rows = detail::compute_row_hashes(
-                db, range.table, range.lo, range.hi);
+                db, range.table, range.lo, range.hi, only);
 
             RowHashesEntry entry;
             entry.table = range.table;
@@ -14474,12 +16110,39 @@ struct Replica::Impl {
         if (step.log) {
             SQLPIPE_LOG(config.on_log, step.log_level, "{} (seq={})", step.log, vars.seq);
         }
+        // What the step found out about the channel's origin is recorded
+        // whether it took the sender's rows or refused them. A failure here
+        // is not the message's: it is said, and tried again at the next one.
+        if (config.origin) {
+            try {
+                record_grants();
+            } catch (const std::exception& e) {
+                SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                            "recording grants of channel '{}' failed: {}",
+                            config.seq_key, e.what());
+            }
+        }
         // What this step committed goes out on every auto-flushing Master
         // on the connection (a relay publishing what this channel brings
         // in). Their failures go to their own logs: this replica's result
         // must still reach its caller.
         detail::deliver_commits(db, /*rethrow=*/false);
-        if (raise) std::rethrow_exception(raise);
+        if (raise) {
+            // A refusal's result never reaches announce(), and the grant
+            // table is what says why.
+            if (std::exchange(grants_written, false) && config.on_changes) {
+                try {
+                    config.on_changes({detail::kGrantTable});
+                } catch (const std::exception& e) {
+                    SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                                "on_changes threw after a refusal: {}", e.what());
+                } catch (...) {
+                    SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                                "on_changes threw after a refusal");
+                }
+            }
+            std::rethrow_exception(raise);
+        }
 
         if (release) {
             // In sequence order, so each one that applies makes the next
@@ -14512,8 +16175,10 @@ struct Replica::Impl {
 
     /// Tell the application which tables a message changed (on_changes).
     void announce(const HandleResult& result) {
-        if (!config.on_changes || result.changes.empty()) return;
+        const bool granted = std::exchange(grants_written, false);
+        if (!config.on_changes || (result.changes.empty() && !granted)) return;
         std::set<std::string> tables;
+        if (granted) tables.insert(detail::kGrantTable);
         for (const auto& ev : result.changes) {
             if (!ev.table.empty()) tables.insert(ev.table);
         }
@@ -14546,6 +16211,10 @@ struct Replica::Impl {
 #ifndef EMSCRIPTEN
 Replica::Replica(PGconn* conn, ReplicaConfig config) {
 #ifdef SQLPIPE_HAVE_POSTGRES
+    if (config.origin) {
+        throw Error(ErrorCode::InvalidState,
+                    "ReplicaConfig::origin is not supported on the Postgres engine");
+    }
     impl_ = std::make_unique<Impl>(conn, std::move(config));
 #else
     (void)conn;

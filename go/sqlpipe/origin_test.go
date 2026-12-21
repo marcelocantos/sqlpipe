@@ -1,0 +1,290 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package sqlpipe
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// originPad is one device of the Jevons shape: it writes its own rows of
+// pad_state, sends them up, and takes every other device's back.
+type originPad struct {
+	name string
+	db   *Database
+	up   *Master
+	down *Replica
+	// The hub's end.
+	in   *Replica
+	back *MasterView
+}
+
+func originSchema(t *testing.T) string {
+	t.Helper()
+	sql, err := OriginTablesSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `CREATE TABLE pad_state (id INTEGER PRIMARY KEY,
+		sqlpipe_origin_device TEXT NOT NULL, slot TEXT NOT NULL, value TEXT,
+		UNIQUE (sqlpipe_origin_device, slot));` + sql
+}
+
+var (
+	originUp   = &TableFilter{Tables: map[string]bool{"pad_state": true, "sqlpipe_origin_claim": true}}
+	originDown = &TableFilter{Tables: map[string]bool{
+		"pad_state": true, "sqlpipe_origin_claim": true, "sqlpipe_origin_grant": true}}
+)
+
+func newOriginPad(t *testing.T, hub *Database, out *Master, name string) *originPad {
+	t.Helper()
+	p := &originPad{name: name, db: openMemory(t)}
+	mustExec(t, p.db, originSchema(t))
+	var err error
+	if p.up, err = NewMaster(p.db, MasterConfig{
+		SeqKey: "up", TableFilter: originUp, Origin: OriginFixed(name)}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.up.Close() })
+	if p.down, err = NewReplica(p.db, ReplicaConfig{
+		SeqKey: "down", TableFilter: originDown, Origin: OriginExcept(name)}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.down.Close() })
+	if p.in, err = NewReplica(hub, ReplicaConfig{
+		SeqKey: "in_" + name, TableFilter: originUp, Origin: OriginLearn(), Receiver: "mac"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.in.Close() })
+	if p.back, err = NewMasterView(out, MasterViewConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.back.Close() })
+	return p
+}
+
+func (p *originPad) set(t *testing.T, slot, value string) {
+	t.Helper()
+	mustExec(t, p.db, fmt.Sprintf(`INSERT INTO pad_state VALUES (%d, '%s', '%s', '%s')
+		ON CONFLICT (id) DO UPDATE SET value = excluded.value`,
+		StableRowID(p.name, slot), p.name, slot, value))
+}
+
+// originRound carries a converge between replica and serve until quiet.
+func originRound(r *Replica, serve func(Message) ([]OutMessage, error)) error {
+	first, err := r.Converge()
+	toMaster := []OutMessage{first}
+	for guard := 0; err == nil && len(toMaster) > 0 && guard < 100; guard++ {
+		var next []OutMessage
+		for _, out := range toMaster {
+			replies, err := serve(out.Msg)
+			if err != nil {
+				return err
+			}
+			for _, reply := range replies {
+				hr, err := r.HandleMessage(reply.Msg)
+				if err != nil {
+					return err
+				}
+				next = append(next, hr.Messages...)
+			}
+		}
+		toMaster = next
+	}
+	return err
+}
+
+func originRows(t *testing.T, db *Database, sql string) string {
+	t.Helper()
+	result, err := db.Query(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, row := range result.Rows {
+		for i, v := range row {
+			if i > 0 {
+				out.WriteString("|")
+			}
+			fmt.Fprint(&out, v)
+		}
+		out.WriteString(";")
+	}
+	return out.String()
+}
+
+// TestOriginsJevonsShape: two pads and a hub share one table, each pad
+// writing its own rows and receiving the other's.
+func TestOriginsJevonsShape(t *testing.T) {
+	hub := openMemory(t)
+	mustExec(t, hub, originSchema(t))
+	out, err := NewMaster(hub, MasterConfig{SeqKey: "out", TableFilter: originDown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
+	pads := []*originPad{newOriginPad(t, hub, out, "fold"), newOriginPad(t, hub, out, "pippa")}
+	fold, pippa := pads[0], pads[1]
+
+	const rows = `SELECT sqlpipe_origin_device, slot, value FROM pad_state
+		ORDER BY sqlpipe_origin_device, slot`
+	check := func(want string) {
+		t.Helper()
+		for _, db := range []*Database{hub, fold.db, pippa.db} {
+			if got := originRows(t, db, rows); got != want {
+				t.Fatalf("rows = %q, want %q", got, want)
+			}
+		}
+	}
+
+	fold.set(t, "dictation", "on")
+	pippa.set(t, "page", "3")
+	for _, p := range pads {
+		if err := originRound(p.in, p.up.HandleMessage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range pads {
+		if err := originRound(p.down, p.back.HandleMessage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("fold|dictation|on;pippa|page|3;")
+
+	// Live: up from each pad, then down to both.
+	for _, p := range pads {
+		p.set(t, "zoom", "2")
+		sent, err := p.up.Flush()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range sent {
+			if _, err := p.in.HandleMessage(m.Msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	flushed, err := out.Flush()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pads {
+		share, err := p.back.Filter(flushed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range share {
+			if _, err := p.down.HandleMessage(m.Msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check("fold|dictation|on;fold|zoom|2;pippa|page|3;pippa|zoom|2;")
+
+	// Each pad can read that the hub has taken it.
+	const grants = "SELECT sqlpipe_origin, channel, tbl, origin, state FROM sqlpipe_origin_grant ORDER BY channel"
+	want := "mac|in_fold|pad_state|fold|bound;mac|in_pippa|pad_state|pippa|bound;"
+	if got := originRows(t, pippa.db, grants); got != want {
+		t.Fatalf("grants = %q, want %q", got, want)
+	}
+
+	// A row tagged as another device's does not leave.
+	mustExec(t, fold.db, "INSERT INTO pad_state VALUES (7, 'pippa', 'forged', 'x')")
+	if _, err := fold.up.Flush(); err == nil || !strings.Contains(err.Error(), "'pippa'") {
+		t.Fatalf("Flush of a stray row = %v", err)
+	}
+}
+
+// TestOriginGranted: a device with no key of its own takes the one the hub
+// offers its channel, through the grant table and nothing else.
+func TestOriginGranted(t *testing.T) {
+	hub, pad := openMemory(t), openMemory(t)
+	mustExec(t, hub, originSchema(t))
+	mustExec(t, pad, originSchema(t))
+	out, err := NewMaster(hub, MasterConfig{SeqKey: "out", TableFilter: originDown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	in, err := NewReplica(hub, ReplicaConfig{SeqKey: "in_7", TableFilter: originUp,
+		Origin: OriginAllocate(), Receiver: "mac"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	up, err := NewMaster(pad, MasterConfig{SeqKey: "up", TableFilter: originUp,
+		Origin: OriginGranted("in_7")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	down, err := NewReplica(pad, ReplicaConfig{SeqKey: "down", TableFilter: originDown,
+		Origin: OriginExceptGranted("in_7")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer down.Close()
+	if origin, ok, err := up.Origin(); err != nil || ok || origin != "" {
+		t.Fatalf("before the grant: %q %v %v", origin, ok, err)
+	}
+	back, err := NewMasterView(out, MasterViewConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back.Close()
+	if err := originRound(down, back.HandleMessage); err != nil {
+		t.Fatal(err)
+	}
+	origin, ok, err := up.Origin()
+	if err != nil || !ok || len(origin) != 36 {
+		t.Fatalf("after the grant: %q %v %v", origin, ok, err)
+	}
+	mustExec(t, pad, fmt.Sprintf("INSERT INTO pad_state VALUES (%d, '%s', 'page', '1')",
+		StableRowID(origin, "page"), origin))
+	if err := originRound(in, up.HandleMessage); err != nil {
+		t.Fatal(err)
+	}
+	if got := originRows(t, hub, "SELECT sqlpipe_origin_device, value FROM pad_state"); got != origin+"|1;" {
+		t.Fatalf("hub rows = %q", got)
+	}
+}
+
+func TestOriginConfig(t *testing.T) {
+	db := openMemory(t)
+	mustExec(t, db, "CREATE TABLE t (id INTEGER PRIMARY KEY, who TEXT, note TEXT)")
+	filter := &TableFilter{Tables: map[string]bool{"t": true}}
+	// The kinds a Master cannot have.
+	for _, origin := range []*Origin{OriginLearn(), OriginExcept("a"), OriginFixed("")} {
+		if _, err := NewMaster(db, MasterConfig{TableFilter: filter, Origin: origin}); err == nil {
+			t.Fatalf("a Master took %+v", *origin)
+		}
+	}
+	// Two channels on one table, by a column named in the config; and the
+	// same two without it.
+	for i, columns := range []map[string]string{nil, {"t": "who"}} {
+		var errs []error
+		for _, name := range []string{"a", "b"} {
+			r, err := NewReplica(db, ReplicaConfig{SeqKey: name, TableFilter: filter,
+				Origin: OriginFixed(name), OriginColumns: columns})
+			if err == nil {
+				defer r.Close()
+			}
+			errs = append(errs, err)
+		}
+		if refused := errs[0] != nil && errs[1] != nil; refused != (i == 0) {
+			t.Fatalf("columns %v: %v", columns, errs)
+		}
+	}
+}
+
+func TestStableRowID(t *testing.T) {
+	// The values the C++ suite pins (tests/test_origins.cpp).
+	if got := StableRowID(); got != 5472609002491880229 {
+		t.Fatalf("StableRowID() = %d", got)
+	}
+	if got := StableRowID("fold", "dictation"); got != 2585921361421512308 {
+		t.Fatalf("StableRowID(fold, dictation) = %d", got)
+	}
+}

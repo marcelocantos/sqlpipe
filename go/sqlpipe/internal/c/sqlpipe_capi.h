@@ -89,6 +89,30 @@ typedef void (*sqlpipe_flush_fn)(void* ctx, const uint8_t* data, size_t len);
 
 // ── Config structs ──────────────────────────────────────────────
 
+// Whose rows of the tables with an origin column a channel carries
+// (sqlpipe::Origin; docs/partitioned-tables.md). A Master takes FIXED or
+// GRANTED, a Replica all but GRANTED. `value` is the origin, or for the
+// two GRANTED kinds the name of the receiver's channel. SQLite engine only:
+// on Postgres anything but NONE is an error.
+typedef enum {
+    SQLPIPE_ORIGIN_NONE = 0,
+    SQLPIPE_ORIGIN_FIXED = 1,
+    SQLPIPE_ORIGIN_LEARN = 2,
+    SQLPIPE_ORIGIN_EXCEPT = 3,
+    SQLPIPE_ORIGIN_ALLOCATE = 4,
+    SQLPIPE_ORIGIN_GRANTED = 5,
+    SQLPIPE_ORIGIN_EXCEPT_GRANTED = 6,
+} sqlpipe_origin_kind;
+
+typedef struct {
+    uint8_t      kind;            // sqlpipe_origin_kind
+    const char*  value;           // NULL where the kind has none.
+    // Origin columns of tables that do not follow the naming convention:
+    // table, column, table, column, ...
+    const char** columns;
+    size_t       column_count;    // Pairs.
+} sqlpipe_origin;
+
 typedef struct {
     const char** table_filter;       // NULL = all tables.
     size_t       table_filter_count;
@@ -106,6 +130,8 @@ typedef struct {
     void*                       log_ctx;
     sqlpipe_flush_fn            on_flush;
     void*                       flush_ctx;
+    // The origin this database writes (MasterConfig::origin).
+    sqlpipe_origin              origin;
 } sqlpipe_master_config;
 
 typedef struct {
@@ -136,6 +162,11 @@ typedef struct {
     // The protocol version to offer; 0 means the newest this build speaks
     // (ReplicaConfig::protocol_version). 7 is what a v0.37 master reads.
     uint32_t                    protocol_version;
+    // The partition this channel owns (ReplicaConfig::origin), and this
+    // database's own name, to sign the grants it records with
+    // (ReplicaConfig::receiver); NULL records none.
+    sqlpipe_origin              origin;
+    const char*                 receiver;
 } sqlpipe_replica_config;
 
 typedef struct {
@@ -182,6 +213,14 @@ sqlpipe_error sqlpipe_master_handle_message(
 sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql);
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m);
+
+// The origin to write rows with (Master::origin): *has is 0 when none is
+// configured, or none has been granted yet.
+sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out);
+
+// The CREATE TABLE statements of sqlpipe's replicated tables
+// (sqlpipe::origin_tables_sql).
+sqlpipe_error sqlpipe_origin_tables_sql(sqlpipe_buf* out);
 sqlpipe_error sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out);
 
 // ── Replica ─────────────────────────────────────────────────────

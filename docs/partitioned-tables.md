@@ -1,0 +1,377 @@
+# Row-partitioned shared tables
+
+> Design principles: [principles.md](principles.md), principles 2 and 4: the origin column is a fact of the shared schema (who said this row), and each channel owns the facts it said.
+
+🎯T152. Builds on 🎯T151, which allows any
+number of incoming and outgoing channels on one database but lets a table
+be written by at most one incoming channel. That rule exists because two
+replicas writing one table fight: each one's diff round sees the other's
+rows as rows its master lacks and deletes them. This note relaxes the rule.
+Several incoming channels may write one table when each owns a disjoint
+**origin partition** of it.
+
+Built for the SQLite engine, in C++ and Go, with no wire change. Tests:
+`tests/test_origins.cpp`, `go/sqlpipe/origin_test.go`. What is left is at
+the [end](#not-built).
+
+## The idea in one paragraph
+
+A shared table has a column that records who said the row. Each incoming
+channel owns the rows of one origin. Everything a channel does to the
+table goes through that predicate: it hashes only its own rows in a diff
+round, so its master never hears of the others' rows and never deletes
+them. It deletes and clears only its own rows. It refuses any incoming row
+of another origin, and any row that would write over or delete a row it
+does not own. The diff machinery is the scoped-replication machinery
+(docs/scoped-replication.md) pointed the other way. A scope narrows what a
+master sends. An origin narrows what a replica claims to hold.
+
+## 1. Declaration
+
+**The column belongs to the shared schema.** Every side (sender, receiver
+and anyone downstream) has the same table with the same column. No
+receiver-only column is added. Schema fingerprints therefore match
+everywhere, and the column means one thing in every database.
+
+**By convention, the name marks it.** A column named `sqlpipe_origin`, or
+one starting `sqlpipe_origin_` (`sqlpipe_origin_device`), is a table's
+origin column. Every side recognises it from the schema alone.
+`origin_columns` (table → column, in either config) names one for a schema
+that cannot follow the convention. A table with two candidate columns is
+refused. The column must be stored, not generated, outside the primary
+key, and with no collation of its own (one that ignores case would call two
+origins one).
+
+The `sqlpipe_` prefix (no leading underscore) is sqlpipe's
+**replicated** namespace. `_sqlpipe_` stays the local-only one
+(`_sqlpipe_meta`, never replicated).
+
+**What a channel owns** is `ReplicaConfig::origin`:
+
+| | Owns | For |
+|---|---|---|
+| `Origin::fixed("fold")` | rows whose origin is `fold` | a channel whose sender is known when it is made (configuration, or the authenticated peer) |
+| `Origin::learn()` | the origin the sender's first rows carry, kept from then on | a sender that picks its own meaningful key |
+| `Origin::allocate()` | as `learn()`, and until the sender has said, a kept UUID is offered to it | a sender that may have no key of its own |
+| `Origin::except("fold")` | every origin but `fold` | a relay's return path: rows coming back must never overwrite the local device's own |
+| `Origin::except_granted("in_7")` | every origin but the one granted to the receiver's channel `in_7` | the return path of a sender that takes the key it is offered |
+
+`except_granted` does not know which rows are the device's until the grant
+arrives. Until then it takes rows and removes none: some of those here may
+be the device's, and the hub, which has never seen them, says to drop them.
+The grant is usually in the very diff being applied, and is read from it
+first. Otherwise the channel catches up at the first round after.
+
+**What a device sends** is `MasterConfig::origin`: `Origin::fixed("fold")`,
+or `Origin::granted("in_7")`, the origin its receiver granted (section 3).
+
+Values are text: a meaningful key (a device name) or an allocated one (a
+UUID). A row whose origin is NULL or not text belongs to no channel and is
+refused.
+
+**Claims** (extending T151's per-connection registry). A table is written
+either by one channel that owns it whole, or by any number of channels
+partitioned on the same column with disjoint origins. These are refused at
+construction, naming the table, the column and both seq_keys:
+
+- a whole-table writer beside a partitioned one;
+- partitions on different columns;
+- overlapping origins: `fixed(v)` twice, two `except`s, or `except(v)`
+  beside anything other than `fixed(v)`;
+- an incoming channel that owns the origin a Master on the connection sends
+  as its own;
+- a Replica with no `table_filter` beside any other, origin or not: it
+  writes every table, now and later.
+
+A learning channel is checked again when it binds.
+
+**Tables made later.** A table created or altered while channels live is
+looked at before the next message is handled or the next flush: it is
+partitioned if it has an origin column, and refused (visibly, and again
+until it is resolved) if a channel may then not write it beside another.
+Rows already written to it are checked too. So are the origin columns of a
+renamed or rebuilt table.
+
+**Bindings are durable.** A channel's origin is kept with its sequence
+(`_sqlpipe_meta`, key `origin:<seq_key>`). A restart keeps it. While a
+device is offline, no other channel may take its value in a table both
+write (refused with the holding seq_key named). One device may use several
+channels for different tables. A `fixed` value that differs from the kept one is
+refused as a rename (see below).
+
+## 2. Enforcement on apply
+
+Enforcement runs in the replica's **check phase**, before anything is
+written. A refusal is a `ProtocolError` raised from `handle_message`. The
+replica's rows and sequence are unchanged, and the replica is **not**
+cleared and retried. Retrying cannot fix a sender that writes the wrong
+origin, and clearing would only invite the same rows again.
+
+**The whole message is refused, not the row.** A changeset is one
+transaction on the sender. Applying part of it would leave the receiver in
+a state the sender never had.
+
+What is checked, for every change to an origin table, in a live changeset,
+a scoped share or a diff's patchset:
+
+- the origin value the change writes (insert, the new value of an update)
+  or names (the old values of a delete or update) must be one this channel
+  owns;
+- the row the change would write over or delete, as this database holds it
+  (looked up by key), must be one this channel owns. This catches an
+  update that does not touch the origin column, since a changeset carries
+  only changed columns. It also catches an insert whose id collides with
+  another channel's row.
+
+The error says what happened, for example: "table 'pad_state': the insert
+of key 5 has sqlpipe_origin_device = 'pippa', but the channel on seq_key
+'fold' owns origin 'fold'". Or: "... would replace a row with
+sqlpipe_origin_device = 'pippa', which the channel on seq_key 'fold' does
+not own".
+
+**Resync (the diff round, sqlpipe's full snapshot).** The replica's bucket
+hashes and row hashes cover only its own rows (`BucketCache::scoped` with
+the partition predicate, incremental as usual). The master compares what
+it has with what this channel holds, so it never asks to delete another
+channel's rows. Belt and braces: rowid-only deletes (a diff's deletes, a
+scoped share's "gone") are confined to the partition in the DELETE itself.
+A scoped share's "gone" can legitimately name a row of another origin that
+the master does not admit.
+
+**Clearing** after a rejected diff (a constraint the rows break) clears
+only the channel's own partition.
+
+**Conflicts.** A clash across partitions never reaches `on_conflict`: it is
+refused in the check phase. Within the partition, `on_conflict` behaves as
+before.
+
+**Primary keys.** sqlpipe requires one `INTEGER PRIMARY KEY` per table
+(principle 2: the key is the fact's own identity), and the diff protocol is
+keyed by rowid. The origin cannot join the key. Ids must therefore be
+unique across origins. That is already the principle: a row's id is its
+own identity, not a counter one device keeps. Ways that satisfy it:
+
+- the id of the thing itself (one row per device: the device's id);
+- a random 63-bit id;
+- a stable 63-bit hash of `(origin, local key)`.
+
+A collision is refused loudly, never merged. Allowing composite keys would
+reach into every rowid-keyed path (buckets, row hashes, deletes) and is
+not proposed.
+
+## 3. Outgoing
+
+**A hub publishing a partitioned table.** A plain Master publishes every
+partition, and a downstream replica owns the table whole. To publish one
+partition, or some of them, use a `MasterView` with `fixed` or `limit`
+scope `sqlpipe_origin_device = 'fold'`. This exists today.
+
+**A pad sending its own partition upstream** sets `MasterConfig::origin`.
+The Master then:
+
+- publishes only rows of that origin, in changesets, diffs and replays,
+  whatever else the table holds. A row that enters the origin goes as an
+  insert and one that leaves it as a delete. Others' rows take no sequence
+  number, so a relay does not echo.
+- refuses to flush while the application has written a row of another
+  origin, or changed or deleted a row an incoming channel brought in. The
+  error names the table, key and values. **Nothing** is sent, the good rows
+  included, because one transaction would otherwise leave in part. Once the
+  row is put right (or its channel converges) everything goes. With
+  `on_flush`, `exec()` is what throws.
+- claims those rows as this database's own, so no incoming channel on the
+  connection may own them.
+
+It judges what this connection wrote since the Master was made. A stray row
+from before that, or from another connection, is not reported, but it is
+never sent either. The same goes for one written just before its origin
+column is renamed, when an incoming channel could own it.
+
+**The return path** must be `Origin::except("fold")`, so an echo of the
+pad's rows can never overwrite what it writes. Serve it through a
+`MasterView`: the replica sends its partition as its scope and the view
+leaves the pad's own rows out. A plain Master would send them, and they are
+refused with that advice.
+
+## 4. Hashing, sequence, fingerprints, wire
+
+- **Sequence:** per channel, as now (one seq_key each).
+  A Master's own origin does not disturb its sequence: every replica is sent
+  the same rows, so replay from the changeset queue still works, at
+  protocol 7 too.
+- **Hashing:** per channel's partition: one predicate per table, kept
+  incrementally by `BucketCache::scoped`, keyed by (table, predicate).
+- **Fingerprints:** unchanged. The column is in the shared schema, so they
+  match.
+- **Wire:** no change. A partitioned replica sends its partition as a
+  scope only in a protocol-9 session (the existing optional field). An
+  older session relies on the master holding only that origin, and
+  enforcement refuses anything else. A partitioned replica, like any scoped
+  one, is always answered by a diff round, never from its sequence or the
+  changeset queue. This only matters when the master is a MasterView.
+- **Protocol 10 / 🎯T136:** not needed by any of this. T136 is related only
+  in that the reserved `sqlpipe_` tables of section 7 must be in the table
+  set of a channel that carries them, and T136 is the work that lets a filtered replica
+  follow a master with more tables.
+
+## 5. Relational fit
+
+The origin is a fact: *this device said this row*. It is not routing
+metadata. It is true wherever the row is copied: on the hub, downstream,
+in a cockpit that shows per-device state. Queries use it like any column
+(`WHERE sqlpipe_origin_device = 'fold'`, `GROUP BY` it). One table with an
+origin column models "pad state, per device". The alternative is one table
+or file per device, which bakes the topology into the schema, so adding a
+device means a new table (principle 4). The convention's prefix is the one
+concession to sqlpipe. The suffix (`_device`) names the domain fact.
+
+## 6. Jevons example
+
+Today each pad's state comes in on its own channel into its own table (or
+file), because a table could have only one incoming writer. With origins:
+
+```sql
+CREATE TABLE pad_state (
+    id                     INTEGER PRIMARY KEY,  -- stable_row_id({device, slot})
+    sqlpipe_origin_device  TEXT NOT NULL,         -- 'fold', 'pippa'
+    slot                   TEXT NOT NULL,         -- 'dictation', 'page', ...
+    value                  TEXT,
+    UNIQUE (sqlpipe_origin_device, slot)
+);
+```
+
+- **Mac:** `in_fold` = `Origin::fixed("fold")` (or `learn()`), `in_pippa`
+  = `Origin::learn()`, both writing `pad_state`. Cockpit subscriptions use
+  `Database::subscribe` (T151) over `pad_state` and see both devices in one
+  query. The Mac's Master to the cockpit or to other pads publishes all of
+  `pad_state`.
+- **Fold:** writes its own rows locally with `sqlpipe_origin_device =
+  'fold'`. It sends them up on a Master with `Origin::fixed("fold")` and
+  takes everyone else's back on a Replica with `Origin::except("fold")`,
+  which the Mac serves through a MasterView.
+- A forged or misconfigured pad (Pippa's build writing `fold`) is refused
+  at the Mac with both values named, rather than overwriting the Fold's
+  state. The Fold's own build fails sooner, at its flush.
+
+"The Jevons shape" in `tests/test_origins.cpp`, and `TestOriginsJevonsShape`
+in Go, run this with both pads going offline and coming back.
+
+## 7. Binding by convention: sqlpipe's own metadata as facts
+
+The owner's steers: the receiver tells each sender which column to set and
+which value. This travels through reserved tables that sqlpipe replicates
+like any other, by convention, with no change to the low-level protocol.
+The metadata is modelled as facts, not as request and response. The same
+applies to any similar metadata.
+
+### Schema
+
+`origin_tables_sql()` returns it. The application adds it to the schema
+every side shares and names the tables in the `table_filter` of each
+channel that carries them. Without the tables everything above still works,
+and only these facts are missing.
+
+```sql
+-- Written by a sender: "I write table tbl, stamping column col."
+CREATE TABLE sqlpipe_origin_claim (
+    id INTEGER PRIMARY KEY,         -- stable_row_id({sqlpipe_origin, tbl})
+    sqlpipe_origin TEXT NOT NULL,   -- the sender
+    tbl TEXT NOT NULL, col TEXT NOT NULL,
+    UNIQUE (sqlpipe_origin, tbl));
+
+-- Written by a receiver: "On me, channel owns origin of tbl."
+CREATE TABLE sqlpipe_origin_grant (
+    id INTEGER PRIMARY KEY,         -- stable_row_id({sqlpipe_origin, channel, tbl, origin})
+    sqlpipe_origin TEXT NOT NULL,   -- the receiver (ReplicaConfig::receiver)
+    channel TEXT NOT NULL,          -- its channel's seq_key
+    tbl TEXT NOT NULL, col TEXT NOT NULL, origin TEXT NOT NULL,
+    state TEXT NOT NULL,            -- 'bound', 'offered' or 'refused'
+    reason TEXT NOT NULL,
+    UNIQUE (sqlpipe_origin, channel, tbl, origin));
+```
+
+Both are partitioned by the same mechanism: a sender may write only claims
+for its own origin, and a receiver only grants under its own name.
+Enforcement therefore protects sqlpipe's metadata exactly as it protects
+the application's rows.
+
+Both say what is so now. They are worked out from the channel's state, and
+only what differs is written, so a restart writes nothing. A `refused` row
+goes when the sender's rows are next taken. There is no request, no reply
+and no retry.
+
+### Flows
+
+- **Meaningful key (the sender says).** The sender's claim travels with its
+  first rows, on the channel it already has. The receiver binds if the
+  value is free on that database and records `bound`, or records `refused`
+  with the reason. A sender that stamps another column than the receiver
+  reads is `refused` too. The sender's log says so when the grant arrives,
+  and the application can subscribe to the table.
+- **Allocated key (the receiver says).** `Origin::allocate()` records
+  `offered`, with a UUID it keeps. The sender is `Origin::granted("in_7")`,
+  and needs the name of its channel on the receiver from configuration.
+  When the grant arrives `Master::origin()` returns the value to stamp.
+  Before that the Master has no origin and refuses every row. A sender with
+  a key of its own uses it, and the offer goes.
+- **The receiver loses its database.** The sender keeps the identity its
+  rows carry. The new receiver takes that over its own new offer.
+- **Collision.** A value already bound on that receiver is `refused`,
+  naming the holder. Nothing is overwritten.
+- **Rename.** Refused, not done (see the end).
+
+### Without a reverse path
+
+A Master→Replica channel carries rows one way. Claims still reach the
+receiver, `learn()` still binds, and everything is still enforced. But a
+grant needs a path from the receiver to the sender (a Peer, or the
+receiver's own outgoing channel). With none:
+
+- the sender is never told it was refused. The refusal is an exception and
+  a grant row **at the receiver**, and the sender goes on sending;
+- an `Origin::granted` sender never learns its origin and never sends.
+
+So a one-way topology should use keys the sender has. Jevons has the
+reverse path.
+
+### It is still a contract
+
+1. **The reserved schema is versioned by convention.** Both sides must have
+   the same reserved tables or the schema fingerprints differ. Changing
+   their shape later is a protocol change in all but name.
+2. **Ordering is eventual.** A grant may arrive after the rows, so the
+   receiver enforces on the data: rows that arrive before a binding are
+   bound on sight or refused, never applied unchecked.
+
+### What a handshake field could do that the convention cannot
+
+- Refuse before any data moves (at hello), rather than on the first
+  message that carries rows.
+- Deliver a receiver-allocated value over a one-way channel.
+- Answer the sender in a structured reply, rather than a fact the sender
+  must have a path to read.
+
+None of these is needed in Jevons, which has the reverse path. The
+recommendation is the convention, kept out of protocol 10.
+
+### Other metadata that could move onto reserved tables
+
+| Metadata today | Could it move? | Cost / why not |
+|---|---|---|
+| Origin bindings (`_sqlpipe_meta origin:<key>`, local) | **Done**: `sqlpipe_origin_grant` | The local copy stays, so a binding does not depend on the reserved tables. |
+| Channel claims (T151, in memory per connection) | **Yes, as observability**: `sqlpipe_channel(name, role, tables)` | Low. Lets a hub's topology be queried and replicated. The refusal itself stays local: it is about one connection. |
+| Peer table ownership (each side configured with what it owns) | **Yes**: the same claim facts, or partitioned Peer tables | Medium. Peer's split by whole tables becomes a special case of origins. |
+| Replica scope (`BucketHashesMsg.scope`, replica→master) | Only over a reverse path | The replica→master direction carries no rows. Over a Peer it could be a fact (`sqlpipe_scope`). Gains little over the field. |
+| Published table set (T136) | Partly: `sqlpipe_table(publisher, name)` as facts | The fingerprint compared at hello still has to cover the replica's tables. That comparison happens before rows can be read, so T136 stays a wire change. |
+| Protocol version, schema fingerprint, schema SQL, sequence, bucket and row hashes | **No** | Bootstrapping: rows cannot be read until these agree. The sequence and hashes are the transport's own position, not facts about the domain. |
+
+## Not built
+
+- A rename API (re-tagging both sides). A changed key is refused.
+- Swift and TypeScript. Swift's Master and replica expose no `table_filter`
+  or `seq_key`, without which several channels cannot share a database, so
+  that comes first.
+- The Postgres engine, which refuses an origin when a channel is made: the
+  check phase is SQLite's.
+- The `formal/` model says nothing about origins, as it says nothing about
+  scopes.

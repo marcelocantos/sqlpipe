@@ -92,6 +92,10 @@ func NewMasterPG(conn *PGConn, config MasterConfig) (*Master, error) {
 		cfg.flush_ctx = h
 	}
 
+	origin, freeOrigin := originToC(config.Origin, config.OriginColumns)
+	defer freeOrigin()
+	cfg.origin = origin
+
 	if err := convertError(C.sqlpipe_master_new_pg(conn.conn, cfg, &m.ptr)); err != nil {
 		m.handles.free()
 		return nil, err
@@ -139,6 +143,15 @@ func NewReplicaPG(conn *PGConn, config ReplicaConfig) (*Replica, error) {
 	}
 	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
 	cfg.protocol_version = C.uint32_t(config.ProtocolVersion)
+
+	origin, freeOrigin := originToC(config.Origin, config.OriginColumns)
+	defer freeOrigin()
+	cfg.origin = origin
+	if config.Receiver != "" {
+		receiver := C.CString(config.Receiver)
+		defer C.free(unsafe.Pointer(receiver))
+		cfg.receiver = receiver
+	}
 
 	if err := convertError(C.sqlpipe_replica_new_pg(conn.conn, cfg, &r.ptr)); err != nil {
 		r.handles.free()

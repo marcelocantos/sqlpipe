@@ -139,6 +139,29 @@ sqlpipe_error guard(Body&& body) noexcept {
     return {failure.code, failure.msg};
 }
 
+// The C origin, for either config.
+template <typename Config>
+void take_origin(const sqlpipe_origin& from, Config& to) {
+    for (size_t i = 0; i < from.column_count; ++i) {
+        to.origin_columns[from.columns[2 * i]] = from.columns[2 * i + 1];
+    }
+    using K = sqlpipe::Origin::Kind;
+    std::string value = from.value ? from.value : "";
+    switch (from.kind) {
+    case SQLPIPE_ORIGIN_NONE: return;
+    case SQLPIPE_ORIGIN_FIXED: to.origin = {K::Fixed, std::move(value)}; return;
+    case SQLPIPE_ORIGIN_LEARN: to.origin = {K::Learn, {}}; return;
+    case SQLPIPE_ORIGIN_EXCEPT: to.origin = {K::Except, std::move(value)}; return;
+    case SQLPIPE_ORIGIN_ALLOCATE: to.origin = {K::Allocate, {}}; return;
+    case SQLPIPE_ORIGIN_GRANTED: to.origin = {K::Granted, std::move(value)}; return;
+    case SQLPIPE_ORIGIN_EXCEPT_GRANTED:
+        to.origin = {K::ExceptGranted, std::move(value)};
+        return;
+    }
+    throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState,
+                         "unknown origin kind " + std::to_string(from.kind));
+}
+
 // Convert C config to C++ MasterConfig.
 sqlpipe::MasterConfig to_master_config(sqlpipe_master_config cfg) {
     sqlpipe::MasterConfig mc;
@@ -186,6 +209,7 @@ sqlpipe::MasterConfig to_master_config(sqlpipe_master_config cfg) {
     }
     if (cfg.changeset_queue_size > 0)
         mc.changeset_queue_size = cfg.changeset_queue_size;
+    take_origin(cfg.origin, mc);
     return mc;
 }
 
@@ -242,6 +266,8 @@ sqlpipe::ReplicaConfig to_replica_config(sqlpipe_replica_config cfg) {
                std::string(msg).c_str());
         };
     }
+    take_origin(cfg.origin, rc);
+    if (cfg.receiver) rc.receiver = cfg.receiver;
     return rc;
 }
 
@@ -392,6 +418,21 @@ sqlpipe_error sqlpipe_master_handle_message(
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
     return SQLPIPE_NOTHROW(m->impl.current_seq());
+}
+
+sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out) {
+    return guard([&] {
+        auto origin = m->impl.origin();
+        *has = origin ? 1 : 0;
+        *out = to_buf(origin ? Buf(origin->begin(), origin->end()) : Buf{});
+    });
+}
+
+sqlpipe_error sqlpipe_origin_tables_sql(sqlpipe_buf* out) {
+    return guard([&] {
+        auto sql = sqlpipe::origin_tables_sql();
+        *out = to_buf(Buf(sql.begin(), sql.end()));
+    });
 }
 
 sqlpipe_error sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out) {

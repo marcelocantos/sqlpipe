@@ -175,6 +175,8 @@ sqlift_db* sqlift_db_wrap(sqlite3* handle);
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -1169,6 +1171,82 @@ struct HashStats {
     std::uint64_t full_scans = 0;
 };
 
+// Principles 2 and 4 (docs/principles.md): who said a row is a fact of the shared schema, and so is who owns which partition; neither is a request.
+/// Whose rows of a shared table a channel carries (🎯T152,
+/// docs/partitioned-tables.md). Several Replicas on one connection may
+/// write the same table when each owns a disjoint partition of it. The
+/// partition is named by a column of the shared schema that records who
+/// said the row: by convention one named `sqlpipe_origin` or starting
+/// `sqlpipe_origin_` (`sqlpipe_origin_device`), or the one origin_columns
+/// names. Every side has the same schema, so no column is added on the
+/// receiving side, and the sender writes its own key into that column like
+/// any other fact.
+///
+/// The value is text: a meaningful key the sender chooses (a device name,
+/// preferred) or a UUID the receiver allocates for it. NULL, or a value
+/// that is not text, belongs to no channel.
+///
+/// For a sender (MasterConfig::origin), "the rows I write are":
+/// - fixed(v): those whose origin is v.
+/// - granted(channel): those whose origin is the one the receiver has
+///   granted to its channel of this name (its seq_key there). Known once
+///   sqlpipe_origin_grant has reached this database, and kept from then on.
+///
+/// For a receiver (ReplicaConfig::origin), "this channel owns":
+/// - fixed(v): the rows whose origin is v.
+/// - learn(): the origin the sender's first rows carry. It is kept with
+///   the channel's sequence and holds across restarts. A value another
+///   channel on this database holds in the same table is refused.
+/// - allocate(): as learn(), and until the sender has said, offer it a new
+///   UUID (kept) in sqlpipe_origin_grant. A sender with a key of its own
+///   still uses that.
+/// - except(v): every origin but v. For a return path: a device's own
+///   rows, coming back, must never overwrite what it writes.
+/// - except_granted(channel): the same, of the origin granted(channel) is.
+///   Until the grant is known, any row here may be this device's, so the
+///   channel takes rows and removes none; it catches up at the first round
+///   after.
+struct Origin {
+    enum class Kind : std::uint8_t { Fixed, Learn, Except, Allocate, Granted, ExceptGranted };
+    Kind        kind = Kind::Learn;
+    std::string value;  ///< Empty for Learn and Allocate; a channel for the granted two.
+
+    static Origin fixed(std::string v) { return {Kind::Fixed, std::move(v)}; }
+    static Origin learn() { return {Kind::Learn, {}}; }
+    static Origin except(std::string v) { return {Kind::Except, std::move(v)}; }
+    static Origin allocate() { return {Kind::Allocate, {}}; }
+    static Origin granted(std::string channel) { return {Kind::Granted, std::move(channel)}; }
+    static Origin except_granted(std::string channel) {
+        return {Kind::ExceptGranted, std::move(channel)};
+    }
+};
+
+/// The CREATE TABLE statements (IF NOT EXISTS) of sqlpipe's replicated
+/// tables. They are part of the application's schema: every side has them,
+/// and each channel that carries them names them in its table_filter. A
+/// database without them still partitions; only the facts below are missing.
+///
+/// - sqlpipe_origin_claim (id, sqlpipe_origin, tbl, col): written by a
+///   Master with an origin. "I, `sqlpipe_origin`, write table `tbl` and
+///   stamp column `col`."
+/// - sqlpipe_origin_grant (id, sqlpipe_origin, channel, tbl, col, origin,
+///   state, reason): written by a Replica with an origin and a `receiver`
+///   name. "On me, `sqlpipe_origin`, channel `channel` owns origin `origin`
+///   of `tbl`" (state 'bound'), is holding it for its sender ('offered'),
+///   or does not take it, for `reason` ('refused').
+///
+/// Both are facts about now, not a log: a refusal's row goes when the
+/// sender's rows are next taken. A grant reaches the sender only if the
+/// receiver also publishes to it (a return path).
+std::string origin_tables_sql();
+
+/// A row id worked out from what the row is about, the same on every side
+/// and in every run: 63 bits, never negative. Ids of a partitioned table
+/// must be unique across origins, so make the origin one of the parts:
+/// stable_row_id({"fold", "dictation"}).
+std::int64_t stable_row_id(std::initializer_list<std::string_view> parts);
+std::int64_t stable_row_id(std::span<const std::string_view> parts);
+
 struct MasterConfig {
     /// If set, only track these tables. nullopt = track all.
     /// An empty set means track nothing. A name matches a table as SQLite
@@ -1276,6 +1354,27 @@ struct MasterConfig {
     /// restarting the session for one replica's handshake would drop
     /// unflushed changes the replicas already live still need.
     bool exclusive_replica = false;
+
+    /// The origin this database writes (Origin::fixed or Origin::granted).
+    /// Of each table with an origin column the Master then publishes only
+    /// the rows of that origin, in changesets and diffs alike, whatever
+    /// else the database holds. And flush() refuses (Error InvalidState, or
+    /// through exec() when auto-flushing) while the application has written
+    /// a row here that carries another origin, or has changed or deleted a
+    /// row an incoming channel brought in: nothing is sent, including the
+    /// good rows, until the row is put right, and then everything goes. It
+    /// judges what was written on this connection since the Master was
+    /// made; a stray row from before is not reported, but is never sent
+    /// either. While the Master lives no Replica on the connection may own
+    /// its origin: the return path is Origin::except. With
+    /// sqlpipe_origin_claim in the database it records there what it
+    /// writes. nullopt: every row is published and none is checked.
+    /// SQLite engine only.
+    std::optional<Origin> origin;
+
+    /// Origin columns for tables that do not follow the naming convention:
+    /// table → column.
+    std::map<std::string, std::string> origin_columns;
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): a changeset is how state converges, not a message for the application to confirm.
@@ -1311,6 +1410,10 @@ public:
 
     /// Process an incoming message from a replica.
     std::vector<OutMessage> handle_message(const Message& msg);
+
+    /// The origin to write rows with (MasterConfig::origin); nullopt when
+    /// none is configured or none has been granted yet.
+    std::optional<std::string> origin();
 
     Seq current_seq() const noexcept;
     SchemaVersion schema_version() const;
@@ -1401,6 +1504,29 @@ struct ReplicaConfig {
     /// on "replica_seq" filtered to the remote peer's tables. SQLite only:
     /// nothing is claimed on the Postgres engine.
     std::optional<std::set<std::string>> table_filter;
+
+    /// Own only a partition of the tables that have an origin column (see
+    /// Origin). Such a table may be written by other Replicas on this
+    /// connection that own other partitions of it. An incoming row whose
+    /// origin is not this channel's, or that would overwrite or delete a
+    /// row of another origin, is refused (ProtocolError; rows and sequence
+    /// unchanged). A diff round compares and replaces only this channel's
+    /// rows, never another's. A table with no origin column is owned whole.
+    /// One created or altered while the Replica lives is taken into account
+    /// at the next message: partitioned if it has an origin column, and
+    /// refused if this channel may then not write it beside another. With
+    /// no table_filter the Replica is still the only one on its connection.
+    /// nullopt: the channel owns its tables whole. SQLite engine only.
+    std::optional<Origin> origin;
+
+    /// Origin columns for tables that do not follow the naming convention:
+    /// table → column.
+    std::map<std::string, std::string> origin_columns;
+
+    /// This database's own name as an origin ("mac"): what it signs the
+    /// grants it records in sqlpipe_origin_grant with. Empty records none.
+    /// The same as MasterConfig::origin where the connection has both.
+    std::string receiver;
 
     /// Meta-table key for storing the sequence number. It names this
     /// incoming channel; give each channel on a database its own (the

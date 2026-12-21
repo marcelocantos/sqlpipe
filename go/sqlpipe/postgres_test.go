@@ -23,6 +23,13 @@ func TestPostgresBindingLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
+	// Origins are SQLite only: asked for, they are an error, not ignored.
+	if _, err := NewMasterPG(admin, MasterConfig{Origin: OriginFixed("a")}); err == nil {
+		t.Fatal("NewMasterPG took an origin")
+	}
+	if _, err := NewReplicaPG(admin, ReplicaConfig{Origin: OriginLearn()}); err == nil {
+		t.Fatal("NewReplicaPG took an origin")
+	}
 	setup, err := NewMasterPG(admin, MasterConfig{TableFilter: &TableFilter{}})
 	if err != nil {
 		t.Fatal(err)

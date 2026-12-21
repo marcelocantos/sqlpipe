@@ -217,6 +217,14 @@ type MasterConfig struct {
 	// or the goroutine deadlocks. A write OnFlush makes through this
 	// Master goes out in its next changeset, not in a nested OnFlush.
 	OnFlush FlushCallback
+	// Origin says which rows this database writes: OriginFixed or
+	// OriginGranted. The Master then publishes only those, and Flush (or
+	// Exec, when auto-flushing) fails, sending nothing, while a row written
+	// here carries another origin. nil = publish every row, check none.
+	Origin *Origin
+	// OriginColumns names the origin column (table → column) of tables that
+	// do not follow the naming convention.
+	OriginColumns map[string]string
 }
 
 // SchemaPolicy is what a replica does when its master's schema differs
@@ -236,8 +244,9 @@ type ReplicaConfig struct {
 	OnConflict ConflictCallback // nil = ConflictAbort.
 	// TableFilter names the tables this Replica writes; nil = all tables,
 	// now and later. A table is written by at most one Replica on a
-	// database: one that overlaps another live Replica's tables is refused,
-	// and a Replica with no filter is the only one on its database.
+	// database, unless each owns a partition of it (Origin): one that
+	// overlaps what another live Replica writes is refused, and a Replica
+	// with no filter is the only one on its database.
 	TableFilter *TableFilter
 	// SeqKey names this incoming channel (default "seq", a Master's default
 	// too). Each channel on one database needs its own.
@@ -262,6 +271,17 @@ type ReplicaConfig struct {
 	// newest this build speaks. Set 7 to converge against a master older
 	// than v0.38.0, which cannot read a newer round's messages.
 	ProtocolVersion uint32
+	// Origin is the partition this channel owns of each table that has an
+	// origin column; several Replicas may then write one table. A row of
+	// another origin is refused and nothing of the message is applied.
+	// nil = the tables are this channel's whole.
+	Origin *Origin
+	// OriginColumns names the origin column (table → column) of tables that
+	// do not follow the naming convention.
+	OriginColumns map[string]string
+	// Receiver is this database's own name as an origin ("mac"), which
+	// signs the grants recorded in sqlpipe_origin_grant. "" records none.
+	Receiver string
 }
 
 // PeerConfig configures a Peer.

@@ -456,8 +456,9 @@ Snapshot as of v0.41.0. Items annotated with stability assessments.
 
 | Struct | Fields | Stability |
 |---|---|---|
-| `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it) |
-| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version` and `schema_policy` are new) |
+| `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica, origin, origin_columns` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it; `origin` and `origin_columns` are new) |
+| `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, scope_from_subscriptions, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy, origin, origin_columns, receiver` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version`, `schema_policy`, `origin`, `origin_columns` and `receiver` are new) |
+| `Origin`, `Master::origin()`, `origin_tables_sql()`, `stable_row_id()` | row-partitioned shared tables, and the two reserved tables `sqlpipe_origin_claim` and `sqlpipe_origin_grant` | **New** (SQLite engine) |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
