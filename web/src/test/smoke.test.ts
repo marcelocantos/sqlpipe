@@ -388,6 +388,29 @@ watch.close();
   assert(changes === 0, `resync: an identical resync reported ${changes} changes`);
 }
 
+// A table dropped and made again exactly as it was: the schema reads the
+// same, and the rows that went with it are gone from the replica too. Then a
+// column dropped from under rows already captured, which must not stop flush.
+{
+  const deliver = (from: { data: Uint8Array }[]) => {
+    let down = from;
+    for (let i = 0; i < 32 && down.length > 0; i++) {
+      const next = [];
+      for (const m of down) {
+        for (const up of replica.handleMessage(m.data).messages) next.push(...master.handleMessage(up.data));
+      }
+      down = next;
+    }
+  };
+  masterDb.exec(`DROP TABLE items; ${schema}; INSERT INTO items VALUES (77, 'again', 1.5)`);
+  deliver(master.flush());
+  const rows = replicaDb.query('SELECT id FROM items').rows;
+  assert(replica.state === ReplicaState.Live && rows.length === 1 && Number(rows[0][0]) === 77,
+    `schema change: state ${replica.state}, rows ${rows.length}; want the one row the master has`);
+  masterDb.exec(`INSERT INTO items VALUES (78, 'x', 1); ALTER TABLE items DROP COLUMN value`);
+  master.flush();
+}
+
 master.close();
 replica.close();
 masterDb.close();
