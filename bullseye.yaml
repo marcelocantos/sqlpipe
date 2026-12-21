@@ -1801,10 +1801,12 @@ targets:
     - Every protocol-10 connection has a system channel both ways, with the compiled-in layout of docs/schema-as-rows.md section 1; the handshake carries only the protocol version and the database's name.
     - 'Two named schemas on one link: a mismatch, a failed migration or a refused row in one leaves the other Live.'
     - A hub defines a schema whose rows come from two pads. The tests of tests/test_two_pads.cpp and the random ordering test of tests/test_schema_rows.cpp pass against the library itself, with no wrapper.
-    - A rebuilt, restored or copied database that the hub can tell from its history is held by name before a row is deleted on its word.
+    - A receiver never says Live while it differs from its sender, whatever became of the sender's file (rebuilt, restored, copied) and whatever arrives late. Its copy is a mirror and follows; nothing is held for it and nobody is asked.
+    - The rows a pad wrote while it was offline always arrive, across schema changes, restarts and updates.
+    - The rule for application authors (what you receive is a mirror; copy what must last into a table you own) is in the README, the agents' guide and the binding docs.
     - An application with one schema and one channel needs no code change.
     - A v0.42.0 peer syncs with a protocol-10 side in both directions until protocol 9 is removed.
-    context: 'Decided by the owner, 2026-12-21; second design round the same day after an independent review (13 findings, answered in section 8). Design, evidence and build order: docs/schema-as-rows.md; prototypes: tests/test_two_pads.cpp (the present layout) and tests/test_schema_rows.cpp (first round). Steps are the children, in order. All wire changes are in step 4.'
+    context: 'Decided by the owner, 2026-12-21. Design and build order: docs/schema-as-rows.md; working prototype: tests/test_two_pads.cpp (tests/test_schema_rows.cpp is an earlier layout). Steps are the children, in order. All wire changes are in step 4.'
     depends_on:
     - T155.1
     - T155.2
@@ -1826,8 +1828,10 @@ targets:
     - Adoption that is told of no indexes, triggers or views drops the last one left, and does not migrate again at the next message.
     - A NeedBuckets that arrives twice in an open round is ignored, in the machine and its TLA+ model.
     - sqlift takes an expression for the existing rows' value and refuses by name when there are rows and none is given.
+    - 'The receiver: raw DDL on a table a Replica carries (dropped and made again alike, or a column dropped and added alike) while it is Live, and by another program while it is closed, marks the channel dirty and starts a round, so that it ends with the sender''s rows and is never Live without them. A reconnect must not be answered from a sequence. The schema version last seen is stored, so a change made while closed is found.'
+    - 'After such a change on a partitioned receiver, the rows of the sender''s part count as brought as they now stand: the sender''s next delete or edit of one is applied, not refused as "not as any channel brought it".'
     - tests/test_schema_rows.cpp passes with its two workarounds removed (asking(), DELETE FROM _sqlift_state).
-    context: Step 1 of docs/schema-as-rows.md section 9; the rule is in section 3 (a change to a table ends what was captured of it). No wire change. The sqlift part lands in its own repo and is bundled.
+    context: Step 1 of docs/schema-as-rows.md section 7; the rule is in section 3 (when a side's tables change). No wire change. The sqlift part lands in its own repo and is bundled.
     tags:
     - schema-as-rows
     origin: subdivide(🎯T155)
@@ -1840,9 +1844,13 @@ targets:
     acceptance:
     - 'Two schemas over two links: a mismatch, a failed migration and a refused row in one leave the other Live with 0 rows rehashed.'
     - 'Migration is one transaction: one that fails at its second table changes nothing, membership and proofs included, and the reason names the table.'
-    - A hub that drops a column with define() takes a returning pad's offline edit and delete; the dropped column's unproven values are in _sqlpipe_kept.
+    - A hub that drops a column, with define() or with its own DDL, takes a returning pad's offline edit and delete. The values the pad had written in that column are in its _sqlpipe_kept.
     - A table that leaves a definition stays with its rows, unsynced, and does not fall into main.
-    - A foreign key, trigger or stated view that crosses schemas is refused by name where the schema is declared, a trigger on UPDATE OF any column included.
+    - 'A foreign key, trigger or stated view that reaches a table outside its schema, _sqlpipe_* and sqlite_master included, is refused by name where the schema is declared. The check allows only names of the schema; it compiles an update of every column that can be written (generated ones skipped) and writes to stated views (INSTEAD OF triggers), and a statement that does not compile is a refusal.'
+    - 'A follower that only receives and cannot migrate over its rows (a UNIQUE index they break) clears them and migrates in the same transaction, and the next round fetches them. A follower that sends is held by name with every table as it was.'
+    - 'A migration that failed is not tried at every message: once for each definition, and again at the periodic check or a restart. A held schema costs the others no sequence number.'
+    - Migration reads no whole table into memory, and what it sets aside or marks is read inside its own transaction.
+    - DDL outside define() that SchemaMark cannot show to have left a schema alone invalidates that schema's caches, place and capture; a schema it can vouch for is not rehashed.
     - An application with one schema compiles and runs unchanged.
     context: Step 2. No wire change. Section 4 of docs/schema-as-rows.md.
     depends_on:
@@ -1858,11 +1866,13 @@ targets:
     cost: 0.0
     acceptance:
     - The four system tables of section 1 and the local ones exist and are filled; an id that is not its key's hash is refused.
-    - 'sqlpipe_param passes the section 6 tests in C++, Go, Swift and Wasm: unset fails by name, trusted_schema off, STRICT, two granted origins fail by name.'
-    - A parameterised column added to a table with rows fills them from a stated expression over the row, the same on every side, with proofs carried; without an expression it is refused by name.
+    - 'sqlpipe_param passes the tests of section 5 in C++, Go, Swift and Wasm: unset fails by name, trusted_schema off, STRICT. The origin is the database''s name from the first insert unless the application sets another; one granted on protocol 9 is kept, and two different ones leave it unset.'
+    - 'A sqlpipe_param column added to a table with rows: a follower that sends refuses it by name; one that only receives clears and fetches; define() on the definer takes an expression for the old rows, which is not stated to anyone.'
+    - The digest of a definition matches both vectors of section 1, in every binding that computes it.
+    - A follower always has a schema row, from its start, held with a reason until it is ready.
     - The sqldeep shell inserts into a table with such a default.
     - A v0.42.0 peer still syncs with such a database.
-    context: 'Step 3. No wire change: the tables are local until step 4. Sections 1, 5 and 6 of docs/schema-as-rows.md.'
+    context: 'Step 3. No wire change: the tables are local until step 4. Sections 1 and 5 of docs/schema-as-rows.md.'
     depends_on:
     - T155.2
     tags:
@@ -1875,17 +1885,22 @@ targets:
     value: 0.0
     cost: 0.0
     acceptance:
-    - First, formal/Sync.tla covers a system and a data channel with the receiver as definer, and mutants for each rule of section 3 and for the epoch.
-    - tests/test_two_pads.cpp and the random test of tests/test_schema_rows.cpp pass against the library with no wrapper, on files, with restarts, losses, repeats and late packets, and no forced reconnect.
-    - 'History: a pad rebuilt, rebuilt and written past, restored, restored and written past, or copied is held by name on both sides through restarts, no row is deleted, and accept(peer, schema) releases it.'
-    - The protocol-10 offer is the bytes of section 2, in the wire corpus of every binding.
-    - An independently built v0.42.0 process syncs with each kind of protocol-10 end, both ways. A pad with an unsent insert, edit and delete, killed on the way, moves from 9 to 10 with the same file and loses nothing; so does a pad updated before its hub.
-    - A Hello of version 11 is answered with 10, and the session runs at 10.
-    - A changeset whose scoped share was too large says so in the changeset, and the receiver compares.
-    - Peer keeps a status for each channel (comparing, Live, waiting, held with a reason); its state is the least of them; a refused version is a wait; a partial DiffReady does not finish its handshake.
-    - First contact, reconnect and one-way links over ws; a withdrawn schema and an empty one.
+    - 'First, formal/Sync.tla covers a system and a data channel with the receiver as definer, a sender that is restored and packets that arrive after it, and mutants for each rule of section 3.'
+    - tests/test_two_pads.cpp and the random test of tests/test_schema_rows.cpp pass against the library with no wrapper, with restarts, restores, diffs in parts, losses, repeats and late packets, no queue cleared and no forced reconnect; each rule left out still makes a run fail.
+    - 'Epochs: a changeset of another epoch, arriving Live or waiting for a round, is not applied and starts a comparison, on the system channel too; a place of another epoch is never answered from a sequence; the answer to an open round is taken at a lower sequence. The place is stored in the transaction that applies the rows.'
+    - 'The Hello, the frame, both digest vectors and error code 11 (NameTaken) are bytes in the wire corpus of every binding. An unknown error code holds the channel with its text.'
+    - 'Fallback, in C++, Go, Swift and Wasm, with the transport''s own redial: a refused offer closes the link, the next speaks 9 from its first byte, the one after offers 10; it holds for a new Peer object per connection and finds an upgraded hub by itself. Go''s RunPeer closes a link whose Peer is in Error. A v0.42.0 RunReplica, which opens with BucketHashes and no Hello, is served at 9.'
+    - An independently built v0.42.0 process syncs with each kind of protocol-10 end, both ways. A pad with an unsent insert, edit and delete, killed on the way, moves from 9 to 10 with the same file and loses nothing; so does a pad updated before its hub, and one whose single channel becomes several schemas. A protocol-9 session deletes the channel's place.
+    - 'What v0.42.0 decides by "older than kProtocolVersion" is pinned to 9 or gone: rounds, parts, scopes, served_base_version, the table-only schema SQL.'
+    - A Hello of version 11 is answered with 10, and the session runs at 10. System rows of a peer that comes back at a lower version are cleaned up without Master refusing them as strays.
+    - 'A changeset whose scoped share was too large says so in its last byte, and the receiver compares: when Live, and also when the changeset had been waiting for a round to end (recv_held).'
+    - 'A replica with a table filter (T136): its scope is filled in from the filter, it is served through a view, and changes to other tables, Adopt or Refuse, leave it Live.'
+    - The definition checked when a round opens is checked again in the read transaction that builds the diff, requires included, and by the receiver in the transaction that applies.
+    - Peer keeps a status for each channel (comparing, Live, waiting, held with a reason); its state is the least of them; a refused definition is a wait; a partial DiffReady does not finish its handshake.
+    - RunPeer and RunReplica compare every channel from time to time, so a lost system message cannot leave a channel waiting for good.
+    - 'First contact, reconnect and one-way links over ws. Held by name on both sides: a schema withdrawn (an empty one is ready), one that two databases each follow from the other, an origin another peer has. An object row whose id is not its key''s hash, or whose SQL is not one CREATE of what it claims, is refused.'
     - Protocol 7 is gone. T136 and T154 are closed by it between protocol-10 peers. sqlpipe_origin_claim and _grant stay until T155.5.
-    context: 'Step 4: the one release that breaks the wire. Sections 1 to 5, 8 and 9 of docs/schema-as-rows.md. Ship other ready wire changes (text keys) with it.'
+    context: 'Step 4: the one release that breaks the wire. Sections 1 to 3 and 7 of docs/schema-as-rows.md. Ship other ready wire changes (text keys) with it.'
     depends_on:
     - T155.3
     tags:
@@ -1899,10 +1914,10 @@ targets:
     value: 0.0
     cost: 0.0
     acceptance:
-    - 'Before anything is deleted: _sqlpipe_peer on the hub lists every device on the owner''s own list (not only Jevons''s iPad), each last seen on protocol 10, and no channel in _sqlpipe_meta has a sequence and no row there.'
+    - 'Before anything is deleted: _sqlpipe_peer on the hub lists every device on the owner''s own list (not only Jevons''s iPad), each last seen on protocol 10 and none gone back to 9 since, and no channel in _sqlpipe_meta (the old sequence keys included) has a sequence and no row there.'
     - HelloMsg ownership, schema fingerprint and sequence, ErrorMsg schema SQL, on_schema_mismatch, the machines' schema-mismatch paths, the compatibility side, origin_tables_sql() and sqlpipe_origin_claim/_grant are deleted.
     - A protocol-9 peer is refused by name.
-    context: Step 5. No further break for protocol-10 peers. Section 9 of docs/schema-as-rows.md.
+    context: Step 5. No further break for protocol-10 peers. Section 7 of docs/schema-as-rows.md.
     depends_on:
     - T155.4
     tags:
