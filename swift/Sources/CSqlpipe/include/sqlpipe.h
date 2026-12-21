@@ -1203,14 +1203,16 @@ struct HashStats {
 /// - except(v): every origin but v. For a return path: a device's own
 ///   rows, coming back, must never overwrite what it writes.
 /// - except_granted(channel): the same, of the origin granted(channel) is.
-///   Until the grant is known, any row here that no channel brought in may
-///   be this device's, so the channel leaves those alone.
+///   Until the grant is known, any row here that is not as a channel
+///   brought it may be this device's, so the channel leaves those alone.
 ///
-/// Owning an origin is not enough to delete a row. A master that does not
-/// have a row has deleted it only if it once had it; a row written here that
-/// never left may be the only copy. So a partitioned channel records which
-/// rows channels brought in (_sqlpipe_brought, local), and refuses a diff
-/// that would delete any other, naming table, key and origin.
+/// Owning an origin is not enough to delete a row, or to write over one. A
+/// master that does not have a row has deleted it only if it once had it; a
+/// row written or edited here that never left may be the only copy. So a
+/// partitioned channel records the content of the rows channels bring in
+/// (_sqlpipe_brought, local), and refuses a diff that would delete or
+/// replace a row that is not, value for value, as one brought it, naming
+/// table, key and origin. A row that took a brought row's key is another row.
 struct Origin {
     enum class Kind : std::uint8_t { Fixed, Learn, Except, Allocate, Granted, ExceptGranted };
     Kind        kind = Kind::Learn;
@@ -1516,9 +1518,11 @@ struct ReplicaConfig {
     /// origin is not this channel's, or that would overwrite or delete a
     /// row of another origin, is refused (ProtocolError; rows and sequence
     /// unchanged). A diff round compares and replaces only this channel's
-    /// rows, never another's, and one that would delete a row no channel
-    /// brought here is refused the same way: write the row under this
-    /// database's own origin, or delete it, and converge again. A table with no origin column is owned whole.
+    /// rows, never another's. One that would delete or replace a row that is
+    /// not as a channel brought it here (never brought, or edited since) is
+    /// refused the same way: write the row under this database's own origin,
+    /// or delete it, and converge again. A table with no origin column is
+    /// owned whole.
     /// One created or altered while the Replica lives is taken into account
     /// at the next message: partitioned if it has an origin column, and
     /// refused if this channel may then not write it beside another. With

@@ -424,3 +424,60 @@ func TestStableRowID(t *testing.T) {
 		t.Fatalf("StableRowID(fold, dictation) = %d", got)
 	}
 }
+
+// TestOriginProofIsOfTheRow: a row that takes the key of one the hub sent, in
+// one transaction, is not the hub's to drop or to replace.
+func TestOriginProofIsOfTheRow(t *testing.T) {
+	for name, change := range map[string]string{
+		"dropped by the hub": "DELETE FROM pad_state WHERE id = 101",
+		"changed by the hub": "UPDATE pad_state SET value = '4' WHERE id = 101",
+	} {
+		t.Run(name, func(t *testing.T) {
+			hub, pad := openMemory(t), openMemory(t)
+			mustExec(t, hub, originSchema(t))
+			mustExec(t, pad, originSchema(t))
+			mustExec(t, hub, "INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3'), (102, 'pippa', 'zoom', '1')")
+			out, err := NewMaster(hub, MasterConfig{SeqKey: "out", TableFilter: originDown})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out.Close()
+			back, err := NewMasterView(out, MasterViewConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer back.Close()
+			down, err := NewReplica(pad, ReplicaConfig{SeqKey: "down", TableFilter: originDown,
+				Origin: OriginExcept("fold")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer down.Close()
+			if err := originRound(down, back.HandleMessage); err != nil {
+				t.Fatal(err)
+			}
+			mustExec(t, pad, `BEGIN; DELETE FROM pad_state WHERE id = 101;
+				INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'draft'); COMMIT`)
+			mustExec(t, hub, change)
+			err = originRound(down, back.HandleMessage)
+			for _, part := range []string{"'pad_state'", "key 101", "'pippa'"} {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Fatalf("converge over an only copy = %v, want %s named", err, part)
+				}
+			}
+			const all = "SELECT id, value FROM pad_state ORDER BY id"
+			if got := originRows(t, pad, all); got != "101|draft;102|1;" {
+				t.Fatalf("rows = %q", got)
+			}
+			// Put right, the pad follows the hub again.
+			mustExec(t, pad, "DELETE FROM pad_state WHERE id = 101")
+			mustExec(t, hub, "DELETE FROM pad_state WHERE id = 102")
+			if err := originRound(down, back.HandleMessage); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := originRows(t, pad, all), originRows(t, hub, all); got != want {
+				t.Fatalf("rows = %q, want %q", got, want)
+			}
+		})
+	}
+}

@@ -151,11 +151,13 @@ Master hub_out(hub.handle(), out_all);
 MasterView to_fold(hub_out, {});
 ```
 
-A round deletes a row the master lacks only if a channel brought that row
-here. A row written here under another device's name, before the Master was
-made or by another process, may be the only copy: `handle_message` throws
-`ProtocolError` naming the table, key and origin, and the replica stays out
-of `Live`. Write the row under this device's origin, or delete it, and
+A round deletes or replaces a row only if it is still exactly as a channel
+brought it here. A row written here under another device's name, before the
+Master was made or by another process, may be the only copy, and so may a
+mirrored row this side has edited or replaced under the same key:
+`handle_message` throws `ProtocolError` naming the table, the first keys and
+the origin, and the replica stays out of `Live`. Write the row under this
+device's origin, or delete it (the sender's version then arrives), and
 `converge()` again.
 
 The schema DDL is declarative and covers tables, indexes, views and triggers.

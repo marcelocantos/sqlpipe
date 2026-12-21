@@ -391,6 +391,7 @@ SchemaVersion compute_schema_fingerprint_pg(const sqlift_exec& ex);
 struct TableColumn {
     std::string name;
     std::string type;        ///< As declared.
+    std::string fallback;    ///< The DEFAULT clause's expression; empty without one.
     int  pk = 0;             ///< 1-based place in the primary key; 0 outside it.
     /// Computed from other columns (or hidden): no INSERT names it and no
     /// changeset carries it.
@@ -1400,7 +1401,7 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
     // hidden: 0 for an ordinary column, 2 and 3 for a generated one
     // (virtual and stored), 1 for a hidden column of a virtual table.
     // cid, name, type, notnull, dflt_value, pk, hidden, in cid order.
-    constexpr int kName = 1, kType = 2, kPk = 5, kHidden = 6;
+    constexpr int kName = 1, kType = 2, kDefault = 4, kPk = 5, kHidden = 6;
     auto stmt = catalogue(db, "table_xinfo", &table);
     std::vector<TableColumn> columns;
     int carried = 0;
@@ -1412,6 +1413,7 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
         TableColumn c;
         c.name = text(kName);
         c.type = text(kType);
+        c.fallback = text(kDefault);
         c.pk = sqlite3_column_int(stmt.get(), kPk);
         c.generated = sqlite3_column_int(stmt.get(), kHidden) != 0;
         if (!c.generated) c.position = carried++;
@@ -1870,6 +1872,13 @@ inline void hash_value(std::uint64_t& hash, const Value& v) {
     }, v);
 }
 
+/// hash_row of a row given as its values.
+std::uint64_t hash_values(const std::vector<Value>& values) {
+    std::uint64_t hash = kFnv64Offset;
+    for (const auto& v : values) hash_value(hash, v);
+    return hash;
+}
+
 std::uint64_t hash_row(sqlite3_stmt* stmt, int ncols) {
     std::uint64_t hash = kFnv64Offset;
 
@@ -2216,12 +2225,10 @@ public:
     /// Scoped entries kept at most; the least recently used go first.
     static constexpr std::size_t kMaxScopedEntries = 256;
 
-    /// Told, before any row of `table` is hashed, which rows are about to
-    /// be: the rowid ranges (inclusive), or every row when null. The rest
-    /// are as they were when the predicate was last hashed.
-    using Look = std::function<void(
-        const std::string& table, const std::string& where,
-        const std::vector<std::pair<std::int64_t, std::int64_t>>* ranges)>;
+    /// Told the rows of `table` in [lo, hi] just hashed, with their hashes.
+    /// The rest are as they were when the predicate was last hashed.
+    using Look = std::function<void(const std::string& table, std::int64_t lo, std::int64_t hi,
+                                    const std::vector<RowHashInfo>& rows)>;
 
     /// What compute_scoped_buckets returns, for the same arguments.
     std::vector<BucketHashEntry> scoped(
@@ -2364,11 +2371,13 @@ private:
 
     /// Hash bucket `k` of `table` again, through `where` if given.
     void rehash(sqlite3* db, const std::string& table, const std::string* where,
-                std::int64_t k, std::int64_t bucket_size, Buckets& buckets) {
+                std::int64_t k, std::int64_t bucket_size, Buckets& buckets,
+                const Look& look = {}) {
         auto blo = saturating_mul_bucket(k, bucket_size);
         auto bhi = bucket_hi_inclusive(blo, bucket_size);
         auto rows = compute_row_hashes(db, table, blo, bhi, where);
         rows_hashed += rows.size();
+        if (look) look(table, blo, bhi, rows);
         if (rows.empty()) {
             buckets.erase(k);
             return;
@@ -2715,7 +2724,8 @@ private:
 /// so a selective, indexed predicate does not walk the whole table.
 std::vector<BucketHashEntry> compute_scoped_buckets(
         sqlite3* db, const std::set<std::string>* filter,
-        const ScopeSql& scope, std::int64_t bucket_size) {
+        const ScopeSql& scope, std::int64_t bucket_size,
+        const BucketCache::Look& look = {}) {
     require_positive_bucket_size(bucket_size);
     std::vector<BucketHashEntry> result;
     for (const auto& table : get_tracked_tables(db, filter)) {
@@ -2724,6 +2734,10 @@ std::vector<BucketHashEntry> compute_scoped_buckets(
         auto rows = compute_row_hashes(
             db, table, std::numeric_limits<std::int64_t>::min(),
             std::numeric_limits<std::int64_t>::max(), &it->second);
+        if (look) {
+            look(table, std::numeric_limits<std::int64_t>::min(),
+                 std::numeric_limits<std::int64_t>::max(), rows);
+        }
         for (std::size_t i = 0; i < rows.size();) {
             auto k = floor_div_bucket(rows[i].rowid, bucket_size);
             auto blo = saturating_mul_bucket(k, bucket_size);
@@ -2746,10 +2760,7 @@ std::vector<BucketHashEntry> BucketCache::scoped(
     require_positive_bucket_size(bucket_size);
     if (!incremental || sqlite3_get_autocommit(db) == 0) {
         if (!incremental) drop();
-        if (look) {
-            for (const auto& [table, where] : scope.where) look(table, where, nullptr);
-        }
-        auto result = compute_scoped_buckets(db, filter, scope, bucket_size);
+        auto result = compute_scoped_buckets(db, filter, scope, bucket_size, look);
         for (const auto& b : result) {
             rows_hashed += static_cast<std::uint64_t>(b.row_count);
         }
@@ -2781,25 +2792,21 @@ std::vector<BucketHashEntry> BucketCache::scoped(
         if (w == scope.where.end()) continue;
         auto [it, fresh] = scoped_.try_emplace({table, w->second});
         auto& entry = it->second;
-        if (look) {
-            std::vector<std::pair<std::int64_t, std::int64_t>> ranges;
-            for (auto k : entry.pending) {
-                const auto lo = saturating_mul_bucket(k, bucket_size);
-                ranges.emplace_back(lo, bucket_hi_inclusive(lo, bucket_size));
-            }
-            try {
-                look(table, w->second, fresh ? nullptr : &ranges);
-            } catch (...) {
-                if (fresh) scoped_.erase(it);
-                throw;
-            }
-        }
         if (fresh) {
             entry.parents = parents[table];
             auto rows = compute_row_hashes(
                 db, table, std::numeric_limits<std::int64_t>::min(),
                 std::numeric_limits<std::int64_t>::max(), &w->second);
             rows_hashed += rows.size();
+            if (look) {
+                try {
+                    look(table, std::numeric_limits<std::int64_t>::min(),
+                         std::numeric_limits<std::int64_t>::max(), rows);
+                } catch (...) {
+                    scoped_.erase(it);
+                    throw;
+                }
+            }
             for (const auto& row : rows) {
                 auto k = floor_div_bucket(row.rowid, bucket_size);
                 auto blo = saturating_mul_bucket(k, bucket_size);
@@ -2810,7 +2817,7 @@ std::vector<BucketHashEntry> BucketCache::scoped(
             }
         } else {
             for (auto k : entry.pending) {
-                rehash(db, table, &w->second, k, bucket_size, entry.buckets);
+                rehash(db, table, &w->second, k, bucket_size, entry.buckets, look);
             }
         }
         entry.pending.clear();
@@ -6153,6 +6160,13 @@ bool is_origin_metadata(const std::string& folded) {
     return folded == kClaimTable || folded == kGrantTable;
 }
 
+/// Whether a row of `t` may be removed or written over only as a channel
+/// brought it. sqlpipe works out its own tables' rows again from what is so:
+/// they are never an only copy.
+bool needs_proof(const OriginTable& t) {
+    return !is_origin_metadata(fold_name(t.table));
+}
+
 bool table_exists(sqlite3* db, const std::string& name) {
     auto stmt = prepare(db, "SELECT 1 FROM main.sqlite_master WHERE type = 'table' "
                             "AND name = ? COLLATE NOCASE");
@@ -6319,13 +6333,22 @@ std::string quote_text(std::string_view text) {
     return out + "'";
 }
 
-/// Which rows of the partitioned tables came in by a channel, by table and
-/// key. It is what a round needs to read the master's silence. A row the
-/// master does not have was deleted there if it came from there; otherwise
-/// it never left here, and this may be the only copy. The origin cannot
-/// tell the two apart, nor can the capture session, which begins with the
-/// Master and sees one connection. Kept in the database, in the
-/// transactions that write the rows, so it holds across restarts.
+std::optional<std::string> read_text_meta(sqlite3* db, const std::string& key);
+void write_text_meta(sqlite3* db, const std::string& key, const std::string& value);
+
+/// What channels brought into the partitioned tables: by table and key, a
+/// hash of the row as it was brought. It is what a round needs to read the
+/// master's silence. A row the master does not have was deleted there if it
+/// came from there; otherwise it never left here, and this may be the only
+/// copy. The origin cannot tell the two apart, nor can the capture session,
+/// which begins with the Master and sees one connection.
+///
+/// The record is of the row's content, never of its key: a row held now is
+/// proven only while it still hashes to what was brought. So nothing has to
+/// end a record when its row goes. Whatever took the key since (in the same
+/// transaction, from another connection, after a DROP or a RENAME) is a
+/// different row and has no proof, and an identical one is what a sender had.
+/// Records are pruned for space alone (forget_gone, follow).
 class BroughtRows {
 public:
     explicit BroughtRows(sqlite3* db) : db_(db) {}
@@ -6333,65 +6356,235 @@ public:
     static bool exists(sqlite3* db) { return table_exists(db, "_sqlpipe_brought"); }
     static void create(sqlite3* db) {
         if (exists(db)) return;
-        exec(db, "CREATE TABLE IF NOT EXISTS _sqlpipe_brought ("
-                 "tbl TEXT NOT NULL, key INTEGER NOT NULL, PRIMARY KEY (tbl, key)) WITHOUT ROWID");
-    }
-    /// The predicate that a row of `table` is one of them.
-    static std::string where(const std::string& table) {
-        return "EXISTS (SELECT 1 FROM main._sqlpipe_brought AS b WHERE b.tbl = " +
-               quote_text(fold_name(table)) + " AND b.key = " + quote_ident(table) + ".rowid)";
+        exec(db, "CREATE TABLE IF NOT EXISTS _sqlpipe_brought (tbl TEXT NOT NULL, "
+                 "key INTEGER NOT NULL, hash INTEGER NOT NULL, PRIMARY KEY (tbl, key)) "
+                 "WITHOUT ROWID");
     }
 
-    bool has(const std::string& table, std::int64_t key) {
-        if (!has_.get()) {
-            has_ = prepare(db_, "SELECT 1 FROM main._sqlpipe_brought WHERE tbl = ? AND key = ?");
+    /// Bring the records up to the schema as it is now. Those of a table that
+    /// is gone go. Those of a table whose columns changed are of its old
+    /// columns: a row that still has the content brought, and the default in
+    /// every column added since, is what the sender's own row became by the
+    /// same change, and is recorded as it is now. Any other record goes, and
+    /// the next round records again what both sides hold alike.
+    static void follow(sqlite3* db, const std::vector<OriginTable>& tables) {
+        if (!exists(db)) return;
+        std::vector<std::string> dropped;
+        {
+            // A seek per table, not a walk of every record.
+            auto next = prepare(db, "SELECT min(tbl) FROM main._sqlpipe_brought WHERE tbl > ?");
+            for (std::string at;;) {
+                bind_values(db, next.get(), {at});
+                if (!step_row(next.get()) ||
+                    sqlite3_column_type(next.get(), 0) == SQLITE_NULL) break;
+                at = reinterpret_cast<const char*>(sqlite3_column_text(next.get(), 0));
+                sqlite3_reset(next.get());
+                if (!table_exists(db, at)) dropped.push_back(at);
+            }
         }
-        bind_values(db_, has_.get(), {fold_name(table), key});
-        const bool found = step_row(has_.get());
-        sqlite3_reset(has_.get());
-        return found;
+        std::vector<std::pair<const OriginTable*, std::string>> changed;
+        for (const auto& t : tables) {
+            if (!needs_proof(t)) continue;
+            std::string shape;
+            for (const auto& c : table_columns(db, t.table)) {
+                if (!c.generated) shape += c.name + "\n";
+            }
+            if (read_text_meta(db, shape_key(t.table)) != shape) {
+                changed.emplace_back(&t, std::move(shape));
+            }
+        }
+        if (dropped.empty() && changed.empty()) return;
+        exec(db, "SAVEPOINT sqlpipe_brought");
+        try {
+            for (const auto& table : dropped) {
+                forget_table(db, table);
+                auto stmt = prepare(db, "DELETE FROM main._sqlpipe_meta WHERE key = ?");
+                bind_values(db, stmt.get(), {shape_key(table)});
+                step_done(db, stmt.get());
+            }
+            for (const auto& [t, shape] : changed) {
+                auto kept = still_as_brought(
+                    db, t->table, read_text_meta(db, shape_key(t->table)).value_or(""));
+                forget_table(db, t->table);
+                BroughtRows brought(db);
+                for (const auto& row : kept) brought.note(t->table, row.rowid, row.hash);
+                write_text_meta(db, shape_key(t->table), shape);
+            }
+            exec(db, "RELEASE sqlpipe_brought");
+        } catch (...) {
+            sqlite3_exec(db, "ROLLBACK TO sqlpipe_brought; RELEASE sqlpipe_brought",
+                         nullptr, nullptr, nullptr);
+            throw;
+        }
     }
-    /// The channel has written this row, or deleted it. What it did not in
-    /// fact do (a conflict the application had it omit) is not recorded.
-    void note(const std::string& table, std::int64_t key, bool written) {
-        auto& stmt = notes_[{table, written}];
+
+    /// The row as this database holds it.
+    std::optional<std::uint64_t> held(const std::string& table, std::int64_t key) {
+        auto& stmt = held_[table];
         if (!stmt.get()) {
-            const auto t = "main." + quote_ident(table);
-            stmt = prepare(db_, (written
-                ? "INSERT OR IGNORE INTO main._sqlpipe_brought (tbl, key) "
-                  "SELECT ?1, rowid FROM " + t + " WHERE rowid = ?2"
-                : "DELETE FROM main._sqlpipe_brought WHERE tbl = ?1 AND key = ?2 "
-                  "AND NOT EXISTS (SELECT 1 FROM " + t + " AS o WHERE o.rowid = ?2)").c_str());
+            stmt = prepare(db_, ("SELECT " + writable_columns(db_, table).names + " FROM main." +
+                                 quote_ident(table) + " WHERE rowid = ?").c_str());
         }
-        bind_values(db_, stmt.get(), {fold_name(table), key});
-        step_done(db_, stmt.get());
+        bind_values(db_, stmt.get(), {key});
+        std::optional<std::uint64_t> out;
+        if (step_row(stmt.get())) out = hash_row(stmt.get(), sqlite3_column_count(stmt.get()));
         sqlite3_reset(stmt.get());
+        return out;
+    }
+    /// Whether a row of this content is what a channel brought under this key.
+    bool is(const std::string& table, std::int64_t key, std::uint64_t hash) {
+        if (!get_.get()) {
+            get_ = prepare(db_, "SELECT hash FROM main._sqlpipe_brought WHERE tbl = ? AND key = ?");
+        }
+        bind_values(db_, get_.get(), {fold_name(table), key});
+        const bool same = step_row(get_.get()) &&
+            sqlite3_column_int64(get_.get(), 0) == static_cast<std::int64_t>(hash);
+        sqlite3_reset(get_.get());
+        return same;
+    }
+    /// Whether the row held now is as a channel brought it.
+    bool proven(const std::string& table, std::int64_t key) {
+        const auto hash = held(table, key);
+        return hash && is(table, key, *hash);
+    }
+    /// The rows of `rows` (in key order, all of [lo, hi] a channel owns) that
+    /// are not as a channel brought them.
+    std::map<std::int64_t, std::uint64_t> unproven(
+            const std::string& table, std::int64_t lo, std::int64_t hi,
+            const std::vector<RowHashInfo>& rows) {
+        std::map<std::int64_t, std::uint64_t> out;
+        auto stmt = prepare(db_, "SELECT key, hash FROM main._sqlpipe_brought "
+                                 "WHERE tbl = ? AND key BETWEEN ? AND ? ORDER BY key");
+        bind_values(db_, stmt.get(), {fold_name(table), lo, hi});
+        bool more = step_row(stmt.get());
+        for (const auto& row : rows) {
+            while (more && sqlite3_column_int64(stmt.get(), 0) < row.rowid) {
+                more = step_row(stmt.get());
+            }
+            if (!more || sqlite3_column_int64(stmt.get(), 0) != row.rowid ||
+                sqlite3_column_int64(stmt.get(), 1) != static_cast<std::int64_t>(row.hash)) {
+                out.emplace_hint(out.end(), row.rowid, row.hash);
+            }
+        }
+        return out;
+    }
+
+    /// A sender has this row, with this content.
+    void note(const std::string& table, std::int64_t key, std::uint64_t hash) {
+        if (!note_.get()) {
+            note_ = prepare(db_, "INSERT INTO main._sqlpipe_brought (tbl, key, hash) "
+                                 "VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET hash = excluded.hash");
+        }
+        bind_values(db_, note_.get(), {fold_name(table), key, static_cast<std::int64_t>(hash)});
+        step_done(db_, note_.get());
+        sqlite3_reset(note_.get());
+    }
+    /// Drop the records of [lo, hi] whose rows are gone.
+    void forget_gone(const std::string& table, std::int64_t lo, std::int64_t hi) {
+        auto& [look, drop] = gone_[table];
+        if (!look.get()) {
+            const std::string gone = " FROM main._sqlpipe_brought WHERE tbl = ? AND "
+                "key BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM main." + quote_ident(table) +
+                " AS o WHERE o.rowid = key)";
+            look = prepare(db_, ("SELECT 1" + gone + " LIMIT 1").c_str());
+            drop = prepare(db_, ("DELETE" + gone).c_str());
+        }
+        bind_values(db_, look.get(), {fold_name(table), lo, hi});
+        const bool any = step_row(look.get());
+        sqlite3_reset(look.get());
+        if (!any) return;
+        bind_values(db_, drop.get(), {fold_name(table), lo, hi});
+        step_done(db_, drop.get());
+        sqlite3_reset(drop.get());
     }
 
 private:
+    static std::string shape_key(const std::string& table) {
+        return "brought:" + fold_name(table);
+    }
+    static void forget_table(sqlite3* db, const std::string& table) {
+        auto stmt = prepare(db, "DELETE FROM main._sqlpipe_brought WHERE tbl = ?");
+        bind_values(db, stmt.get(), {fold_name(table)});
+        step_done(db, stmt.get());
+    }
+
+    /// The rows of `table` that are what was brought when its columns were
+    /// `shape` (each name and a newline), hashed as they are now.
+    static std::vector<RowHashInfo> still_as_brought(
+            sqlite3* db, const std::string& table, const std::string& shape) {
+        std::vector<std::string> then;
+        for (std::size_t at = 0, end; (end = shape.find('\n', at)) != std::string::npos;
+             at = end + 1) {
+            then.push_back(shape.substr(at, end - at));
+        }
+        std::string where, was;
+        std::vector<Value> defaults;
+        std::set<std::string> now;
+        for (const auto& c : table_columns(db, table)) {
+            if (c.generated) continue;
+            now.insert(c.name);
+            if (std::find(then.begin(), then.end(), c.name) != then.end()) continue;
+            Value value;
+            if (!c.fallback.empty()) {
+                // Read on its own, so that a name in it is no column's. One
+                // that SQLite reads as text only in a DEFAULT clause fails,
+                // and says nothing of the row.
+                sqlite3_stmt* raw = nullptr;
+                const int rc = sqlite3_prepare_v2(
+                    db, ("SELECT (" + c.fallback + ")").c_str(), -1, &raw, nullptr);
+                StmtGuard stmt(raw);
+                if (rc == SQLITE_ERROR) return {};
+                if (rc != SQLITE_OK) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+                step_row(raw);
+                value = to_value(sqlite3_column_value(raw, 0));
+            }
+            where += " AND t." + quote_ident(c.name) + " IS ? COLLATE BINARY";
+            defaults.push_back(std::move(value));
+        }
+        for (const auto& name : then) {
+            if (!now.contains(name)) return {};
+            was += ", t." + quote_ident(name);
+        }
+        if (then.empty()) return {};
+        std::vector<RowHashInfo> out;
+        BroughtRows brought(db);
+        auto stmt = prepare(db, ("SELECT b.key, b.hash" + was +
+            " FROM main._sqlpipe_brought AS b CROSS JOIN main." + quote_ident(table) +
+            " AS t ON t.rowid = b.key WHERE b.tbl = ?" + where).c_str());
+        defaults.insert(defaults.begin(), fold_name(table));
+        bind_values(db, stmt.get(), defaults);
+        const auto ncols = static_cast<int>(then.size());
+        while (step_row(stmt.get())) {
+            const auto key = sqlite3_column_int64(stmt.get(), 0);
+            std::vector<Value> values;
+            for (int c = 0; c < ncols; ++c) {
+                values.push_back(to_value(sqlite3_column_value(stmt.get(), c + 2)));
+            }
+            if (static_cast<std::int64_t>(hash_values(values)) !=
+                sqlite3_column_int64(stmt.get(), 1)) continue;
+            if (auto hash = brought.held(table, key)) out.push_back({key, *hash});
+        }
+        return out;
+    }
+
     sqlite3* db_;
-    StmtGuard has_;
-    std::map<std::pair<std::string, bool>, StmtGuard> notes_;
+    StmtGuard get_, note_;
+    std::map<std::string, StmtGuard> held_;
+    std::map<std::string, std::pair<StmtGuard, StmtGuard>> gone_;
 };
 
-/// Says which rows of an origin table match `where`, once for each count
-/// and first key: "table 't': 2 rows (the first has key 7 and c = NULL) <why>".
+/// Says that `n` rows of an origin table are not as they should be, once for
+/// each count and first key: "table 't': 2 rows (the first has key 7 and
+/// c = NULL) <why>".
 class RowReporter {
 public:
     void report(sqlite3* db, const LogCallback& log, LogLevel level, const OriginTable& t,
-                const std::string& where, const std::string& why) {
-        const auto name = "main." + quote_ident(t.table);
-        auto stmt = prepare(db, ("SELECT n, k, (SELECT " + quote_ident(t.column) + " FROM " + name +
-                                 " WHERE rowid = k) FROM (SELECT count(*) AS n, min(rowid) AS k "
-                                 "FROM " + name + " WHERE " + where + ")").c_str());
-        if (!step_row(stmt.get())) return;
-        const auto n = sqlite3_column_int64(stmt.get(), 0);
+                std::int64_t n, std::int64_t first, const std::string& why) {
         std::string text;
         if (n > 0) {
             text = "table '" + t.table + "': " + std::to_string(n) + (n == 1 ? " row" : " rows") +
-                   " (the first has key " + std::to_string(sqlite3_column_int64(stmt.get(), 1)) +
-                   " and " + t.column + " = " +
-                   value_text(to_value(sqlite3_column_value(stmt.get(), 2))) + ") " + why;
+                   " (the first has key " + std::to_string(first) + " and " + t.column + " = " +
+                   value_text(HeldOrigins(db).get(t, first).value_or(Value{})) + ") " + why;
         }
         auto& said = said_[{t.table, why}];
         if (said == text) return;
@@ -6401,7 +6594,11 @@ public:
     /// Rows no channel and no Master can own: they never travel, and a round
     /// sees nothing of them.
     void unowned(sqlite3* db, const LogCallback& log, const OriginTable& t) {
-        report(db, log, LogLevel::Error, t, "typeof(" + quote_ident(t.column) + ") <> 'text'",
+        auto stmt = prepare(db, ("SELECT count(*), min(rowid) FROM main." + quote_ident(t.table) +
+                                 " WHERE typeof(" + quote_ident(t.column) + ") <> 'text'").c_str());
+        if (!step_row(stmt.get())) return;
+        report(db, log, LogLevel::Error, t, sqlite3_column_int64(stmt.get(), 0),
+               sqlite3_column_int64(stmt.get(), 1),
                "with an origin that is not text: nothing sends, compares or removes such a "
                "row; write its origin");
     }
@@ -7309,16 +7506,26 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// local_writes never recorded, being older than this Master or written
     /// on another connection.
     void report_unsent() {
+        detail::BroughtRows brought(db);
         for (const auto& t : origin_tables) {
-            if (detail::is_origin_metadata(detail::fold_name(t.table))) continue;
+            if (!detail::needs_proof(t)) continue;
             reporter.unowned(db, config.on_log, t);
             if (!own_origin) continue;
-            reporter.report(db, config.on_log, LogLevel::Warn, t,
-                detail::quote_ident(t.column) + " <> " + detail::quote_text(*own_origin) +
-                (detail::BroughtRows::exists(db)
-                     ? " AND NOT " + detail::BroughtRows::where(t.table) : std::string()),
-                "that no channel brought here and that the Master on seq_key '" +
-                config.seq_key + "', which " + own_text() + ", never sends");
+            const auto where = detail::quote_ident(t.column) + " <> " +
+                               detail::quote_text(*own_origin);
+            const auto lo = std::numeric_limits<std::int64_t>::min();
+            const auto hi = std::numeric_limits<std::int64_t>::max();
+            const auto rows = detail::compute_row_hashes(db, t.table, lo, hi, &where);
+            std::int64_t n = static_cast<std::int64_t>(rows.size());
+            std::int64_t first = rows.empty() ? 0 : rows.front().rowid;
+            if (detail::BroughtRows::exists(db)) {
+                const auto strays = brought.unproven(t.table, lo, hi, rows);
+                n = static_cast<std::int64_t>(strays.size());
+                if (n > 0) first = strays.begin()->first;
+            }
+            reporter.report(db, config.on_log, LogLevel::Warn, t, n, first,
+                "not as any channel brought it here: the Master on seq_key '" +
+                config.seq_key + "' " + own_text() + " and never sends such a row");
         }
     }
 
@@ -7367,6 +7574,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 origins_found_under = std::move(now);
             }
             write_claims();
+            detail::BroughtRows::follow(db, origin_tables);
             look = true;
         }
         if (grants_unread) {
@@ -14611,11 +14819,12 @@ struct Replica::Impl {
     bool grants_stale = true;
     /// record_grants wrote since the application was last told.
     bool grants_written = false;
-    /// Rows this side's last hashes spoke for and no channel is known to
-    /// have brought. Once a complete diff has answered those hashes and not
-    /// asked for them to go, the master has them too: they are as good as
-    /// brought (see OriginStep::spared). Keys, by table.
-    std::map<std::string, std::set<std::int64_t>> unproven;
+    /// Rows this side's last hashes spoke for that are not as a channel is
+    /// known to have brought them, each with the hash that was sent. Once a
+    /// complete diff has answered those hashes and not asked for them to go,
+    /// the master has them too, as they were then: that is as good as
+    /// brought (see record_brought). By table and key.
+    std::map<std::string, std::map<std::int64_t, std::uint64_t>> unproven;
     /// The master was told, with the last hashes, which rows a return path
     /// waiting for its grant leaves out (see leave_out_own).
     bool own_rows_left_out = false;
@@ -14651,11 +14860,13 @@ struct Replica::Impl {
         bool changed = false;
         /// The message's rows without this database's own, when it had some.
         std::optional<Changeset> rows;
-        /// Rows the master does not have, kept by a return path that cannot
-        /// say yet whether they are this database's own.
-        std::map<std::string, std::set<std::int64_t>> spared;
-        /// Said once the rows have committed.
-        std::vector<std::string> warnings;
+        /// Rows the master says it does not have. A return path that cannot
+        /// say yet whether one is this database's own keeps it, unproven.
+        std::map<std::string, std::set<std::int64_t>> absent;
+        /// Rows an update changes that were, before it, as a channel brought
+        /// them: after it they are the sender's again. An update says only
+        /// what it changes, so it proves nothing of any other row.
+        std::set<std::pair<std::string, std::int64_t>> updated;
 
     private:
         Impl& self;
@@ -15021,6 +15232,7 @@ struct Replica::Impl {
                         config.seq_key, t.table, t.column);
         }
         if (learned_origin || config.origin->kind == Origin::Kind::Fixed) record_tables();
+        detail::BroughtRows::follow(db, origin_tables);
         grants_stale = true;
         // A schema read inside a transaction may be rolled back.
         if (sqlite3_get_autocommit(db) == 0) origins_found_under.reset();
@@ -15356,80 +15568,78 @@ struct Replica::Impl {
         return detail::ScopeCompiler(db, tracked, nullptr, &owned).compile();
     }
 
-    /// Whether a row of `t` may be removed only if a channel brought it.
-    /// sqlpipe works out its own tables' rows again from what is so.
-    static bool needs_proof(const detail::OriginTable& t) {
-        return !detail::is_origin_metadata(detail::fold_name(t.table));
-    }
-
-    /// The rows of `table` this channel may remove, as a predicate: its own,
-    /// and brought here. Empty for a table it owns whole.
-    std::string removable(const detail::ScopeSql& owned, const std::string& table) const {
+    /// While a round's hashes are taken: which of the rows they speak for are
+    /// not as a channel brought them, by the very hashes that are sent. Names
+    /// the rows no hash can speak for. Only the rows being hashed are looked
+    /// at (BucketCache::Look): of the rest, what was found before still holds.
+    void look_at_held(const std::string& table, std::int64_t lo, std::int64_t hi,
+                      const std::vector<detail::RowHashInfo>& rows, detail::BroughtRows& brought) {
         const auto* t = origin_table(table);
-        if (!t) return {};
-        return "(" + owned.where.at(table) + ")" +
-               (needs_proof(*t) ? " AND " + detail::BroughtRows::where(table) : std::string());
-    }
-
-    /// Before a round's hashes are taken: which of the rows they will speak
-    /// for no channel is known to have brought. Forgets those brought and
-    /// since gone, so that a later row with the same key is not mistaken for
-    /// one, and names the rows no hash can speak for. Only the rows about to
-    /// be hashed are read (BucketCache::Look): of the rest, what was found
-    /// before still holds.
-    void look_at_held(const std::string& table, const std::string& where,
-                      const std::vector<std::pair<std::int64_t, std::int64_t>>* ranges) {
-        const auto* t = origin_table(table);
-        if (!t || !needs_proof(*t)) return;
+        if (!t || !detail::needs_proof(*t)) return;
+        brought.forget_gone(t->table, lo, hi);
+        if (detail::step_row(detail::prepare(db, ("SELECT 1 FROM main." +
+                detail::quote_ident(t->table) + " WHERE rowid BETWEEN " + detail::int_literal(lo) +
+                " AND " + detail::int_literal(hi) + " AND typeof(" +
+                detail::quote_ident(t->column) + ") <> 'text' LIMIT 1").c_str()).get())) {
+            reporter.unowned(db, config.on_log, *t);
+        }
         auto& keys = unproven[t->table];
-        const std::pair<std::int64_t, std::int64_t> all{
-            std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()};
-        const auto name = "main." + detail::quote_ident(t->table);
-        for (const auto& [lo, hi] : ranges ? *ranges : std::vector{all}) {
-            const auto within = [lo = lo, hi = hi](const std::string& key) {
-                return key + " BETWEEN " + detail::int_literal(lo) + " AND " +
-                       detail::int_literal(hi);
-            };
-            const std::string gone = " FROM main._sqlpipe_brought WHERE tbl = " +
-                detail::quote_text(detail::fold_name(t->table)) + " AND " + within("key") +
-                " AND NOT EXISTS (SELECT 1 FROM " + name + " AS o WHERE o.rowid = key)";
-            if (detail::step_row(detail::prepare(db, ("SELECT 1" + gone + " LIMIT 1").c_str()).get())) {
-                detail::exec(db, ("DELETE" + gone).c_str());
-            }
-            const auto rows = " FROM " + name + " WHERE " + within("rowid") + " AND ";
-            if (detail::step_row(detail::prepare(db, ("SELECT 1" + rows + "typeof(" +
-                    detail::quote_ident(t->column) + ") <> 'text' LIMIT 1").c_str()).get())) {
-                reporter.unowned(db, config.on_log, *t);
-            }
-            keys.erase(keys.lower_bound(lo), keys.upper_bound(hi));
-            auto stmt = detail::prepare(db, ("SELECT rowid" + rows + "(" + where + ") AND NOT " +
-                                             detail::BroughtRows::where(t->table)).c_str());
-            while (detail::step_row(stmt.get())) {
-                keys.insert(sqlite3_column_int64(stmt.get(), 0));
+        keys.erase(keys.lower_bound(lo), keys.upper_bound(hi));
+        keys.merge(brought.unproven(t->table, lo, hi, rows));
+    }
+
+    /// The master is now told these hashes of [lo, hi], taken later than the
+    /// round's first: they are what its answer will be about.
+    void look_again(const std::string& table, std::int64_t lo, std::int64_t hi,
+                    const std::vector<detail::RowHashInfo>& rows) {
+        const auto* t = origin_table(table);
+        if (!t || !detail::needs_proof(*t)) return;
+        auto& keys = unproven[t->table];
+        auto row = rows.begin();
+        for (auto it = keys.lower_bound(lo); it != keys.end() && it->first <= hi;) {
+            while (row != rows.end() && row->rowid < it->first) ++row;
+            if (row == rows.end() || row->rowid != it->first) {
+                it = keys.erase(it);
+            } else {
+                (it++)->second = row->hash;
             }
         }
     }
 
-    /// In the transaction that applied `events`: they came in by a channel.
-    /// So did, for a complete diff, what the round found the same.
-    void record_brought(const std::vector<ChangeEvent>& events, OriginStep* round) {
+    /// In the transaction that applied `events`: what the sender has, by
+    /// what it said and not by what is held here since. A row it sent that a
+    /// conflict handler left out is recorded as it was sent, and so proves
+    /// nothing of the one kept in its place. After a complete diff (`round`),
+    /// what the round found the same is recorded too.
+    void record_brought(const std::vector<ChangeEvent>& events, const OriginStep* step,
+                        bool round) {
         if (!config.origin) return;
         detail::BroughtRows brought(db);
+        if (round) {
+            for (const auto& [table, keys] : unproven) {
+                if (!origin_table(table)) continue;
+                const auto absent = step->absent.find(table);
+                for (const auto& [key, hash] : keys) {
+                    if (absent == step->absent.end() || !absent->second.contains(key)) {
+                        brought.note(table, key, hash);
+                    }
+                }
+            }
+        }
         for (const auto& ev : events) {
             const auto* t = origin_table(ev.table);
-            if (!t || !needs_proof(*t)) continue;
+            if (!t || !detail::needs_proof(*t)) continue;
             const auto& values = ev.op == OpType::Insert ? ev.new_values : ev.old_values;
             const auto at = static_cast<std::size_t>(t->key_position);
             if (at >= values.size()) continue;
-            if (auto* key = std::get_if<std::int64_t>(&values[at])) {
-                brought.note(t->table, *key, ev.op != OpType::Delete);
-            }
-        }
-        if (!round) return;
-        for (const auto& [table, keys] : unproven) {
-            if (!origin_table(table)) continue;
-            for (auto key : keys) {
-                if (!round->spared[table].contains(key)) brought.note(table, key, true);
+            const auto* key = std::get_if<std::int64_t>(&values[at]);
+            if (!key) continue;
+            if (ev.op == OpType::Insert) {
+                brought.note(t->table, *key, detail::hash_values(ev.new_values));
+            } else if (ev.op == OpType::Delete) {
+                brought.forget_gone(t->table, *key, *key);
+            } else if (step && step->updated.contains({t->table, *key})) {
+                if (auto hash = brought.held(t->table, *key)) brought.note(t->table, *key, *hash);
             }
         }
     }
@@ -15458,11 +15668,11 @@ struct Replica::Impl {
     /// or writes over or deletes one this channel does not own. A learning
     /// channel binds the one origin the sender writes, the first time it
     /// writes one. `round` is the message as a diff's: rows as they stand,
-    /// and rows the sender does not have. Of those, one that no channel
-    /// brought here is refused: the sender never had it. Runs first in the
-    /// transaction that applies the rows, so nothing can come between, and
-    /// whatever it writes stands or falls with them; a refusal
-    /// (CheckFailed) changes nothing.
+    /// and rows the sender does not have. It may remove a row, or write over
+    /// one, only as a channel brought it here: any other may be the only
+    /// copy of what it says. Runs first in the transaction that applies the
+    /// rows, so nothing can come between, and whatever it writes stands or
+    /// falls with them; a refusal (CheckFailed) changes nothing.
     void settle_origins(const Changeset& received, const DiffReadyMsg* round, OriginStep& step) {
         if (!config.origin) return;
         try {
@@ -15516,27 +15726,50 @@ struct Replica::Impl {
             ? "; serve this replica through a MasterView, which leaves its own rows out" : "";
         detail::HeldOrigins held_origins(db);
         detail::BroughtRows brought(db);
+        // Rows that are not as a channel brought them, which the message
+        // would remove (false) or write over (true).
+        struct Unproven {
+            std::size_t count = 0;
+            std::string first;
+        };
+        std::map<std::pair<const detail::OriginTable*, bool>, Unproven> only_copies;
+        const auto keep_only_copy = [&](const detail::OriginTable& t, bool over,
+                                        std::int64_t key, const Value& origin) {
+            auto& u = only_copies[{&t, over}];
+            if (++u.count > 5) return;
+            u.first += (u.count > 1 ? "; " : "") + ("key " + std::to_string(key)) + ", " +
+                       t.column + " = " + detail::value_text(origin);
+        };
+        // The rows the sender sends whole. Read only once one is in doubt.
+        std::optional<std::set<std::tuple<std::string, std::int64_t, std::uint64_t>>> sent;
+        const auto sends_it_as_held = [&](const detail::OriginTable& t, std::int64_t key) {
+            if (!sent) {
+                sent.emplace();
+                for (const auto& ev : detail::collect_events(data)) {
+                    const auto* of = origin_table(ev.table);
+                    if (!of || ev.op != OpType::Insert) continue;
+                    const auto at = static_cast<std::size_t>(of->key_position);
+                    if (at >= ev.new_values.size()) continue;
+                    if (auto* k = std::get_if<std::int64_t>(&ev.new_values[at])) {
+                        sent->insert({of->table, *k, detail::hash_values(ev.new_values)});
+                    }
+                }
+            }
+            const auto held = brought.held(t.table, key);
+            return held && sent->contains({t.table, key, *held});
+        };
         if (round) {
             for (const auto& td : round->deletes) {
                 const auto* t = origin_table(td.table);
-                if (!t || !needs_proof(*t)) continue;
+                if (!t || !detail::needs_proof(*t)) continue;
+                step.absent[t->table].insert(td.rowids.begin(), td.rowids.end());
                 for (auto key : td.rowids) {
                     const auto held = held_origins.get(*t, key);
-                    if (!held || !owns(*held, value) || brought.has(t->table, key)) continue;
+                    if (!held || !owns(*held, value) || brought.proven(t->table, key)) continue;
                     // It may be this device's own: it stays until the grant
                     // says whose it is, and is not the master's meanwhile.
-                    if (excepts() && !value) {
-                        step.spared[t->table].insert(key);
-                        continue;
-                    }
-                    throw Error(ErrorCode::ProtocolError,
-                                "table '" + t->table + "': the sender does not have the row with "
-                                "key " + std::to_string(key) + " and " + t->column + " = " +
-                                detail::value_text(*held) + ", and no channel brought it here, so "
-                                "this may be its only copy: it is kept, and nothing of this "
-                                "message on seq_key '" + config.seq_key + "' is applied. Write "
-                                "it under this database's own origin, or delete it, and "
-                                "converge again");
+                    if (excepts() && !value) continue;
+                    keep_only_copy(*t, false, key, *held);
                 }
             }
         }
@@ -15560,23 +15793,44 @@ struct Replica::Impl {
                               detail::value_text(*held) + ", which the channel on seq_key '" +
                               config.seq_key + "' does not own (it owns " + mine() + ")" + hint);
             }
-            // The sender's word on a row is taken over this side's, but only
-            // by a channel that knows whose rows it carries.
             const auto* key = std::get_if<std::int64_t>(&r.key);
-            if (!round || !held || !key || !needs_proof(*r.table) ||
-                brought.has(r.table->table, *key)) continue;
-            const std::string place = what + " would replace a row with " + r.table->column +
-                " = " + detail::value_text(*held) + " that no channel brought here";
+            if (!held || !key || !detail::needs_proof(*r.table)) continue;
+            const bool proven = (round || r.op == SQLITE_UPDATE) &&
+                                brought.proven(r.table->table, *key);
+            if (proven && r.op == SQLITE_UPDATE) step.updated.insert({r.table->table, *key});
+            // In a live changeset, a row that is not as the sender last saw
+            // it is a conflict, and on_conflict's.
+            if (!round || proven) continue;
             if (binding || !value) {
                 refuse_origin(r.table->table, r.after ? *r.after : Value{},
-                              place + (binding ? ": the channel on seq_key '" + config.seq_key +
-                                                 "' cannot learn an origin already in use here"
-                                               : ": it may be this database's own, which is not "
-                                                 "known until channel '" + config.origin->value +
-                                                 "' has been granted an origin"));
+                              what + " would replace a row with " + r.table->column + " = " +
+                              detail::value_text(*held) + " that is not as any channel brought it "
+                              "here" +
+                              (binding ? ": the channel on seq_key '" + config.seq_key +
+                                         "' cannot learn an origin already in use here"
+                                       : ": it may be this database's own, which is not "
+                                         "known until channel '" + config.origin->value +
+                                         "' has been granted an origin"));
             }
-            step.warnings.push_back(place + "; the sender's row on seq_key '" + config.seq_key +
-                                    "' was taken");
+            if (!sends_it_as_held(*r.table, *key)) keep_only_copy(*r.table, true, *key, *held);
+        }
+        if (!only_copies.empty()) {
+            std::string why;
+            for (const auto& [at, u] : only_copies) {
+                const bool one = u.count == 1;
+                why += "table '" + at.first->table + "': the sender " +
+                       (at.second ? "has another version of " : "does not have ") +
+                       (one ? "the row" : std::to_string(u.count) + " rows") + " held here (" +
+                       u.first +
+                       (u.count > 5 ? "; and " + std::to_string(u.count - 5) + " more" : "") +
+                       "), which " + (one ? "is" : "are") + " not as any channel brought " +
+                       (one ? "it" : "them") + ". ";
+            }
+            throw Error(ErrorCode::ProtocolError, why +
+                "This may be the only copy, so it is kept, and nothing of this message on "
+                "seq_key '" + config.seq_key + "' is applied. To keep such a row, write it "
+                "under this database's own origin (and, where the sender has its key, under "
+                "another key); otherwise delete it. Then converge again");
         }
         if (binding) {
             try {
@@ -15597,9 +15851,12 @@ struct Replica::Impl {
     /// The rows have committed, and with them what the message settled.
     void origins_settled(OriginStep& step, bool round) {
         step.keep();
-        if (round) unproven = std::move(step.spared);
-        for (const auto& warning : step.warnings) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Warn, "{}", warning);
+        if (round) {
+            // Only what a return path kept is still in doubt.
+            for (auto& [table, keys] : unproven) {
+                std::erase_if(keys, [&](const auto& k) {
+                    return !step.absent[table].contains(k.first); });
+            }
         }
         if (!step.changed) return;
         SQLPIPE_LOG(config.on_log, LogLevel::Info, "channel on seq_key '{}' {} origin '{}'",
@@ -15711,7 +15968,7 @@ struct Replica::Impl {
 
         std::vector<ChangeEvent> events;
         if (!data.empty()) events = detail::collect_events(data);
-        record_brought(events, /*round=*/nullptr);
+        record_brought(events, &step, /*round=*/false);
 
         // SQLPIPE_SEQ_AFTER_APPLY: persisted seq moves only with the
         // committed rows, never before apply succeeds.
@@ -15895,12 +16152,14 @@ struct Replica::Impl {
         // channel (a scoped share's "gone") is not this channel's to drop.
         std::optional<detail::ScopeSql> owned;
         if (config.origin) owned = owned_sql();
+        detail::BroughtRows brought(db);
         // Delete rows by rowid.
         for (const auto& td : m.deletes) {
             if (td.rowids.empty()) continue;
             auto columns = detail::writable_columns(db, td.table);
             std::string only;
-            if (owned && origin_table(td.table)) only = " AND " + removable(*owned, td.table);
+            const auto* origin = owned ? origin_table(td.table) : nullptr;
+            if (origin) only = " AND (" + owned->where.at(origin->table) + ")";
             std::string sel_sql = "SELECT " + columns.names + " FROM " +
                 detail::quote_ident(td.table) + " WHERE rowid = ?" + only;
             for (auto rid : td.rowids) {
@@ -15917,6 +16176,12 @@ struct Replica::Impl {
                         ev.old_values[static_cast<std::size_t>(c)] =
                             detail::to_value(
                                 sqlite3_column_value(sel_stmt.get(), c));
+                    }
+                    // What settle_origins kept, and nothing else, is not as
+                    // it was brought.
+                    if (origin && detail::needs_proof(*origin) &&
+                        !brought.is(origin->table, rid, detail::hash_values(ev.old_values))) {
+                        continue;
                     }
                     deleted.push_back(std::move(ev));
                 }
@@ -15977,7 +16242,7 @@ struct Replica::Impl {
         events.insert(events.end(), std::make_move_iterator(deleted.begin()),
                       std::make_move_iterator(deleted.end()));
         const bool round = !share && !m.partial;
-        record_brought(events, round ? &step : nullptr);
+        record_brought(events, &step, round);
 
         // Upserts and deletes may temporarily break references. Check the
         // final state before committing while FK actions are still disabled.
@@ -16049,10 +16314,14 @@ struct Replica::Impl {
         // and of them only those the master can send again.
         std::optional<detail::ScopeSql> owned;
         if (config.origin) owned = owned_sql();
+        detail::BroughtRows brought(db);
         for (const auto& table : detail::get_tracked_tables(db, filter())) {
             auto columns = detail::writable_columns(db, table);
             std::string only;
-            if (owned && origin_table(table)) only = " WHERE " + removable(*owned, table);
+            const auto* origin = owned ? origin_table(table) : nullptr;
+            if (origin) only = " WHERE " + owned->where.at(origin->table);
+            const bool proof = origin && detail::needs_proof(*origin);
+            std::vector<Value> cleared;
             auto rows = detail::prepare(db, ("SELECT " + columns.names + " FROM " +
                                              detail::quote_ident(table) + only).c_str());
             while (detail::step_row(rows.get())) {
@@ -16064,10 +16333,27 @@ struct Replica::Impl {
                     ev.old_values.push_back(
                         detail::to_value(sqlite3_column_value(rows.get(), c)));
                 }
+                if (proof) {
+                    const auto& key = ev.old_values[static_cast<std::size_t>(
+                        origin->key_position)];
+                    if (!brought.is(origin->table, std::get<std::int64_t>(key),
+                                    detail::hash_values(ev.old_values))) continue;
+                    cleared.push_back(key);
+                }
                 events.push_back(std::move(ev));
             }
             rows = detail::StmtGuard{};
-            detail::exec(db, ("DELETE FROM " + detail::quote_ident(table) + only).c_str());
+            if (!proof) {
+                detail::exec(db, ("DELETE FROM " + detail::quote_ident(table) + only).c_str());
+                continue;
+            }
+            auto drop = detail::prepare(db, ("DELETE FROM " + detail::quote_ident(table) +
+                                             " WHERE rowid = ?").c_str());
+            for (const auto& key : cleared) {
+                detail::bind_values(db, drop.get(), {key});
+                detail::step_done(db, drop.get());
+                sqlite3_reset(drop.get());
+            }
         }
         // Foreign keys are off for the deletes, so no ON DELETE action
         // runs. A row of a table this replica does not replicate that
@@ -16087,7 +16373,7 @@ struct Replica::Impl {
                             orphaned->parent + "'");
             }
         }
-        record_brought(events, /*round=*/nullptr);
+        record_brought(events, nullptr, /*round=*/false);
         detail::write_seq(db, 1, dirty_key());
         detail::exec(db, "COMMIT");
         committed = true;
@@ -16306,11 +16592,12 @@ struct Replica::Impl {
         // A channel that owns one origin of a table compares only those
         // rows: the rest belong to other channels, and a master told of
         // them would answer by deleting them.
+        detail::BroughtRows brought(db);
         auto buckets = config.origin
             ? bucket_cache.scoped(db, filter(), owned_sql(), config.bucket_size,
                                   config.incremental_hashes,
-                                  [this](const auto& table, const auto& where, auto* ranges) {
-                                      look_at_held(table, where, ranges);
+                                  [&](const auto& table, auto lo, auto hi, const auto& rows) {
+                                      look_at_held(table, lo, hi, rows, brought);
                                   })
             : bucket_cache.all(db, filter(), config.bucket_size,
                                config.incremental_hashes);
@@ -16365,6 +16652,7 @@ struct Replica::Impl {
             }
             auto rows = detail::compute_row_hashes(
                 db, range.table, range.lo, range.hi, only);
+            look_again(range.table, range.lo, range.hi, rows);
 
             RowHashesEntry entry;
             entry.table = range.table;

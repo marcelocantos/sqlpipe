@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -610,6 +611,9 @@ TEST_CASE("origins: a sender may not change or delete what a channel brought in"
     fold.db.exec("UPDATE pad_state SET value = 'mine' WHERE id = 101");
     CHECK(has(thrown([&] { fold.up.flush(); }), "changed the row with key 101"));
     mac.exec("UPDATE pad_state SET value = '5' WHERE id = 101");
+    CHECK(has(thrown(down), "key 101"));
+    CHECK(text(fold.db, kSlots) == "pippa|page|mine;");
+    fold.db.exec("DELETE FROM pad_state WHERE id = 101");
     down();
     CHECK(text(fold.db, kSlots) == "pippa|page|5;");
     CHECK(thrown([&] { fold.up.flush(); }) == "");
@@ -1191,7 +1195,7 @@ TEST_CASE("origins: clearing after a refused diff keeps the rows no channel brou
     CHECK(text(pad, "SELECT id, value FROM pad_state") == "7|only copy;");
 }
 
-TEST_CASE("origins: the hub's row takes the place of one it did not bring, and says so") {
+TEST_CASE("origins: the hub's row does not take the place of one it did not bring") {
     Database mac{":memory:", kShared}, pad{":memory:", kShared};
     mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3')");
     pad.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'mine')");
@@ -1199,10 +1203,15 @@ TEST_CASE("origins: the hub's row takes the place of one it did not bring, and s
     MasterView back{out, {}};
     std::string log;
     auto down = pad.replica(logged(channel("down", Origin::except("fold"), kDown), log));
+    auto error = thrown([&] { round(down, back); });
+    CHECK(has(error, "another version"));
+    CHECK(has(error, "key 101"));
+    CHECK(has(error, "'pippa'"));
+    CHECK(down.state() != Replica::State::Live);
+    CHECK(text(pad, kSlots) == "pippa|page|mine;");
+    pad.exec("DELETE FROM pad_state WHERE id = 101");
     round(down, back);
     CHECK(text(pad, kSlots) == "pippa|page|3;");
-    CHECK(has(log, "key 101"));
-    CHECK(has(log, "'pippa'"));
     // One it brought is replaced without a word.
     log.clear();
     mac.exec("UPDATE pad_state SET value = '4' WHERE id = 101");
@@ -1387,4 +1396,297 @@ TEST_CASE("origins: a later round looks at what was written since the last") {
     pad.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'draft')");
     CHECK(has(thrown([&] { round(down, back); }), "key 101"));
     CHECK(text(pad, "SELECT value FROM pad_state") == "draft;");
+}
+
+// ── The proof is of the row, not of its key (Grok round 2) ───────────
+// What a channel brought is known by its content. A row that has taken the
+// key since, however it came there, is not what the sender had.
+
+namespace {
+
+/// A hub with two of Pippa's rows, and a pad that has taken both.
+struct Mirror {
+    Database mac{":memory:", kShared};
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    TempDb file;
+    std::optional<Database> pad;
+    std::optional<Replica> down;
+
+    Mirror() {
+        mac.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'page', '3'), (102, 'pippa', 'zoom', '1')");
+        pad.emplace(file.path, kShared);
+        open();
+        converge();
+        REQUIRE(down->state() == Replica::State::Live);
+    }
+    void open(Origin origin = Origin::except("fold"), const std::string& key = "down",
+              std::set<std::string> tables = kDown) {
+        down.reset();
+        down.emplace(pad->replica(channel(key, std::move(origin), std::move(tables))));
+    }
+    void converge() { round(*down, back); }
+    std::string held() { return text(*pad, "SELECT id, value FROM pad_state ORDER BY id"); }
+    std::string records() {
+        return text(*pad, "SELECT tbl, key FROM _sqlpipe_brought ORDER BY tbl, key");
+    }
+    /// The round refuses, by name, and `row` is still there.
+    void refuses(int key, const std::string& value) {
+        const auto error = thrown([&] { converge(); });
+        CHECK(has(error, "'pad_state'"));
+        CHECK(has(error, "key " + std::to_string(key)));
+        CHECK(has(error, "'pippa'"));
+        CHECK(down->state() != Replica::State::Live);
+        CHECK(text(*pad, "SELECT value FROM pad_state WHERE id = " + std::to_string(key)) ==
+              value + ";");
+    }
+};
+
+} // namespace
+
+TEST_CASE("origins: a row that took the key of one brought here is not the sender's") {
+    const std::string kDraft = "INSERT INTO pad_state VALUES (101, 'pippa', 'page', 'draft');";
+    const std::string kRest = "INSERT INTO pad_state VALUES (102, 'pippa', 'zoom', '1');";
+    auto create = std::string(kShared).substr(kShared.find("CREATE TABLE pad_state"));
+    create = create.substr(0, create.find(';') + 1);
+    const std::string swap = "BEGIN; DELETE FROM pad_state WHERE id = 101;" + kDraft + "COMMIT;";
+    using Do = std::function<void(Mirror&)>;
+    const std::vector<std::pair<std::string, Do>> hows = {
+        {"replaced in one transaction", [&](Mirror& m) { m.pad->exec(swap); }},
+        {"replaced on another connection", [&](Mirror& m) { Database(m.file.path).exec(swap); }},
+        {"REPLACE", [&](Mirror& m) { m.pad->exec("INSERT OR REPLACE" + kDraft.substr(6)); }},
+        {"edited", [&](Mirror& m) {
+            m.pad->exec("UPDATE pad_state SET value = 'draft' WHERE id = 101"); }},
+        {"table dropped and made again", [&](Mirror& m) {
+            m.pad->exec("DROP TABLE pad_state;" + create + kDraft + kRest); }},
+        {"table renamed and made again", [&](Mirror& m) {
+            m.pad->exec("ALTER TABLE pad_state RENAME TO pad_old;" + create + kDraft + kRest); }},
+    };
+    const std::vector<std::pair<std::string, Do>> thens = {
+        {"the same replica", [](Mirror&) {}},
+        {"reopened", [](Mirror& m) {
+            m.down.reset(); m.pad.reset(); m.pad.emplace(m.file.path); m.open(); }},
+        {"out of the filter for a while", [](Mirror& m) {
+            m.open(Origin::except("fold"), "down", {"sqlpipe_origin_claim", "sqlpipe_origin_grant"});
+            m.open(); }},
+        {"another channel", [](Mirror& m) { m.open(Origin::fixed("pippa"), "pippa"); }},
+    };
+    for (const auto& [how, replace] : hows) {
+        for (const auto& [then, reopen] : thens) {
+            for (const bool dropped : {true, false}) {
+                CAPTURE(how);
+                CAPTURE(then);
+                CAPTURE(dropped);
+                Mirror m;
+                replace(m);
+                reopen(m);
+                m.mac.exec(dropped ? "DELETE FROM pad_state WHERE id = 101"
+                                   : "UPDATE pad_state SET value = '4' WHERE id = 101");
+                m.refuses(101, "draft");
+                m.refuses(101, "draft");
+                // Put right, the round completes, and the other row was
+                // the sender's all along.
+                m.pad->exec("DELETE FROM pad_state WHERE id = 101");
+                m.mac.exec("DELETE FROM pad_state WHERE id = 102");
+                CHECK(thrown([&] { m.converge(); }) == "");
+                CHECK(m.down->state() == Replica::State::Live);
+                CHECK(m.held() == (dropped ? "" : "101|4;"));
+            }
+        }
+    }
+}
+
+TEST_CASE("origins: a row edited and put back as it was brought is the sender's again") {
+    Mirror m;
+    m.pad->exec("UPDATE pad_state SET value = 'draft' WHERE id = 101");
+    m.mac.exec("DELETE FROM pad_state WHERE id = 101");
+    m.refuses(101, "draft");
+    m.pad->exec("UPDATE pad_state SET value = '3' WHERE id = 101");
+    m.converge();
+    CHECK(m.held() == "102|1;");
+}
+
+TEST_CASE("origins: a hub's row in the place of one pad's is not another pad's to drop") {
+    Pads p;
+    p.mac.exec("BEGIN; DELETE FROM pad_state WHERE id = 2;"
+               "INSERT INTO pad_state VALUES (2, 'pippa', 'draft'); COMMIT");
+    auto error = thrown([&] { pump(p.in_pippa.converge(), p.in_pippa, direct(p.from_pippa)); });
+    CHECK(has(error, "key 2"));
+    CHECK(has(error, "'pippa'"));
+    CHECK(rows(p.mac) == "1:fold:a;2:pippa:draft;3:fold:c;101:pippa:x;102:pippa:y;");
+}
+
+TEST_CASE("origins: clearing keeps a row that took the key of one brought here") {
+    Mirror m;
+    m.mac.exec("INSERT INTO pad_state VALUES (103, 'pippa', 'new', 'x')");
+    // After the hashes are taken, so that the round does not name it: the
+    // hub's row clashes with it, and the tables are cleared.
+    auto error = thrown([&] {
+        pump(m.down->converge(), *m.down, [&](const Message& q) { return m.back.handle_message(q); },
+             [&, once = false](const Message& a) mutable {
+                 if (std::holds_alternative<DiffReadyMsg>(a) && !std::exchange(once, true)) {
+                     m.pad->exec("UPDATE pad_state SET slot = 'new', value = 'draft' WHERE id = 102");
+                 }
+             });
+    });
+    CHECK(has(error, "key 102"));
+    CHECK(m.held() == "102|draft;");
+}
+
+TEST_CASE("origins: a round proves the rows it compared, not those there when it ends") {
+    Database mac{":memory:", kShared}, pad{":memory:", kShared};
+    mac.exec("INSERT INTO pad_state VALUES (102, 'pippa', 'zoom', '1')");
+    pad.exec("INSERT INTO pad_state VALUES (102, 'pippa', 'zoom', '1')");
+    Master out{mac.handle(), hub_out()};
+    MasterView back{out, {}};
+    auto down = pad.replica(channel("down", Origin::except("fold"), kDown));
+    const auto serve = [&](const Message& m) { return back.handle_message(m); };
+    SUBCASE("edited after the hashes went") {
+        pump(down.converge(), down, serve, [&](const Message& m) {
+            if (std::holds_alternative<DiffReadyMsg>(m)) {
+                pad.exec("UPDATE pad_state SET value = 'draft' WHERE id = 102");
+            }
+        });
+    }
+    SUBCASE("what the first hashes said, the second took back") {
+        pad.exec("UPDATE pad_state SET value = 'draft' WHERE id = 102");
+        pump(down.converge(), down, serve, [&](const Message& m) {
+            if (std::holds_alternative<NeedBucketsMsg>(m)) {
+                pad.exec("UPDATE pad_state SET value = '1' WHERE id = 102");
+            }
+        });
+        pad.exec("UPDATE pad_state SET value = 'draft' WHERE id = 102");
+    }
+    REQUIRE(down.state() == Replica::State::Live);
+    mac.exec("DELETE FROM pad_state WHERE id = 102");
+    CHECK(has(thrown([&] { round(down, back); }), "key 102"));
+    CHECK(text(pad, "SELECT value FROM pad_state") == "draft;");
+}
+
+TEST_CASE("origins: a live change proves only the row the sender has") {
+    // Over a plain Master, whose changesets say only what changed.
+    Database pippa{":memory:", kPadState}, mac{":memory:", kPadState};
+    pippa.exec("INSERT INTO pad_state VALUES (101, 'pippa', 'x'), (102, 'pippa', 'y')");
+    mac.exec("ALTER TABLE pad_state ADD COLUMN note TEXT");
+    pippa.exec("ALTER TABLE pad_state ADD COLUMN note TEXT");
+    Master from{pippa.handle(), publish()};
+    auto rc = channel("in", Origin::fixed("pippa"));
+    rc.on_conflict = [](ConflictType, const ChangeEvent&) { return ConflictAction::Omit; };
+    auto in = mac.replica(rc);
+    pump(in.converge(), in, direct(from));
+    const std::string all = "SELECT id, page, note FROM pad_state ORDER BY id";
+
+    // As brought, and updated: it is the sender's to drop.
+    pippa.exec("UPDATE pad_state SET page = 'y2' WHERE id = 102");
+    deliver(from, in);
+    pippa.exec("DELETE FROM pad_state WHERE id = 102");
+    (void)from.flush();
+    pump(in.converge(), in, direct(from));
+    CHECK(text(mac, all) == "101|x|;");
+
+    SUBCASE("an update beside a local edit") {
+        mac.exec("UPDATE pad_state SET note = 'draft' WHERE id = 101");
+        pippa.exec("UPDATE pad_state SET page = 'x2' WHERE id = 101");
+        deliver(from, in);
+        CHECK(text(mac, all) == "101|x2|draft;");
+        pippa.exec("DELETE FROM pad_state WHERE id = 101");
+    }
+    SUBCASE("an insert left out for the row in its place") {
+        mac.exec("INSERT INTO pad_state VALUES (103, 'pippa', 'mine', 'draft')");
+        pippa.exec("INSERT INTO pad_state VALUES (103, 'pippa', 'z', NULL)");
+        deliver(from, in);
+        CHECK(in.state() == Replica::State::Live);
+        CHECK(text(mac, all) == "101|x|;103|mine|draft;");
+        pippa.exec("DELETE FROM pad_state WHERE id = 103");
+    }
+    (void)from.flush();
+    const auto before = text(mac, all);
+    CHECK(has(thrown([&] { pump(in.converge(), in, direct(from)); }), "does not have the row"));
+    CHECK(text(mac, all) == before);
+}
+
+TEST_CASE("origins: a row both sides came by apart, sent again, is taken") {
+    Mirror m;
+    const std::string both = "INSERT INTO pad_state VALUES (103, 'pippa', 'new', 'x')";
+    m.pad->exec(both);
+    m.mac.exec(both);
+    CHECK(thrown([&] {
+        for (const auto& o : m.back.filter(m.out.flush())) m.down->handle_message(o.msg); }) == "");
+    CHECK(m.down->state() == Replica::State::Live);
+    m.mac.exec("DELETE FROM pad_state WHERE id = 103");
+    m.converge();
+    CHECK(m.held() == "101|3;102|1;");
+}
+
+TEST_CASE("origins: what was brought is still known when both sides change the schema") {
+    Mirror m;
+    m.mac.exec("INSERT INTO pad_state VALUES (103, 'pippa', 'tab', '1'), (104, 'pippa', 'new', '1')");
+    m.converge();
+    const auto both = [&](const std::string& ddl) { m.mac.exec(ddl); m.pad->exec(ddl); };
+    SUBCASE("a column added") {
+        // While the pad is away, as when an application is upgraded.
+        m.down.reset();
+        both("ALTER TABLE pad_state ADD COLUMN size INTEGER NOT NULL DEFAULT 7;"
+             "ALTER TABLE pad_state ADD COLUMN hint TEXT DEFAULT 'a';"
+             "ALTER TABLE pad_state ADD COLUMN more");
+        m.pad->exec("UPDATE pad_state SET hint = 'A' WHERE id = 103");
+        m.pad->exec("UPDATE pad_state SET value = 'draft' WHERE id = 104");
+        m.open();
+    }
+    SUBCASE("a column added while the replica lives") {
+        both("ALTER TABLE pad_state ADD COLUMN size INTEGER NOT NULL DEFAULT 7");
+        m.pad->exec("UPDATE pad_state SET size = 8 WHERE id = 103");
+        m.pad->exec("UPDATE pad_state SET value = 'draft' WHERE id = 104");
+    }
+    SUBCASE("a column dropped: the next round proves again what is the same") {
+        both("ALTER TABLE pad_state ADD COLUMN size INTEGER");
+        m.converge();
+        both("ALTER TABLE pad_state DROP COLUMN size");
+        m.converge();
+        REQUIRE(m.down->state() == Replica::State::Live);
+        m.mac.exec("DELETE FROM pad_state WHERE id = 102");
+        m.converge();
+        CHECK(m.held() == "101|3;103|1;104|1;");
+        m.pad->exec("UPDATE pad_state SET value = 'draft' WHERE id IN (103, 104)");
+    }
+    // What this side made different is not covered by it. The rest goes when
+    // the hub, before the first round on the new schema, drops it.
+    m.mac.exec("DELETE FROM pad_state WHERE id <> 101");
+    const auto error = thrown([&] { m.converge(); });
+    CHECK(has(error, "2 rows"));
+    CHECK(has(error, "key 103"));
+    CHECK(has(error, "key 104"));
+    m.pad->exec("DELETE FROM pad_state WHERE id IN (103, 104)");
+    CHECK(thrown([&] { m.converge(); }) == "");
+    CHECK(m.down->state() == Replica::State::Live);
+    CHECK(m.held() == "101|3;");
+}
+
+TEST_CASE("origins: records of what is gone are dropped") {
+    Mirror m;
+    CHECK(m.records() == "pad_state|101;pad_state|102;");
+    m.pad->exec("DELETE FROM pad_state WHERE id = 101");
+    m.mac.exec("DELETE FROM pad_state WHERE id = 101");
+    m.converge();
+    CHECK(m.records() == "pad_state|102;");
+    m.pad->exec("DROP TABLE pad_state");
+    m.open();
+    CHECK(m.records() == "");
+    CHECK(text(*m.pad, "SELECT key FROM _sqlpipe_meta WHERE key = 'brought:pad_state'") == "");
+}
+
+TEST_CASE("origins: a refusal names how many rows, and the first few") {
+    Mirror m;
+    for (int id = 1; id <= 7; ++id) {
+        m.pad->exec("INSERT INTO pad_state VALUES (" + std::to_string(id) + ", 'pippa', 's" +
+                    std::to_string(id) + "', 'mine')");
+    }
+    m.pad->exec("UPDATE pad_state SET value = 'mine' WHERE id = 102");
+    const auto error = thrown([&] { m.converge(); });
+    CHECK(has(error, "does not have 7 rows"));
+    CHECK(has(error, "key 1,"));
+    CHECK(has(error, "key 5,"));
+    CHECK(!has(error, "key 6,"));
+    CHECK(has(error, "and 2 more"));
+    CHECK(has(error, "another version of the row held here (key 102"));
 }

@@ -714,7 +714,7 @@ The following C APIs are bundled into `dist/sqlpipe.h` and available to consumer
 | Table | Schema | Stability |
 |---|---|---|
 | `_sqlpipe_meta` | `CREATE TABLE _sqlpipe_meta(key TEXT PRIMARY KEY, value)` | **Stable** |
-| `_sqlpipe_brought` | `CREATE TABLE _sqlpipe_brought(tbl, key, PRIMARY KEY (tbl, key)) WITHOUT ROWID`; only where a Replica has an `origin`: the rows of partitioned tables that channels brought in | **New** |
+| `_sqlpipe_brought` | `CREATE TABLE _sqlpipe_brought(tbl, key, hash, PRIMARY KEY (tbl, key)) WITHOUT ROWID`; only where a Replica has an `origin`: a hash of each row of a partitioned table as a channel brought it in | **New** |
 
 Keys: `seq` (Master/Replica solo), `master_seq` / `replica_seq` (Peer mode),
 `relay_up_seq` / `relay_down_seq` (Relay). An older relay's single `seq` key

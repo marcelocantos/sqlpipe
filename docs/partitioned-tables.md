@@ -57,8 +57,8 @@ The `sqlpipe_` prefix (no leading underscore) is sqlpipe's
 | `Origin::except_granted("in_7")` | every origin but the one granted to the receiver's channel `in_7` | the return path of a sender that takes the key it is offered |
 
 `except_granted` does not know which rows are the device's until the grant
-arrives. Until then it leaves alone every row here that no channel brought
-in (section 3): some may be the device's. The grant is usually in the very
+arrives. Until then it leaves alone every row here that is not as a channel
+brought it (section 3): some may be the device's. The grant is usually in the very
 diff being applied. It is read from it first, and kept in the transaction
 that applies the diff.
 
@@ -120,8 +120,8 @@ a scoped share or a diff's patchset:
 - the origin value the change writes (insert, the new value of an update)
   or names (the old values of a delete or update) must be one this channel
   owns;
-- a row the sender says to drop because it does not have it must be one a
-  channel brought here (section 3);
+- a row a diff would drop or write over must still be as a channel brought
+  it here (section 3);
 - the row the change would write over or delete, as this database holds it
   (looked up by key), must be one this channel owns. This catches an
   update that does not touch the origin column, since a changeset carries
@@ -144,8 +144,8 @@ A scoped share's "gone" can legitimately name a row of another origin that
 the master does not admit.
 
 **Clearing** after a rejected diff (a constraint the rows break) clears
-only the channel's own partition, and of it only rows a channel brought
-in, which the master can send again.
+only the channel's own partition, and of it only rows that are still as a
+channel brought them, which the master can send again.
 
 **Conflicts.** A clash across partitions never reaches `on_conflict`: it is
 refused before anything is applied. Within the partition, `on_conflict` behaves as
@@ -168,9 +168,9 @@ not proposed.
 ## 3. What a channel can prove
 
 **The invariant.** *A channel removes a row, or writes over one, only when
-it can show that the row came in by a channel or that the sender has it. It
-judges nothing by an origin it has not established, and what it establishes
-is kept in the transaction that acts on it.*
+the row held now is, value for value, one that a sender had. It judges
+nothing by an origin it has not established, and what it establishes is kept
+in the transaction that acts on it.*
 
 A diff says "delete row 7" when the master does not have row 7. That is
 evidence of a deletion only if row 7 once came from there. Otherwise the row
@@ -180,39 +180,83 @@ copy, but it may be one this pad's application mis-tagged before its Master
 was made, or that another process wrote. After a restart the two look the
 same.
 
-**The record.** So a partitioned channel keeps the fact: `_sqlpipe_brought
-(tbl, key)`, local, one row for each row a channel brought into a
-partitioned table, written in the transaction that writes the row.
+**The key does not settle it either.** That a row with key 7 was brought here
+says nothing of the row that has key 7 now: it may have been replaced in one
+transaction, or by another connection, or in a table dropped and made again
+under the same name. No hook or trigger sees all of those, so sqlpipe does
+not try to end a proof when its row goes. The proof is of the content.
 
-- A live change or a diff's row is recorded as it is applied, and forgotten
-  when it is deleted.
-- Rows that a round finds the same on both sides are never sent, so
-  nothing records them as they are applied. Before hashing, the channel
-  lists the rows it holds with no record. When a complete diff has answered
-  those hashes without asking for a row to go, the master has it too, and it
-  is recorded. The list is taken before the hashes, so a row written while
-  the round is under way is not on it.
-- Before hashing, records of rows that are gone are dropped, so a later
-  local row that reuses the key is not taken for the old one.
+**The record.** `_sqlpipe_brought (tbl, key, hash)`, local: for each row a
+channel brought into a partitioned table, the hash of the row *as it was
+brought* (the row hash of the diff protocol). A row is **proven** while it
+still hashes to that. A different row under the same key has no proof, and an
+identical one is what a sender had. The record says a sender had the row, not
+which channel it came by.
+
+- An insert, live or in a diff, records the row as the sender sent it. If a
+  conflict handler left it out (`Omit`), the record does not match the row
+  kept in its place, and proves nothing of it.
+- A live update says only what it changes. The row it leaves is recorded if
+  the row was proven before it, and not otherwise: a row edited here in
+  another column is still this side's.
+- Rows that a round finds the same on both sides are never sent, so nothing
+  records them as they are applied. While hashing, the channel lists the rows
+  it holds with no proof, with the hashes it is sending. When a complete diff
+  has answered those hashes without asking for a row to go, the master has
+  it, *as hashed*, and that hash is recorded. A row written or edited while
+  the round is under way is not proven by it.
+
+**When the schema changes** the same row has another hash. The record keeps,
+by table, the columns its hashes are of (`_sqlpipe_meta`, key
+`brought:<table>`). When a channel next looks at a table whose columns have
+changed, each record is checked against its row over the *old* columns. If
+that matches, and every added column holds its default, the row is what the
+sender's own copy became by the same change, and it is recorded anew over the
+new columns. So a row the hub drops while a pad is being upgraded is still
+dropped. Any other record goes. After a column is dropped or renamed that is
+all of them, and the next complete round records again every row that is the
+same on both sides. A row the master dropped or changed before that round is
+refused once.
 
 **What it decides:**
 
 | The sender says | The row here | Outcome |
 |---|---|---|
-| it does not have it | brought in | deleted |
-| it does not have it | never brought in | the whole message is refused, naming table, key and origin; the replica does not go Live |
-| it does not have it | never brought in, and a return path has no grant yet | kept, not recorded: it may be the device's own |
-| here is my version | brought in | replaced |
-| here is my version | never brought in, same origin | replaced, with a Warn naming table, key and origin: the sender speaks for that origin, and has that row |
-| here is my version | never brought in, and the origin is unknown or only now being learned | refused |
+| it does not have it | proven | deleted |
+| it does not have it | not proven | the whole message is refused, naming table, key and origin; the replica does not go Live |
+| it does not have it | not proven, and a return path has no grant yet | kept, not recorded: it may be the device's own |
+| here is another version | proven | replaced |
+| here is another version | not proven | the whole message is refused, in the same way |
+| here is the very same row | not proven | taken: nothing is lost by it. (An origin only now being learned, or not yet granted, is refused) |
+| (the round's rows were refused by a constraint, and are cleared) | proven | cleared |
+| | not proven | kept |
 
-The last three are about a diff. In a live changeset a row that is already
-here is a conflict, and goes to `on_conflict` as before.
+"Not proven" is a row never brought in, one that took the key of a row that
+was, and one that was brought in and then edited here. They are one case:
+this database holds something no sender is known to have had.
 
-A refused row is put right by the application: written under this
-database's own origin (it then goes up) or deleted. The next round
+The table is about a diff. In a live changeset a row that is not as the
+sender last saw it is a conflict, and goes to `on_conflict` as before. By
+default it stops the replica, with nothing changed.
+
+**A mirrored row edited here** is therefore refused by name, whether the
+master dropped it, changed it, or only still has it as it was. Before, a round
+put the sender's version back, and the edit was gone. On the writing
+connection the Master's flush refuses first, but an edit from another process
+is seen only here. Putting the row back as it was, exactly, makes it the
+sender's again.
+
+A refusal gives the number of such rows and the first five keys of each kind.
+It is put right by the application: write the row under this database's own
+origin (it then goes up; where the sender has that key, under another key), or
+delete it (the sender's version then arrives, if it has one). The next round
 completes. sqlpipe's own claim and grant tables are exempt: they are worked
 out from state and are never an only copy.
+
+**Pruning** is for space alone, since a stale record proves nothing. Records
+of rows that are gone go when a round next hashes that part of the table, and
+those of a table that is gone go the next time a channel sees the schema
+change.
 
 **Why refuse, and not keep the row and carry on?** A replica that said Live
 while holding a row the hub lacks would be wrong in silence, round after
@@ -223,30 +267,40 @@ the same case: a row its own application wrote under a pad's name was
 deleted by that pad's next round. One rule covers both.
 
 **Cost.** No wire change. Measured on an M4 Max, in memory, a table of
-100,000 short rows, medians of three: the first full sync takes 0.54 s
-instead of 0.46 s, a live row 76 µs instead of 67 µs, and the file grows by
-13 bytes a row. A round with nothing changed still reads no rows (0.07 ms),
-because only the rows about to be hashed are looked at. The alternatives were cheaper and did not work. Scanning by origin cannot tell
-a stray from a mirrored row. The capture session begins with the Master and
-sees one connection. Leaving unrecorded rows out of the hashes would keep
-them, but the replica would go Live without them.
+100,000 short rows, medians of three:
 
-**What it does not protect.** A row here that *was* brought in, and that this
-side then edits, is still the sender's row: the next round puts it back, as
-before. On the writing connection the flush refuses first. A channel that
-held the table whole under an earlier release has no records. Rows the
-master still has are recorded by its first complete round; any the master
-dropped before that are refused once, and are to be deleted by hand.
+| | no record | keys only | content (now) |
+|---|---|---|---|
+| first full sync | 0.35 s | 0.41 s | 0.40 s |
+| a live row | 52 µs | 58 µs | 59 µs |
+| storage added | | 13 bytes a row | 25 bytes a row |
+| a round with nothing changed | 0.06 ms | 0.06 ms | 0.06 ms |
+| the first round after a column is added | | 80 ms | 180 ms |
+
+The table's name is in every record, so a longer one adds its length. A round
+with nothing changed still reads no rows, because only the rows being hashed
+are looked at.
+The alternatives were cheaper and did not work. Scanning by origin cannot tell
+a stray from a mirrored row. The capture session begins with the Master and
+sees one connection. A record of keys alone outlives its rows. Leaving
+unproven rows out of the hashes would keep them, but the replica would go Live
+without them.
+
+**What it does not protect.** The proof is a 64-bit hash, not made to resist
+an adversary, like the hashes a round compares. A channel that held the table
+whole under an earlier release has no records. Rows that are the same on both
+sides are recorded by its first complete round. Any the master dropped or
+changed before that are refused once, and are to be deleted by hand.
 
 **State by event.** "Established" means kept in this database.
 
 | Channel | Knows its origin | First rows arrive | The rows are rejected or the process dies | Restart |
 |---|---|---|---|---|
 | `fixed`, `except` | from configuration | judged by it | nothing kept | as configured |
-| `learn`, unbound | no; owns nothing, removes nothing | bound to the one origin they carry. Refused if another channel holds it, or if it would replace a row no channel brought | binding, claim and grant roll back with the rows; another channel may take the value | unbound |
+| `learn`, unbound | no; owns nothing, removes nothing | bound to the one origin they carry. Refused if another channel holds it, or if it would replace a row that is not proven | binding, claim and grant roll back with the rows; another channel may take the value | unbound |
 | `learn`, bound | yes | judged by it | the binding stays: it committed with earlier rows | bound; the claim is taken before any message |
 | `allocate` | no; its offer is kept | as `learn`, and the offer goes | as `learn`; the offer stands | the same offer |
-| `except_granted`, no grant | no; removes only what was brought, and replaces nothing that was not | the grant is read from them first, then as the next row | the grant rolls back with the rows, and is in the next round again | reads the grant table and the kept grant first |
+| `except_granted`, no grant | no; removes and replaces only what is proven | the grant is read from them first, then as the next row | the grant rolls back with the rows, and is in the next round again | reads the grant table and the kept grant first |
 | `except_granted`, granted in this session | yes, but the hub was asked before | the device's own rows are left out, as the hub leaves them out of a round that asks with the grant | as above | asks with the grant |
 | `except_granted`, granted | yes | judged by it | the grant stays | asks with the grant |
 
@@ -286,7 +340,7 @@ It refuses for what this connection wrote since the Master was made. A stray
 row from before that, or from another connection, does not hold up the
 flush and is never sent. It is named in the log (Warn) when the Master is
 made, when another connection commits and when the schema changes, and the
-return path refuses to delete it (section 3). The same goes for one written
+return path refuses to delete or replace it (section 3). The same goes for one written
 just before its origin column is renamed, when an incoming channel could own
 it.
 
