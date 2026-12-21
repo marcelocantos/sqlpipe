@@ -608,3 +608,238 @@ TEST_CASE("schema change: a master that names no index, view or trigger costs th
     CHECK(db.text("SELECT x FROM s") == "new\n");
     CHECK(db.text("SELECT x FROM seen") == "new\n");
 }
+
+// ── Every way a Master is used ──────────────────────────────────────
+
+namespace {
+
+/// The changes after which the tables read as before: any replica, whatever
+/// its policy, should go on.
+std::vector<Change> same_again() {
+    std::vector<Change> out;
+    for (const auto& c : kChanges) if (c.same) out.push_back(c);
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("schema change: unseen in the schema, for a replica that refuses changes, a filter, a scope, small buckets, no hash cache") {
+    for (std::string way : {"refuse", "filter", "scope", "small buckets", "no cache", "auto flush"}) {
+        for (const auto& change : same_again()) {
+            CAPTURE(way);
+            CAPTURE(change.name);
+            DB m, r;
+            for (auto* db : {&m, &r}) db->exec(kTables);
+            m.exec(kRows);
+            MasterConfig out;
+            ReplicaConfig in;
+            std::deque<Message> pushed;
+            if (way == "filter") out.table_filter = in.table_filter = std::set<std::string>{"a", "t"};
+            if (way == "small buckets") out.bucket_size = in.bucket_size = 1;
+            if (way == "no cache") out.incremental_hashes = in.incremental_hashes = false;
+            if (way == "auto flush") {
+                out.on_flush = [&](const std::vector<OutMessage>& msgs) {
+                    for (auto& o : msgs) pushed.push_back(Link::wire(o.msg));
+                };
+            }
+            Master master(m, out);
+            MasterView view(master);
+            Replica replica(r, in);
+            const bool scoped = way == "scope";
+            if (scoped) replica.set_scope(Scope{}.whole("a").whole("t").whole("z"));
+            int rounds = 0;
+            auto pump = [&](std::vector<OutMessage> down) {
+                for (auto& d : down) pushed.push_back(Link::wire(d.msg));
+                for (int steps = 0; !pushed.empty(); ++steps) {
+                    REQUIRE(steps < 200);
+                    auto msg = std::move(pushed.front());
+                    pushed.pop_front();
+                    for (auto& up : replica.handle_message(msg).messages) {
+                        if (std::holds_alternative<BucketHashesMsg>(up.msg)) ++rounds;
+                        auto answer = scoped ? view.handle_message(Link::wire(up.msg))
+                                             : master.handle_message(Link::wire(up.msg));
+                        for (auto& d : answer) pushed.push_back(Link::wire(d.msg));
+                    }
+                }
+            };
+            auto flush = [&] { auto f = master.flush(); pump(scoped ? view.filter(f) : f); };
+            for (auto& up : replica.converge()) {
+                pump(scoped ? view.handle_message(Link::wire(up.msg)) : master.handle_message(Link::wire(up.msg)));
+            }
+            auto agree = [&] {
+                for (std::string t : {"a", "t", "z"}) {
+                    if (t == "z" && way == "filter") continue;
+                    CHECK(r.text("SELECT * FROM " + t) == m.text("SELECT * FROM " + t));
+                }
+                CHECK(replica.state() == Replica::State::Live);
+                CHECK(replica.current_seq() == master.current_seq());
+            };
+            agree();
+            m.exec("INSERT INTO t VALUES (4, '4', '4'); UPDATE a SET v = 'other' WHERE id = 1");
+            m.exec(change.sql);
+            if (way == "auto flush") {
+                // Nobody calls flush: the next write through the Master does.
+                master.exec("INSERT INTO a (v) VALUES ('after')");
+                pump({});
+            } else {
+                m.exec("INSERT INTO a (v) VALUES ('after')");
+                flush();
+            }
+            agree();
+            const int before = rounds;
+            if (way == "auto flush") { master.exec("DELETE FROM a WHERE v = 'after'"); pump({}); }
+            else { m.exec("DELETE FROM a WHERE v = 'after'"); flush(); }
+            agree();
+            CHECK(rounds == before);
+        }
+    }
+}
+
+TEST_CASE("schema change: a partitioned table made again takes away what the master brought, and nothing of the replica's own") {
+    const std::string table = "CREATE TABLE p (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT)";
+    for (const auto& change : std::vector<std::string>{"DROP TABLE p; " + table + "; INSERT INTO p VALUES (2, 'hub', 'new')",
+                               "CREATE TABLE n (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT);"
+                               "INSERT INTO n SELECT * FROM p WHERE id = 1; DROP TABLE p; ALTER TABLE n RENAME TO p",
+                               "ALTER TABLE p DROP COLUMN v; ALTER TABLE p ADD COLUMN v TEXT"}) {
+        CAPTURE(change);
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(table);
+        m.exec("INSERT INTO p VALUES (1, 'hub', 'a'), (2, 'hub', 'b')");
+        r.exec("INSERT INTO p VALUES (100, 'pad', 'mine')");
+        ReplicaConfig in;
+        in.origin = Origin::except("pad");
+        Master master(m, {});
+        Replica replica(r, in);
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        const std::string hubs = "SELECT * FROM p WHERE sqlpipe_origin = 'hub' ORDER BY id";
+        REQUIRE(r.text(hubs) == m.text(hubs));
+        m.exec("INSERT INTO p VALUES (3, 'hub', 'c'); DELETE FROM p WHERE id = 3");
+        m.exec(change);
+        link.flush();
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(r.text(hubs) == m.text(hubs));
+        CHECK(r.text("SELECT * FROM p WHERE id = 100") == "100|pad|mine\n");
+    }
+}
+
+TEST_CASE("schema change: through a relay, to a sink that hears only what the relay forwards") {
+    for (const auto& change : same_again()) {
+        CAPTURE(change.name);
+        DB m, mid, r;
+        for (auto* db : {&m, &mid, &r}) db->exec(kTables);
+        m.exec(kRows);
+        Master master(m, {});
+        Relay relay(mid);
+        Replica sink(r, {});
+        std::deque<Message> down;
+        relay.add_sink([&](const OutMessage& o) { down.push_back(Link::wire(o.msg)); });
+        auto drain = [&] {
+            for (int steps = 0; !down.empty(); ++steps) {
+                REQUIRE(steps < 200);
+                auto msg = std::move(down.front());
+                down.pop_front();
+                for (auto& up : sink.handle_message(msg).messages)
+                    for (auto& d : relay.handle_downstream(Link::wire(up.msg))) down.push_back(Link::wire(d.msg));
+            }
+        };
+        std::function<void(const std::vector<OutMessage>&)> upstream = [&](const auto& msgs) {
+            for (auto& o : msgs)
+                for (auto& up : relay.handle_upstream(Link::wire(o.msg)))
+                    upstream(master.handle_message(Link::wire(up.msg)));
+        };
+        upstream(master.handle_message(relay.hello().msg));
+        for (auto& d : relay.handle_downstream(sink.hello().msg)) down.push_back(Link::wire(d.msg));
+        drain();
+        REQUIRE(r.all() == m.all());
+        m.exec("INSERT INTO t VALUES (4, '4', '4')");
+        m.exec(change.sql);
+        m.exec("INSERT INTO a (v) VALUES ('after')");
+        upstream(master.flush());
+        CHECK(mid.all() == m.all());
+        drain();
+        CHECK(sink.state() == Replica::State::Live);
+        CHECK(r.all() == m.all());
+    }
+}
+
+TEST_CASE("schema change: on one side of a peer, whose other direction goes on") {
+    for (const auto& change : same_again()) {
+        CAPTURE(change.name);
+        const std::string theirs = "CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT);";
+        DB c, s;
+        for (auto* db : {&c, &s}) db->exec(kTables + theirs);
+        c.exec(kRows);
+        PeerConfig cc, sc;
+        cc.owned_tables = {"a", "t", "z"};
+        sc.role = PeerRole::Server;
+        sc.approve_ownership = [](const std::set<std::string>&) { return true; };
+        Peer client(c, cc), server(s, sc);
+        auto talk = [&](std::vector<PeerOutMessage> msgs, bool to_server) {
+            for (int n = 0; !msgs.empty(); to_server = !to_server) {
+                REQUIRE(++n < 200);
+                std::vector<PeerOutMessage> next;
+                for (auto& o : msgs)
+                    for (auto& a : (to_server ? server : client).handle_message(o.msg).messages) next.push_back(a);
+                msgs = std::move(next);
+            }
+        };
+        talk(client.start(), true);
+        REQUIRE(s.all() == c.all());
+        c.exec("INSERT INTO t VALUES (4, '4', '4')");
+        c.exec(change.sql);
+        s.exec("INSERT INTO s VALUES (1, 'back')");
+        talk(server.flush(), false);
+        talk(client.flush(), true);
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        CHECK(s.all() == c.all());
+        CHECK(c.text("SELECT v FROM s") == "back\n");
+    }
+}
+
+TEST_CASE("schema change: a table that cannot be replicated is refused by name, and once it is gone nothing was lost") {
+    DB m, r;
+    for (auto* db : {&m, &r}) db->exec(kTables);
+    m.exec(kRows);
+    Master master(m, {});
+    Replica replica(r, adopting());
+    Link link{&master, &replica, 0, {}};
+    link.converge();
+    m.exec("INSERT INTO t VALUES (4, '4', '4'); CREATE TABLE k (k TEXT PRIMARY KEY) WITHOUT ROWID; INSERT INTO k VALUES ('k')");
+    for (int n = 0; n < 2; ++n) {
+        try { link.flush(); FAIL("not refused"); }
+        catch (const Error& e) { CHECK(std::string(e.what()).find("k") != std::string::npos); }
+    }
+    m.exec("DROP TABLE k; UPDATE t SET x = 'later' WHERE id = 1");
+    CHECK_NOTHROW(link.flush());
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.all() == m.all());
+}
+
+TEST_CASE("schema change: a row of another origin is still refused when the session can no longer name it") {
+    for (std::string change : {"DROP TABLE q", "BEGIN; DROP TABLE p; ROLLBACK"}) {
+        CAPTURE(change);
+        const std::string table = "CREATE TABLE p (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL, v TEXT);";
+        DB m, r;
+        for (auto* db : {&m, &r}) db->exec(table + "CREATE TABLE q (id INTEGER PRIMARY KEY, sqlpipe_origin TEXT NOT NULL)");
+        MasterConfig out;
+        out.origin = Origin::fixed("hub");
+        ReplicaConfig in = adopting();
+        in.origin = Origin::fixed("hub");
+        Master master(m, out);
+        Replica replica(r, in);
+        Link link{&master, &replica, 0, {}};
+        link.converge();
+        m.exec("INSERT INTO p VALUES (1, 'hub', 'mine'), (2, 'else', 'stray'); INSERT INTO q VALUES (1, 'hub')");
+        m.exec(change);
+        for (int n = 0; n < 2; ++n) {
+            try { link.flush(); FAIL("not refused"); }
+            catch (const Error& e) { CAPTURE(std::string(e.what())); CHECK(std::string(e.what()).find("else") != std::string::npos); }
+        }
+        m.exec("DELETE FROM p WHERE id = 2");
+        CHECK_NOTHROW(link.flush());
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(r.text("SELECT * FROM p") == "1|hub|mine\n");
+    }
+}
