@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	sqlpipe "github.com/marcelocantos/sqlpipe/go/sqlpipe"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws"
 )
@@ -360,5 +362,123 @@ func TestViewScopesEachConnection(t *testing.T) {
 	}
 	if n := nobody.rows(); n != 0 {
 		t.Errorf("an unknown tenant holds %d rows", n)
+	}
+}
+
+// throttledConn paces what is read from it to rate bytes a second, as a
+// slow downstream link would. Once stopped it reads nothing at all.
+type throttledConn struct {
+	net.Conn
+	rate    int
+	stopped *atomic.Bool
+}
+
+func (c *throttledConn) Read(p []byte) (int, error) {
+	if c.stopped.Load() {
+		select {} // a peer that has stopped reading
+	}
+	if len(p) > 16<<10 {
+		p = p[:16<<10]
+	}
+	n, err := c.Conn.Read(p)
+	time.Sleep(time.Duration(float64(n) / float64(c.rate) * float64(time.Second)))
+	return n, err
+}
+
+// sendOverLink serves one connection that sends msg, and dials it through
+// a throttledConn. It returns the server side's Send error and, unless the
+// reader stops, the message as the client received it.
+func sendOverLink(t *testing.T, msg []byte, rate int, stop bool) (error, []byte) {
+	t.Helper()
+	sent := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			sent <- err
+			return
+		}
+		conn := ws.NewConn(c)
+		defer conn.Close()
+		sent <- conn.Send(r.Context(), msg)
+		// Hold the connection until the client has read.
+		conn.Recv(r.Context())
+	}))
+	defer srv.Close()
+	dialer := &net.Dialer{}
+	stopped := &atomic.Bool{}
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				tc.SetReadBuffer(64 << 10) // keep the kernel from soaking it all up
+			}
+			return &throttledConn{Conn: c, rate: rate, stopped: stopped}, nil
+		},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"),
+		&websocket.DialOptions{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := ws.NewConn(c)
+	defer conn.Close()
+	if stop {
+		stopped.Store(true)
+		select {
+		case err := <-sent:
+			return err, nil
+		case <-ctx.Done():
+			t.Fatal("Send to a peer that stopped reading never gave up")
+		}
+	}
+	got, err := conn.Recv(ctx)
+	if err != nil {
+		t.Fatalf("receiving: %v", err)
+	}
+	return <-sent, got
+}
+
+// A message that takes far longer than the stall timeout to cross a slow
+// link still arrives, because it keeps moving. Before, the transport gave
+// every message 10 s whatever its size, so a 32 MB changeset at 2 MB/s
+// was cut off and sent again for ever.
+func TestSlowLinkCarriesALargeMessage(t *testing.T) {
+	defer ws.SetStallTimeout(300 * time.Millisecond)()
+	msg := make([]byte, 3<<20)
+	for i := range msg {
+		msg[i] = byte(i * 7)
+	}
+	start := time.Now()
+	err, got := sendOverLink(t, msg, 2<<20, false) // 1.5 s at 2 MiB/s
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if string(got) != string(msg) {
+		t.Fatalf("received %d bytes, want the %d sent", len(got), len(msg))
+	}
+	if took := time.Since(start); took < time.Second {
+		t.Fatalf("took %v: the link was not slow, so this proves nothing", took)
+	}
+}
+
+// A peer that stops reading is given up on once nothing has moved for the
+// stall timeout, so it cannot hold a Server's lock for good.
+func TestStoppedReaderIsDropped(t *testing.T) {
+	defer ws.SetStallTimeout(300 * time.Millisecond)()
+	start := time.Now()
+	err, _ := sendOverLink(t, make([]byte, 48<<20), 1<<20, true)
+	if err == nil {
+		t.Fatal("Send to a peer that stopped reading succeeded")
+	}
+	if !strings.Contains(err.Error(), "no progress") {
+		t.Fatalf("error %q does not say why", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("gave up after %v", took)
 	}
 }

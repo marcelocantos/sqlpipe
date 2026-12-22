@@ -26,9 +26,11 @@ package ws
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -45,13 +47,20 @@ const (
 	// round while its replica has not reached Live.
 	DefaultReConvergeInterval = 2 * time.Second
 
-	// writeTimeout bounds one write, so a peer that has stopped reading
-	// cannot hold a Server's lock for good.
-	writeTimeout = 10 * time.Second
+	// frameBytes is the most of a message one WebSocket frame carries. A
+	// message goes as frames of this size, and each one sent is progress.
+	frameBytes = 256 << 10
 
 	// One frame is one sqlpipe message plus its length prefix.
 	readLimit = int64(sqlpipe.MaxMessageSize) + 16
 )
+
+// stallTimeout is how long a write may go without sending a frame before
+// it is abandoned and its connection closed, so a peer that has stopped
+// reading cannot hold a Server's lock for good. It bounds progress, not
+// the whole message: a large message on a slow link goes on for as long as
+// it moves. A variable so tests can shorten it.
+var stallTimeout = 10 * time.Second
 
 // Conn adapts a WebSocket to transport.Transport, for use with
 // transport.Link (RunPeer, for instance). Everything travels on the one
@@ -68,9 +77,39 @@ func NewConn(c *websocket.Conn) *Conn {
 	return &Conn{c: c}
 }
 
-// Send writes one message.
+// Send writes one message, as frames of at most frameBytes. It stops, and
+// closes the connection, when ctx ends or when no frame has gone out for
+// the stall timeout (10 s): a message of any size travels on a slow link,
+// and a peer that has stopped reading is dropped.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
-	return c.c.Write(ctx, websocket.MessageBinary, data)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	limit := stallTimeout
+	var stalled atomic.Bool
+	watchdog := time.AfterFunc(limit, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+	err := func() error {
+		w, err := c.c.Writer(ctx, websocket.MessageBinary)
+		if err != nil {
+			return err
+		}
+		for len(data) > 0 {
+			n := min(len(data), frameBytes)
+			if _, err := w.Write(data[:n]); err != nil {
+				return err
+			}
+			data = data[n:]
+			watchdog.Reset(limit)
+		}
+		return w.Close()
+	}()
+	if err != nil && stalled.Load() {
+		return fmt.Errorf("ws: no progress sending a message for %v: %w", limit, err)
+	}
+	return err
 }
 
 // Recv reads the next binary message, skipping text messages.
@@ -88,9 +127,7 @@ func (c *Conn) Recv(ctx context.Context) ([]byte, error) {
 
 // SendDatagram writes one message on the ordered connection.
 func (c *Conn) SendDatagram(data []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
-	defer cancel()
-	return c.Send(ctx, data)
+	return c.Send(context.Background(), data)
 }
 
 // RecvDatagram blocks until ctx ends: nothing arrives as a datagram.
@@ -226,9 +263,11 @@ func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView
 }
 
 // Flush sends what the master has recorded since the last flush to every
-// connected replica. Call it after writing to the master's database. A
-// replica that cannot be written to is disconnected; it converges when it
-// dials again.
+// connected replica. Call it after writing to the master's database; the
+// database may be written from other goroutines while it runs (see
+// sqlpipe.Master.Flush). A replica that cannot be written to, or that has
+// taken nothing for the stall timeout, is disconnected; it converges when
+// it dials again.
 func (s *Server) Flush(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -278,10 +317,7 @@ func (s *Server) Replicas() int {
 
 func sendAll(ctx context.Context, conn *Conn, msgs []sqlpipe.OutMessage) error {
 	for _, om := range msgs {
-		wctx, cancel := context.WithTimeout(ctx, writeTimeout)
-		err := conn.Send(wctx, sqlpipe.Serialize(om.Msg))
-		cancel()
-		if err != nil {
+		if err := conn.Send(ctx, sqlpipe.Serialize(om.Msg)); err != nil {
 			return err
 		}
 	}

@@ -237,7 +237,9 @@ type MasterConfig struct {
 	// diff round builds; a larger difference goes over several rounds as
 	// partial diffs. It bounds master memory and message size while a
 	// replica catches up, which matters when rows are large (the chunks of
-	// a big value, docs/design/large-values.md). 0 = default (16 MiB).
+	// a big value, docs/design/large-values.md). 0 = default (16 MiB). A
+	// round passes it only when it holds one row larger than it, and never
+	// passes MaxChangesetBytes.
 	DiffChunkBytes uint64
 }
 

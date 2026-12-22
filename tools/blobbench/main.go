@@ -91,19 +91,18 @@ func master(args []string) {
 	go http.Serve(ln, server)
 	emit(map[string]any{"ev": "ready", "addr": ln.Addr().String()})
 
-	var dbMu sync.Mutex
+	// Exec and Flush run on two goroutines with no lock of the
+	// application's: the master holds the connection's mutex while it
+	// flushes, so no commit is lost between them.
+	var writeErr atomic.Value
 	write := func(sql string, a ...any) time.Duration {
-		dbMu.Lock()
-		defer dbMu.Unlock()
 		t := time.Now()
-		must(db.Exec(sql, a...))
+		if err := db.Exec(sql, a...); err != nil {
+			writeErr.CompareAndSwap(nil, err.Error())
+		}
 		return time.Since(t)
 	}
 	flush := func() (time.Duration, error) {
-		// Exec and Flush on one connection must not overlap: a commit
-		// that lands while Flush takes the session's patchset is lost.
-		dbMu.Lock()
-		defer dbMu.Unlock()
 		t := time.Now()
 		err := server.Flush(context.Background())
 		return time.Since(t), err
@@ -154,7 +153,7 @@ func master(args []string) {
 			commit := write("INSERT INTO params VALUES (1, 1, 0, ?) ON CONFLICT(id) DO UPDATE SET rev=excluded.rev, value=excluded.value", blob)
 			blob = nil
 			fl, err := flush()
-			emit(map[string]any{"ev": "blob", "sha": hex.EncodeToString(sum[:]), "commit_ms": commit.Milliseconds(), "flush_ms": fl.Milliseconds(), "flush_err": fmt.Sprint(err)})
+			emit(map[string]any{"ev": "blob", "sha": hex.EncodeToString(sum[:]), "commit_ms": commit.Milliseconds(), "flush_ms": fl.Milliseconds(), "flush_err": fmt.Sprint(err), "write_err": writeErr.Load()})
 		case "touch":
 			commit := write("UPDATE params SET rev = rev + 1 WHERE id = 1")
 			fl, err := flush()
@@ -453,6 +452,26 @@ func run(args []string) {
 	m.send("blob")
 	sent := m.await(*timeout, is("blob"), nil)
 	out["master_blob"] = sent
+	if we, _ := sent["write_err"].(string); we != "" {
+		// Refused at the write: the link must carry on as if it never was.
+		notes := 0
+		r.await(3*time.Second, func(map[string]any) bool { return false }, func(e map[string]any) {
+			switch e["ev"] {
+			case "note":
+				notes++
+				blobAges = append(blobAges, e["age_ms"].(float64))
+			case "connect":
+				reconnects++
+			}
+		})
+		out["error"] = "write refused: " + we
+		out["notes_in_3s_after"] = notes
+		out["note_age_max_after_ms"] = pct(blobAges, 100)
+		out["reconnects_after"] = reconnects
+		out["master_maxrss_mb"] = m.finish()
+		out["replica_maxrss_mb"] = r.finish()
+		return
+	}
 	got := r.await(*timeout, func(e map[string]any) bool {
 		return e["ev"] == "param" && e["sha"] == sent["sha"]
 	}, func(e map[string]any) {

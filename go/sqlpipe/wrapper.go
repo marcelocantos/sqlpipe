@@ -1292,6 +1292,13 @@ func (m *Master) Exec(sql string) error {
 }
 
 // Flush extracts the changeset since the last flush and returns messages to send.
+//
+// The master's Database may be written from other goroutines while Flush
+// runs: Flush holds the connection's mutex throughout, so a commit lands
+// wholly before it or wholly after it and is never lost. Inside an open
+// transaction Flush returns nothing and keeps the changes for the next
+// flush. Call the Master itself from one goroutine at a time. No message is
+// larger than MaxMessageSize: a large flush returns several changesets.
 func (m *Master) Flush() ([]OutMessage, error) {
 	var buf C.sqlpipe_buf
 	if err := convertError(C.sqlpipe_master_flush(m.ptr, &buf)); err != nil {

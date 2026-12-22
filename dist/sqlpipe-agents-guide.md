@@ -745,6 +745,18 @@ is lost (SQLite cannot hand one back).
   or `subscribe()` — it will be double-transpiled.
 - Library is transport-agnostic: `handle_message` in, `HandleResult` out.
   You provide the transport.
+- Threads: call a `Master`, `Replica` or `Peer` from one thread at a time;
+  its connection may be written from other threads meanwhile (serialized
+  mode, the default; not `SQLITE_OPEN_NOMUTEX`). Each call holds the
+  connection's mutex, so a commit on another thread is never lost to a
+  flush. `flush()` inside an open transaction returns nothing and keeps
+  the changes for the next flush; `handle_message()` inside one throws.
+- Size: a row larger than `kMaxRowBytes` (31.5 MiB) fails at the write
+  with `SQLITE_TOOBIG`, since the Master lowers its connection's
+  `SQLITE_LIMIT_LENGTH` (which also refuses reading or building any larger
+  value on that connection). No message is larger than `kMaxMessageSize`:
+  a big flush goes as several changesets, and a diff round is bounded by
+  `diff_chunk_bytes`. Store a larger value as rows of pieces.
 - Replica returns `AckMsg` in `result.messages` after each `ChangesetMsg` —
   forward to the master. After `end_prediction()` drain, forward **all**
   acks in the returned `HandleResult` as well.

@@ -303,6 +303,27 @@ inline constexpr std::int64_t kDefaultBucketSize = 1024;
 /// Maximum serialized message size accepted by deserialize() (64 MB).
 inline constexpr std::size_t kMaxMessageSize = 64 * 1024 * 1024;
 
+/// What a message holds besides its rows (framing, sequence numbers, a
+/// changeset's table headers): kMaxChangesetBytes leaves this much of
+/// kMaxMessageSize for it.
+inline constexpr std::size_t kMessageOverheadBytes = 1024 * 1024;
+
+/// The largest changeset or patchset a Master puts in one message. A flush
+/// that recorded more is sent as several changesets, each with its own
+/// sequence number, and a diff round stops short of it.
+inline constexpr std::size_t kMaxChangesetBytes = kMaxMessageSize - kMessageOverheadBytes;
+
+/// The largest row a Master's connection accepts, in bytes as SQLite
+/// stores it (31.5 MiB). An update's changeset carries the changed
+/// columns' old values and their new ones, so a row of this size still
+/// travels in one message. A Master lowers its connection's
+/// SQLITE_LIMIT_LENGTH to this (it never raises it), so writing a larger
+/// row, or any larger string or blob, fails at the write with SQLITE_TOOBIG
+/// ("string or blob too big") instead of reaching a flush that could not
+/// send it. A value larger than this is stored as rows of pieces
+/// (docs/design/large-values.md).
+inline constexpr std::size_t kMaxRowBytes = kMaxChangesetBytes / 2;
+
 /// Maximum number of elements in a deserialized array (10 M).
 inline constexpr std::uint32_t kMaxArrayCount = 10'000'000;
 
@@ -1368,9 +1389,11 @@ struct MasterConfig {
 
     /// Largest patchset, in uncompressed bytes, the master builds for one
     /// diff round. A larger difference is sent over several rounds as
-    /// partial diffs, so no message approaches kMaxMessageSize and master
-    /// memory stays near this figure. 0 sends any difference in one message.
-    /// A single row larger than kMaxMessageSize cannot be sent at all.
+    /// partial diffs, so master memory stays near this figure. A round
+    /// passes it only when it holds one row larger than it. 0, or a figure
+    /// above kMaxChangesetBytes, means kMaxChangesetBytes: no round is ever
+    /// too large for one message. A replica older than protocol version 9
+    /// cannot take a partial diff and is sent its difference in one message.
     std::size_t diff_chunk_bytes = kDefaultDiffChunkBytes;
 
     /// Keep bucket hashes between diff rounds and rehash only the buckets
@@ -1484,6 +1507,26 @@ struct MasterConfig {
 ///
 /// Does NOT own the sqlite3* handle. Caller must keep it open for
 /// the Master's lifetime.
+///
+/// Threads. A Master, Replica or Peer is called from one thread at a time,
+/// but its connection may be written from any thread meanwhile, provided
+/// the connection has a mutex (SQLite's default serialized mode; not
+/// SQLITE_OPEN_NOMUTEX). Each call into one holds the connection's mutex
+/// throughout, so another thread's statement runs wholly before the call
+/// or wholly after it: a commit that lands while flush() runs is in that
+/// flush or the next, never lost. A connection without a mutex is the
+/// application's to keep to one thread at a time. Logging and progress
+/// callbacks run with the mutex held, on the calling thread; on_flush runs
+/// without it. flush() inside an open transaction (any thread's) returns
+/// nothing and keeps what is recorded for the first flush after it ends;
+/// handle_message() inside one throws InvalidState, since its answer would
+/// be built from rows that may yet be rolled back.
+///
+/// Size. No message a Master sends is larger than kMaxMessageSize, so no
+/// row can stop a link: a row larger than kMaxRowBytes is refused at the
+/// write (the Master lowers its connection's SQLITE_LIMIT_LENGTH), a flush
+/// larger than one message goes as several changesets, and a diff round
+/// stops at MasterConfig::diff_chunk_bytes.
 class Master {
 public:
     // By const reference, not by value. Passing MasterConfig by value
@@ -1507,7 +1550,10 @@ public:
 
     /// Call after committing a write transaction. Extracts the changeset,
     /// assigns a sequence number, and returns the tagged messages to send
-    /// to connected replicas. Returns empty if nothing changed.
+    /// to connected replicas. Returns empty if nothing changed, or if a
+    /// transaction is open on the connection (see "Threads" above). More
+    /// than one changeset when what was recorded is larger than one
+    /// message carries.
     std::vector<OutMessage> flush();
 
     /// Process an incoming message from a replica.

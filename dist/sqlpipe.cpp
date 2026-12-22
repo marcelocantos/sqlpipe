@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -353,6 +354,27 @@ inline bool hidden_before_literal_names(const std::string& name) {
 // ── session_guard.h ─────────────────────────────────────────────
 namespace sqlpipe::detail {
 
+/// The connection's own mutex, held for as long as this lives: no other
+/// thread's statement on the connection runs meanwhile. SQLite holds it for
+/// each statement it steps; holding it across a whole call into sqlpipe
+/// makes the call one step, as far as other threads can tell. It is
+/// recursive, so the call's own statements take it again freely. A
+/// connection opened without a mutex (SQLITE_OPEN_NOMUTEX, or SQLite built
+/// single-threaded) has none, and then this does nothing: such a
+/// connection is used from one thread at a time, by the application.
+class ConnectionLock {
+public:
+    explicit ConnectionLock(sqlite3* db) : mutex_(db ? sqlite3_db_mutex(db) : nullptr) {
+        sqlite3_mutex_enter(mutex_);  // a no-op on null
+    }
+    ~ConnectionLock() { sqlite3_mutex_leave(mutex_); }
+    ConnectionLock(const ConnectionLock&) = delete;
+    ConnectionLock& operator=(const ConnectionLock&) = delete;
+
+private:
+    sqlite3_mutex* mutex_;
+};
+
 /// RAII wrapper for sqlite3_session*.
 class SessionGuard {
 public:
@@ -669,6 +691,19 @@ Changeset build_insert_patchset(
 
 /// Combine multiple patchsets into one via sqlite3changegroup.
 Changeset combine_patchsets(const std::vector<Changeset>& parts);
+
+/// `cs` as changesets of at most `limit` bytes each, cut between changes.
+/// A change larger than `limit` by itself is in none of them; `too_big` is
+/// told its table and size. One changeset when `cs` already fits.
+std::vector<Changeset> split_changeset(
+    const Changeset& cs, std::size_t limit,
+    const std::function<void(const std::string& table, std::size_t bytes)>& too_big);
+
+/// The bytes a diff round may hold: MasterConfig::diff_chunk_bytes, never
+/// more than one message carries (0 means that much).
+inline std::size_t diff_budget(std::size_t configured) {
+    return configured == 0 ? kMaxChangesetBytes : std::min(configured, kMaxChangesetBytes);
+}
 
 } // namespace sqlpipe::detail
 
@@ -3674,6 +3709,99 @@ Changeset combine_patchsets(const std::vector<Changeset>& parts) {
     }
     sqlite3_free(p);
     return result;
+}
+
+std::vector<Changeset> split_changeset(
+        const Changeset& cs, std::size_t limit,
+        const std::function<void(const std::string& table, std::size_t bytes)>& too_big) {
+    if (cs.size() <= limit) return {cs};
+    sqlite3_changeset_iter* raw = nullptr;
+    if (sqlite3changeset_start(&raw, static_cast<int>(cs.size()),
+            const_cast<void*>(static_cast<const void*>(cs.data()))) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError, "splitting a changeset: cannot read it");
+    }
+    std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
+        iter(raw, sqlite3changeset_finalize);
+
+    std::vector<Changeset> parts;
+    std::unique_ptr<sqlite3_changegroup, decltype(&sqlite3changegroup_delete)>
+        group(nullptr, sqlite3changegroup_delete);
+    // An upper bound on the bytes the group outputs (the format:
+    // https://sqlite.org/session/changesetfmt), and the tables it has a
+    // header for.
+    std::size_t estimate = 0;
+    std::set<std::string> headed;
+    auto close_part = [&] {
+        if (!group) return;
+        int n = 0;
+        void* p = nullptr;
+        if (sqlite3changegroup_output(group.get(), &n, &p) != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, "splitting a changeset: cannot write a part");
+        }
+        parts.emplace_back(static_cast<std::uint8_t*>(p), static_cast<std::uint8_t*>(p) + n);
+        sqlite3_free(p);
+        group.reset();
+        estimate = 0;
+        headed.clear();
+    };
+    // A value's bytes: a type byte, a length of up to nine, and its own.
+    constexpr std::size_t kValueOverhead = 10;
+    auto value_bytes = [](sqlite3_value* v) -> std::size_t {
+        if (!v) return 1;  // undefined: the type byte alone
+        switch (sqlite3_value_type(v)) {
+        case SQLITE_TEXT:
+        case SQLITE_BLOB: return kValueOverhead + static_cast<std::size_t>(sqlite3_value_bytes(v));
+        default: return kValueOverhead;
+        }
+    };
+    int rc;
+    while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
+        const char* name = nullptr;
+        int ncol = 0, op = 0, indirect = 0;
+        sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
+        std::string table = name ? name : "";
+        std::size_t bytes = 2;  // the operation and the indirect flag
+        for (int c = 0; c < ncol; ++c) {
+            if (op != SQLITE_INSERT) {
+                sqlite3_value* v = nullptr;
+                sqlite3changeset_old(raw, c, &v);
+                bytes += value_bytes(v);
+            }
+            if (op != SQLITE_DELETE) {
+                sqlite3_value* v = nullptr;
+                sqlite3changeset_new(raw, c, &v);
+                bytes += value_bytes(v);
+            }
+        }
+        // 'T', the column count, a flag per column, the name and its NUL.
+        const std::size_t header = 1 + 9 + static_cast<std::size_t>(ncol) + table.size() + 1;
+        if (bytes + header > limit) {
+            too_big(table, bytes);
+            continue;
+        }
+        const std::size_t adds = bytes + (headed.contains(table) ? 0 : header);
+        if (group && estimate + adds > limit) close_part();
+        if (!group) {
+            sqlite3_changegroup* g = nullptr;
+            if (sqlite3changegroup_new(&g) != SQLITE_OK) {
+                throw Error(ErrorCode::SqliteError, "splitting a changeset: out of memory");
+            }
+            group.reset(g);
+        }
+        if (!headed.contains(table)) {
+            estimate += header;
+            headed.insert(table);
+        }
+        estimate += bytes;
+        if (sqlite3changegroup_add_change(group.get(), raw) != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, "splitting a changeset: cannot add a change");
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        throw Error(ErrorCode::SqliteError, "splitting a changeset: cannot read it");
+    }
+    close_part();
+    return parts;
 }
 
 } // namespace sqlpipe::detail
@@ -8647,10 +8775,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     void pg_capture() {
         auto cs = pg->capture();
         if (cs.empty()) return;
-        seq++;
-        pg->write_seq(seq);
-        enqueue_changeset(seq, cs);
-        withheld.push_back(Withheld{seq, std::move(cs)});
+        // A change too large for any message is logged and not sent. The
+        // Postgres engine has no mark to ask replicas to converge.
+        bool dropped = false;
+        withhold_parts(std::move(cs), [&](Seq s) { pg->write_seq(s); }, dropped);
     }
 
     std::vector<OutMessage> pg_flush() {
@@ -8664,8 +8792,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         return out;
     }
 
-    bool flush_pending = false;
-    bool in_auto_flush = false;
+    // Set by the commit hook, which runs on whichever thread committed.
+    std::atomic<bool> flush_pending{false};
+    std::atomic<bool> in_auto_flush{false};
 
     // ── detail::AutoFlusher: the connection's commit hook marks every
     // auto-flushing Master, and detail::deliver_commits delivers them.
@@ -9288,10 +9417,46 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         cs = own_part(std::move(cs));
         recreate_session();
         if (cs.empty()) return;  // Nothing of this origin's: no sequence.
-        seq++;
-        detail::write_seq(db, seq, config.seq_key);
-        enqueue_changeset(seq, cs);
-        withheld.push_back(Withheld{seq, std::move(cs)});
+        bool dropped = false;
+        withhold_parts(std::move(cs), [&](Seq s) { detail::write_seq(db, s, config.seq_key); },
+                       dropped);
+        if (dropped) {
+            // A row that no message can carry. The connection's limit
+            // (kMaxRowBytes) keeps one from being written through it, so it
+            // came another way (the limit raised). Replicas are asked to
+            // converge, and so get every other row it shared the change
+            // with, and the row itself once it is small enough to send.
+            mark_untracked_change();
+            evict_rounds();
+            capture_lost = true;
+        }
+    }
+
+    /// Number what was captured and keep it for the next flush. A
+    /// changeset larger than one message carries goes as several, each
+    /// with its own sequence number; no message the master sends is ever
+    /// larger than kMaxMessageSize, so none can stop a link. A change too
+    /// large for any message is left out, logged at Error, and `dropped`
+    /// set.
+    void withhold_parts(Changeset cs, const std::function<void(Seq)>& write_seq,
+                        bool& dropped) {
+        auto parts = detail::split_changeset(cs, kMaxChangesetBytes,
+                [&](const std::string& table, std::size_t bytes) {
+            dropped = true;
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "a change to table '{}' of {} bytes is larger than one message "
+                        "carries ({} bytes): it is not sent", table, bytes, kMaxChangesetBytes);
+        });
+        if (parts.size() > 1) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "a changeset of {} bytes goes as {} changesets", cs.size(), parts.size());
+        }
+        for (auto& part : parts) {
+            seq++;
+            write_seq(seq);
+            enqueue_changeset(seq, part);
+            withheld.push_back(Withheld{seq, std::move(part)});
+        }
     }
 
     /// Rows the session had recorded are in no changeset (see stash_session),
@@ -9340,6 +9505,19 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         }
         return sqlite3_column_int64(stmt.get(), 0);
+    }
+
+    /// A message from a replica is answered from committed rows only. With
+    /// a transaction open on the connection (another thread's, or the
+    /// caller's), the rows read and the changes recorded may yet be rolled
+    /// back, and an answer built from them would give the replica rows the
+    /// database never kept. The caller sees why; a transport that drops the
+    /// link for it has the replica dial again and converge.
+    void refuse_open_transaction() const {
+        if (!db || sqlite3_get_autocommit(db)) return;
+        throw Error(ErrorCode::InvalidState,
+                    "a transaction is open on the master's connection: a replica's "
+                    "message is answered only between transactions");
     }
 
     std::vector<OutMessage> emit_pending() {
@@ -9432,11 +9610,30 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             ~ResetGuard() { self->in_auto_flush = false; }
         } reset_guard{this};
 
-        auto msgs = emit_pending();
+        std::vector<OutMessage> msgs;
+        {
+            // As Master::flush: no other thread's statement runs while the
+            // changes are taken. on_flush runs after, without the lock.
+            detail::ConnectionLock lock(db);
+            if (!sqlite3_get_autocommit(db)) {
+                // Another thread opened a transaction since the commit:
+                // deliver after it ends.
+                flush_pending = true;
+                return;
+            }
+            msgs = emit_pending();
+        }
         if (!msgs.empty()) config.on_flush(msgs);
     }
 
     void init() {
+        // No row too large for one message can be written through this
+        // connection: the write fails with SQLITE_TOOBIG, where the
+        // application sees it, instead of reaching a flush that cannot send
+        // it (kMaxRowBytes). Lowered only, never raised.
+        if (sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1) > static_cast<int>(kMaxRowBytes)) {
+            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, static_cast<int>(kMaxRowBytes));
+        }
         if (!config.schema.empty()) {
             if (config.table_filter) {
                 throw Error(ErrorCode::InvalidState,
@@ -9633,7 +9830,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
 
         Seq master_seq() { return self.seq; }
         /// The Postgres engine sends every diff whole.
-        bool chunking() { return !self.pg && self.config.diff_chunk_bytes > 0; }
+        /// A version-9 replica's rounds are always bounded: by
+        /// diff_chunk_bytes, and never past what one message carries.
+        bool chunking() { return !self.pg; }
 
         /// The sequence the replica reported in a Hello or BucketHashes.
         Seq replica_seq() const {
@@ -9947,10 +10146,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // (T107). What does not fit is left for the replica's next round,
         // which finds it by hash. Only a version-9 replica understands a
         // partial diff; an older one gets everything in one message.
+        //
+        // The budget holds, whatever the rows' size: a round passes it only
+        // when its one row is larger than the budget by itself. The first
+        // batch is one row, later ones are sized from the average so far,
+        // and a batch that would pass the budget is built again with half
+        // its rows; a single row that would pass it waits for the next
+        // round, unless it would be the round's first.
         const std::size_t budget = bounded
-            ? self.config.diff_chunk_bytes
+            ? detail::diff_budget(self.config.diff_chunk_bytes)
             : std::numeric_limits<std::size_t>::max();
-        constexpr std::size_t kFirstBatchRows = 16;
         constexpr std::size_t kMaxBatchRows = 4096;
         constexpr std::size_t kRowidBytes = sizeof(std::int64_t);
         std::size_t used = 0;
@@ -9965,19 +10170,39 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                    static_cast<std::int64_t>(all.size()), 0);
             for (std::size_t i = 0; i < all.size();) {
                 if (used >= budget) { partial = true; break; }
-                // Size the next batch from the average row so far, so one
-                // batch does not overshoot the budget by much.
-                std::size_t batch = kFirstBatchRows;
-                if (rows_built > 0) {
-                    std::size_t avg = std::max<std::size_t>(used / rows_built, 1);
-                    batch = std::clamp<std::size_t>(
-                        (budget - used) / avg, 1, kMaxBatchRows);
+                std::size_t n = all.size() - i;
+                if (bounded) {
+                    std::size_t batch = 1;
+                    if (rows_built > 0) {
+                        std::size_t avg = std::max<std::size_t>(used / rows_built, 1);
+                        batch = std::clamp<std::size_t>((budget - used) / avg, 1, kMaxBatchRows);
+                    }
+                    n = std::min(batch, n);
                 }
-                if (!bounded) batch = all.size();
-                std::size_t n = std::min(batch, all.size() - i);
                 auto ps = detail::build_insert_patchset(
                     self.db, table,
                     std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
+                while (bounded && used + ps.size() > budget && n > 1) {
+                    n /= 2;
+                    ps = detail::build_insert_patchset(
+                        self.db, table,
+                        std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
+                }
+                if (n == 1 && ps.size() > kMaxChangesetBytes) {
+                    // No message carries this row. It could only have been
+                    // written with the connection's limit raised past
+                    // kMaxRowBytes. It is left out, so the rest converge.
+                    SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
+                                "row {} of table '{}' is {} bytes as a patchset, larger "
+                                "than one message carries ({} bytes): it is not sent",
+                                all[i], table, ps.size(), kMaxChangesetBytes);
+                    i += 1;
+                    continue;
+                }
+                if (bounded && used + ps.size() > budget && rows_built > 0) {
+                    partial = true;  // this row starts the next round
+                    break;
+                }
                 used += ps.size();
                 rows_built += n;
                 if (!ps.empty()) patchsets.push_back(std::move(ps));
@@ -10002,6 +10227,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // Combine all per-table patchsets.
         patchset = detail::combine_patchsets(patchsets);
         built_bytes = used;
+        if (!bounded && patchset.size() > kMaxChangesetBytes) {
+            throw Error(ErrorCode::InvalidState,
+                        "the difference is " + std::to_string(patchset.size()) +
+                        " bytes, more than one message carries, and the replica's "
+                        "protocol version is too old to take it in parts");
+        }
         return partial ? Build::partial : Build::complete;
 
         }
@@ -10298,7 +10529,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         std::vector<OutMessage> out;
         bool converge = false;
         const std::size_t budget = config.diff_chunk_bytes > 0
-            ? config.diff_chunk_bytes : kDefaultDiffChunkBytes;
+            ? detail::diff_budget(config.diff_chunk_bytes) : kDefaultDiffChunkBytes;
         for (const auto& om : flushed) {
             auto* cs = std::get_if<ChangesetMsg>(&om.msg);
             if (!cs || cs->scoped) {
@@ -10516,6 +10747,7 @@ Master::Master(PGconn* conn, const MasterConfig& config) {
 
 Master::Master(sqlite3* db, const MasterConfig& config)
     : impl_(std::make_unique<Impl>()) {
+    detail::ConnectionLock lock(db);
     impl_->db = db;
     impl_->config = config;
     impl_->init();
@@ -10549,10 +10781,24 @@ void Master::exec(const std::string& sql) {
 
 std::vector<OutMessage> Master::flush() {
     if (impl_->pg) return impl_->pg_flush();
+    // Another thread's statement on the connection waits until this flush
+    // is done, so a commit lands wholly before it or wholly after it.
+    detail::ConnectionLock lock(impl_->db);
+    if (!sqlite3_get_autocommit(impl_->db)) {
+        // A transaction is open on the connection (this thread's or
+        // another's): what the session holds may yet be rolled back, and
+        // the sequence written here would go with it. It all stays recorded
+        // for the first flush after the transaction ends.
+        SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
+                    "flush inside an open transaction: deferred until it ends");
+        return {};
+    }
     return impl_->emit_pending();
 }
 
 std::vector<OutMessage> Master::handle_message(const Message& msg) {
+    detail::ConnectionLock lock(impl_->db);
+    impl_->refuse_open_transaction();
     // One executor for both engines: machine::master_step decides.
     return impl_->handle(msg);
 }
@@ -10611,6 +10857,8 @@ bool MasterView::scoped() const noexcept { return impl_->scoped(); }
 
 std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     auto& m = *impl_->master->impl_;
+    detail::ConnectionLock lock(m.db);
+    m.refuse_open_transaction();
     auto* buckets = std::get_if<BucketHashesMsg>(&msg);
     if (buckets) impl_->requested = buckets->scope;
     if (!impl_->scoped()) return m.handle(msg);
@@ -10631,10 +10879,12 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
 
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
     if (!impl_->scoped()) return flushed;
+    detail::ConnectionLock lock(impl_->master->impl_->db);
     return impl_->master->impl_->scoped_share(flushed, impl_->compile());
 }
 
 std::optional<std::string> Master::origin() {
+    detail::ConnectionLock lock(impl_->db);
     if (impl_->db) impl_->refresh_origins();
     return impl_->own_origin;
 }
@@ -18824,9 +19074,13 @@ Replica::~Replica() = default;
 Replica::Replica(Replica&&) noexcept = default;
 Replica& Replica::operator=(Replica&&) noexcept = default;
 
-std::vector<OutMessage> Replica::look_at_schema() { return impl_->look_at_schema(); }
+std::vector<OutMessage> Replica::look_at_schema() {
+    detail::ConnectionLock lock(impl_->db);
+    return impl_->look_at_schema();
+}
 
 OutMessage Replica::hello() const {
+    detail::ConnectionLock lock(impl_->db);
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
         .messages.front();
@@ -18835,12 +19089,16 @@ OutMessage Replica::hello() const {
 std::vector<OutMessage> Replica::converge() {
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
+    detail::ConnectionLock lock(impl_->db);
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
         .messages;
 }
 
 HandleResult Replica::handle_message(const Message& msg) {
+    // Its transaction is not joined by another thread's statement, nor
+    // rolled back with one (detail::ConnectionLock).
+    detail::ConnectionLock lock(impl_->db);
     // Optional: hold inbound truth while a prediction sandbox is open.
     if (impl_->config.queue_while_predicting &&
         impl_->prediction != Impl::PredictionState::None) {
@@ -18870,6 +19128,7 @@ HandleResult Replica::handle_message(const Message& msg) {
 }
 
 HandleResult Replica::handle_messages(std::span<const Message> msgs) {
+    detail::ConnectionLock lock(impl_->db);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
@@ -19007,6 +19266,7 @@ bool Replica::queues_while_predicting() const noexcept {
 }
 
 void Replica::reset() {
+    detail::ConnectionLock lock(impl_->db);
     impl_->observed_remote_seq.reset();
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
@@ -19621,14 +19881,17 @@ Peer::Peer(Peer&&) noexcept = default;
 Peer& Peer::operator=(Peer&&) noexcept = default;
 
 std::vector<PeerOutMessage> Peer::start() {
+    detail::ConnectionLock lock(impl_->db);
     return impl_->dispatch(machine::PeerEvent::call_start, nullptr).messages;
 }
 
 std::vector<PeerOutMessage> Peer::flush() {
+    detail::ConnectionLock lock(impl_->db);
     return impl_->dispatch(machine::PeerEvent::call_flush, nullptr).messages;
 }
 
 PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
+    detail::ConnectionLock lock(impl_->db);
     return impl_->dispatch(msg.sender_role == SenderRole::AsReplica
                                ? machine::PeerEvent::recv_as_replica
                                : machine::PeerEvent::recv_as_master,
@@ -19636,6 +19899,7 @@ PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
 }
 
 void Peer::reset() {
+    detail::ConnectionLock lock(impl_->db);
     impl_->dispatch(machine::PeerEvent::call_reset, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
 }

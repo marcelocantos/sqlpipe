@@ -95,12 +95,13 @@ diff sends the rest. They do not fix the rest on a shared channel:
 - **Bufferbloat.** On one ordered connection, chunks already in socket
   buffers delay a small row by about 1 s at 2 MB/s.
 
-A harness bug found on the way also bears on the design: `Database.Exec`
-on one goroutine while `ws.Server.Flush` runs on another sometimes loses a
-commit (62 of 64 chunks arrived; the reference row did). The replica stayed
-Live and never repaired the gap. The library documents no rule for this;
-the harness now serialises them. A blob store must hold the
-application's own lock around writes and flushes, as Jevons does.
+A library bug found on the way: `Database.Exec` on one goroutine while
+`ws.Server.Flush` runs on another sometimes lost a commit (62 of 64 chunks
+arrived; the reference row did), and the replica stayed Live without it.
+Flush took the session's changes and then replaced the session; a commit
+between the two was thrown away. Fixed on `no-wedge`: each call holds the
+connection's mutex (see "Threads" in sqlpipe.h), and the harness no longer
+serialises them.
 
 ## Design
 
@@ -171,6 +172,16 @@ asked of state, not an event, so it holds after a restart, a reconnect or
 an upgrade.
 
 ### What sqlpipe should change besides
+
+Items 1, 2, 3 and 5 are done on branch `no-wedge` (🎯T164.1): a Master
+lowers its connection's `SQLITE_LIMIT_LENGTH` to `kMaxRowBytes` (31.5 MiB),
+so a larger row fails at the write; a flush larger than one message goes
+as several changesets; a row that no message carries is logged at Error
+and left out; a diff round never passes `diff_chunk_bytes` unless it holds
+one row larger than it; every call into a Master, Replica or Peer holds
+the connection's mutex, and `flush()` inside an open transaction defers;
+the WebSocket transport gives up on a write after 10 s without progress
+rather than 10 s per message. Item 4 remains.
 
 1. **A row too big to send must not wedge the link** (64 MB case). Refuse
    it at commit with a clear error, or skip it and report it through
