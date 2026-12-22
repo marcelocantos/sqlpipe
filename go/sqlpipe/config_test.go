@@ -134,3 +134,96 @@ func TestReplicaConfigSchemaPolicy(t *testing.T) {
 		})
 	}
 }
+
+// DiffChunkBytes reaches the master: a replica catching up on large rows
+// (the chunks of a big value) gets them over several partial diffs, none
+// much larger than the budget, instead of one message holding them all.
+func TestMasterConfigDiffChunkBytes(t *testing.T) {
+	const (
+		schema   = "CREATE TABLE chunks (id INTEGER PRIMARY KEY, data BLOB NOT NULL)"
+		rows     = 64
+		rowBytes = 64 << 10
+		budget   = 512 << 10
+		// The master builds its first batch of 16 rows before it looks
+		// at the budget, so a message holds at least that many rows.
+		firstBatch = 16 * rowBytes
+	)
+	for _, tc := range []struct {
+		name        string
+		budget      uint64
+		maxMessage  int // largest serialized message allowed
+		wantPartial bool
+	}{
+		{"default", 0, rows*rowBytes + 64<<10, false},
+		{"bounded", budget, max(budget, firstBatch) + 64<<10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mDB, rDB := openMemory(t), openMemory(t)
+			mustExec(t, mDB, schema)
+			mustExec(t, rDB, schema)
+			for i := 1; i <= rows; i++ {
+				if err := mDB.Exec("INSERT INTO chunks VALUES (?, randomblob(?))", i, rowBytes); err != nil {
+					t.Fatal(err)
+				}
+			}
+			master, err := NewMaster(mDB, MasterConfig{DiffChunkBytes: tc.budget})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer master.Close()
+			replica, err := NewReplica(rDB, ReplicaConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replica.Close()
+
+			out, err := replica.Converge()
+			if err != nil {
+				t.Fatal(err)
+			}
+			largest, partials := 0, 0
+			toMaster := []OutMessage{out}
+			for guard := 0; len(toMaster) > 0; guard++ {
+				if guard > 100 {
+					t.Fatal("the exchange does not settle")
+				}
+				var next []OutMessage
+				for _, m := range toMaster {
+					answers, err := master.HandleMessage(m.Msg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, a := range answers {
+						largest = max(largest, len(Serialize(a.Msg)))
+						if d, ok := a.Msg.(DiffReadyMsg); ok && d.Partial {
+							partials++
+						}
+						hr, err := replica.HandleMessage(a.Msg)
+						if err != nil {
+							t.Fatal(err)
+						}
+						next = append(next, hr.Messages...)
+					}
+				}
+				toMaster = next
+			}
+			if replica.State() != ReplicaLive {
+				t.Fatalf("state %v after catching up", replica.State())
+			}
+			got, err := rDB.Query("SELECT count(*), sum(length(data)) FROM chunks")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, size := got.Rows[0][0].(int64), got.Rows[0][1].(int64); n != rows || size != rows*rowBytes {
+				t.Fatalf("replica holds %d rows, %d bytes; want %d, %d", n, size, rows, rows*rowBytes)
+			}
+			if largest > tc.maxMessage {
+				t.Fatalf("largest message %d bytes; want at most %d", largest, tc.maxMessage)
+			}
+			if (partials > 0) != tc.wantPartial {
+				t.Fatalf("%d partial diffs; want partial=%v", partials, tc.wantPartial)
+			}
+			t.Logf("largest message %d bytes, %d partial diffs", largest, partials)
+		})
+	}
+}

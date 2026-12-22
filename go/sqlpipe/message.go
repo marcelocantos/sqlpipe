@@ -233,6 +233,12 @@ type MasterConfig struct {
 	// OriginColumns names the origin column (table → column) of tables that
 	// do not follow the naming convention.
 	OriginColumns map[string]string
+	// DiffChunkBytes bounds the patchset, in uncompressed bytes, that one
+	// diff round builds; a larger difference goes over several rounds as
+	// partial diffs. It bounds master memory and message size while a
+	// replica catches up, which matters when rows are large (the chunks of
+	// a big value, docs/design/large-values.md). 0 = default (16 MiB).
+	DiffChunkBytes uint64
 }
 
 // SchemaPolicy is what a replica does when its master's schema differs

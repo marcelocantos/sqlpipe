@@ -132,6 +132,9 @@ typedef struct {
     void*                       flush_ctx;
     // The origin this database writes (MasterConfig::origin).
     sqlpipe_origin              origin;
+    // Largest patchset, in uncompressed bytes, built for one diff round
+    // (MasterConfig::diff_chunk_bytes). 0 = default (16 MiB).
+    uint64_t                    diff_chunk_bytes;
 } sqlpipe_master_config;
 
 typedef struct {

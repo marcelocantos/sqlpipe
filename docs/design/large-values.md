@@ -1,0 +1,241 @@
+# Large values
+
+> Design principles: [principles.md](../principles.md), principles 1, 2 and 4: a large value is a fact like any other ("the current build for Android is these bytes"), its pieces are rows keyed by what they are, and a replica holds the value when it holds every piece, not when a transfer has finished.
+
+Status: design and measurements, 2026-12-23. One small library change
+(`MasterConfig.DiffChunkBytes` in Go) is on this branch; the rest
+is a proposal.
+
+## The question
+
+Can a replica receive a value of tens of megabytes, such as an Android
+build, as "a single field" without hurting everything else the link
+carries? Graceful means: bounded memory, no stall of small rows, a
+dropped link costs only what was not yet received, an unchanged value is
+never sent again, and a replica that does not need a value does not pull it.
+
+## What sqlpipe does today (measured)
+
+`tools/blobbench` runs a master and a replica as separate processes over
+the WebSocket transport on loopback. The replica dials through a proxy
+that counts bytes, can cut the link once, and can throttle it to
+2 MB/s to stand in for a phone on Tailscale. Tailscale itself was not
+measured. While the value travels, the master writes a small row every
+50 ms; the longest gap between their arrivals is the stall. The value is
+random bytes, so LZ4 gains nothing, as with an APK. Figures are peak RSS
+per process, one run each unless a range is shown.
+
+**One field** (`params.value BLOB`):
+
+| Case | Time | Bytes sent | Master RSS | Replica RSS | Small rows |
+|---|---|---|---|---|---|
+| 1 MB | 0.01 s | 1.0 MB | 29 MB | 32 MB | not stalled |
+| 16 MB | 0.08 s | 16.0 MB | 180 MB | 152 MB | 79 ms gap |
+| 16 MB, link cut at 8 MB | 0.19 s | 23.6 MB | 181 MB | 152 MB | restarts from zero |
+| 16 MB at 2 MB/s | 9.4 s | 16.0 MB | 181 MB | 152 MB | **9.4 s gap** |
+| 32 MB at 2 MB/s | never | 180 MB in 96 s | 415 MB | 89 MB | **stopped** |
+| 64 MB | never | — | 682–809 MB | 19 MB | **stopped** |
+
+- **64 MB cannot be sent at all.** The changeset exceeds `kMaxMessageSize`
+  (64 MiB) and `Flush` fails with "message exceeds maximum size". Every
+  later flush fails the same way, and the replica reconnects about every
+  1.5 s for ever (39 times in 60 s). No other row reaches it. The whole
+  link is wedged by one write, and nothing tells the writer that it has
+  stopped every replica.
+- **On a slow link, anything over about 20 MB never arrives.** The WebSocket
+  transport gives each message 10 s to write (`writeTimeout`). At 2 MB/s a
+  32 MB changeset times out, the replica redials, converges, and the diff
+  sends the same row again. That cost 180 MB of traffic in 96 s and the value never arrived.
+- **Head-of-line.** One message is one value, so every other row waits
+  behind it: 9.4 s at 2 MB/s for 16 MB.
+- **Memory is about 10 times the value** on the master and 8 times on the replica
+  (Go wrapper: the bound value, the patchset, the serialized and
+  compression-attempt copies, the WebSocket buffers).
+- **No resume.** A cut link sends the value again from the start.
+- **What already works:** touching another column of the row sends only
+  that column (0.1 KB: sqlpipe uses patchsets), and a replica that
+  reconnects holding the value converges in under 2 KB.
+- **Disk:** both files are twice the value after one touch. SQLite
+  rewrites a whole row, overflow pages included, on any update, and the
+  old pages go to the freelist. This is SQLite behaviour and was confirmed
+  in plain `sqlite3` (16 MB value, then `UPDATE` of an integer column:
+  4112 free pages).
+
+**The same value as rows** (`chunks(id INTEGER PRIMARY KEY, blob, idx,
+data)`, one commit per chunk, the reference row written last; today's
+library, no change):
+
+| Case | Time | Bytes sent | Master RSS | Replica RSS | Longest stall |
+|---|---|---|---|---|---|
+| 64 MB, 256 KB chunks | 0.6 s | 64.0 MB | 46 MB | 41 MB | 185 ms |
+| 64 MB, 64 KB chunks, DiffChunkBytes 1 MB | 2.6 s¹ | 64.1 MB | 35 MB | 31 MB | 327 ms |
+| 16 MB, 256 KB, 2 MB/s | 9.2 s | 16.0 MB | 39 MB | 32 MB | 1.0 s |
+| 64 MB, 256 KB, 2 MB/s | 36.8 s | 64.0 MB | 48 MB | 41 MB | 0.4 s |
+| 64 MB, 64 KB, 1 MB diff, 2 MB/s | 36.9 s | 64.1 MB | 32 MB | 32 MB | 0.5 s |
+| 64 MB, 256 KB, cut at 20 MB (×6) | 0.6–3.3 s | 71–95 MB | 103–402 MB | 88–242 MB | 0.2–1.0 s |
+| 64 MB, 64 KB, 1 MB diff, cut at 20 MB (×3) | 3–11 s¹ | 68–108 MB | 56–124 MB | 66–68 MB | **0.4–9.5 s** |
+
+¹ Run while the Go test suite was using the CPU.
+
+Rows fix size, memory and the slow link: 64 MB arrives at 2 MB/s in
+37 s, the theoretical minimum being 33.5 s, with both sides under 50 MB. They
+mostly fix resume: after a cut the replica keeps the chunks it has and the
+diff sends the rest. They do not fix the rest on a shared channel:
+
+- **Catch-up stalls every table.** After a reconnect the replica is not
+  Live until the diff has brought every missing chunk, and changesets for
+  other tables wait until then. With small diff rounds this was a 9.5 s
+  stall of the small rows, the same head-of-line as before.
+- **Chunks are sent twice around a reconnect** (up to 108 MB for 64 MB):
+  the diff and the replayed changeset queue both carry chunks written
+  while the replica was away.
+- **A diff message is at least 16 rows**, whatever `diff_chunk_bytes` says
+  (`kFirstBatchRows`). With 256 KB chunks that is 4 MB per round; with
+  64 KB chunks, 1 MB. This is why the 256 KB cut runs reached 400 MB RSS.
+- **Bufferbloat.** On one ordered connection, chunks already in socket
+  buffers delay a small row by about 1 s at 2 MB/s.
+
+A harness bug found on the way also bears on the design: `Database.Exec`
+on one goroutine while `ws.Server.Flush` runs on another sometimes loses a
+commit (62 of 64 chunks arrived; the reference row did). The replica stayed
+Live and never repaired the gap. The library documents no rule for this;
+the harness now serialises them. A blob store must hold the
+application's own lock around writes and flushes, as Jevons does.
+
+## Design
+
+**A large value is stored as rows, on its own channel.** The application
+sees one field holding the value's identity; the bytes are chunk rows
+that sqlpipe replicates like any other rows, on a channel of their own,
+so catching up on them never holds back anything else.
+
+### Schema (a sqlpipe-provided table pair)
+
+```sql
+CREATE TABLE sqlpipe_blob (
+    id     INTEGER PRIMARY KEY,
+    sha256 TEXT NOT NULL UNIQUE,   -- identity: the content
+    size   INTEGER NOT NULL,
+    chunks INTEGER NOT NULL        -- how many rows make it whole
+);
+CREATE TABLE sqlpipe_blob_chunk (
+    id   INTEGER PRIMARY KEY,
+    blob INTEGER NOT NULL REFERENCES sqlpipe_blob(id),
+    idx  INTEGER NOT NULL,
+    data BLOB NOT NULL,            -- 64 KiB, the last one shorter
+    UNIQUE (blob, idx)
+);
+```
+
+The application's own field holds `sha256`, so "the current Android build
+is X" stays one field in one row. The application's row and the blob tables
+may sit on different channels; nothing depends on the order they arrive in.
+
+### Write path (`PutBlob`)
+
+`PutBlob(reader) → sha256` streams the value into chunk rows in
+transactions of a bounded size (1 MiB), never holding the whole value. If
+`sha256` is already present it writes nothing, so a value is stored and sent
+once however often it is published. The `sqlpipe_blob` row is written
+last. The application then writes the hash into its own field.
+
+### Replication
+
+- **Own channel.** The blob tables get their own Master and Replica (a
+  separate `seq_key`, `table_filter = sqlpipe_blob*`) and their own
+  transport lane: a second WebSocket, a second HTTP pipe, or a lower
+  priority on a multiplexed link. Catch-up, partial diffs and socket
+  buffers on that channel then never delay the application's rows. This is
+  what removes the 9.5 s stall above.
+- **Bounded rounds.** That channel's master uses `DiffChunkBytes` of
+  about 1 MiB (on this branch for Go). With 64 KiB chunks a round is then
+  about 1 MiB however large the value.
+- **Resume is convergence.** A dropped link costs at most the round in
+  flight. The replica keeps the chunks it has; the next round finds the
+  rest by hash. Nothing records a transfer.
+- **Opt-out is scope.** A replica that must not pull a value scopes
+  `sqlpipe_blob` to the blobs it wants, for example `id` follows a table of
+  builds `WHERE platform = 'android'`. `sqlpipe_blob_chunk` then follows
+  `blob`. The iPad never receives an APK byte. This uses scoped replication
+  as it is today.
+- **Old values.** A blob no row refers to is deleted on the master by the
+  application (or a `GarbageCollect(keep)` helper); deletion replicates.
+
+### Read path (`BlobState`, `OpenBlob`)
+
+`BlobState(sha256)` reports `absent`, `partial (have, of)` or
+`complete` from the rows alone. `OpenBlob(sha256)` streams the chunks in
+`idx` order and fails unless they hash to `sha256`. A value is ready when
+`BlobState` says complete and `OpenBlob` verifies it. That is a question
+asked of state, not an event, so it holds after a restart, a reconnect or
+an upgrade.
+
+### What sqlpipe should change besides
+
+1. **A row too big to send must not wedge the link** (64 MB case). Refuse
+   it at commit with a clear error, or skip it and report it through
+   `OnLog`. Either is better than stopping every replica silently.
+2. **`kFirstBatchRows` should respect the byte budget**: build one row
+   first when rows are large, so `diff_chunk_bytes` bounds a round.
+3. **Say which calls may overlap.** Either make `Database` writes and
+   `Master.Flush` safe to call concurrently, or document that they are
+   not; today a commit can be lost silently.
+4. **Do not send chunks twice around a reconnect**: when a diff round
+   covers rows, skip them in the replayed changeset queue.
+5. The WebSocket transport's 10 s write timeout should be per byte rather
+   than per message. It only matters to callers that still put big values
+   in one field.
+
+The fully transparent form, where an application writes 64 MB into any column
+and sqlpipe externalises it, needs patchset rewriting on capture and
+on diff, a held-back row on the replica until its chunks arrive, and a
+wire change. It is not proposed: `PutBlob` plus a hash in the field gives
+the same surface with no protocol change.
+
+## Jevons
+
+What exists: `served_apk` (pk, rev, sha256, version, size, published)
+already rides the chat channel, written by `session.shareAPK`. The pad
+fetches the bytes from `GET /v1/pad/apk/{hash}` with `Range` resume and
+checks SHA-256 (`ApkUpdate.fetch`/`download`). For the APK alone, that path
+already has resume, content addressing, verification and freedom from
+head-of-line blocking. What sqlpipe delivery adds is one mechanism for every
+large value (APKs, Luau bundles, images), no second endpoint, and a
+real-world test of sqlpipe with large values.
+
+Proposed:
+
+- **Fact:** `published_build(id INTEGER PRIMARY KEY, platform TEXT,
+  version INTEGER, sha256 TEXT, size INTEGER, published INTEGER)`, one row
+  per platform, server-owned (it replaces `served_apk`). It stays on the
+  chat channel, because it is small.
+- **Bytes:** a `builds` database holding `sqlpipe_blob*`, on its own pipe
+  (`/v1/pipe/builds`), polled by the pad in the background like the device
+  pipe, with `DiffChunkBytes` ≈ 1 MiB. The daemon's `install_pad.py`
+  publication calls `PutBlob` from the APK file and then writes
+  `published_build`.
+- **Scope:** the Android pad's builds replica scopes to blobs named by
+  `published_build WHERE platform = 'android'`, and iOS to its own. The pad
+  holds one build: the daemon deletes chunks of builds no longer published.
+- **Install:** when `published_build.sha256` differs from the installed
+  build and `BlobState` is complete, the pad streams `OpenBlob` into the
+  same file that `ApkUpdate` downloads into today. `ApkUpdate` then hashes it
+  and installs it as now. The only change to the install path is where
+  the file's bytes come from: a `BuildSource` seam that `fetch()` calls. It
+  should land after the worker now on `ApkUpdate.java` (prompt-free,
+  auto-retrying installs) finishes. Keep the HTTP path as a fallback for
+  one release.
+- **Device memory:** measured replica peak about 32 MB for 64 MB of chunks,
+  against 8–10 times the value for one field, which for a 64 MB APK would be over 500 MB if it could be sent at all.
+
+## Next steps
+
+1. sqlpipe: items 1–3 of "What sqlpipe should change", in C++ with
+   tests (the wedge first). About 1 day.
+2. sqlpipe: `PutBlob` / `BlobState` / `OpenBlob` / `GarbageCollect` in
+   C++ with Go and Swift bindings and a test that runs the blobbench cases
+   (64 MB, cut, throttled, scope opt-out) as assertions. About 2 days.
+3. Jevons: `published_build`, the builds pipe, publication through
+   `PutBlob`, and the pad's `BuildSource`, behind a setting, then a Fold
+   run that installs a build delivered this way. About 2 days, after the
+   `ApkUpdate` work lands.
