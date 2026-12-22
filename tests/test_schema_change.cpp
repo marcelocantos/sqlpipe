@@ -31,7 +31,9 @@ namespace sqlpipe::detail {
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
                          const LogCallback& on_log, bool tables_only = false,
-                         const std::set<std::string>& shared = {});
+                         const std::set<std::string>& shared = {},
+                         const std::set<std::string>* stated_views = nullptr,
+                         bool definer = false);
 }
 
 namespace {

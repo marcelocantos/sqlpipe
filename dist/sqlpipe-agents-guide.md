@@ -709,6 +709,20 @@ such DDL under a standalone `Replica` that is Live, call `converge()` after it:
 the master may have nothing to say for a while, and until then `state()` is still
 Live.
 
+### Named schemas (C++ only)
+
+A schema is a named set of tables and views, recorded in `_sqlpipe_member`.
+`define(db, "notes", sql)` takes schema `notes` to `sql` in one transaction,
+or throws `SchemaMismatch` naming the table and changes nothing. It refuses
+what reaches outside the schema: a foreign key, or a trigger or view that
+reads or writes another table. A channel names its schema instead of a filter:
+`MasterConfig{.schema = "notes"}`, `ReplicaConfig{.schema = "notes",
+.schema_policy = SchemaPolicy::Adopt, .schema_role = {.sends = true}}`.
+Each schema is its own channel, so a mismatch, refusal or DDL in one leaves
+the others Live. A follower that sends keeps the values of a column the
+definer drops in `_sqlpipe_kept`; one that only receives clears and fetches
+again. Views and index-only changes do not reach followers yet (protocol 10).
+
 ## Gotchas
 
 - `Database` owns the `sqlite3*` handle. `Master`, `Replica`, and `Peer` do

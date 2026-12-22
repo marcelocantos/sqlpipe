@@ -1267,7 +1267,75 @@ std::string origin_tables_sql();
 std::int64_t stable_row_id(std::initializer_list<std::string_view> parts);
 std::int64_t stable_row_id(std::span<const std::string_view> parts);
 
+// ── Named schemas (docs/schema-as-rows.md section 4) ────────────────
+//
+// A database's tables may belong to named schemas, each with one definer,
+// its own policy and its own channels, and each failing by itself. A table
+// belongs to one schema; the tables in none are the schema `main`, and an
+// application with one schema and one channel names none of this. A table
+// that leaves its schema's definition stays, with its rows, and travels
+// nowhere: it is not in `main` either. What a database receives of a schema
+// another sends is a mirror of it: copy what must last into a table this
+// side owns (docs/principles.md).
+//
+// No foreign key, trigger or stated view of a schema may reach a table
+// outside it, sqlpipe's own included. A transaction that spans schemas
+// arrives in parts: facts that must arrive together belong in one schema.
+
+/// This database's part in a named schema.
+struct SchemaRole {
+    /// This database defines the schema. Its Replicas of it never adopt
+    /// another's definition.
+    bool defines = false;
+    /// This database writes rows of the schema that others receive. When it
+    /// follows the definition, a column the definition drops may hold the
+    /// only copy of what it wrote: those values are set aside in
+    /// _sqlpipe_kept (tbl, key, col, value, definition), and a migration
+    /// its rows are in the way of is refused, not cleared.
+    bool sends = false;
+    /// The origin of the rows this database writes, when the schema's
+    /// tables are partitioned (see Origin); empty: every row is its own.
+    std::string part;
+};
+
+/// Migrate named schema `schema` to the objects `sql` creates (tables,
+/// their indexes and triggers, views), in one transaction: the tables, the
+/// values set aside, the membership. It all happens or none does. The
+/// schema's other tables stay as they are, out of every schema; tables of
+/// other schemas and of `main` are never touched, and a table of another
+/// schema is refused. After it, every table comes out as stated, nothing
+/// reaches outside the schema, and foreign keys that were enforced hold.
+/// A follower that only receives (`role` neither defines nor sends) whose
+/// rows are in the way of the migration (a UNIQUE index they break) has them
+/// cleared in the same transaction, to be fetched again. Throws
+/// Error(SchemaMismatch) naming why, with nothing changed. On a schema
+/// whose rows a sender sends, a Replica with ReplicaConfig::schema does this
+/// itself under SchemaPolicy::Adopt.
+void migrate_schema(sqlite3* db, const std::string& schema, const std::string& sql,
+                    const SchemaRole& role, const LogCallback& on_log = nullptr);
+
+/// The definer's change of its schema: migrate_schema with
+/// `SchemaRole{.defines = true}`. Also how a schema is first declared over
+/// tables the application already has (the same SQL changes nothing but
+/// the membership). Its own Masters of the schema carry the new tables at
+/// their next flush, and their replicas are made to compare.
+void define(sqlite3* db, const std::string& schema, const std::string& sql,
+            const LogCallback& on_log = nullptr);
+
+/// The tables and stated views of named schema `schema` on this database.
+std::set<std::string> schema_tables(sqlite3* db, const std::string& schema);
+
+/// The definition of named schema `schema` as this database has it: its
+/// tables with their indexes and triggers, and its stated views. What a
+/// follower migrates to.
+std::string schema_sql(sqlite3* db, const std::string& schema);
+
 struct MasterConfig {
+    /// The named schema this channel sends (see migrate_schema): its
+    /// tables, whatever they are now. Empty: no named schema, as before.
+    /// Not with a table_filter. SQLite engine only.
+    std::string schema;
+
     /// If set, only track these tables. nullopt = track all.
     /// An empty set means track nothing. A name matches a table as SQLite
     /// matches it, whatever the case of its ASCII letters; that holds for
@@ -1503,6 +1571,19 @@ private:
 namespace sqlpipe {
 
 struct ReplicaConfig {
+    /// The named schema this channel receives (see migrate_schema): its
+    /// tables, whatever they are now. Empty: no named schema, as before.
+    /// Not with a table_filter. Under SchemaPolicy::Adopt the sender's
+    /// definition is taken up by migrate_schema with schema_role, which
+    /// changes the schema's tables only; a migration that fails is tried
+    /// once for each definition the sender states, and again when the
+    /// Replica is made again. A database that defines the schema never
+    /// adopts. SQLite engine only.
+    std::string schema;
+
+    /// This database's part in `schema`.
+    SchemaRole schema_role;
+
     /// Called when a conflict occurs during changeset application.
     /// Default (nullptr): ConflictAction::Abort.
     ConflictCallback on_conflict = nullptr;

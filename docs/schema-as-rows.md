@@ -361,9 +361,40 @@ acceptance of each step is in `bullseye.yaml` (T155.1 to T155.5).
    2 needs its own rows for that. No record means nobody knows. sqlift's own
    record (`_sqlift_state`) covers the whole file. It still guards `Database`
    opened with a schema, and no longer decides an adoption.
-2. **Named schemas, locally.** No wire change. Section 4: membership, the
-   orthogonality check, policy, channels and caches per schema, `define`, one
-   migration transaction.
+2. **Named schemas, locally. Built** (`tests/test_named_schemas.cpp`). No
+   wire change. Section 4: membership, the orthogonality check, policy,
+   channels and caches per schema, `define`, one migration transaction.
+
+   **What it is.** `_sqlpipe_member (tbl, schema)` says which schema each
+   table and view is in; `''` is no schema. `MasterConfig::schema` and
+   `ReplicaConfig::schema` name a channel's schema instead of a
+   `table_filter`, and the channel follows the members as they change.
+   `migrate_schema(db, name, sql, role)` takes a schema to a definition in one
+   transaction (`define` is it with `defines`): the definition is built in a
+   scratch database, migrated by sqlift, each table checked against it, then
+   checked for reaching outside the schema (foreign keys, and everything the
+   authorizer sees a trigger or view touch), with `PRAGMA foreign_key_check`
+   last. A refusal names the table and leaves the file as it was. A follower
+   that sends first copies the values of columns that go into
+   `_sqlpipe_kept (tbl, key, col, value, definition)` (its own rows' only, by
+   the origin column, when it has one); one that only receives clears rows in
+   the way and fetches them again. A follower tries a definition once: a
+   refusal is held until the definition, or its own schema, changes. A table
+   that leaves a definition stays, with its rows, in no schema; the
+   `main`-less tracked set skips every table listed in `_sqlpipe_member`, so
+   it does not fall into the default channel.
+
+   **Costs.** DDL on one schema leaves another schema's bucket cache whole
+   (`BucketCache::sync` asks `SchemaWatch::Seen::touched` with the channel's
+   tables). Where step 1's mark cannot vouch for a change (a table dropped and
+   made again alike), every cache drops, as before.
+
+   **Not in step 2.** A view, or a change to indexes only, does not reach a
+   follower on protocol 9 (the v0.42 fingerprint does not see either, and
+   views do not travel); `Peer` and the Postgres engine refuse a schema; the C,
+   Go, Swift and Wasm bindings do not have the new calls; members changed by
+   raw SQL on the connection of a running channel are not seen until it is
+   remade; scoped bucket caches still drop on any schema change.
 3. **System tables, parameters and `sqlpipe_param`, locally.** No wire change:
    the tables are written and can be queried, but do not travel.
 4. **Protocol 10. Breaks the wire.** Sections 1 to 3. Any other wire change

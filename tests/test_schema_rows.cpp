@@ -33,7 +33,9 @@ namespace sqlpipe::detail {
 bool auto_migrate_schema(sqlite3* db, const std::string& remote_schema_sql,
                          const std::set<std::string>* filter,
                          const LogCallback& on_log, bool tables_only = false,
-                         const std::set<std::string>& shared = {});
+                         const std::set<std::string>& shared = {},
+                         const std::set<std::string>* stated_views = nullptr,
+                         bool definer = false);
 std::uint64_t hash_values(const std::vector<Value>& values);
 }
 
@@ -669,9 +671,10 @@ TEST_CASE("system channel: a replica of some schemas keeps syncing when the mast
     CHECK(hub.out["a"].master->current_seq() == seq + 1);
 }
 
-TEST_CASE("system channel: today, another schema's change costs a full rescan of this one") {
-    // PRAGMA schema_version is the whole file's, and the bucket cache is
-    // dropped when it moves. Independent in outcome, not yet in cost.
+TEST_CASE("system channel: another schema's change costs this one no rescan") {
+    // PRAGMA schema_version is the whole file's. Since T155.2 the bucket
+    // cache of a channel with a filter is kept when SchemaMark shows the
+    // change left its tables alone: independent in cost, as in outcome.
     DB m, r;
     m.exec(kTwoSchemas);
     Node hub(m, "hub", "pad", {"a", "b"}, {});
@@ -688,7 +691,7 @@ TEST_CASE("system channel: today, another schema's change costs a full rescan of
     m.exec("ALTER TABLE b_notes ADD COLUMN more TEXT");
     link.connect();
     link.run();
-    CHECK(hub.out["a"].master->hash_stats().full_scans == before + 1);
+    CHECK(hub.out["a"].master->hash_stats().full_scans == before);
 }
 
 TEST_CASE("system channel: each side writes a schema and states its own") {

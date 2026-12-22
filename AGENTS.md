@@ -29,7 +29,7 @@ new header, doc or example gets the pointer in the same commit.
 
 ```sh
 make gate   # owner oracle: see "Tests" below for its stages
-cv test-sanitize  # the C++ suite under ASan + UBSan
+cv test-sanitize  # the C++ suite under ASan + UBSan, in parallel parts (scripts/test-sanitize.py)
 cv test     # C++ doctest suite (tests/test_*.cpp)
 cv wasm     # Wasm module (requires emscripten)
 cv clean    # remove build/
@@ -420,6 +420,29 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   changed. Any other table is the application's and never counts. A plan
   names the application's views and its triggers elsewhere on both sides,
   so sqlift leaves them as they are.
+- **Named schemas** (T155.2; docs/schema-as-rows.md section 4). A
+  database's tables may belong to named schemas, listed in `_sqlpipe_member
+  (tbl, schema)` (tables and stated views; `''` is a table that left its
+  schema). A channel with `MasterConfig::schema` or `ReplicaConfig::schema`
+  carries that schema's members as its table filter, read again when a
+  migration on its connection or another connection's commit may have
+  changed them (`detail::Membership`); with no filter at all a channel
+  carries `main`, the tables listed nowhere (`get_tracked_tables`). A Master
+  whose members change closes its capture under the old tables and the next
+  flush finds the schema changed; a Replica keeps the members it last
+  compared beside its sequence (`<seq_key>_members`) and is dirty when they
+  differ. `migrate_schema` / `define` (`detail::migrate_named_schema`) is the
+  one migration, used by the definer and by a Replica that adopts: one
+  transaction for the tables, the values a sending follower's dropped
+  columns held (`_sqlpipe_kept`) and the membership; checked as stated
+  (`table_hash`) and for what it reaches outside the schema
+  (`detail::schema_strays`, an authorizer over a read, an insert, a delete
+  and an update of every writable column of each table and stated view).
+  A failed adoption is remembered by the two fingerprints and not tried again
+  until one changes or the Replica is made again. Bucket hashes kept for a
+  filtered channel survive a schema change that SchemaMark shows left its
+  tables alone (`BucketCache::sync`). No wire change: protocol 9 carries no
+  views and no index-only change (its fingerprint does not see one).
 - **Schema changes on a receiver.** The sequence stored here knows nothing of
   a table dropped and made again here. A Replica keeps the `SchemaMark` it
   last saw beside its sequence (`<seq_key>_schema`), so a change made while it
@@ -663,6 +686,7 @@ Add new tests to the file matching the component:
 - `test_confirming_review.cpp` — faults the two confirming reviews found in it (Gemini, then Astra, 2026-12-14): rounds and replays per gap, the bounded hold buffer and what it sheds, names in any case (compared, counted and merged), generated columns, local foreign keys, the foreign boundary, ownership patterns
 - `test_schema_change.cpp` — schema changes under a running Master and Replica (T155.1): 21 kinds of change against what was captured, between flushes, mid-round, across restarts, by another connection, under every kind of Master; the same on the receiver's side, open or closed; and adopting more than once beside the application's own tables
 - `test_schema_review.cpp` — faults the review of that work found (T155.1): rounds dropped, scopes changed and Peers reset from inside a callback; a schema counter set back, by this connection, another or while closed; what an adoption's rebuild must leave alone; and that an ordinary write reads no catalogue entries
+- `test_named_schemas.cpp` — named schemas on one database (T155.2): a mismatch, a failed migration, a refused row or DDL in one schema leaves another Live with no row rehashed; migration as one transaction; what a schema may not reach; a table leaving its definition; clearing a follower that only receives, holding one that sends, and trying a failed definition once; values a sender's dropped column held, set aside; a hub that drops a column takes a pad's offline edit and delete; a table that joins a receiver's schema with no DDL is compared, not trusted
 - `test_third_review.cpp` — faults the third confirming review found (Astra, 2026-12-14), each from the reviewer's reproduction: collations and affinities in subscriptions, generated columns, comparisons carried across joins, names that only look reserved, a scoped replica's subscriptions, sqlift's entry points with memory gone
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
 - `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs
@@ -714,7 +738,7 @@ session machines through `cv tlc`. The `tlc` rule's eight-CPU reservation
 also sets the TLC worker count and JVM processor count. The gate then
 runs `cv test` with live Postgres;
 the recorded C++ steps and runs against the TLA+ models (`scripts/check-traces.sh`);
-`cv test-sanitize` (ASan + UBSan); the loopback example; a 60-second
+`cv test-sanitize` (ASan + UBSan; the slow allocation-fault oracles each in a process of their own, and the script checks the parts add up to the suite); the loopback example; a 60-second
 fuzz smoke; the fault suite; Go tests, again with `-race`, and the live
 Postgres binding; `govulncheck`; Swift tests and the Swift package check; Wasm with the
 TypeScript smoke and the npm package check; and `cv test` plus Go tests on Ubuntu in Docker,
