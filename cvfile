@@ -149,9 +149,10 @@ san_test_objs = $[patsubst %.cpp,build/san/%.o,$test_srcs]
 san_dp_objs = $[patsubst %,build/san/deepparser/%.o,$dp_srcs]
 
 # An impossible allocation must come back as null, as it does without ASan,
-# so the code under test can report it.
+# so the code under test can report it. The slow allocation-fault oracles run
+# in parallel, each in its own process; the script checks no case is lost.
 !test-sanitize: build/san/sqlpipe_tests
-    ASAN_OPTIONS=allocator_may_return_null=1 ./$input
+    python3 scripts/test-sanitize.py ./$input
 
 build/san/sqlpipe_tests: $san_test_objs build/san/sqlpipe.o build/san/sqlite3.o build/san/lz4.o $san_dp_objs
     $cxx $cxxflags $san_flags -o $target $inputs $pq_libs
