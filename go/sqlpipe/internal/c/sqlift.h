@@ -124,6 +124,16 @@ void sqlift_db_close(sqlift_db* db);
 // Execute SQL with no result. Returns 0 on success, non-zero on error.
 int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg);
 
+// Open an empty in-memory SQLite database fit to run SQL nobody here wrote
+// (a schema from elsewhere, an expression to evaluate): it cannot attach a
+// file (so neither ATTACH nor VACUUM INTO writes one), use a pragma beyond the
+// catalogue and the foreign-key and trigger settings, load an extension,
+// create or write anything outside main, or run without end. Defensive mode
+// is on and the schema is not trusted. sqlift_parse runs DDL in one. Returns
+// NULL on failure with err_msg set (free with sqlift_free); close the handle
+// with sqlite3_close.
+sqlite3* sqlift_open_scratch(char** err_msg);
+
 // Parse DDL into a schema. Returns JSON string (caller frees with sqlift_free).
 // On error, returns NULL and sets err_type + err_msg.
 char* sqlift_parse(const char* ddl, int* err_type, char** err_msg);

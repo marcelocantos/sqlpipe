@@ -716,12 +716,19 @@ A schema is a named set of tables and views, recorded in `_sqlpipe_member`.
 or throws `SchemaMismatch` naming the table and changes nothing. It refuses
 what reaches outside the schema: a foreign key, or a trigger or view that
 reads or writes another table. A channel names its schema instead of a filter:
-`MasterConfig{.schema = "notes"}`, `ReplicaConfig{.schema = "notes",
-.schema_policy = SchemaPolicy::Adopt, .schema_role = {.sends = true}}`.
+`MasterConfig{.schema = "notes"}`, `ReplicaConfig{.schema_policy =
+SchemaPolicy::Adopt, .schema = "notes", .schema_role = {.sends = true}}`
+(`schema` and `schema_role` come last in each config).
 Each schema is its own channel, so a mismatch, refusal or DDL in one leaves
 the others Live. A follower that sends keeps the values of a column the
 definer drops in `_sqlpipe_kept`; one that only receives clears and fetches
 again. Views and index-only changes do not reach followers yet (protocol 10).
+A definition, or a sender's schema text, runs first in a sandboxed scratch
+database: it cannot attach or write a file, use most pragmas, load an
+extension or run without end. sqlpipe sets an authorizer of its own for a
+moment to learn what a statement reaches; set yours with
+`sqlpipe::set_authorizer(db, fn, arg)`, not `sqlite3_set_authorizer`, or it
+is lost (SQLite cannot hand one back).
 
 ## Gotchas
 

@@ -1533,6 +1533,23 @@ StmtGuard catalogue(sqlite3* db, const char* pragma, const std::string* of = nul
     return prepare(db, sql.c_str());
 }
 
+/// A scratch database for SQL sqlpipe did not write: a definition, a
+/// remote schema, a column's DEFAULT. It cannot attach or write a file, use
+/// most pragmas, load an extension or run without end (sqlift_open_scratch).
+/// Every scratch database that runs such text is one of these.
+using Scratch = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
+
+Scratch open_scratch() {
+    char* err = nullptr;
+    sqlite3* db = sqlift_open_scratch(&err);
+    if (!db) {
+        const std::string why = err ? err : "out of memory";
+        sqlift_free(err);
+        throw Error(ErrorCode::SqliteError, "cannot open a scratch database: " + why);
+    }
+    return Scratch(db, sqlite3_close);
+}
+
 /// Whether a main table's primary key has an index of its own (which a
 /// plain INTEGER PRIMARY KEY, the rowid, has not).
 bool has_key_index(sqlite3* db, const std::string& table) {
@@ -7249,10 +7266,8 @@ private:
     /// calls a function only the application's connection has, say).
     static std::optional<Value> default_value(const TableColumn& c, bool strict) {
         if (c.fallback.empty()) return Value{};
-        sqlite3* raw = nullptr;
-        const int opened = sqlite3_open(":memory:", &raw);
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> scratch(raw, sqlite3_close);
-        if (opened != SQLITE_OK) throw Error(ErrorCode::SqliteError, "cannot open :memory:");
+        auto scratch = open_scratch();
+        sqlite3* raw = scratch.get();
         // ANY keeps what it is given in a STRICT table, and is NUMERIC in any
         // other. Quoted, a type still says the same of what it stores.
         const bool any = c.type.empty() || (strict && fold_name(c.type) == "any");
@@ -7592,6 +7607,12 @@ struct ConnectionChannels {
     std::vector<OriginWatcher*> watchers;
     /// Moves whenever a named schema's membership changes on the connection.
     std::uint64_t membership = 0;
+    /// The application's authorizer, as given to sqlpipe::set_authorizer:
+    /// what sqlpipe puts back after it sets one of its own for a moment.
+    /// SQLite has no way to read one back.
+    using Authorizer = int (*)(void*, int, const char*, const char*, const char*, const char*);
+    Authorizer authorizer = nullptr;
+    void*      authorizer_arg = nullptr;
 };
 
 using ChannelsPtr = std::shared_ptr<ConnectionChannels>;
@@ -7626,6 +7647,33 @@ ChannelsPtr channels_of(sqlite3* db) {
     }
     return made;
 }
+
+/// An authorizer of sqlpipe's on the connection for as long as this lives
+/// (to learn what a statement reaches as it is prepared); then the
+/// application's again, as given to set_authorizer, or none.
+class LentAuthorizer {
+public:
+    LentAuthorizer(sqlite3* db, ConnectionChannels::Authorizer fn, void* arg) : db_(db) {
+        sqlite3_set_authorizer(db, fn, arg);
+    }
+    ~LentAuthorizer() {
+        ConnectionChannels::Authorizer fn = nullptr;
+        void* arg = nullptr;
+        {
+            std::lock_guard lock(channels_mutex());
+            if (auto ch = find_channels(db_)) {
+                fn = ch->authorizer;
+                arg = ch->authorizer_arg;
+            }
+        }
+        sqlite3_set_authorizer(db_, fn, arg);
+    }
+    LentAuthorizer(const LentAuthorizer&) = delete;
+    LentAuthorizer& operator=(const LentAuthorizer&) = delete;
+
+private:
+    sqlite3* db_;
+};
 
 /// The connection's commit hook while any auto-flushing Master is on it.
 /// It stays installed after the last one goes (it then does nothing), so
@@ -8002,6 +8050,10 @@ std::string members_text(const std::set<std::string>& members) {
 
 /// A channel's view of its schema's members, read again only when they may
 /// have changed: by a migration on this connection, or a commit by another.
+/// What was read inside a transaction is not yet what is: the caller may
+/// roll it back, and neither the count of migrations nor data_version (which
+/// this connection's own writes leave alone) would say so. Such a read is
+/// read again the next time.
 class Membership {
 public:
     /// The members now, if they may differ from what was last returned.
@@ -8010,16 +8062,20 @@ public:
         auto stmt = prepare(db, "PRAGMA data_version");
         if (!step_row(stmt.get())) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
         const auto data = sqlite3_column_int64(stmt.get(), 0);
-        if (read_ && generation == generation_ && data == data_) return std::nullopt;
+        if (read_ && !uncommitted_ && generation == generation_ && data == data_) {
+            return std::nullopt;
+        }
         auto now = schema_members(db, schema);
         generation_ = generation;
         data_ = data;
         read_ = true;
+        uncommitted_ = sqlite3_get_autocommit(db) == 0;
         return now;
     }
 
 private:
     bool          read_ = false;
+    bool          uncommitted_ = false;
     std::uint64_t generation_ = 0;
     std::int64_t  data_ = 0;
 };
@@ -8070,19 +8126,24 @@ std::vector<std::string> schema_strays(sqlite3* db, const std::set<std::string>&
             }
         }
     }
+    // A table is named as SQLite places it: one of another database (a
+    // temporary table, an attached database's) is outside the schema even
+    // when its name is a member's.
     struct Reach {
-        sqlite3* db;
-        NameSet  names;
-        ~Reach() { sqlite3_set_authorizer(db, nullptr, nullptr); }
+        NameSet names;
     };
     auto check = [&](const std::string& object, bool view) {
-        Reach reach{db, {}};
-        sqlite3_set_authorizer(db, [](void* ctx, int action, const char* table, const char*,
-                                      const char*, const char*) noexcept -> int {
+        Reach reach;
+        LentAuthorizer lent(db, [](void* ctx, int action, const char* table, const char*,
+                                   const char* database, const char*) noexcept -> int {
             if (table && (action == SQLITE_READ || action == SQLITE_INSERT ||
                           action == SQLITE_UPDATE || action == SQLITE_DELETE)) {
                 try {
-                    static_cast<Reach*>(ctx)->names.insert(table);
+                    // SQLite names no database for a table read for its
+                    // rows alone (count(*)): that one is taken as named.
+                    const bool main = !database || same_name(database, "main");
+                    static_cast<Reach*>(ctx)->names.insert(
+                        main ? std::string(table) : std::string(database) + "." + table);
                 } catch (...) {
                     return SQLITE_DENY;
                 }
@@ -8111,6 +8172,62 @@ std::vector<std::string> schema_strays(sqlite3* db, const std::set<std::string>&
     return out;
 }
 
+/// Empty `tables` so a follower that only receives can fetch the rows
+/// again, as an apply writes: no trigger of the application's runs, and no
+/// foreign key acts on another table. Inside the caller's transaction
+/// foreign keys cannot be turned off, so with them on the children go
+/// before their parents, and a table outside the set that refers to one in
+/// it is a reason not to clear (its rows would cascade, or the delete
+/// fail). Returns why it did not clear, or empty.
+std::string clear_for_refetch(sqlite3* db, const std::set<std::string>& tables, bool nested) {
+    std::vector<std::string> present;
+    for (const auto& t : tables) {
+        if (table_exists(db, t)) present.push_back(t);
+    }
+    bool enforced = false;
+    if (nested) {
+        auto stmt = prepare(db, "PRAGMA foreign_keys");
+        enforced = step_row(stmt.get()) && sqlite3_column_int(stmt.get(), 0) != 0;
+    }
+    if (enforced) {
+        const NameSet clearing = name_set(tables);
+        auto all = prepare(db, "SELECT name FROM main.sqlite_schema WHERE type = 'table'");
+        std::vector<std::string> others;
+        while (step_row(all.get())) {
+            std::string name = reinterpret_cast<const char*>(sqlite3_column_text(all.get(), 0));
+            if (!clearing.contains(name) && !reserved_table(name)) others.push_back(std::move(name));
+        }
+        for (const auto& o : others) {
+            for (const auto& fk : foreign_keys(db, o)) {
+                if (clearing.contains(fk.parent)) {
+                    return "table '" + o + "', outside it, refers to '" + fk.parent +
+                           "', and foreign keys are on in the caller's transaction";
+                }
+            }
+        }
+        // Children first: a parent is cleared once nothing else in the set
+        // that refers to it is left. A cycle goes in the order it is in.
+        std::vector<std::string> ordered;
+        while (!present.empty()) {
+            auto ready = std::ranges::find_if(present, [&](const std::string& t) {
+                return std::ranges::none_of(present, [&](const std::string& c) {
+                    if (same_name(c, t)) return false;
+                    return std::ranges::any_of(foreign_keys(db, c), [&](const auto& fk) {
+                        return same_name(fk.parent, t); });
+                });
+            });
+            if (ready == present.end()) ready = present.begin();
+            ordered.push_back(*ready);
+            present.erase(ready);
+        }
+        present = std::move(ordered);
+    }
+    ChannelWrite writing(db);
+    IgnoreTriggerWrites ignore_triggers(db);
+    for (const auto& t : present) exec(db, ("DELETE FROM main." + quote_ident(t)).c_str());
+    return {};
+}
+
 /// Migrate named schema `schema` to what `sql` makes (see migrate_schema).
 /// Returns why it could not, with nothing changed, or empty.
 std::string migrate_named_schema(sqlite3* db, const std::string& schema, const std::string& sql,
@@ -8124,17 +8241,9 @@ std::string migrate_named_schema(sqlite3* db, const std::string& schema, const s
         return refuse("a named schema needs a name, and not 'main' (the tables in no schema)");
     }
 
-    // The definition, made by itself.
-    sqlite3* raw = nullptr;
-    if (sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                        nullptr) != SQLITE_OK) {
-        sqlite3_close(raw);
-        throw Error(ErrorCode::SqliteError, "cannot open a scratch database");
-    }
-    struct Close {
-        sqlite3* db;
-        ~Close() { sqlite3_close(db); }
-    } close_scratch{raw};
+    // The definition, made by itself, where it can reach nothing else.
+    auto scratch = open_scratch();
+    sqlite3* raw = scratch.get();
     {
         char* err = nullptr;
         if (sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, &err) != SQLITE_OK) {
@@ -8254,8 +8363,8 @@ std::string migrate_named_schema(sqlite3* db, const std::string& schema, const s
                                             &views, role.defines);
         if (!migrated && !role.defines && !role.sends) {
             exec(db, "ROLLBACK TO sqlpipe_take_up");
-            for (const auto& t : tables) {
-                if (table_exists(db, t)) exec(db, ("DELETE FROM main." + quote_ident(t)).c_str());
+            if (auto why_not = clear_for_refetch(db, tables, !own); !why_not.empty()) {
+                return refuse(failed + "; and the rows here cannot be cleared: " + why_not);
             }
             const auto before = failed;
             failed.clear();
@@ -8342,6 +8451,18 @@ void migrate_schema(sqlite3* db, const std::string& schema, const std::string& s
 void define(sqlite3* db, const std::string& schema, const std::string& sql,
             const LogCallback& on_log) {
     migrate_schema(db, schema, sql, SchemaRole{.defines = true}, on_log);
+}
+
+void set_authorizer(sqlite3* db,
+                    int (*authorizer)(void*, int, const char*, const char*, const char*, const char*),
+                    void* arg) {
+    {
+        std::lock_guard lock(detail::channels_mutex());
+        auto ch = detail::channels_of(db);
+        ch->authorizer = authorizer;
+        ch->authorizer_arg = arg;
+    }
+    sqlite3_set_authorizer(db, authorizer, arg);
 }
 
 std::set<std::string> schema_tables(sqlite3* db, const std::string& schema) {
@@ -11992,12 +12113,10 @@ constexpr const char* kNotMainColumn = "?";
 QueryReads query_reads(sqlite3* db, const std::string& sql) {
     QueryReads reads;
     struct Authorizer {
-        sqlite3* db;
         QueryReads& reads;
         std::exception_ptr failure;
-        ~Authorizer() { sqlite3_set_authorizer(db, nullptr, nullptr); }
-    } authorizer{db, reads, {}};
-    sqlite3_set_authorizer(db, [](void* ctx, int action,
+    } authorizer{reads, {}};
+    LentAuthorizer lent(db, [](void* ctx, int action,
             const char* table, const char* column, const char* database,
             const char*) noexcept -> int {
         auto& auth = *static_cast<Authorizer*>(ctx);
@@ -16499,11 +16618,15 @@ struct Replica::Impl {
         }
         refresh_membership();
         if (!m.remote_schema_version.empty() && m.remote_schema_version != schema_now()) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Error,
-                        "schema '{}': took up the sender's definition, and the schemas "
-                        "still differ (replica={}, master={})", config.schema,
-                        detail::fingerprint_hex(schema_now()),
-                        detail::fingerprint_hex(m.remote_schema_version));
+            // Held as a failure is: migrating again to the same definition
+            // gives the same schema, so it waits for either side to change.
+            tried_why = "took up the sender's definition, and the schemas still differ "
+                        "(replica=" + detail::fingerprint_hex(schema_now()) +
+                        ", master=" + detail::fingerprint_hex(m.remote_schema_version) + ")";
+            tried_definition = detail::fingerprint_hex(m.remote_schema_version) + "|" +
+                               detail::fingerprint_hex(schema_now());
+            SQLPIPE_LOG(config.on_log, LogLevel::Error, "schema '{}': {}", config.schema,
+                        tried_why);
             return false;
         }
         return true;
@@ -19787,6 +19910,10 @@ public:
     explicit Database(sqlite3* borrowed);
     ~Database();
 
+    // An empty in-memory database to run SQL nobody here wrote: see
+    // sqlift_open_scratch.
+    static Database scratch();
+
     Database(Database&& other) noexcept;
     Database& operator=(Database&& other) noexcept;
     Database(const Database&) = delete;
@@ -19798,9 +19925,18 @@ public:
     void exec(const std::string& sql);
 
 private:
+    Database(sqlite3* owned, bool owns) : db_(owned), owns_(owns) {}
+
     sqlite3* db_ = nullptr;
     bool owns_ = true;
 };
+
+// An empty in-memory database that can run SQL nobody here wrote: no ATTACH
+// or DETACH (so no VACUUM INTO), no pragma but a short list, no extension
+// loading, no object or write outside main, defensive mode, a schema that is
+// not trusted to call functions with side effects, and a bound on how much it
+// runs. Null on failure, with why. The caller closes it.
+sqlite3* open_scratch(std::string& why) noexcept;
 
 // RAII wrapper for sqlite3_stmt*.
 class Statement {
@@ -20154,6 +20290,123 @@ void Database::exec(const std::string& sql) {
         sqlite3_free(errmsg);
         throw Error("sqlite3_exec: " + msg);
     }
+}
+
+// --- Scratch databases ---
+
+namespace {
+
+// The pragmas SQL run in a scratch database may use: the catalogue, read,
+// and the settings of the connection's own foreign keys and triggers.
+// Anything else (temp_store_directory, which is the whole process's;
+// journal_mode; writable_schema; mmap_size) it may not.
+bool scratch_pragma(const char* name) {
+    static constexpr const char* kAllowed[] = {
+        "application_id", "collation_list", "data_version", "database_list",
+        "defer_foreign_keys", "encoding", "foreign_key_check", "foreign_key_list",
+        "foreign_keys", "function_list", "index_info", "index_list", "index_xinfo",
+        "legacy_alter_table", "module_list", "recursive_triggers", "schema_version",
+        "table_info", "table_list", "table_xinfo", "user_version",
+    };
+    if (!name) return false;
+    for (const char* allowed : kAllowed) {
+        if (sqlite3_stricmp(name, allowed) == 0) return true;
+    }
+    return false;
+}
+
+bool in_main(const char* database) {
+    return database && sqlite3_stricmp(database, "main") == 0;
+}
+
+int scratch_authorizer(void*, int action, const char* a, const char* b,
+                       const char* database, const char*) {
+    switch (action) {
+    case SQLITE_ATTACH:   // and so VACUUM INTO, which attaches its file
+    case SQLITE_DETACH:
+    case SQLITE_CREATE_TEMP_INDEX:
+    case SQLITE_CREATE_TEMP_TABLE:
+    case SQLITE_CREATE_TEMP_TRIGGER:
+    case SQLITE_CREATE_TEMP_VIEW:
+    case SQLITE_DROP_TEMP_INDEX:
+    case SQLITE_DROP_TEMP_TABLE:
+    case SQLITE_DROP_TEMP_TRIGGER:
+    case SQLITE_DROP_TEMP_VIEW:
+        return SQLITE_DENY;
+    case SQLITE_PRAGMA:
+        // A pragma names its database only when it is qualified.
+        return scratch_pragma(a) && (!database || in_main(database)) ? SQLITE_OK : SQLITE_DENY;
+    case SQLITE_FUNCTION:
+        return b && sqlite3_stricmp(b, "load_extension") == 0 ? SQLITE_DENY : SQLITE_OK;
+    case SQLITE_INSERT:
+    case SQLITE_UPDATE:
+    case SQLITE_DELETE:
+    case SQLITE_CREATE_TABLE:
+    case SQLITE_CREATE_INDEX:
+    case SQLITE_CREATE_TRIGGER:
+    case SQLITE_CREATE_VIEW:
+    case SQLITE_CREATE_VTABLE:
+    case SQLITE_DROP_TABLE:
+    case SQLITE_DROP_INDEX:
+    case SQLITE_DROP_TRIGGER:
+    case SQLITE_DROP_VIEW:
+    case SQLITE_DROP_VTABLE:
+        return in_main(database) ? SQLITE_OK : SQLITE_DENY;
+    case SQLITE_ALTER_TABLE:  // names its database first
+        return in_main(a) ? SQLITE_OK : SQLITE_DENY;
+    default:
+        return SQLITE_OK;
+    }
+}
+
+// How much a scratch database may run, counted in groups of virtual machine
+// instructions: far more than any schema needs, and an end to a query that
+// would never finish (a recursive CTE without a limit).
+constexpr int kScratchStepGroup = 1000;
+constexpr long kScratchStepGroups = 100000;
+constexpr const char* kScratchBudget = "sqlift_scratch_budget";
+
+int scratch_progress(void* budget) {
+    return --*static_cast<long*>(budget) < 0 ? 1 : 0;
+}
+
+}  // namespace
+
+sqlite3* open_scratch(std::string& why) noexcept {
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                        SQLITE_OPEN_MEMORY, nullptr) != SQLITE_OK) {
+        why = db ? sqlite3_errmsg(db) : "out of memory";
+        sqlite3_close(db);
+        return nullptr;
+    }
+    auto* budget = static_cast<long*>(sqlite3_malloc(sizeof(long)));
+    int rc = budget ? SQLITE_OK : SQLITE_NOMEM;
+    if (budget) {
+        *budget = kScratchStepGroups;
+        rc = sqlite3_set_clientdata(db, kScratchBudget, budget, sqlite3_free);
+    }
+    if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+    // Off by default. A build without extension loading refuses the call,
+    // and has nothing to turn off.
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
+    if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(db, scratch_authorizer, nullptr);
+    if (rc != SQLITE_OK) {
+        why = std::string("cannot set up a scratch database: ") + sqlite3_errstr(rc);
+        sqlite3_close(db);
+        return nullptr;
+    }
+    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    sqlite3_progress_handler(db, kScratchStepGroup, scratch_progress, budget);
+    return db;
+}
+
+Database Database::scratch() {
+    std::string why;
+    sqlite3* db = open_scratch(why);
+    if (!db) throw Error(why);
+    return Database(db, true);
 }
 
 // --- Statement ---
@@ -20986,7 +21239,7 @@ Schema extract(sqlite3* db) {
 
 
 Schema parse(const std::string& sql) {
-    Database db(":memory:");
+    auto db = Database::scratch();
 
     try {
         db.exec(sql);
@@ -21051,11 +21304,12 @@ bool is_literal_default(const std::string& text) {
 // application's, and nobody can say what that returns.
 bool same_everywhere(const std::string& expr) {
     if (expr.empty() || is_literal_default(expr)) return true;
-    sqlite3* scratch = nullptr;
     const std::string sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, x AS (" + expr + "));"
                             "INSERT INTO t (id) VALUES (1);"
                             "CREATE TABLE seen AS SELECT x FROM t";
-    const bool same = sqlite3_open(":memory:", &scratch) == SQLITE_OK &&
+    std::string why;
+    sqlite3* scratch = open_scratch(why);
+    const bool same = scratch &&
                       sqlite3_exec(scratch, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
     sqlite3_close(scratch);
     return same;
@@ -23658,6 +23912,19 @@ int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg) {
     } catch (...) {
         if (err_msg) *err_msg = sqlift_dup_str(kUnknownException);
         return 1;
+    }
+}
+
+sqlite3* sqlift_open_scratch(char** err_msg) {
+    if (err_msg) *err_msg = nullptr;
+    try {
+        std::string why;
+        sqlite3* db = sqlift::open_scratch(why);
+        if (!db && err_msg) *err_msg = sqlift_dup_str(why);
+        return db;
+    } catch (...) {
+        if (err_msg) *err_msg = sqlift_dup_str("sqlift_open_scratch: out of memory");
+        return nullptr;
     }
 }
 

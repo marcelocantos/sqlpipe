@@ -143,6 +143,7 @@ char* sqlift_parse_on(sqlift_db* db, const char* ddl,
                       int* err_type, char** err_msg);
 void sqlift_db_close(sqlift_db* db);
 int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg);
+sqlite3* sqlift_open_scratch(char** err_msg);
 char* sqlift_parse(const char* ddl, int* err_type, char** err_msg);
 char* sqlift_extract(sqlift_db* db, int* err_type, char** err_msg);
 char* sqlift_diff(const char* current_json, const char* desired_json,
@@ -1322,6 +1323,18 @@ void migrate_schema(sqlite3* db, const std::string& schema, const std::string& s
 void define(sqlite3* db, const std::string& schema, const std::string& sql,
             const LogCallback& on_log = nullptr);
 
+/// Set the connection's authorizer (sqlite3_set_authorizer), and tell
+/// sqlpipe it is the one to keep. To learn what a statement reaches,
+/// sqlpipe sets an authorizer of its own while it prepares one (a query a
+/// subscription watches, a schema's triggers and views when it is
+/// migrated), and SQLite has no way to read back the one it replaces: what
+/// it puts back afterwards is the one set here, or none. An application
+/// that sets one with sqlite3_set_authorizer directly on a connection
+/// sqlpipe uses loses it at the first such moment. Null clears it.
+void set_authorizer(sqlite3* db,
+                    int (*authorizer)(void*, int, const char*, const char*, const char*, const char*),
+                    void* arg);
+
 /// The tables and stated views of named schema `schema` on this database.
 std::set<std::string> schema_tables(sqlite3* db, const std::string& schema);
 
@@ -1331,11 +1344,6 @@ std::set<std::string> schema_tables(sqlite3* db, const std::string& schema);
 std::string schema_sql(sqlite3* db, const std::string& schema);
 
 struct MasterConfig {
-    /// The named schema this channel sends (see migrate_schema): its
-    /// tables, whatever they are now. Empty: no named schema, as before.
-    /// Not with a table_filter. SQLite engine only.
-    std::string schema;
-
     /// If set, only track these tables. nullopt = track all.
     /// An empty set means track nothing. A name matches a table as SQLite
     /// matches it, whatever the case of its ASCII letters; that holds for
@@ -1463,6 +1471,12 @@ struct MasterConfig {
     /// Origin columns for tables that do not follow the naming convention:
     /// table → column.
     std::map<std::string, std::string> origin_columns;
+
+    /// The named schema this channel sends (see migrate_schema): its
+    /// tables, whatever they are now. Empty: no named schema, as before.
+    /// Not with a table_filter. SQLite engine only. At the end, so
+    /// positional initialisation of the fields before it is as it was.
+    std::string schema;
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): a changeset is how state converges, not a message for the application to confirm.
@@ -1571,19 +1585,6 @@ private:
 namespace sqlpipe {
 
 struct ReplicaConfig {
-    /// The named schema this channel receives (see migrate_schema): its
-    /// tables, whatever they are now. Empty: no named schema, as before.
-    /// Not with a table_filter. Under SchemaPolicy::Adopt the sender's
-    /// definition is taken up by migrate_schema with schema_role, which
-    /// changes the schema's tables only; a migration that fails is tried
-    /// once for each definition the sender states, and again when the
-    /// Replica is made again. A database that defines the schema never
-    /// adopts. SQLite engine only.
-    std::string schema;
-
-    /// This database's part in `schema`.
-    SchemaRole schema_role;
-
     /// Called when a conflict occurs during changeset application.
     /// Default (nullptr): ConflictAction::Abort.
     ConflictCallback on_conflict = nullptr;
@@ -1684,6 +1685,20 @@ struct ReplicaConfig {
     /// queue in order. Default false preserves historical behaviour: a
     /// Committed prediction is auto-rolled back on the next handle_message.
     bool queue_while_predicting = false;
+
+    /// The named schema this channel receives (see migrate_schema): its
+    /// tables, whatever they are now. Empty: no named schema, as before.
+    /// Not with a table_filter. Under SchemaPolicy::Adopt the sender's
+    /// definition is taken up by migrate_schema with schema_role, which
+    /// changes the schema's tables only; a migration that fails is tried
+    /// once for each definition the sender states, and again when the
+    /// Replica is made again. A database that defines the schema never
+    /// adopts. SQLite engine only. At the end with schema_role, so
+    /// positional initialisation of the fields before them is as it was.
+    std::string schema;
+
+    /// This database's part in `schema`.
+    SchemaRole schema_role;
 };
 
 /// Protocol progress visible without reading `_sqlpipe_meta`.

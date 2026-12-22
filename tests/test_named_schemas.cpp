@@ -620,3 +620,263 @@ TEST_CASE("named schemas: a table that joins a receiver's schema with no DDL is 
     CHECK(hub.text("SELECT * FROM a1") == "1|x\n2|y\n");
     CHECK(log.empty());
 }
+
+// ── Grok review, round 1 (2026-12-22) ───────────────────────────────
+
+namespace {
+
+/// A path in the temporary directory that does not exist yet.
+std::filesystem::path fresh_file(const std::string& stem) {
+    auto p = std::filesystem::temp_directory_path() /
+             ("sqlpipe-t155-" + stem + "-" + std::to_string(std::random_device{}()) + ".db");
+    std::filesystem::remove(p);
+    return p;
+}
+
+bool refused(const std::function<void()>& f, std::string* why = nullptr) {
+    try {
+        f();
+    } catch (const Error& e) {
+        if (why) *why = e.what();
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("named schemas: a definition runs where it can reach no file") {
+    const auto attached = fresh_file("attach"), vacuumed = fresh_file("vacuum");
+    DB db;
+    CHECK(refused([&] {
+        migrate_schema(db, "a", kA + "ATTACH DATABASE '" + attached.string() +
+                                "' AS side; CREATE TABLE side.pwned (x);", {});
+    }));
+    CHECK_FALSE(std::filesystem::exists(attached));
+    CHECK(refused([&] { migrate_schema(db, "a", kA + "VACUUM INTO '" + vacuumed.string() + "';", {}); }));
+    CHECK_FALSE(std::filesystem::exists(vacuumed));
+    CHECK(refused([&] { migrate_schema(db, "a", kA + "PRAGMA temp_store_directory = '/tmp';", {}); }));
+    CHECK(db.text("SELECT name FROM sqlite_master") == "");
+}
+
+TEST_CASE("named schemas: a definition that would never finish ends") {
+    DB db;
+    CHECK(refused([&] {
+        migrate_schema(db, "a", kA + "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
+                                     "SELECT count(*) FROM c;", {});
+    }));
+    CHECK(db.text("SELECT name FROM sqlite_master") == "");
+}
+
+TEST_CASE("named schemas: a sender's schema text runs where it can reach no file, named or not") {
+    for (bool named : {true, false}) {
+        CAPTURE(named);
+        const auto attached = fresh_file("wire");
+        DB hub, copy;
+        define(hub, "a", kA);
+        hub.exec("INSERT INTO a1 VALUES (1, 'x')");
+        Master ma(hub, sends("a"));
+        auto rc = takes("a");
+        if (!named) {
+            rc.schema.clear();
+            rc.table_filter = std::set<std::string>{"a1"};
+        }
+        Replica ra(copy, rc);
+        // The copy's first hello meets a mismatch; the sender's text is
+        // replaced with what a hostile sender could send.
+        bool tampered = false;
+        std::deque<Message> queue;
+        for (auto& up : ra.converge()) {
+            for (auto& m : ma.handle_message(Link::wire(up.msg))) queue.push_back(Link::wire(m.msg));
+        }
+        for (int steps = 0; !queue.empty() && steps < 50; ++steps) {
+            auto msg = std::move(queue.front());
+            queue.pop_front();
+            if (auto* e = std::get_if<ErrorMsg>(&msg); e && !e->remote_schema_sql.empty()) {
+                e->remote_schema_sql = "ATTACH DATABASE '" + attached.string() +
+                                       "' AS side; CREATE TABLE side.pwned (x); " +
+                                       e->remote_schema_sql;
+                tampered = true;
+            }
+            for (auto& up : ra.handle_message(msg).messages) {
+                for (auto& m : ma.handle_message(Link::wire(up.msg))) queue.push_back(Link::wire(m.msg));
+            }
+        }
+        CHECK(tampered);
+        CHECK_FALSE(std::filesystem::exists(attached));
+    }
+}
+
+TEST_CASE("named schemas: clearing a receiver's rows runs no trigger of the definition's") {
+    // The definition's own trigger keeps a1's rows from being deleted, as an
+    // application may. The clear is sqlpipe's, as an apply is: it runs none.
+    const std::string keep = "CREATE TRIGGER a1_keep BEFORE DELETE ON a1 BEGIN "
+                             "SELECT RAISE(ABORT, 'a1 rows are kept'); END;";
+    DB hub, copy;
+    std::string log;
+    define(hub, "a", kA + keep);
+    hub.exec("INSERT INTO a1 VALUES (1, 'same'), (2, 'same')");
+    Master ma(hub, sends("a"));
+    Replica ra(copy, takes("a", {}, &log));
+    Link la{&ma, &ra};
+    la.converge();
+    REQUIRE(la.live());
+    hub.exec("UPDATE a1 SET v = 'other' WHERE id = 2");
+    define(hub, "a", kUniqueA + keep);
+    la.flush();
+    INFO(log);
+    CHECK(log.find("cleared, to be fetched again") != std::string::npos);
+    CHECK(la.live());
+    CHECK(copy.text("SELECT * FROM a1") == "1|same|NULL\n2|other|NULL\n");
+}
+
+TEST_CASE("named schemas: inside the caller's transaction, a clear cascades to nothing outside") {
+    const std::string p0 = "CREATE TABLE a_parent (id INTEGER PRIMARY KEY);"
+                           "CREATE TABLE b_child (id INTEGER PRIMARY KEY, "
+                           "p INTEGER REFERENCES a_parent (id), v TEXT);";
+    const std::string p1 = p0 + "CREATE UNIQUE INDEX one_v ON b_child (v);";
+    SUBCASE("a child outside the schema: not cleared, and its rows stay") {
+        const std::string q0 = "CREATE TABLE a_parent (id INTEGER PRIMARY KEY, v TEXT);";
+        DB copy;
+        migrate_schema(copy, "a", q0, {});
+        copy.exec("CREATE TABLE note (id INTEGER PRIMARY KEY, "
+                  "p INTEGER REFERENCES a_parent (id) ON DELETE CASCADE);"
+                  "INSERT INTO a_parent VALUES (1, 'same'), (2, 'same');"
+                  "INSERT INTO note VALUES (1, 1); PRAGMA foreign_keys = ON; BEGIN;");
+        std::string why;
+        CHECK(refused([&] {
+            migrate_schema(copy, "a", q0 + "CREATE UNIQUE INDEX one_v ON a_parent (v);", {});
+        }, &why));
+        CHECK(why.find("'note'") != std::string::npos);
+        copy.exec("COMMIT");
+        CHECK(copy.text("SELECT * FROM note") == "1|1\n");
+        CHECK(copy.text("SELECT count(*) FROM a_parent") == "2\n");
+    }
+    SUBCASE("children in the schema go before their parents") {
+        DB copy;
+        migrate_schema(copy, "a", p0, {});
+        copy.exec("INSERT INTO a_parent VALUES (1); INSERT INTO b_child VALUES (1, 1, 'same'), (2, 1, 'same');"
+                  "PRAGMA foreign_keys = ON; BEGIN;");
+        CHECK_FALSE(refused([&] { migrate_schema(copy, "a", p1, {}); }));
+        copy.exec("COMMIT");
+        CHECK(copy.text("SELECT count(*) FROM a_parent") == "0\n");
+        CHECK(copy.text("SELECT name FROM sqlite_master WHERE name = 'one_v'") == "one_v\n");
+    }
+}
+
+TEST_CASE("named schemas: a definition the caller rolls back leaves a live Master's members as they were") {
+    const std::string a2 = "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);";
+    DB hub, copy;
+    define(hub, "a", kA);
+    hub.exec(a2 + "INSERT INTO a1 VALUES (1, 'x'); INSERT INTO a2 VALUES (1, 'outside')");
+    Master ma(hub, sends("a"));
+    Replica ra(copy, takes("a"));
+    Link la{&ma, &ra};
+    la.converge();
+    REQUIRE(la.live());
+    hub.exec("BEGIN");
+    define(hub, "a", kA + a2);
+    (void)ma.flush();  // The Master reads its members inside the transaction.
+    hub.exec("ROLLBACK");
+    REQUIRE(schema_tables(hub, "a") == std::set<std::string>{"a1"});
+    hub.exec("INSERT INTO a1 VALUES (2, 'y'); INSERT INTO a2 VALUES (2, 'outside too')");
+    la.flush();
+    la.converge();
+    CHECK(la.live());
+    CHECK(copy.text("SELECT * FROM a1") == "1|x\n2|y\n");
+    CHECK(copy.text("SELECT name FROM sqlite_master WHERE name = 'a2'") == "");
+}
+
+namespace {
+
+/// An application's authorizer: no reading of table `secret`.
+int no_secret(void*, int action, const char* table, const char*, const char*, const char*) {
+    return action == SQLITE_READ && table && std::string(table) == "secret" ? SQLITE_DENY : SQLITE_OK;
+}
+
+bool secret_readable(DB& db) {
+    sqlite3_stmt* stmt = nullptr;
+    const int rc = sqlite3_prepare_v2(db, "SELECT * FROM secret", -1, &stmt, nullptr);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_OK;
+}
+
+}  // namespace
+
+TEST_CASE("named schemas: the application's authorizer is put back") {
+    DB db;
+    db.exec("CREATE TABLE secret (id INTEGER PRIMARY KEY, v TEXT)");
+    set_authorizer(db, no_secret, nullptr);
+    REQUIRE_FALSE(secret_readable(db));
+    define(db, "a", kA);  // reads what the schema's triggers and views reach
+    CHECK_FALSE(secret_readable(db));
+    {
+        QueryWatch watch(db);
+        (void)watch.subscribe("SELECT * FROM a1");  // reads what the query reaches
+    }
+    CHECK_FALSE(secret_readable(db));
+    set_authorizer(db, nullptr, nullptr);
+    CHECK(secret_readable(db));
+}
+
+TEST_CASE("named schemas: a write a trigger makes to a temporary table of a member's name reaches outside") {
+    const std::string a2 = "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);";
+    DB db;
+    define(db, "a", kA + a2);
+    db.exec("CREATE TEMP TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);"
+            "CREATE TEMP TRIGGER copy_out AFTER INSERT ON main.a1 BEGIN "
+            "INSERT INTO a2 (v) VALUES (new.v); END;");
+    std::string why;
+    CHECK(refused([&] { define(db, "a", kA + a2); }, &why));
+    CHECK(why.find("temp.a2") != std::string::npos);
+}
+
+TEST_CASE("named schemas: a membership change alone, with sequences that match, is compared at the next hello") {
+    // As the case above, with no flush of the sender after the change: its
+    // sequence does not move, so the receiver's hello matches it, and the
+    // receiver's record that its members changed makes it compare.
+    const std::string a2 = "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);";
+    DB hub, pad;
+    define(hub, "a", kA);
+    migrate_schema(pad, "a", kA, {.sends = true});
+    hub.exec(a2 + "INSERT INTO a2 VALUES (1, 'stale')");
+    pad.exec(a2 + "INSERT INTO a2 VALUES (1, 'new'), (2, 'more')");
+    pad.exec("INSERT INTO a1 VALUES (1, 'x')");
+    Master m(pad, sends("a"));
+    {
+        Replica r(hub, takes("a", {.defines = true}));
+        Link l{&m, &r};
+        l.converge();
+        REQUIRE(l.live());
+        // A sequence above zero: only then may a hello skip the compare.
+        pad.exec("INSERT INTO a1 VALUES (2, 'y')");
+        l.flush();
+        REQUIRE(hub.text("SELECT * FROM a1") == "1|x\n2|y\n");
+    }
+    define(hub, "a", kA + a2);
+    migrate_schema(pad, "a", kA + a2, {.sends = true});
+    const auto seq = m.current_seq();
+    REQUIRE(seq > 0);
+    std::string log;
+    Replica r(hub, takes("a", {.defines = true}, &log));
+    Link l{&m, &r};
+    // hello(), not converge(), which compares whatever the sequences say.
+    // The sender distrusts every sequence while its own schema differs from
+    // what it last flushed, and says so (-1). A sender that answers from the
+    // sequence (its record says nothing of the change) is what the
+    // receiver's own record is for: its answer is made so here.
+    auto down = m.handle_message(Link::wire(r.hello().msg));
+    bool answered = false;
+    for (auto& o : down) {
+        if (auto* h = std::get_if<HelloMsg>(&o.msg)) {
+            CHECK(h->last_seq == -1);
+            h->last_seq = seq;
+            answered = true;
+        }
+    }
+    REQUIRE(answered);
+    l.to_replica(down);
+    CHECK(m.current_seq() == seq);
+    CHECK(l.live());
+    CHECK(hub.text("SELECT * FROM a2") == "1|new\n2|more\n");
+}
