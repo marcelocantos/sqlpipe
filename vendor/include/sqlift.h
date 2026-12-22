@@ -128,8 +128,11 @@ int sqlift_db_exec(sqlift_db* db, const char* sql, char** err_msg);
 // (a schema from elsewhere, an expression to evaluate): it cannot attach a
 // file (so neither ATTACH nor VACUUM INTO writes one), use a pragma beyond the
 // catalogue and the foreign-key and trigger settings, load an extension,
-// create or write anything outside main, or run without end. Defensive mode
-// is on and the schema is not trusted. sqlift_parse runs DDL in one. Returns
+// call a function SQLite would not let an untrusted schema call (one marked
+// SQLITE_DIRECTONLY, or one not SQLite's own and not SQLITE_INNOCUOUS, such
+// as readfile from an application's auto-extension), create or write
+// anything outside main, hold a value or statement over 8 MiB, or run
+// without end. Defensive mode is on and the schema is not trusted. sqlift_parse runs DDL in one. Returns
 // NULL on failure with err_msg set (free with sqlift_free); close the handle
 // with sqlite3_close.
 sqlite3* sqlift_open_scratch(char** err_msg);

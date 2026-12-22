@@ -90,9 +90,10 @@ private:
 
 // An empty in-memory database that can run SQL nobody here wrote: no ATTACH
 // or DETACH (so no VACUUM INTO), no pragma but a short list, no extension
-// loading, no object or write outside main, defensive mode, a schema that is
-// not trusted to call functions with side effects, and a bound on how much it
-// runs. Null on failure, with why. The caller closes it.
+// loading, no function SQLite would not let an untrusted schema call, no
+// object or write outside main, defensive mode, a schema that is not trusted
+// to call functions with side effects, and bounds on how much it runs and on
+// how long a value or statement may be. Null on failure, with why. The caller closes it.
 sqlite3* open_scratch(std::string& why) noexcept;
 
 // RAII wrapper for sqlite3_stmt*.
@@ -476,7 +477,74 @@ bool in_main(const char* database) {
     return database && sqlite3_stricmp(database, "main") == 0;
 }
 
-int scratch_authorizer(void*, int action, const char* a, const char* b,
+// How much a scratch database may run, counted in groups of virtual machine
+// instructions: far more than any schema needs, and an end to a query that
+// would never finish (a recursive CTE without a limit).
+constexpr int kScratchStepGroup = 1000;
+constexpr long kScratchStepGroups = 100000;
+constexpr const char* kScratchState = "sqlift_scratch";
+
+// The longest string, blob, row or statement a scratch database takes: far
+// more than any schema's statement or value, where SQLite's own bound is a
+// gigabyte, so a zeroblob() or printf() in a definition cannot ask for one.
+constexpr int kScratchLength = 8 << 20;
+
+// SQLite's temporary storage is left as built (a file, by default, which
+// SQLite makes, names and deletes itself, and SQL cannot name). In memory
+// it would be no safer: what a statement can make is bounded only by the
+// run budget times kScratchLength, far more than memory, and the file
+// costs disk where memory would end the process.
+
+// What a scratch database holds of its own: what it may still run, and the
+// functions SQL run in it may not call.
+struct Scratch {
+    long budget = kScratchStepGroups;
+    std::vector<std::string> denied;
+
+    bool refuses(const char* function) const {
+        if (!function) return true;
+        for (const auto& name : denied) {
+            if (sqlite3_stricmp(name.c_str(), function) == 0) return true;
+        }
+        return false;
+    }
+};
+
+// SQL run in a scratch database was written by nobody here, so a function
+// it calls, at the top level too, is held to what SQLite holds a function
+// in a schema that is not trusted to: one of SQLite's own, unless SQLite
+// marks it SQLITE_DIRECTONLY (load_extension, sqlite_log, and what a later
+// SQLite adds and marks so); or another marked SQLITE_INNOCUOUS and not
+// SQLITE_DIRECTONLY. Anything else the connection has (what an
+// application's auto-extension registers: readfile, writefile, edit) is
+// refused, every overload of its name, as is a name of SQLite's an
+// application registered again. Read from the connection as opened, so the
+// list is of what it has. False, with why, if SQLite cannot list them.
+bool scratch_refusals(sqlite3* db, std::vector<std::string>& denied, std::string& why) {
+    constexpr int kDirectOnly = 0x080000;  // SQLITE_DIRECTONLY
+    constexpr int kInnocuous = 0x200000;   // SQLITE_INNOCUOUS
+    static_assert(kDirectOnly == SQLITE_DIRECTONLY && kInnocuous == SQLITE_INNOCUOUS);
+    denied = {"load_extension"};
+    sqlite3_stmt* stmt = nullptr;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA function_list", -1, &stmt, nullptr);
+    // Columns: name, builtin, type, enc, narg, flags.
+    if (rc == SQLITE_OK && sqlite3_column_count(stmt) < 6) rc = SQLITE_ERROR;
+    while (rc == SQLITE_OK && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rc = SQLITE_OK;
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const bool builtin = sqlite3_column_int(stmt, 1) != 0;
+        const int flags = sqlite3_column_int(stmt, 5);
+        const bool allowed = !(flags & kDirectOnly) && (builtin || (flags & kInnocuous));
+        if (name && !allowed) denied.emplace_back(name);
+    }
+    if (rc == SQLITE_DONE) rc = SQLITE_OK;
+    if (rc != SQLITE_OK) why = std::string("cannot list the functions a scratch database has: ") +
+                               (stmt ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_OK;
+}
+
+int scratch_authorizer(void* state, int action, const char* a, const char* b,
                        const char* database, const char*) {
     switch (action) {
     case SQLITE_ATTACH:   // and so VACUUM INTO, which attaches its file
@@ -493,8 +561,8 @@ int scratch_authorizer(void*, int action, const char* a, const char* b,
     case SQLITE_PRAGMA:
         // A pragma names its database only when it is qualified.
         return scratch_pragma(a) && (!database || in_main(database)) ? SQLITE_OK : SQLITE_DENY;
-    case SQLITE_FUNCTION:
-        return b && sqlite3_stricmp(b, "load_extension") == 0 ? SQLITE_DENY : SQLITE_OK;
+    case SQLITE_FUNCTION:  // names the function second
+        return static_cast<const Scratch*>(state)->refuses(b) ? SQLITE_DENY : SQLITE_OK;
     case SQLITE_INSERT:
     case SQLITE_UPDATE:
     case SQLITE_DELETE:
@@ -516,15 +584,8 @@ int scratch_authorizer(void*, int action, const char* a, const char* b,
     }
 }
 
-// How much a scratch database may run, counted in groups of virtual machine
-// instructions: far more than any schema needs, and an end to a query that
-// would never finish (a recursive CTE without a limit).
-constexpr int kScratchStepGroup = 1000;
-constexpr long kScratchStepGroups = 100000;
-constexpr const char* kScratchBudget = "sqlift_scratch_budget";
-
-int scratch_progress(void* budget) {
-    return --*static_cast<long*>(budget) < 0 ? 1 : 0;
+int scratch_progress(void* state) {
+    return --static_cast<Scratch*>(state)->budget < 0 ? 1 : 0;
 }
 
 }  // namespace
@@ -537,25 +598,39 @@ sqlite3* open_scratch(std::string& why) noexcept {
         sqlite3_close(db);
         return nullptr;
     }
-    auto* budget = static_cast<long*>(sqlite3_malloc(sizeof(long)));
-    int rc = budget ? SQLITE_OK : SQLITE_NOMEM;
-    if (budget) {
-        *budget = kScratchStepGroups;
-        rc = sqlite3_set_clientdata(db, kScratchBudget, budget, sqlite3_free);
+    Scratch* state = nullptr;
+    try {
+        state = new Scratch;
+        if (!scratch_refusals(db, state->denied, why)) {
+            delete state;
+            sqlite3_close(db);
+            return nullptr;
+        }
+    } catch (...) {
+        delete state;
+        why = "out of memory";
+        sqlite3_close(db);
+        return nullptr;
     }
+    // Owned by the connection from here: freed when it closes, or now if
+    // it cannot take it.
+    int rc = sqlite3_set_clientdata(db, kScratchState, state,
+                                    [](void* p) { delete static_cast<Scratch*>(p); });
     if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
     if (rc == SQLITE_OK) rc = sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
     // Off by default. A build without extension loading refuses the call,
     // and has nothing to turn off.
     sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
-    if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(db, scratch_authorizer, nullptr);
+    if (rc == SQLITE_OK) rc = sqlite3_set_authorizer(db, scratch_authorizer, state);
     if (rc != SQLITE_OK) {
         why = std::string("cannot set up a scratch database: ") + sqlite3_errstr(rc);
         sqlite3_close(db);
         return nullptr;
     }
     sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
-    sqlite3_progress_handler(db, kScratchStepGroup, scratch_progress, budget);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, kScratchLength);
+    sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, kScratchLength);
+    sqlite3_progress_handler(db, kScratchStepGroup, scratch_progress, state);
     return db;
 }
 

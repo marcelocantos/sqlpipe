@@ -880,3 +880,152 @@ TEST_CASE("named schemas: a membership change alone, with sequences that match, 
     CHECK(l.live());
     CHECK(hub.text("SELECT * FROM a2") == "1|new\n2|more\n");
 }
+
+// ── Grok review, round 2 (2026-12-22) ───────────────────────────────
+
+TEST_CASE("named schemas: a temporary trigger that reads a temporary table of a member's name for its rows alone reaches outside") {
+    // SQLite names no database for a table read for its rows alone
+    // (count(*), SELECT 1 FROM ...), and a temporary trigger's names are
+    // placed when it runs: temp first. So `a2` here is temp.a2.
+    const std::string a = "CREATE TABLE a1 (id INTEGER PRIMARY KEY, v TEXT, n INTEGER);"
+                          "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);";
+    for (const std::string read : {"(SELECT count(*) FROM a2)", "(SELECT 1 FROM a2 LIMIT 1)",
+                                   "EXISTS (SELECT 1 FROM a2)", "(SELECT count(*) FROM A2)"}) {
+        CAPTURE(read);
+        DB db;
+        define(db, "a", a);
+        db.exec("CREATE TEMP TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);"
+                "CREATE TEMP TRIGGER t AFTER INSERT ON main.a1 BEGIN "
+                "UPDATE a1 SET n = " + read + " WHERE id = new.id; END;");
+        std::string why;
+        CHECK(refused([&] { define(db, "a", a); }, &why));
+        CHECK(why.find("temp.a2") != std::string::npos);
+    }
+}
+
+TEST_CASE("named schemas: a temporary trigger that counts a member's rows stays inside") {
+    const std::string a = "CREATE TABLE a1 (id INTEGER PRIMARY KEY, v TEXT, n INTEGER);"
+                          "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);";
+    DB db;
+    define(db, "a", a);
+    db.exec("INSERT INTO a2 VALUES (1, 'x'), (2, 'y');"
+            "CREATE TEMP TABLE other (id INTEGER PRIMARY KEY);"
+            "CREATE TEMP TRIGGER t AFTER INSERT ON main.a1 BEGIN "
+            "UPDATE a1 SET n = (SELECT count(*) FROM a2) WHERE id = new.id; END;");
+    std::string why;
+    CHECK_FALSE(refused([&] { define(db, "a", a); }, &why));
+    CHECK(why.empty());
+    db.exec("INSERT INTO a1 (id, v) VALUES (1, 'z')");
+    CHECK(db.text("SELECT n FROM a1") == "2\n");
+}
+
+TEST_CASE("named schemas: a common table expression a trigger counts is no table") {
+    // The name a WITH gives is read for its rows alone, with no database:
+    // it is not a table, of the schema or outside it.
+    DB db;
+    std::string why;
+    CHECK_FALSE(refused([&] {
+        define(db, "a", "CREATE TABLE a1 (id INTEGER PRIMARY KEY, v TEXT, n INTEGER);"
+                        "CREATE TABLE a2 (id INTEGER PRIMARY KEY, v TEXT);"
+                        "CREATE TRIGGER t AFTER INSERT ON a1 BEGIN UPDATE a1 SET n = "
+                        "(WITH c AS (SELECT id FROM a2) SELECT count(*) FROM c) "
+                        "WHERE id = new.id; END;");
+    }, &why));
+    CHECK(why.empty());
+}
+
+TEST_CASE("named schemas: a definition taken up that still differs is held until a side changes") {
+    // The sender's text makes a schema other than the one it states (here,
+    // as a sender that lies would): the copy migrates once, finds the
+    // schemas still differ, and does not migrate again for the same pair.
+    DB hub, copy;
+    std::string log;
+    define(hub, "a", kA);
+    hub.exec("INSERT INTO a1 VALUES (1, 'x')");
+    Master ma(hub, sends("a"));
+    Replica ra(copy, takes("a", {}, &log));
+    const std::string other = "CREATE TABLE a1 (id INTEGER PRIMARY KEY, v TEXT, n INTEGER);";
+    auto run = [&](std::vector<OutMessage> up) {
+        std::deque<Message> queue;
+        for (auto& u : up) {
+            for (auto& m : ma.handle_message(Link::wire(u.msg))) queue.push_back(Link::wire(m.msg));
+        }
+        for (int steps = 0; !queue.empty() && steps < 50; ++steps) {
+            auto msg = std::move(queue.front());
+            queue.pop_front();
+            if (auto* e = std::get_if<ErrorMsg>(&msg); e && !e->remote_schema_sql.empty()) {
+                e->remote_schema_sql = other;
+            }
+            for (auto& u : ra.handle_message(msg).messages) {
+                for (auto& m : ma.handle_message(Link::wire(u.msg))) queue.push_back(Link::wire(m.msg));
+            }
+        }
+    };
+    run(ra.converge());
+    CHECK(ra.state() == Replica::State::Error);
+    CHECK(count(log, "schema 'a': took up") == 1);
+    const auto migrated = copy.schema();
+    CHECK(migrated.find("n INTEGER") != std::string::npos);
+    for (int i = 0; i < 3; ++i) {
+        ra.reset();
+        run(ra.converge());
+        CHECK(ra.state() == Replica::State::Error);
+    }
+    CHECK(count(log, "schema 'a': took up") == 1);
+    CHECK(count(log, "schema 'a' is held") == 3);
+    CHECK(copy.schema() == migrated);
+    // The sender changes (here, to what its text made): the pair is new,
+    // and the copy, already there, is Live.
+    define(hub, "a", other);
+    ra.reset();
+    Link l{&ma, &ra};
+    l.converge();
+    CHECK(l.live());
+    CHECK(copy.text("SELECT id, v FROM a1") == "1|x\n");
+}
+
+TEST_CASE("named schemas: a definition holds no value over 8 MiB") {
+    // SQLite's own bound is a gigabyte, which zeroblob() reaches unasked.
+    DB db;
+    CHECK(refused([&] { migrate_schema(db, "a", kA + "SELECT zeroblob(1000000000);", {}); }));
+    CHECK(refused([&] {
+        migrate_schema(db, "a", kA + "INSERT INTO a1 (v) VALUES (zeroblob(9000000));", {});
+    }));
+    CHECK(db.text("SELECT name FROM sqlite_master") == "");
+    // A long statement, of a long default, is far short of it.
+    define(db, "a", "CREATE TABLE a1 (id INTEGER PRIMARY KEY, v TEXT DEFAULT '" +
+                        std::string(1 << 20, 'x') + "');");
+    CHECK(schema_tables(db, "a") == std::set<std::string>{"a1"});
+    db.exec("INSERT INTO a1 (id) VALUES (1)");
+    CHECK(db.text("SELECT length(v) FROM a1") == "1048576\n");
+}
+
+namespace {
+
+void app_function(sqlite3_context* ctx, int, sqlite3_value**) { sqlite3_result_int(ctx, 1); }
+
+// As an application's auto-extension would: one function that says it is
+// innocuous, and one that does not (as readfile, writefile and edit do not).
+int register_app_functions(sqlite3* db, char**, const sqlite3_api_routines*) {
+    sqlite3_create_function(db, "app_pure", 0, SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC,
+                            nullptr, app_function, nullptr, nullptr);
+    sqlite3_create_function(db, "app_effect", 0, SQLITE_UTF8, nullptr, app_function, nullptr, nullptr);
+    return SQLITE_OK;
+}
+
+}  // namespace
+
+TEST_CASE("named schemas: a definition calls only what an untrusted schema could") {
+    using Entry = void (*)();
+    const auto entry = reinterpret_cast<Entry>(register_app_functions);
+    REQUIRE(sqlite3_auto_extension(entry) == SQLITE_OK);
+    DB db;
+    std::string why;
+    const bool effect = refused([&] { migrate_schema(db, "a", kA + "SELECT app_effect();", {}); }, &why);
+    const bool pure = refused([&] { migrate_schema(db, "a", kA + "SELECT app_pure();", {}); });
+    sqlite3_cancel_auto_extension(entry);
+    CHECK(effect);
+    CHECK(why.find("not authorized") != std::string::npos);
+    CHECK_FALSE(pure);
+    CHECK(refused([&] { migrate_schema(db, "b", "CREATE TABLE b1 (x); SELECT load_extension('x');", {}); }));
+}
