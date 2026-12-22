@@ -448,20 +448,21 @@ func sendOverLink(t *testing.T, msg []byte, rate int, stop bool) (error, []byte)
 // every message 10 s whatever its size, so a 32 MB changeset at 2 MB/s
 // was cut off and sent again for ever.
 func TestSlowLinkCarriesALargeMessage(t *testing.T) {
-	defer ws.SetStallTimeout(300 * time.Millisecond)()
-	msg := make([]byte, 3<<20)
+	defer ws.SetStallTimeout(time.Second)()
+	msg := make([]byte, 6<<20)
 	for i := range msg {
 		msg[i] = byte(i * 7)
 	}
 	start := time.Now()
-	err, got := sendOverLink(t, msg, 2<<20, false) // 1.5 s at 2 MiB/s
+	// 3 s at 2 MiB/s; a frame takes 32 ms, far inside the stall timeout.
+	err, got := sendOverLink(t, msg, 2<<20, false)
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if string(got) != string(msg) {
 		t.Fatalf("received %d bytes, want the %d sent", len(got), len(msg))
 	}
-	if took := time.Since(start); took < time.Second {
+	if took := time.Since(start); took < 2*time.Second {
 		t.Fatalf("took %v: the link was not slow, so this proves nothing", took)
 	}
 }
@@ -469,7 +470,7 @@ func TestSlowLinkCarriesALargeMessage(t *testing.T) {
 // A peer that stops reading is given up on once nothing has moved for the
 // stall timeout, so it cannot hold a Server's lock for good.
 func TestStoppedReaderIsDropped(t *testing.T) {
-	defer ws.SetStallTimeout(300 * time.Millisecond)()
+	defer ws.SetStallTimeout(time.Second)()
 	start := time.Now()
 	err, _ := sendOverLink(t, make([]byte, 48<<20), 1<<20, true)
 	if err == nil {

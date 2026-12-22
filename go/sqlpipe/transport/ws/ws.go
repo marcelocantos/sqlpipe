@@ -48,8 +48,9 @@ const (
 	DefaultReConvergeInterval = 2 * time.Second
 
 	// frameBytes is the most of a message one WebSocket frame carries. A
-	// message goes as frames of this size, and each one sent is progress.
-	frameBytes = 256 << 10
+	// message goes as frames of this size, and each one sent is progress:
+	// with the stall timeout, a link slower than about 6.5 KB/s is dropped.
+	frameBytes = 64 << 10
 
 	// One frame is one sqlpipe message plus its length prefix.
 	readLimit = int64(sqlpipe.MaxMessageSize) + 16
