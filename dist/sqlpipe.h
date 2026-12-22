@@ -4,9 +4,9 @@
 // Design principles: docs/principles.md (https://github.com/marcelocantos/sqlpipe/blob/master/docs/principles.md)
 #pragma once
 
-#define SQLPIPE_VERSION       "0.43.0"
+#define SQLPIPE_VERSION       "0.44.0"
 #define SQLPIPE_VERSION_MAJOR 0
-#define SQLPIPE_VERSION_MINOR 43
+#define SQLPIPE_VERSION_MINOR 44
 #define SQLPIPE_VERSION_PATCH 0
 
 // ── Bundled: sqldeep (query transpiler) ─────────────────────────
@@ -80,9 +80,9 @@ int sqldeep_register_sqlite(sqlite3* db);
 // Auto-synced from vendor/include/sqlift.h by scripts/bundle-deps.sh —
 // do not edit this block by hand.
 
-#define SQLIFT_VERSION "0.20.0"
+#define SQLIFT_VERSION "0.21.0"
 #define SQLIFT_VERSION_MAJOR 0
-#define SQLIFT_VERSION_MINOR 20
+#define SQLIFT_VERSION_MINOR 21
 #define SQLIFT_VERSION_PATCH 0
 
 #include <stdint.h>

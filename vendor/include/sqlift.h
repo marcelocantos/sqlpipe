@@ -7,9 +7,9 @@
 // C API for FFI consumers (cgo, etc.). Data interchange is JSON strings.
 // Callers must free returned strings with sqlift_free().
 
-#define SQLIFT_VERSION "0.20.0"
+#define SQLIFT_VERSION "0.21.0"
 #define SQLIFT_VERSION_MAJOR 0
-#define SQLIFT_VERSION_MINOR 20
+#define SQLIFT_VERSION_MINOR 21
 #define SQLIFT_VERSION_PATCH 0
 
 #include <stdint.h>
