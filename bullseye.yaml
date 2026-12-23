@@ -1704,6 +1704,7 @@ targets:
       Round 9 spent 89 minutes across three full gates, with real regressions discovered late. Round-10 timing review found a 37–48 minute full gate, around 16–21 minutes of TLC, and another 9–11 minutes for Linux. SyncLive2 and SyncLiveFaults account for about 5m41s and 3m21s respectively.
 
       Post-v0.40.0 work only. cv 4168 measured 460 native tests in 127.69 s, with a 0.62 ms median. Three serial fault sweeps used 78% of execution: allocation failures 44.84 s, file interrupts 33.17 s, every-step interrupts 20.68 s. Estimated floor about 7 s on 16 cores. cv 4173 measured the 29-case regression selection in 2.01 s. The scratch progress ordering reduced SyncLive2 from 341 s to 43 s and SyncLiveFaults from 201 s to 11 s with two workers. All eight configurations passed and all seven temporal mutants failed, pending independent equivalence review. Linux takes 9–11 min against an estimated 15–30 s floor with prepared images, warm caches, and redesigned fixtures. A synchronous=OFF experiment showed no speedup.
+      Large-values round 3 (no-wedge, 2026-12-23): cv jobs 8102 (failed at the trace step after about 30m) and 8103 (passed, about 29m). cv measured 6.2 of 16 cores busy, 9.6× its 3m floor. The trace step failed after the whole C++ suite and its sanitizer run had already finished. Running scripts/check-traces.sh alone (about 90s) found and confirmed the fix. That supports putting the trace and upgrade checks first and overlapping the independent stages.
     origin: manual
     discovered: 2026-12-15
   T151:
