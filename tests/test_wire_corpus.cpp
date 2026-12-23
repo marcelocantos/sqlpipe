@@ -27,6 +27,13 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
     scoped_changeset.deletes = {{"t", {-2, 4}}, {"u", {}}};
     DiffReadyMsg scoped_diff{99, {1, 2, 255}, {{"t", {-2, 4}}}, true, kRound};
     scoped_diff.scoped = true;
+    // Parts of one changeset (ChangesetMsg::parts), whole and scoped.
+    ChangesetMsg part{7, {1, 2, 255}};
+    part.part = 1;
+    part.parts = 3;
+    ChangesetMsg scoped_part = scoped_changeset;
+    scoped_part.part = 0;
+    scoped_part.parts = 2;
     std::vector<Message> cases{
         HelloMsg{kProtocolVersion, {1, 3}, {"a", "z"}, -1},
         ChangesetMsg{7, {1, 2, 255}},
@@ -51,13 +58,15 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
                         {1, 3}, kRound, scope},
         BucketHashesMsg{{}, -1, kProtocolVersion, {1, 3}, 0, Scope{}},
         scoped_changeset,
-        scoped_diff
+        scoped_diff,
+        part,
+        scoped_part
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 12);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 14);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);

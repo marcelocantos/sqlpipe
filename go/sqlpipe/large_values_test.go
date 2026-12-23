@@ -7,7 +7,6 @@ package sqlpipe
 // found (docs/design/large-values.md), through the Go binding.
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -85,28 +84,118 @@ func TestConcurrentExecAndFlushLoseNothing(t *testing.T) {
 	}
 }
 
-// A row too large for one message is refused at the write, with an error
-// the application sees, and replication goes on. Before, it was accepted
-// and every flush after it failed.
-func TestOversizedRowRefusedAtWrite(t *testing.T) {
+// A row too large for any message is written like any other (the Master
+// does not change the connection's limits, which would also stop reads),
+// left out of the flush, logged, and counted where the application can
+// see it; the rows written with it still go.
+func TestOversizedRowIsCountedAndTheRestFlows(t *testing.T) {
 	db := openMemory(t)
 	mustExec(t, db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
-	master, err := NewMaster(db, MasterConfig{})
+	var mu sync.Mutex
+	var logged []string
+	master, err := NewMaster(db, MasterConfig{OnLog: func(level LogLevel, msg string) {
+		if level == LogError {
+			mu.Lock()
+			logged = append(logged, msg)
+			mu.Unlock()
+		}
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer master.Close()
-	err = db.Exec(fmt.Sprintf("INSERT INTO t VALUES (1, randomblob(%d))", MaxRowBytes+1))
-	var se *Error
-	if !errors.As(err, &se) {
-		t.Fatalf("writing %d bytes: got %v, want an error", MaxRowBytes+1, err)
+	mustExec(t, db, "BEGIN")
+	if err := db.Exec(fmt.Sprintf("INSERT INTO t VALUES (1, randomblob(%d))", MaxChangesetBytes+1024)); err != nil {
+		t.Fatalf("writing a large row: %v", err)
 	}
 	mustExec(t, db, "INSERT INTO t VALUES (2, x'00')")
+	mustExec(t, db, "COMMIT")
+	if got := count(t, db, "SELECT length(v) FROM t WHERE id = 1"); got != int64(MaxChangesetBytes+1024) {
+		t.Fatalf("reading the large row back: length %d", got)
+	}
 	msgs, err := master.Flush()
 	if err != nil {
-		t.Fatalf("flush after a refused write: %v", err)
+		t.Fatalf("flush: %v", err)
 	}
-	if len(msgs) != 1 {
-		t.Fatalf("flush sent %d messages, want 1", len(msgs))
+	if master.RowsTooLarge() == 0 {
+		t.Fatal("RowsTooLarge is 0 after a row no message carries")
+	}
+	mu.Lock()
+	n := len(logged)
+	mu.Unlock()
+	if n == 0 {
+		t.Fatal("nothing logged at LogError")
+	}
+	sawRow := false
+	for _, out := range msgs {
+		if len(Serialize(out.Msg)) > int(MaxMessageSize)+4 {
+			t.Fatalf("a message of %d bytes", len(Serialize(out.Msg)))
+		}
+		if cs, ok := out.Msg.(ChangesetMsg); ok && len(cs.Data) > 0 {
+			sawRow = true
+		}
+	}
+	if !sawRow {
+		t.Fatal("the small row written with it was not sent")
+	}
+}
+
+// A flush larger than one message comes back through the Go codec as the
+// parts of one changeset, and a replica applies them together.
+func TestLargeFlushGoesAsPartsThroughGo(t *testing.T) {
+	const schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)"
+	mDB, rDB := openMemory(t), openMemory(t)
+	mustExec(t, mDB, schema)
+	mustExec(t, rDB, schema)
+	master, err := NewMaster(mDB, MasterConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	replica, err := NewReplica(rDB, ReplicaConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	probe, err := replica.Converge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pumpReplica(t, master, replica, []OutMessage{probe})
+	mustExec(t, mDB, "BEGIN")
+	for i := 1; i <= 4; i++ {
+		mustExec(t, mDB, fmt.Sprintf("INSERT INTO t VALUES (%d, randomblob(%d))", i, 20<<20))
+	}
+	mustExec(t, mDB, "COMMIT")
+	msgs, err := master.Flush()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) < 2 {
+		t.Fatalf("%d messages, want parts", len(msgs))
+	}
+	for i, out := range msgs {
+		cs, ok := out.Msg.(ChangesetMsg)
+		if !ok || cs.Parts != uint32(len(msgs)) || cs.Part != uint32(i) {
+			t.Fatalf("message %d: %+v", i, out.Msg)
+		}
+		back, err := Deserialize(Serialize(out.Msg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b := back.(ChangesetMsg); b.Part != cs.Part || b.Parts != cs.Parts || b.Seq != cs.Seq {
+			t.Fatalf("round trip: %d/%d seq %d", b.Part, b.Parts, b.Seq)
+		}
+		if _, err := replica.HandleMessage(out.Msg); err != nil {
+			t.Fatal(err)
+		}
+		if i+1 < len(msgs) {
+			if got := count(t, rDB, "SELECT count(*) FROM t"); got != 0 {
+				t.Fatalf("after part %d of %d the replica holds %d rows", i+1, len(msgs), got)
+			}
+		}
+	}
+	if got := count(t, rDB, "SELECT count(*) FROM t"); got != 4 {
+		t.Fatalf("replica holds %d rows of 4", got)
 	}
 }

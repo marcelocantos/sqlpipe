@@ -173,15 +173,38 @@ an upgrade.
 
 ### What sqlpipe should change besides
 
-Items 1, 2, 3 and 5 are done on branch `no-wedge` (🎯T164.1): a Master
-lowers its connection's `SQLITE_LIMIT_LENGTH` to `kMaxRowBytes` (31.5 MiB),
-so a larger row fails at the write; a flush larger than one message goes
-as several changesets; a row that no message carries is logged at Error
-and left out; a diff round never passes `diff_chunk_bytes` unless it holds
-one row larger than it; every call into a Master, Replica or Peer holds
-the connection's mutex, and `flush()` inside an open transaction defers;
-the WebSocket transport gives up on a write after 10 s without progress
-rather than 10 s per message. Item 4 remains.
+Items 1, 2, 3 and 5 are done on branch `no-wedge` (🎯T164.1). No
+message is larger than `kMaxMessageSize`, and the Master leaves the
+connection's limits alone, so rows of any size are written and read as
+SQLite allows. A flush larger than one message goes as the parts of one
+changeset under one sequence number (`ChangesetMsg::parts`); the replica
+applies none of it until it holds every part, then all of it in one
+transaction, with foreign keys checked once at the end, so no reader sees
+part of a commit. Parts are never replayed from the changeset queue: a
+replica that missed them, or predates them and refused them, converges.
+A change too large for one message (an update carries old and new values)
+is left out of the changeset, which leaves a sequence number no changeset
+carries, and replicas converge and get the row by diff. A row larger than
+`kMaxChangesetBytes` even as an insert is never sent; each time it is left
+out it is logged at Error and counted by `Master::rows_too_large()`, and
+the round goes on without it. The Postgres engine does the same: it splits
+its own changeset format into parts, leaves an oversized change as a gap
+with a resync notice, and its diff leaves an oversized row out and counts
+it. A diff round never passes `diff_chunk_bytes` unless it holds one row
+larger than it. Every call into a Master, Replica or Peer holds the
+connection's mutex; `flush()` inside an open transaction defers, and every
+other call that reads or writes replicated rows refuses with
+`InvalidState`. The WebSocket transport gives up on a write after 10 s
+without progress rather than 10 s per message. Item 4 remains.
+
+A first version of item 1 lowered the Master's connection's
+`SQLITE_LIMIT_LENGTH` to 31.5 MiB so a large row failed at the write. That
+limit covers reads as well, on every table: a larger value already in the
+database could then not be read, by the application or by the diff, and a
+replica converging from empty never got past it. It was withdrawn. Refusing
+at the write would need a trigger per table (which a schema migration then
+has to know about) or a pre-update hook (which the session extension owns),
+so the write is accepted and the row is reported where it would be sent.
 
 1. **A row too big to send must not wedge the link** (64 MB case). Refuse
    it at commit with a clear error, or skip it and report it through

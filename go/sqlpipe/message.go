@@ -32,7 +32,8 @@ type HelloMsg struct {
 
 func (HelloMsg) messageTag() MessageTag { return TagHello }
 
-// ChangesetMsg carries a single changeset (one Flush worth of changes).
+// ChangesetMsg carries one changeset under one sequence number: what one
+// Flush captured, or one part of it (Parts).
 type ChangesetMsg struct {
 	Seq  Seq
 	Data Changeset
@@ -41,6 +42,12 @@ type ChangesetMsg struct {
 	// rows that are gone or have left the scope.
 	Scoped  bool
 	Deletes []TableDeletes
+	// A changeset larger than one message carries goes as Parts messages
+	// under one Seq, Part 0 to Parts-1, in order; Parts is 0 or 1 for a
+	// whole one. The replica applies them together, in one transaction,
+	// once it has every part (ChangesetMsg::parts in sqlpipe.h).
+	Part  uint32
+	Parts uint32
 }
 
 func (ChangesetMsg) messageTag() MessageTag { return TagChangeset }

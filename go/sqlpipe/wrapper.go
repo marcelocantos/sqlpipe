@@ -1298,7 +1298,8 @@ func (m *Master) Exec(sql string) error {
 // wholly before it or wholly after it and is never lost. Inside an open
 // transaction Flush returns nothing and keeps the changes for the next
 // flush. Call the Master itself from one goroutine at a time. No message is
-// larger than MaxMessageSize: a large flush returns several changesets.
+// larger than MaxMessageSize: a large flush returns the parts of one
+// changeset (ChangesetMsg.Parts), which a replica applies together.
 func (m *Master) Flush() ([]OutMessage, error) {
 	var buf C.sqlpipe_buf
 	if err := convertError(C.sqlpipe_master_flush(m.ptr, &buf)); err != nil {
@@ -1324,6 +1325,15 @@ func (m *Master) HandleMessage(msg Message) ([]OutMessage, error) {
 // CurrentSeq returns the latest sequence number.
 func (m *Master) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_master_current_seq(m.ptr))
+}
+
+// RowsTooLarge reports how many times the master left a row out of a diff
+// or a changeset because no message can carry it (larger than
+// MaxChangesetBytes as an insert). Each is also logged at LogError with its
+// table and key. A replica that converged past such a row is Live without
+// it. Zero means every row the master was asked to send was sent.
+func (m *Master) RowsTooLarge() uint64 {
+	return uint64(C.sqlpipe_master_rows_too_large(m.ptr))
 }
 
 // Origin returns the origin to write rows with, and whether there is one:

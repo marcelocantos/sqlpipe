@@ -46,8 +46,11 @@ func TestWireCorpus(t *testing.T) {
 		// changeset, and a scoped diff.
 		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, scope},
 		BucketHashesMsg{nil, -1, ProtocolVersion, SchemaVersion{1, 3}, 0, &Scope{}},
-		ChangesetMsg{7, Changeset{1, 2, 255}, true, []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}},
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Scoped: true, Deletes: []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}},
 		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, true},
+		// Parts of one changeset, whole and scoped.
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Part: 1, Parts: 3},
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Scoped: true, Deletes: []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}, Part: 0, Parts: 2},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {

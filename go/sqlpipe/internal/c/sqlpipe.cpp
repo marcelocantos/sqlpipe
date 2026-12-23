@@ -694,10 +694,11 @@ Changeset combine_patchsets(const std::vector<Changeset>& parts);
 
 /// `cs` as changesets of at most `limit` bytes each, cut between changes.
 /// A change larger than `limit` by itself is in none of them; `too_big` is
-/// told its table and size. One changeset when `cs` already fits.
+/// told its table, operation (SQLITE_INSERT, ...) and size. One changeset
+/// when `cs` already fits.
 std::vector<Changeset> split_changeset(
     const Changeset& cs, std::size_t limit,
-    const std::function<void(const std::string& table, std::size_t bytes)>& too_big);
+    const std::function<void(const std::string& table, int op, std::size_t bytes)>& too_big);
 
 /// The bytes a diff round may hold: MasterConfig::diff_chunk_bytes, never
 /// more than one message carries (0 means that much).
@@ -825,6 +826,11 @@ public:
     std::uint8_t read_u8() {
         check(1);
         return data_[pos_++];
+    }
+
+    std::uint8_t peek_u8() {
+        check(1);
+        return data_[pos_];
     }
 
     std::uint32_t read_u32() {
@@ -1086,6 +1092,11 @@ constexpr std::uint8_t kDiffReadyScoped = 2;
 /// The byte that introduces a scoped changeset's deletes, and a scope
 /// after a BucketHashes round id.
 constexpr std::uint8_t kChangesetScoped = 1;
+/// The byte that introduces a changeset's part and count of parts
+/// (ChangesetMsg::parts). It comes before kChangesetScoped, so a reader
+/// that predates parts refuses the message ("unknown Changeset flags")
+/// rather than apply one part as if it were the whole changeset.
+constexpr std::uint8_t kChangesetParts = 2;
 constexpr std::uint8_t kBucketHashesScope = 1;
 
 // ── serialize ───────────────────────────────────────────────────────
@@ -1112,8 +1123,13 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             put_u8(buf, static_cast<std::uint8_t>(MessageTag::Changeset));
             put_i64(buf, m.seq);
             put_changeset(buf, m.data);
-            // Present only for a scoped changeset, so every other one
+            // Each present only when it applies, so every other changeset
             // keeps its encoding.
+            if (m.parts > 1) {
+                put_u8(buf, kChangesetParts);
+                put_u32(buf, m.part);
+                put_u32(buf, m.parts);
+            }
             if (m.scoped) {
                 put_u8(buf, kChangesetScoped);
                 put_deletes(buf, m.deletes);
@@ -1194,6 +1210,13 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
         }
     }, msg);
 
+    // No receiver takes a larger message (deserialize): refuse it here,
+    // where the sender sees why, rather than send what will be dropped.
+    if (buf.size() - 4 > kMaxMessageSize) {
+        throw Error(ErrorCode::ProtocolError,
+                    "message exceeds maximum size (" + std::to_string(buf.size() - 4) +
+                    " bytes)");
+    }
     // Patch the length prefix: total_length = tag + payload (excludes the 4 prefix bytes).
     std::uint32_t total = static_cast<std::uint32_t>(buf.size() - 4);
     buf[0] = static_cast<std::uint8_t>(total);
@@ -1252,6 +1275,14 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             ChangesetMsg m;
             m.seq = r.read_i64();
             m.data = r.read_changeset();
+            if (!r.at_end() && r.peek_u8() == kChangesetParts) {
+                r.read_u8();
+                m.part = r.read_u32();
+                m.parts = r.read_u32();
+                if (m.parts < 2 || m.part >= m.parts) {
+                    throw Error(ErrorCode::ProtocolError, "invalid Changeset part");
+                }
+            }
             if (!r.at_end()) {
                 if (r.read_u8() != kChangesetScoped) {
                     throw Error(ErrorCode::ProtocolError,
@@ -3713,7 +3744,7 @@ Changeset combine_patchsets(const std::vector<Changeset>& parts) {
 
 std::vector<Changeset> split_changeset(
         const Changeset& cs, std::size_t limit,
-        const std::function<void(const std::string& table, std::size_t bytes)>& too_big) {
+        const std::function<void(const std::string& table, int op, std::size_t bytes)>& too_big) {
     if (cs.size() <= limit) return {cs};
     sqlite3_changeset_iter* raw = nullptr;
     if (sqlite3changeset_start(&raw, static_cast<int>(cs.size()),
@@ -3740,6 +3771,14 @@ std::vector<Changeset> split_changeset(
         }
         parts.emplace_back(static_cast<std::uint8_t*>(p), static_cast<std::uint8_t*>(p) + n);
         sqlite3_free(p);
+        // The estimate is an upper bound on the format; a part past the
+        // limit means it is wrong, and the part would stop the link.
+        if (parts.back().size() > limit) {
+            throw Error(ErrorCode::InvalidState,
+                        "splitting a changeset: a part of " +
+                        std::to_string(parts.back().size()) + " bytes is past the limit of " +
+                        std::to_string(limit));
+        }
         group.reset();
         estimate = 0;
         headed.clear();
@@ -3776,7 +3815,7 @@ std::vector<Changeset> split_changeset(
         // 'T', the column count, a flag per column, the name and its NUL.
         const std::size_t header = 1 + 9 + static_cast<std::size_t>(ncol) + table.size() + 1;
         if (bytes + header > limit) {
-            too_big(table, bytes);
+            too_big(table, op, bytes);
             continue;
         }
         const std::size_t adds = bytes + (headed.contains(table) ? 0 : header);
@@ -6825,6 +6864,10 @@ struct PgMasterState {
     std::vector<BucketHashEntry> buckets() { return {}; }
     Changeset capture() { return {}; }
     void build_diff(const RowHashesMsg&, Changeset&, std::vector<TableDeletes>&) {}
+    std::vector<Changeset> split(
+        const Changeset&, std::size_t,
+        const std::function<void(const std::string&, int, std::size_t)>&) { return {}; }
+    std::uint64_t rows_too_large = 0;
 };
 struct PgReplicaState {
     SchemaVersion fingerprint() { return {}; }
@@ -6835,6 +6878,7 @@ struct PgReplicaState {
     RowHashesMsg row_hashes(const NeedBucketsMsg&) { return {}; }
     void check_changeset(const Changeset&) const {}
     std::vector<ChangeEvent> apply_changeset(const Changeset&, Seq) { return {}; }
+    Changeset join(const std::vector<Changeset>&) const { return {}; }
     void check_diff(const DiffReadyMsg&) const {}
     std::vector<ChangeEvent> apply_diff(const DiffReadyMsg&) { return {}; }
     void begin_prediction() {}
@@ -8669,8 +8713,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     struct Withheld {
         Seq       seq;
         Changeset data;
+        std::uint32_t part = 0;
+        std::uint32_t parts = 1;  ///< ChangesetMsg::parts
     };
     std::vector<Withheld> withheld;
+    /// Master::rows_too_large.
+    std::uint64_t rows_too_large = 0;
     /// A diff round waiting for its replica's row hashes. Each replica's
     /// round is separate, keyed by the id the replica chose, so two rounds
     /// in flight do not share ranges (T50) and a duplicate or late message
@@ -8775,21 +8823,42 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     void pg_capture() {
         auto cs = pg->capture();
         if (cs.empty()) return;
-        // A change too large for any message is logged and not sent. The
-        // Postgres engine has no mark to ask replicas to converge.
         bool dropped = false;
         withhold_parts(std::move(cs), [&](Seq s) { pg->write_seq(s); }, dropped);
+        if (dropped) {
+            // As SQLite's stash_session: the change left out is a sequence
+            // number no changeset carries, so no replica walks past it by
+            // applying changesets. Live replicas are asked to converge.
+            seq++;
+            pg->write_seq(seq);
+            untrusted_through = seq;
+            changeset_queue.clear();
+            capture_lost = true;
+        }
     }
 
     std::vector<OutMessage> pg_flush() {
         pg_capture();
         std::vector<OutMessage> out;
+        if (std::exchange(capture_lost, false)) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "a change was left out of a changeset; asking replicas to converge");
+            out.push_back(tagged(Message{ErrorMsg{
+                ErrorCode::ResyncNeeded, "a change was too large for one message", {}, {}}}));
+        }
         for (auto& w : std::exchange(withheld, {})) {
             SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                         "pg flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
-            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
+            out.push_back(tagged(Message{changeset_msg(std::move(w))}));
         }
         return out;
+    }
+
+    static ChangesetMsg changeset_msg(Withheld&& w) {
+        ChangesetMsg m{w.seq, std::move(w.data)};
+        m.part = w.part;
+        m.parts = w.parts;
+        return m;
     }
 
     // Set by the commit hook, which runs on whichever thread committed.
@@ -9421,41 +9490,61 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         withhold_parts(std::move(cs), [&](Seq s) { detail::write_seq(db, s, config.seq_key); },
                        dropped);
         if (dropped) {
-            // A row that no message can carry. The connection's limit
-            // (kMaxRowBytes) keeps one from being written through it, so it
-            // came another way (the limit raised). Replicas are asked to
-            // converge, and so get every other row it shared the change
-            // with, and the row itself once it is small enough to send.
+            // A change that no message can carry. The mark is a sequence
+            // number no changeset carries, so no replica walks past it by
+            // applying changesets; replicas are asked to converge, and the
+            // diff brings them the row as it now stands, if that fits one
+            // message, and is counted and logged by the diff if not.
             mark_untracked_change();
             evict_rounds();
             capture_lost = true;
         }
     }
 
-    /// Number what was captured and keep it for the next flush. A
-    /// changeset larger than one message carries goes as several, each
-    /// with its own sequence number; no message the master sends is ever
-    /// larger than kMaxMessageSize, so none can stop a link. A change too
-    /// large for any message is left out, logged at Error, and `dropped`
-    /// set.
+    /// Number what was captured and keep it for the next flush: one
+    /// sequence number, as one commit. A changeset larger than one message
+    /// carries goes as parts (ChangesetMsg::parts) that a replica applies
+    /// together; no message the master sends is ever larger than
+    /// kMaxMessageSize, so none can stop a link. Parts are never queued for
+    /// replay, and the queue is emptied: a replica that missed them
+    /// converges instead, and so does one that predates parts and refused
+    /// them. A change too large for any message is left out and `dropped`
+    /// set; an insert that large is counted (rows_too_large), since no diff
+    /// can carry that row either.
     void withhold_parts(Changeset cs, const std::function<void(Seq)>& write_seq,
                         bool& dropped) {
-        auto parts = detail::split_changeset(cs, kMaxChangesetBytes,
-                [&](const std::string& table, std::size_t bytes) {
+        const auto too_big = [&](const std::string& table, int op, std::size_t bytes) {
             dropped = true;
-            SQLPIPE_LOG(config.on_log, LogLevel::Error,
-                        "a change to table '{}' of {} bytes is larger than one message "
-                        "carries ({} bytes): it is not sent", table, bytes, kMaxChangesetBytes);
-        });
-        if (parts.size() > 1) {
-            SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                        "a changeset of {} bytes goes as {} changesets", cs.size(), parts.size());
+            if (op == SQLITE_INSERT) {
+                ++rows_too_large;
+                SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                            "an insert into table '{}' of {} bytes is larger than one "
+                            "message carries ({} bytes): the row is not sent",
+                            table, bytes, kMaxChangesetBytes);
+            } else {
+                SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                            "a change to table '{}' of {} bytes is larger than one message "
+                            "carries ({} bytes): replicas converge for it",
+                            table, bytes, kMaxChangesetBytes);
+            }
+        };
+        auto parts = pg ? pg->split(cs, kMaxChangesetBytes, too_big)
+                        : detail::split_changeset(cs, kMaxChangesetBytes, too_big);
+        if (parts.empty()) return;
+        seq++;
+        write_seq(seq);
+        if (parts.size() == 1) {
+            enqueue_changeset(seq, parts.front());
+            withheld.push_back(Withheld{seq, std::move(parts.front())});
+            return;
         }
-        for (auto& part : parts) {
-            seq++;
-            write_seq(seq);
-            enqueue_changeset(seq, part);
-            withheld.push_back(Withheld{seq, std::move(part)});
+        SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                    "changeset seq={} of {} bytes goes as {} parts", seq, cs.size(),
+                    parts.size());
+        changeset_queue.clear();
+        const auto n = static_cast<std::uint32_t>(parts.size());
+        for (std::uint32_t i = 0; i < n; ++i) {
+            withheld.push_back(Withheld{seq, std::move(parts[i]), i, n});
         }
     }
 
@@ -9592,7 +9681,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         for (auto& w : std::exchange(withheld, {})) {
             SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                         "flushed changeset seq={} ({} bytes)", w.seq, w.data.size());
-            out.push_back(tagged(Message{ChangesetMsg{w.seq, std::move(w.data)}}));
+            out.push_back(tagged(Message{changeset_msg(std::move(w))}));
         }
         return out;
     }
@@ -9627,13 +9716,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     }
 
     void init() {
-        // No row too large for one message can be written through this
-        // connection: the write fails with SQLITE_TOOBIG, where the
-        // application sees it, instead of reaching a flush that cannot send
-        // it (kMaxRowBytes). Lowered only, never raised.
-        if (sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1) > static_cast<int>(kMaxRowBytes)) {
-            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, static_cast<int>(kMaxRowBytes));
-        }
+        // Rows of any size are written and read as SQLite allows: this
+        // Master never changes the connection's limits, which govern every
+        // table and every reader on it. A row too large to send is left out
+        // where it would be sent (withhold_parts, build_diff), visibly.
         if (!config.schema.empty()) {
             if (config.table_filter) {
                 throw Error(ErrorCode::InvalidState,
@@ -10189,9 +10275,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                         std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
                 }
                 if (n == 1 && ps.size() > kMaxChangesetBytes) {
-                    // No message carries this row. It could only have been
-                    // written with the connection's limit raised past
-                    // kMaxRowBytes. It is left out, so the rest converge.
+                    // No message carries this row, even alone. It is left
+                    // out, logged and counted, so the rest converge and the
+                    // link goes on.
+                    ++self.rows_too_large;
                     SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
                                 "row {} of table '{}' is {} bytes as a patchset, larger "
                                 "than one message carries ({} bytes): it is not sent",
@@ -10528,8 +10615,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                                          const detail::ScopeSql& scope) {
         std::vector<OutMessage> out;
         bool converge = false;
-        const std::size_t budget = config.diff_chunk_bytes > 0
-            ? detail::diff_budget(config.diff_chunk_bytes) : kDefaultDiffChunkBytes;
+        // As a diff round's (MasterConfig::diff_chunk_bytes; 0 is one
+        // message's worth).
+        const std::size_t budget = detail::diff_budget(config.diff_chunk_bytes);
         for (const auto& om : flushed) {
             auto* cs = std::get_if<ChangesetMsg>(&om.msg);
             if (!cs || cs->scoped) {
@@ -10593,7 +10681,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 }
             }
 
+            // A part's share is a part of the share: the replica gathers
+            // them all and applies them as one, as it does the changeset.
             ChangesetMsg share{cs->seq, {}, true, {}};
+            share.part = cs->part;
+            share.parts = cs->parts;
             bool whole = detail::add_followers(db, scope, rows, std::move(moved),
                                                kMaxScopedRows);
             std::vector<Changeset> patchsets;
@@ -10803,6 +10895,10 @@ std::vector<OutMessage> Master::handle_message(const Message& msg) {
     return impl_->handle(msg);
 }
 
+std::uint64_t Master::rows_too_large() const noexcept {
+    return impl_->rows_too_large + (impl_->pg ? impl_->pg->rows_too_large : 0);
+}
+
 HashStats Master::hash_stats() const {
     return {impl_->bucket_cache.rows_hashed, impl_->bucket_cache.full_scans};
 }
@@ -10844,6 +10940,7 @@ MasterView::MasterView(Master& master, MasterViewConfig config)
     }
     impl_->master = &master;
     impl_->config = std::move(config);
+    detail::ConnectionLock lock(master.impl_->db);
     // A scope written into the server's own configuration that does not
     // fit the database is a mistake to report now, not per message.
     if (impl_->scoped()) (void)impl_->compile();
@@ -10880,6 +10977,9 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
     if (!impl_->scoped()) return flushed;
     detail::ConnectionLock lock(impl_->master->impl_->db);
+    // The share is read from the rows as they stand: not from rows a
+    // transaction opened since the flush may yet roll back.
+    impl_->master->impl_->refuse_open_transaction();
     return impl_->master->impl_->scoped_share(flushed, impl_->compile());
 }
 
@@ -10895,6 +10995,7 @@ Seq Master::current_seq() const noexcept {
 
 SchemaVersion Master::schema_version() const {
     if (impl_->pg) return impl_->pg->fingerprint();
+    detail::ConnectionLock lock(impl_->db);
     return impl_->schema_now();
 }
 
@@ -16704,6 +16805,22 @@ struct Replica::Impl {
     /// config.queue_while_predicting is set.
     std::vector<Message> prediction_queue;
 
+    /// The parts of one changeset gathered so far (ChangesetMsg::parts).
+    /// Nothing of them is applied until the last arrives.
+    std::vector<ChangesetMsg> parts_held;
+
+    /// A call that reads or writes replicated rows runs only between
+    /// transactions, as on a Master ("Threads" in sqlpipe.h). Inside one,
+    /// the rows it read or the transaction it opened would belong to a
+    /// transaction that may yet roll back (another thread's, the caller's,
+    /// or a prediction still being drafted).
+    void refuse_open_transaction(const char* call) const {
+        if (pg || !db || sqlite3_get_autocommit(db)) return;
+        throw Error(ErrorCode::InvalidState,
+                    std::string("a transaction is open on the replica's connection: ") + call +
+                    " runs only between transactions");
+    }
+
     // ── Session ─────────────────────────────────────────────────────
     // Every session decision is made by machine::replica_step, which is
     // generated from machines/replica.yaml. The code here supplies the
@@ -19024,8 +19141,51 @@ struct Replica::Impl {
         if (!tables.empty()) config.on_changes(tables);
     }
 
+    /// One part of a changeset. The whole changeset once every part has
+    /// arrived in order, to apply as one; nullopt until then. A part out
+    /// of order drops what was gathered: the sequence number is then never
+    /// applied, and the replica converges past it.
+    std::optional<ChangesetMsg> gather_part(const ChangesetMsg& m, bool& broken) {
+        if (m.part == 0) {
+            parts_held.clear();
+        } else if (parts_held.empty() || parts_held.back().seq != m.seq ||
+                   parts_held.size() != m.part || parts_held.front().parts != m.parts ||
+                   parts_held.front().scoped != m.scoped) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "part {} of {} of changeset seq={} came without the parts before "
+                        "it; none of it is applied, converging", m.part + 1, m.parts, m.seq);
+            parts_held.clear();
+            broken = true;
+            return std::nullopt;
+        }
+        parts_held.push_back(m);
+        if (parts_held.size() < m.parts) return std::nullopt;
+        ChangesetMsg whole{m.seq, {}, m.scoped, {}};
+        std::vector<Changeset> data;
+        for (auto& part : parts_held) {
+            data.push_back(std::move(part.data));
+            for (auto& d : part.deletes) whole.deletes.push_back(std::move(d));
+        }
+        parts_held.clear();
+        whole.data = pg ? pg->join(data) : detail::combine_patchsets(data);
+        SQLPIPE_LOG(config.on_log, LogLevel::Debug,
+                    "changeset seq={} gathered from {} parts ({} bytes)", whole.seq, m.parts,
+                    whole.data.size());
+        return whole;
+    }
+
     /// One message from the master.
     HandleResult visit_master_message(const Message& msg) {
+        if (auto* cs = std::get_if<ChangesetMsg>(&msg); cs && cs->parts > 1) {
+            bool broken = false;
+            auto whole = gather_part(*cs, broken);
+            if (whole) return visit_master_message(Message{std::move(*whole)});
+            if (broken && state == Replica::State::Live) {
+                rows_moved();
+                return dispatch(machine::ReplicaEvent::call_converge, {}, nullptr);
+            }
+            return {};
+        }
         auto ask = look_at_schema();
         auto [event, in] = classify(msg);
         auto out = dispatch(event, in, &msg);
@@ -19067,6 +19227,7 @@ Replica::Replica(PGconn* conn, ReplicaConfig config) {
 
 Replica::Replica(sqlite3* db, ReplicaConfig config)
     : impl_(std::make_unique<Impl>(db, std::move(config))) {
+    detail::ConnectionLock lock(db);
     impl_->init();
 }
 
@@ -19076,11 +19237,14 @@ Replica& Replica::operator=(Replica&&) noexcept = default;
 
 std::vector<OutMessage> Replica::look_at_schema() {
     detail::ConnectionLock lock(impl_->db);
+    impl_->refuse_open_transaction("look_at_schema");
     return impl_->look_at_schema();
 }
 
 OutMessage Replica::hello() const {
     detail::ConnectionLock lock(impl_->db);
+    impl_->refuse_open_transaction("hello");
+    impl_->parts_held.clear();
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
         .messages.front();
@@ -19090,6 +19254,8 @@ std::vector<OutMessage> Replica::converge() {
     // Compute bucket hashes and transition to DiffBuckets, waiting for
     // the master's NeedBuckets response. Can be called in any state.
     detail::ConnectionLock lock(impl_->db);
+    impl_->refuse_open_transaction("converge");
+    impl_->parts_held.clear();
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
         .messages;
@@ -19121,6 +19287,7 @@ HandleResult Replica::handle_message(const Message& msg) {
         SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
                     "prediction auto-rolled back (server response)");
     }
+    impl_->refuse_open_transaction("handle_message");
 
     auto result = impl_->visit_master_message(msg);
     impl_->announce(result);
@@ -19161,6 +19328,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
         impl_->prediction = Impl::PredictionState::None;
     }
+    impl_->refuse_open_transaction("handle_messages");
     HandleResult combined;
 
     for (const auto& msg : msgs) {
@@ -19179,6 +19347,7 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
 }
 
 void Replica::begin_prediction() {
+    detail::ConnectionLock lock(impl_->db);
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
@@ -19207,6 +19376,7 @@ void Replica::begin_prediction() {
 }
 
 void Replica::commit_prediction() {
+    detail::ConnectionLock lock(impl_->db);
     using PS = Impl::PredictionState;
     if (impl_->prediction != PS::Drafting) {
         throw Error(ErrorCode::InvalidState,
@@ -19218,6 +19388,7 @@ void Replica::commit_prediction() {
 }
 
 HandleResult Replica::end_prediction() {
+    detail::ConnectionLock lock(impl_->db);
     using PS = Impl::PredictionState;
     if (impl_->prediction == PS::None) {
         throw Error(ErrorCode::InvalidState,
@@ -19268,6 +19439,7 @@ bool Replica::queues_while_predicting() const noexcept {
 void Replica::reset() {
     detail::ConnectionLock lock(impl_->db);
     impl_->observed_remote_seq.reset();
+    impl_->parts_held.clear();
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
@@ -19314,6 +19486,7 @@ void Replica::set_scope_queries(std::vector<std::string> queries) {
         throw Error(ErrorCode::InvalidState,
                     "a scope is not supported on the Postgres engine");
     }
+    detail::ConnectionLock lock(impl_->db);
     impl_->derive_scopes(std::move(queries));
 }
 
@@ -19341,6 +19514,7 @@ SyncStatus Replica::sync_status() const {
 
 SchemaVersion Replica::schema_version() const {
     if (impl_->pg) return impl_->pg->fingerprint();
+    detail::ConnectionLock lock(impl_->db);
     const auto* f = impl_->config.table_filter
         ? &*impl_->config.table_filter : nullptr;
     return detail::compute_schema_fingerprint(impl_->db, f);
@@ -19871,6 +20045,7 @@ Peer::Peer(sqlite3* db, PeerConfig config)
     : impl_(std::make_unique<Impl>()) {
     impl_->db = db;
     impl_->config = std::move(config);
+    detail::ConnectionLock lock(db);
     detail::ensure_meta_table(db);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer created ({})",
                 impl_->is_server() ? "server" : "client");
@@ -19880,18 +20055,33 @@ Peer::~Peer() = default;
 Peer::Peer(Peer&&) noexcept = default;
 Peer& Peer::operator=(Peer&&) noexcept = default;
 
+namespace {
+/// As Replica::Impl::refuse_open_transaction, for a Peer.
+void peer_refuse_open_transaction(sqlite3* db, const char* call) {
+    if (!db || sqlite3_get_autocommit(db)) return;
+    throw Error(ErrorCode::InvalidState,
+                std::string("a transaction is open on the peer's connection: ") + call +
+                " runs only between transactions");
+}
+} // namespace
+
 std::vector<PeerOutMessage> Peer::start() {
     detail::ConnectionLock lock(impl_->db);
+    peer_refuse_open_transaction(impl_->db, "start");
     return impl_->dispatch(machine::PeerEvent::call_start, nullptr).messages;
 }
 
 std::vector<PeerOutMessage> Peer::flush() {
     detail::ConnectionLock lock(impl_->db);
+    // As Master::flush: what is recorded waits for the first flush after
+    // the transaction ends.
+    if (impl_->db && !sqlite3_get_autocommit(impl_->db)) return {};
     return impl_->dispatch(machine::PeerEvent::call_flush, nullptr).messages;
 }
 
 PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
     detail::ConnectionLock lock(impl_->db);
+    peer_refuse_open_transaction(impl_->db, "handle_message");
     return impl_->dispatch(msg.sender_role == SenderRole::AsReplica
                                ? machine::PeerEvent::recv_as_replica
                                : machine::PeerEvent::recv_as_master,

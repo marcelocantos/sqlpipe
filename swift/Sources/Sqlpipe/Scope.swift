@@ -246,7 +246,11 @@ public final class Master: @unchecked Sendable {
     /// Open a database as a Master. The tables to replicate are read at
     /// construction: pass `schema` to have it applied first.
     public init(dbPath: String, schema: String? = nil) throws {
-        guard sqlite3_open(dbPath, &db) == SQLITE_OK, let db else {
+        // FULLMUTEX, as SyncPeer and TruthReplica: the class is Sendable, and
+        // sqlpipe holds the connection's mutex for each call.
+        guard sqlite3_open_v2(dbPath, &db,
+                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                              nil) == SQLITE_OK, let db else {
             let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
             sqlite3_close(db)
             self.db = nil
@@ -308,6 +312,11 @@ public final class Master: @unchecked Sendable {
         }, SqlpipeError.execFailed)
         return take(buf)
     }
+
+    /// How many times this master left a row out of a diff or a changeset
+    /// because no message can carry it (Master::rows_too_large). Each is
+    /// also logged with its table and key.
+    public var rowsTooLarge: UInt64 { sqlpipe_master_rows_too_large(master) }
 }
 
 /// One replica's view of a `Master`: it answers that replica's messages

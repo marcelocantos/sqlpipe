@@ -812,8 +812,46 @@ struct PgMasterState {
         return drain_outbox();
     }
 
+    /// Rows build_diff left out because no message carries them
+    /// (Master::rows_too_large).
+    std::uint64_t rows_too_large = 0;
+
+    /// `cs` (this engine's format) as changesets of at most `limit` bytes,
+    /// cut between changes, as detail::split_changeset does for SQLite's.
+    /// A change larger than `limit` by itself is in none; `too_big` is told
+    /// its table, operation and size.
+    std::vector<Changeset> split(
+            const Changeset& cs, std::size_t limit,
+            const std::function<void(const std::string&, int, std::size_t)>& too_big) {
+        if (cs.size() <= limit) return {cs};
+        std::vector<Changeset> parts;
+        std::vector<PgOp> part;
+        std::size_t bytes = 0;
+        constexpr std::size_t kHeader = 5;  // version and count
+        for (auto& op : decode_pg_ops(cs)) {
+            const std::size_t size = encode_pg_ops({op}).size() - kHeader;
+            if (size + kHeader > limit) {
+                too_big(op.table,
+                        op.op == OpType::Insert ? SQLITE_INSERT
+                        : op.op == OpType::Delete ? SQLITE_DELETE : SQLITE_UPDATE,
+                        size);
+                continue;
+            }
+            if (!part.empty() && kHeader + bytes + size > limit) {
+                parts.push_back(encode_pg_ops(part));
+                part.clear();
+                bytes = 0;
+            }
+            bytes += size;
+            part.push_back(std::move(op));
+        }
+        if (!part.empty()) parts.push_back(encode_pg_ops(part));
+        return parts;
+    }
+
     /// The diff for the ranges the replica hashed: rows to insert or
-    /// replace, and rowids to delete.
+    /// replace, and rowids to delete. A row too large for one message is
+    /// left out, logged and counted, so the rest still go.
     void build_diff(const RowHashesMsg& msg, Changeset& patchset,
                     std::vector<TableDeletes>& deletes) {
         std::vector<PgOp> upserts;
@@ -838,6 +876,15 @@ struct PgMasterState {
                     op.pk = row.rowid;
                     for (size_t i = 0; i < tbl->cols.size(); ++i)
                         op.new_row.push_back({tbl->cols[i].name, vals[i]});
+                    if (const auto size = encode_pg_ops({op}).size();
+                            size > kMaxChangesetBytes) {
+                        ++rows_too_large;
+                        SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                                    "row {} of table '{}' is {} bytes, larger than one "
+                                    "message carries ({} bytes): it is not sent",
+                                    row.rowid, tbl->name, size, kMaxChangesetBytes);
+                        continue;
+                    }
                     upserts.push_back(std::move(op));
                 }
             }
@@ -942,6 +989,16 @@ struct PgReplicaState {
     }
 
     /// Rows and sequence of one live changeset, in one transaction.
+    /// The parts of one changeset (ChangesetMsg::parts) as one, to apply
+    /// in one transaction.
+    Changeset join(const std::vector<Changeset>& parts) const {
+        std::vector<PgOp> ops;
+        for (const auto& part : parts) {
+            for (auto& op : decode_pg_ops(part)) ops.push_back(std::move(op));
+        }
+        return encode_pg_ops(ops);
+    }
+
     std::vector<ChangeEvent> apply_changeset(const Changeset& data, Seq new_seq) {
         auto ops = decode_pg_ops(data);
         pg_exec(pg, "BEGIN");

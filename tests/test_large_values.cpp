@@ -4,9 +4,14 @@
 // Design principles: docs/principles.md. Large values and the faults the
 // blobbench spike found (docs/design/large-values.md):
 //
-// - No single row can stop replication: a row too large for one message
-//   is refused when it is written, and no message the core makes is larger
-//   than kMaxMessageSize.
+// - No single row can stop replication, and none stops reads: rows of any
+//   size are written and read as SQLite allows; no message the core makes
+//   is larger than kMaxMessageSize; a row no message carries is left out,
+//   logged and counted (Master::rows_too_large).
+// - A flush larger than one message goes as parts of one changeset, and
+//   the replica applies them as one transaction.
+// - Replica and Peer calls inside an open transaction are refused, as the
+//   Master's handle_message is.
 // - MasterConfig::diff_chunk_bytes bounds a diff round, however large the
 //   rows (one row per round at least).
 // - A write on another thread while Master::flush runs is never lost.
@@ -15,6 +20,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
+#include <limits>
+#include <set>
 #include <cstdint>
 #include <sqlite3.h>
 #include <string>
@@ -223,15 +231,16 @@ TEST_CASE("large values: a diff round of small rows stays within the budget") {
     DB m, r;
     m.exec(kSchema);
     r.exec(kSchema);
-    // Uneven sizes, so a batch sized from the average overshoots.
+    // Uneven sizes, so a batch sized from the average overshoots, and a
+    // first batch of sixteen rows (as before) is past the budget by itself.
     m.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) "
-           "INSERT INTO t SELECT i, randomblob(CASE WHEN i % 7 = 0 THEN 20000 ELSE 500 END) FROM n");
+           "INSERT INTO t SELECT i, randomblob(CASE WHEN i % 3 = 0 THEN 20000 ELSE 500 END) FROM n");
     auto t = converge_from_empty(m, r, kBudget);
     CHECK(t.largest_patchset <= kBudget);
     CHECK(t.diffs >= 4);
 }
 
-// ── Fault 1: no single row can stop replication ──────────────────────
+// ── Fault 1: no single row can stop replication, or reads ────────────
 
 namespace {
 
@@ -249,97 +258,112 @@ std::string random_blob(std::size_t bytes) {
     return "randomblob(" + std::to_string(bytes) + ")";
 }
 
+/// A fingerprint of every row's value that reads all of it.
+std::string values(DB& db, const char* table = "t") {
+    return db.one(std::string("SELECT group_concat(id || ':' || length(v) || ':' || "
+                              "hex(substr(v, 1, 16)) || hex(substr(v, -16)), ',') FROM "
+                              "(SELECT * FROM ") + table + " ORDER BY id)");
+}
+
+/// The replica converges from where it is until neither side has more.
+void converge(Master& master, Replica& replica, Wire& wire) {
+    pump(master, replica, replica.converge(), wire);
+}
+
+constexpr std::size_t kMiB = 1024 * 1024;
+
 } // namespace
 
-// The write that could not be sent is refused where the application makes
-// it, and everything after it flows. Before, a 64 MiB value was accepted,
-// every flush after it failed ("message exceeds maximum size") and the
-// replica reconnected for ever.
-TEST_CASE("large values: a row larger than kMaxRowBytes is refused at the write") {
+// A Master leaves its connection's limits alone. Before, it lowered
+// SQLITE_LIMIT_LENGTH to 31.5 MiB for good: a 40 MiB value already in any
+// table could no longer be read on that connection (SQLITE_TOOBIG), not by
+// the application and not by the Master's own diff, which threw on every
+// round, so a replica converging from empty never got past it.
+TEST_CASE("large values: a Master does not stop its connection reading or writing large rows") {
     DB m, r;
     m.exec(kSchema);
     r.exec(kSchema);
-    Master master(m.db);
-    Replica replica(r.db);
-    Wire wire;
-    pump(master, replica, replica.converge(), wire);
+    m.exec("INSERT INTO t VALUES (1, " + random_blob(40 * kMiB) + ")");
+    m.exec("CREATE TABLE local (id INTEGER PRIMARY KEY, v BLOB)");
+    m.exec("INSERT INTO local VALUES (1, " + random_blob(40 * kMiB) + ")");
+    MasterConfig mc;
+    mc.table_filter = std::set<std::string>{"t", "notes"};
+    Master master(m.db, mc);
+    CHECK(m.one("SELECT length(v) FROM t") == std::to_string(40 * kMiB));
+    CHECK(m.try_exec("SELECT v FROM local") == SQLITE_OK);
+    CHECK(m.try_exec("INSERT INTO local VALUES (2, " + random_blob(40 * kMiB) + ")") ==
+          SQLITE_OK);
 
-    CHECK(m.try_exec("INSERT INTO t VALUES (1, " + random_blob(kMaxRowBytes + 1) + ")") ==
-          SQLITE_TOOBIG);
-    CHECK(std::string(sqlite3_errmsg(m.db)).find("too big") != std::string::npos);
-    // Two columns that together pass the limit: the row is what counts.
-    CHECK(m.try_exec("INSERT INTO t VALUES (2, " + random_blob(kMaxRowBytes / 2) + " || " +
-                     random_blob(kMaxRowBytes / 2 + 16) + ")") == SQLITE_TOOBIG);
-    m.exec("INSERT INTO notes VALUES (1, 1)");
-    deliver(replica, master.flush(), wire);
-    CHECK(r.one("SELECT count(*) FROM notes") == "1");
-    CHECK(r.one("SELECT count(*) FROM t") == "0");
-}
-
-// The largest row the master accepts travels, and so does an update that
-// replaces all of it (its changeset carries the old value and the new).
-TEST_CASE("large values: a row of kMaxRowBytes, and an update replacing it, each travel") {
-    DB m, r;
-    m.exec(kSchema);
-    r.exec(kSchema);
-    Master master(m.db);
-    Replica replica(r.db);
+    // The row in the replicated table reaches a replica by diff.
+    ReplicaConfig rc;
+    rc.table_filter = std::set<std::string>{"t", "notes"};
+    Replica replica(r.db, rc);
     Wire wire;
-    pump(master, replica, replica.converge(), wire);
-    // The record holds the rowid and a header besides the value.
-    const std::size_t value = kMaxRowBytes - 64;
-    m.exec("INSERT INTO t VALUES (1, " + random_blob(value) + ")");
-    deliver(replica, master.flush(), wire);
-    m.exec("UPDATE t SET v = " + random_blob(value) + " WHERE id = 1");
-    deliver(replica, master.flush(), wire);
-    CHECK(wire.largest <= kMaxMessageSize);
+    REQUIRE_NOTHROW(converge(master, replica, wire));
     CHECK(replica.state() == Replica::State::Live);
-    CHECK(r.one("SELECT length(v) || hex(substr(v, 1, 32)) || hex(substr(v, -32)) FROM t") == m.one("SELECT length(v) || hex(substr(v, 1, 32)) || hex(substr(v, -32)) FROM t"));
+    CHECK(values(r) == values(m));
+    CHECK(wire.largest <= kMaxMessageSize + 4);
+    CHECK(master.rows_too_large() == 0);
 }
 
-// A flush of more rows than one message carries goes as several
-// changesets. Before, it was one message larger than kMaxMessageSize,
-// which no receiver accepts.
-TEST_CASE("large values: a flush larger than one message goes as several") {
+// A row whose update is too large for one message (its changeset holds the
+// old value and the new) still reaches the replica: the change is left out
+// of the changeset, the replica is asked to converge, and the diff carries
+// the row as it now stands.
+TEST_CASE("large values: an update too large for one message reaches the replica by diff") {
     DB m, r;
     m.exec(kSchema);
     r.exec(kSchema);
     Master master(m.db);
     Replica replica(r.db);
     Wire wire;
-    pump(master, replica, replica.converge(), wire);
-    m.exec("BEGIN");
-    for (int i = 1; i <= 5; ++i) {
-        m.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", " + random_blob(20u << 20) + ")");
+    converge(master, replica, wire);
+    m.exec("INSERT INTO t VALUES (1, " + random_blob(40 * kMiB) + ")");
+    deliver(replica, master.flush(), wire);
+    CHECK(values(r) == values(m));
+
+    m.exec("UPDATE t SET v = " + random_blob(40 * kMiB) + " WHERE id = 1");
+    m.exec("INSERT INTO notes VALUES (1, 1)");
+    std::vector<OutMessage> to_master;
+    for (auto& out : master.flush()) {
+        auto hr = replica.handle_message(wire.pass(out.msg));
+        to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
     }
-    m.exec("INSERT INTO notes VALUES (1, 1)");
-    m.exec("COMMIT");
-    auto msgs = master.flush();
-    CHECK(msgs.size() >= 2);
-    for (auto& out : msgs) CHECK(serialize(out.msg).size() <= kMaxMessageSize);
-    deliver(replica, msgs, wire);
+    REQUIRE_FALSE(to_master.empty());  // the replica converges by itself
+    pump(master, replica, std::move(to_master), wire);
     CHECK(replica.state() == Replica::State::Live);
-    CHECK(replica.current_seq() == master.current_seq());
-    CHECK(digest(r, "t") == digest(m, "t"));
+    CHECK(values(r) == values(m));
     CHECK(r.one("SELECT count(*) FROM notes") == "1");
+    CHECK(master.rows_too_large() == 0);
+    CHECK(wire.largest <= kMaxMessageSize + 4);
 }
 
-// A row too large for any message that got in anyway (here the
-// application raised the connection's limit again) is logged and left
-// out; nothing else stops. The replicas converge and hold every other row.
-TEST_CASE("large values: a row no message carries is reported and the rest flows") {
+// A row too large for any message, written now or there before the Master
+// started, is left out of every changeset and diff: logged at Error,
+// counted, and every other row flows. Before, the write itself was refused
+// only because the connection could no longer hold such a value at all, and
+// one already in the database made every diff throw.
+TEST_CASE("large values: a row no message carries is reported, counted, and the rest flows") {
     DB m, r;
     m.exec(kSchema);
     r.exec(kSchema);
+    // One there before the Master.
+    m.exec("INSERT INTO t VALUES (10, " + random_blob(kMaxMessageSize + 1024) + ")");
+    m.exec("INSERT INTO t VALUES (11, x'01')");
     Logged log;
     MasterConfig mc;
     mc.on_log = log.callback();
     Master master(m.db, mc);
     Replica replica(r.db);
     Wire wire;
-    pump(master, replica, replica.converge(), wire);
+    REQUIRE_NOTHROW(converge(master, replica, wire));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.one("SELECT group_concat(id) FROM t") == "11");
+    CHECK(master.rows_too_large() == 1);
+    CHECK_FALSE(log.errors.empty());
 
-    sqlite3_limit(m.db, SQLITE_LIMIT_LENGTH, 1'000'000'000);
+    // One written now, with others in the same transaction.
+    log.errors.clear();
     m.exec("BEGIN");
     m.exec("INSERT INTO t VALUES (1, " + random_blob(kMaxMessageSize + 1024) + ")");
     m.exec("INSERT INTO t VALUES (2, x'00')");
@@ -347,22 +371,391 @@ TEST_CASE("large values: a row no message carries is reported and the rest flows
     m.exec("COMMIT");
     std::vector<OutMessage> msgs;
     REQUIRE_NOTHROW(msgs = master.flush());
+    CHECK(master.rows_too_large() >= 2);
     CHECK_FALSE(log.errors.empty());
-    // The replica is told to converge, and does, with every row but one.
+    // The replica is told to converge, and does, with every row but those.
     std::vector<OutMessage> to_master;
     for (auto& out : msgs) {
-        CHECK(serialize(out.msg).size() <= kMaxMessageSize);
         auto hr = replica.handle_message(wire.pass(out.msg));
         to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
     }
-    if (to_master.empty()) to_master = replica.converge();
+    REQUIRE_FALSE(to_master.empty());
     pump(master, replica, std::move(to_master), wire);
     CHECK(replica.state() == Replica::State::Live);
-    CHECK(r.one("SELECT group_concat(id) FROM t") == "2");
+    CHECK(r.one("SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)") == "2,11");
     CHECK(r.one("SELECT count(*) FROM notes") == "1");
+    CHECK(wire.largest <= kMaxMessageSize + 4);
 
     // Later writes flow as ever.
     m.exec("INSERT INTO notes VALUES (2, 1)");
     deliver(replica, master.flush(), wire);
     CHECK(r.one("SELECT count(*) FROM notes") == "2");
+}
+
+// kMessageOverheadBytes is enough: the largest changeset a Master sends, as
+// a part of a scoped changeset with deletes, and the largest diff, each
+// serialize within kMaxMessageSize, however little their bytes compress.
+TEST_CASE("large values: the largest changeset and diff fit one message") {
+    Changeset data(kMaxChangesetBytes);
+    std::uint64_t x = 0x9E3779B97F4A7C15ULL;
+    for (auto& b : data) {  // incompressible
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        b = static_cast<std::uint8_t>(x);
+    }
+    ChangesetMsg part{std::numeric_limits<Seq>::max(), data};
+    part.part = 1;
+    part.parts = 2;
+    part.scoped = true;
+    part.deletes = {TableDeletes{std::string(255, 't'), std::vector<std::int64_t>(1000, -1)}};
+    CHECK(serialize(Message{part}).size() <= kMaxMessageSize + 4);
+    DiffReadyMsg diff{std::numeric_limits<Seq>::max(), data, {}, true, ~RoundId{0}};
+    diff.scoped = true;
+    CHECK(serialize(Message{diff}).size() <= kMaxMessageSize + 4);
+}
+
+// ── Fault 4: one commit is one transaction on the replica ─────────────
+
+namespace {
+
+/// A flush of `rows` rows of `bytes` each, in one transaction, and the
+/// messages it made. Every one is a part of one changeset.
+std::vector<OutMessage> big_flush(DB& m, Master& master, int rows, std::size_t bytes) {
+    m.exec("BEGIN");
+    for (int i = 1; i <= rows; ++i) {
+        m.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", " + random_blob(bytes) + ")");
+    }
+    m.exec("INSERT INTO notes VALUES (1, 1)");
+    m.exec("COMMIT");
+    return master.flush();
+}
+
+} // namespace
+
+// A flush of more than one message carries goes as parts of one changeset,
+// under one sequence number, and the replica applies none of it until it
+// has every part, then all of it in one transaction. Before, the parts were
+// separate changesets, each committed by itself: a reader on the replica
+// saw part of the master's transaction.
+TEST_CASE("large values: the parts of a flush are applied together, never one by one") {
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Replica replica(r.db);
+    Wire wire;
+    converge(master, replica, wire);
+    const Seq before = master.current_seq();
+    auto msgs = big_flush(m, master, 5, 20 * kMiB);
+    REQUIRE(msgs.size() >= 2);
+    CHECK(master.current_seq() == before + 1);
+    for (std::size_t i = 0; i < msgs.size(); ++i) {
+        auto* cs = std::get_if<ChangesetMsg>(&msgs[i].msg);
+        REQUIRE(cs);
+        CHECK(cs->seq == before + 1);
+        CHECK(cs->part == i);
+        CHECK(cs->parts == msgs.size());
+        CHECK(serialize(msgs[i].msg).size() <= kMaxMessageSize + 4);
+    }
+    for (std::size_t i = 0; i < msgs.size(); ++i) {
+        auto hr = replica.handle_message(wire.pass(msgs[i].msg));
+        if (i + 1 < msgs.size()) {
+            // Nothing yet: no reader sees part of the commit.
+            CHECK(r.one("SELECT count(*) FROM t") == "0");
+            CHECK(r.one("SELECT count(*) FROM notes") == "0");
+            CHECK(replica.current_seq() == before);
+            CHECK(hr.messages.empty());
+        }
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(digest(r, "t") == digest(m, "t"));
+    CHECK(r.one("SELECT count(*) FROM notes") == "1");
+}
+
+// Foreign keys hold at the end of the master's transaction, not at the end
+// of each part. Here the children come first in the changeset and their
+// parents in a later part. Before, the first part was applied by itself and
+// refused (a foreign key constraint failed), and the replica stopped.
+TEST_CASE("large values: foreign keys are checked once, after the last part") {
+    const char* schema =
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), v BLOB);"
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, v BLOB);";
+    DB m, r;
+    m.exec(schema);
+    r.exec(schema);
+    r.exec("PRAGMA foreign_keys = ON");
+    Master master(m.db);
+    Replica replica(r.db);
+    Wire wire;
+    pump(master, replica, replica.converge(), wire);
+    m.exec("BEGIN");
+    for (int i = 1; i <= 4; ++i) {
+        m.exec("INSERT INTO child VALUES (" + std::to_string(i) + ", " + std::to_string(i) +
+               ", " + random_blob(20 * kMiB) + ")");
+    }
+    for (int i = 1; i <= 4; ++i) {
+        m.exec("INSERT INTO parent VALUES (" + std::to_string(i) + ", " +
+               random_blob(20 * kMiB) + ")");
+    }
+    m.exec("COMMIT");
+    auto msgs = master.flush();
+    REQUIRE(msgs.size() >= 2);
+    REQUIRE_NOTHROW(deliver(replica, msgs, wire));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(r.one("SELECT count(*) FROM child") == "4");
+    CHECK(r.one("SELECT count(*) FROM parent") == "4");
+    CHECK(r.one("SELECT count(*) FROM pragma_foreign_key_check") == "0");
+}
+
+// A scoped replica's share of a split flush is in parts too, gathered and
+// applied as one. Before, each part's share went as a whole changeset
+// under the same sequence number: the replica applied the first and took
+// the rest for duplicates, and was Live without their rows.
+TEST_CASE("large values: a scoped replica's share of a split flush is applied whole") {
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, region TEXT, v BLOB)";
+    DB m, r;
+    m.exec(schema);
+    r.exec(schema);
+    MasterConfig mc;
+    mc.diff_chunk_bytes = kMaxChangesetBytes;
+    Master master(m.db, mc);
+    MasterView view(master);
+    Replica replica(r.db);
+    Scope eu;
+    eu.where("t", {ScopeTerm{"region", ScopeOp::Eq, {std::string("EU")}}});
+    replica.set_scope(eu);
+    Wire wire;
+    auto pump_view = [&](std::vector<OutMessage> to_master) {
+        while (!to_master.empty()) {
+            std::vector<OutMessage> next;
+            for (auto& out : to_master) {
+                for (auto& reply : view.handle_message(wire.pass(out.msg))) {
+                    auto hr = replica.handle_message(wire.pass(reply.msg));
+                    next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+                }
+            }
+            to_master = std::move(next);
+        }
+    };
+    pump_view(replica.converge());
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    m.exec("BEGIN");
+    for (int i = 1; i <= 6; ++i) {
+        m.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", '" + (i % 2 ? "EU" : "US") +
+               "', " + random_blob(20 * kMiB) + ")");
+    }
+    m.exec("COMMIT");
+    auto shares = view.filter(master.flush());
+    REQUIRE(shares.size() >= 2);
+    std::vector<OutMessage> back;
+    for (std::size_t i = 0; i < shares.size(); ++i) {
+        auto* cs = std::get_if<ChangesetMsg>(&shares[i].msg);
+        REQUIRE(cs);
+        CHECK(cs->scoped);
+        CHECK(cs->parts == shares.size());
+        auto hr = replica.handle_message(wire.pass(shares[i].msg));
+        back.insert(back.end(), hr.messages.begin(), hr.messages.end());
+        if (i + 1 < shares.size()) CHECK(r.one("SELECT count(*) FROM t") == "0");
+    }
+    pump_view(std::move(back));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(r.one("SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY id)") == "1,3,5");
+    const char* eu_rows = "SELECT group_concat(id || ':' || hex(substr(v, 1, 16)) || "
+                          "hex(substr(v, -16)), ',') FROM (SELECT * FROM t WHERE region = 'EU' "
+                          "ORDER BY id)";
+    CHECK(r.one(eu_rows) == m.one(eu_rows));
+    CHECK(r.one("SELECT sum(length(v)) FROM t") == std::to_string(3 * 20 * kMiB));
+}
+
+// A part that comes without the parts before it is not applied, and the
+// replica converges past the sequence number it never took.
+TEST_CASE("large values: a part out of order is never applied; the replica converges") {
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Replica replica(r.db);
+    Wire wire;
+    converge(master, replica, wire);
+    auto msgs = big_flush(m, master, 8, 20 * kMiB);
+    REQUIRE(msgs.size() >= 3);
+    replica.handle_message(wire.pass(msgs[0].msg));
+    auto hr = replica.handle_message(wire.pass(msgs[2].msg));  // part 1 is lost
+    CHECK(r.one("SELECT count(*) FROM t") == "0");
+    REQUIRE_FALSE(hr.messages.empty());  // it asks to converge
+    pump(master, replica, std::move(hr.messages), wire);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(digest(r, "t") == digest(m, "t"));
+    CHECK(replica.current_seq() == master.current_seq());
+}
+
+// A replica that missed the parts entirely is never answered from the
+// changeset queue across them (a replica that predates parts would refuse
+// them for ever): it gets the rows by diff when it dials again.
+TEST_CASE("large values: parts are never replayed from the changeset queue") {
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Wire wire;
+    {
+        Replica replica(r.db);
+        converge(master, replica, wire);
+    }
+    big_flush(m, master, 5, 20 * kMiB);  // never delivered
+    m.exec("INSERT INTO notes VALUES (2, 2)");
+    master.flush();  // never delivered
+
+    Replica replica(r.db);
+    std::vector<OutMessage> hello{replica.hello()};
+    bool saw_parts = false;
+    std::vector<OutMessage> to_master = std::move(hello);
+    while (!to_master.empty()) {
+        std::vector<OutMessage> next;
+        for (auto& out : to_master) {
+            for (auto& reply : master.handle_message(wire.pass(out.msg))) {
+                if (auto* cs = std::get_if<ChangesetMsg>(&reply.msg); cs && cs->parts > 1) {
+                    saw_parts = true;
+                }
+                auto hr = replica.handle_message(wire.pass(reply.msg));
+                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+    CHECK_FALSE(saw_parts);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(digest(r, "t") == digest(m, "t"));
+    CHECK(r.one("SELECT count(*) FROM notes") == "2");
+}
+
+// The part and count of parts travel on the wire; a whole changeset keeps
+// its encoding.
+TEST_CASE("large values: a changeset's parts round-trip through serialize") {
+    ChangesetMsg whole{7, {1, 2, 3}};
+    auto plain = serialize(Message{whole});
+    ChangesetMsg part = whole;
+    part.part = 1;
+    part.parts = 3;
+    auto bytes = serialize(Message{part});
+    CHECK(bytes.size() == plain.size() + 9);
+    auto back = std::get<ChangesetMsg>(deserialize(bytes));
+    CHECK(back.seq == 7);
+    CHECK(back.part == 1);
+    CHECK(back.parts == 3);
+    CHECK(back.data == whole.data);
+    part.scoped = true;
+    part.deletes = {TableDeletes{"t", {4}}};
+    auto scoped = std::get<ChangesetMsg>(deserialize(serialize(Message{part})));
+    CHECK(scoped.scoped);
+    CHECK(scoped.part == 1);
+    CHECK(scoped.deletes.size() == 1);
+    // A part number past the count is malformed.
+    part.part = 3;
+    CHECK_THROWS_AS(deserialize(serialize(Message{part})), Error);
+}
+
+// ── Fault 5: the replica keeps the Master's rule on open transactions ──
+
+namespace {
+
+ErrorCode code_of(const std::function<void()>& call) {
+    try {
+        call();
+    } catch (const Error& e) {
+        return e.code();
+    }
+    return ErrorCode::Ok;
+}
+
+} // namespace
+
+// A call that reads or writes replicated rows runs only between
+// transactions on the replica's connection, as on the master. Before,
+// converge() hashed the open transaction's uncommitted rows into its bucket
+// hashes, and handle_message() failed inside the apply ("cannot start a
+// transaction within a transaction"), which put the replica in Error, so the
+// same message failed again after the transaction ended.
+TEST_CASE("large values: a replica refuses calls inside an open transaction, and resumes") {
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Master master(m.db);
+    Replica replica(r.db);
+    Wire wire;
+    converge(master, replica, wire);
+    m.exec("INSERT INTO notes VALUES (1, 1)");
+    auto msgs = master.flush();
+    REQUIRE(msgs.size() == 1);
+
+    r.exec("BEGIN");
+    r.exec("INSERT INTO notes VALUES (99, 99)");
+    CHECK(code_of([&] { replica.handle_message(wire.pass(msgs[0].msg)); }) ==
+          ErrorCode::InvalidState);
+    CHECK(code_of([&] { replica.converge(); }) == ErrorCode::InvalidState);
+    CHECK(code_of([&] { replica.hello(); }) == ErrorCode::InvalidState);
+    r.exec("ROLLBACK");
+
+    CHECK(replica.state() == Replica::State::Live);
+    deliver(replica, msgs, wire);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.one("SELECT group_concat(id) FROM notes") == "1");
+    CHECK(replica.current_seq() == master.current_seq());
+}
+
+// A Peer keeps the same rule: start and handle_message refuse, flush
+// defers what is recorded until the transaction ends.
+TEST_CASE("large values: a peer refuses inside an open transaction and flushes after it") {
+    DB a, b;
+    a.exec(kSchema);
+    b.exec(kSchema);
+    PeerConfig ca;
+    ca.owned_tables = {"t"};
+    PeerConfig cb;
+    cb.owned_tables = {"notes"};
+    Peer pa(a.db, ca);
+    Peer pb(b.db, cb);
+
+    a.exec("BEGIN");
+    CHECK(code_of([&] { pa.start(); }) == ErrorCode::InvalidState);
+    a.exec("COMMIT");
+
+    // Run the handshake to Live.
+    auto to_b = pa.start();
+    std::vector<PeerOutMessage> to_a;
+    for (int i = 0; i < 20 && (!to_a.empty() || !to_b.empty()); ++i) {
+        std::vector<PeerOutMessage> next_a, next_b;
+        for (auto& m : to_b) {
+            auto r = pb.handle_message(m.msg);
+            next_a.insert(next_a.end(), r.messages.begin(), r.messages.end());
+        }
+        for (auto& m : to_a) {
+            auto r = pa.handle_message(m.msg);
+            next_b.insert(next_b.end(), r.messages.begin(), r.messages.end());
+        }
+        to_a = std::move(next_a);
+        to_b = std::move(next_b);
+    }
+    REQUIRE(pa.state() == Peer::State::Live);
+    REQUIRE(pb.state() == Peer::State::Live);
+
+    a.exec("BEGIN");
+    a.exec("INSERT INTO t VALUES (1, x'01')");
+    CHECK(pa.flush().empty());
+    b.exec("BEGIN");
+    b.exec("INSERT INTO notes VALUES (1, 1)");
+    auto from_b_inside = pb.flush();
+    CHECK(from_b_inside.empty());
+    b.exec("COMMIT");
+    auto from_b = pb.flush();
+    REQUIRE_FALSE(from_b.empty());
+    CHECK(code_of([&] { pa.handle_message(from_b.front().msg); }) == ErrorCode::InvalidState);
+    a.exec("COMMIT");
+    for (auto& m : from_b) pa.handle_message(m.msg);
+    CHECK(a.one("SELECT count(*) FROM notes") == "1");
+    for (auto& m : pa.flush()) pb.handle_message(m.msg);
+    CHECK(b.one("SELECT count(*) FROM t") == "1");
 }

@@ -80,8 +80,8 @@ func NewConn(c *websocket.Conn) *Conn {
 
 // Send writes one message, as frames of at most frameBytes. It stops, and
 // closes the connection, when ctx ends or when no frame has gone out for
-// the stall timeout (10 s): a message of any size travels on a slow link,
-// and a peer that has stopped reading is dropped.
+// stallTimeout (10 s unless a test shortens it): a message of any size
+// travels on a slow link, and a peer that has stopped reading is dropped.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -103,7 +103,12 @@ func (c *Conn) Send(ctx context.Context, data []byte) error {
 				return err
 			}
 			data = data[n:]
-			watchdog.Reset(limit)
+			// Reset on a timer that has already fired would run it again;
+			// a fired watchdog has cancelled ctx, so the send ends here.
+			if !watchdog.Reset(limit) {
+				watchdog.Stop()
+				return ctx.Err()
+			}
 		}
 		return w.Close()
 	}()

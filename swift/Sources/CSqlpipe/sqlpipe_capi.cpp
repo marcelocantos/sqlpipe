@@ -421,6 +421,10 @@ int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
     return SQLPIPE_NOTHROW(m->impl.current_seq());
 }
 
+uint64_t sqlpipe_master_rows_too_large(sqlpipe_master* m) {
+    return SQLPIPE_NOTHROW(m->impl.rows_too_large());
+}
+
 sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out) {
     return guard([&] {
         auto origin = m->impl.origin();

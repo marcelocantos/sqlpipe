@@ -214,6 +214,10 @@ sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql);
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m);
 
+// How many times the master left a row out of a diff or a changeset because
+// no message can carry it (Master::rows_too_large).
+uint64_t sqlpipe_master_rows_too_large(sqlpipe_master* m);
+
 // The origin to write rows with (Master::origin): *has is 0 when none is
 // configured, or none has been granted yet.
 sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out);

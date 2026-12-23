@@ -896,4 +896,124 @@ TEST_CASE("postgres: a subscription on an inheritance parent is told of its chil
     CHECK(ids(watch.notify({"child"})) == std::set<SubscriptionId>{parent, child});
 }
 
+
+// ── Large values on the Postgres engine (docs/design/large-values.md) ──
+
+namespace {
+
+const char* kBlobs = "CREATE TABLE blobs (id BIGINT PRIMARY KEY, v TEXT)";
+
+/// Run a replica's messages to the master and back until neither has more.
+void pg_pump(Master& master, Replica& replica, std::vector<OutMessage> to_master) {
+    while (!to_master.empty()) {
+        std::vector<OutMessage> next;
+        for (const auto& out : to_master) {
+            for (const auto& reply : master.handle_message(deserialize(serialize(out.msg)))) {
+                auto r = replica.handle_message(deserialize(serialize(reply.msg)));
+                next.insert(next.end(), r.messages.begin(), r.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+}
+
+constexpr std::size_t kMiB = 1024 * 1024;
+
+} // namespace
+
+// A flush larger than one message goes as parts of one changeset, under one
+// sequence number, and the replica applies them in one transaction. Before,
+// the engine's changeset was cut as if it were SQLite's, which it is not,
+// and the flush threw with the outbox already drained.
+TEST_CASE("postgres: a flush larger than one message goes as parts, applied together") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kBlobs);
+    replica_db.exec(kBlobs);
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    const Seq before = master.current_seq();
+    master.exec(("BEGIN; INSERT INTO blobs SELECT i, repeat(chr(64 + i::int), " +
+                 std::to_string(17 * kMiB) + ") FROM generate_series(1, 4) AS i; COMMIT")
+                    .c_str());
+    std::vector<OutMessage> msgs;
+    REQUIRE_NOTHROW(msgs = master.flush());
+    REQUIRE(msgs.size() >= 2);
+    CHECK(master.current_seq() == before + 1);
+    for (std::size_t i = 0; i < msgs.size(); ++i) {
+        auto* cs = std::get_if<ChangesetMsg>(&msgs[i].msg);
+        REQUIRE(cs);
+        CHECK(cs->parts == msgs.size());
+        CHECK(cs->part == i);
+        auto wire = serialize(msgs[i].msg);
+        CHECK(wire.size() <= kMaxMessageSize + 4);
+        replica.handle_message(deserialize(wire));
+        if (i + 1 < msgs.size()) CHECK(replica_db.count("blobs") == 0);
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(replica_db.count("blobs") == 4);
+    CHECK(replica_db.scalar("SELECT sum(length(v)) FROM blobs") ==
+          std::to_string(4 * 17 * kMiB));
+}
+
+// A change too large for any message is a sequence number no changeset
+// carries, so a replica cannot walk past it; replicas are asked to
+// converge, get every other row, and the master counts the row it left
+// out. Before, the flush threw (see above), and before that the change was
+// dropped with the sequence kept contiguous, so a replica stayed Live
+// without it and was never told.
+TEST_CASE("postgres: a change too large for one message is a visible gap, and counted") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kBlobs);
+    replica_db.exec(kBlobs);
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    master.exec(("BEGIN; INSERT INTO blobs VALUES (1, repeat('x', " +
+                 std::to_string(kMaxMessageSize + 1024) + ")); "
+                 "INSERT INTO blobs VALUES (2, 'small'); COMMIT").c_str());
+    std::vector<OutMessage> msgs;
+    REQUIRE_NOTHROW(msgs = master.flush());
+    CHECK(master.rows_too_large() >= 1);
+    bool told = false;
+    std::vector<OutMessage> to_master;
+    for (const auto& out : msgs) {
+        if (auto* e = std::get_if<ErrorMsg>(&out.msg)) {
+            told = told || e->code == ErrorCode::ResyncNeeded;
+        }
+        auto wire = serialize(out.msg);
+        CHECK(wire.size() <= kMaxMessageSize + 4);
+        auto r = replica.handle_message(deserialize(wire));
+        to_master.insert(to_master.end(), r.messages.begin(), r.messages.end());
+    }
+    CHECK(told);
+    REQUIRE_FALSE(to_master.empty());  // the replica converges
+    const auto counted = master.rows_too_large();
+    REQUIRE_NOTHROW(pg_pump(master, replica, std::move(to_master)));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(replica_db.scalar("SELECT string_agg(id::text, ',') FROM blobs") == "2");
+    CHECK(master.rows_too_large() > counted);  // the diff left it out too
+
+    // Later writes flow as ever.
+    master.exec("INSERT INTO blobs VALUES (3, 'later')");
+    deliver(master.flush(), replica);
+    CHECK(replica_db.count("blobs") == 2);
+}
+
 #endif

@@ -198,14 +198,10 @@ const (
 	// message holds besides its rows.
 	MessageOverheadBytes uint32 = 1024 * 1024
 	// MaxChangesetBytes is the largest changeset or patchset a Master puts
-	// in one message. A flush that recorded more goes as several
-	// changesets; a diff round stops short of it.
+	// in one message. A flush that recorded more goes as the parts of one
+	// changeset (ChangesetMsg.Parts); a diff round stops short of it. A
+	// row larger than this as an insert is never sent: it is logged and
+	// counted (Master.RowsTooLarge). Store a value that large as rows of
+	// pieces (docs/design/large-values.md).
 	MaxChangesetBytes = MaxMessageSize - MessageOverheadBytes
-	// MaxRowBytes is the largest row a Master's connection accepts (31.5
-	// MiB, as SQLite stores it). A Master lowers its connection's
-	// SQLITE_LIMIT_LENGTH to it, so a larger row, or any larger string or
-	// blob, fails at the write ("string or blob too big") instead of
-	// reaching a flush that could not send it. Store a larger value as rows
-	// of pieces (docs/design/large-values.md).
-	MaxRowBytes = MaxChangesetBytes / 2
 )

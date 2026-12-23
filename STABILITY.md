@@ -489,7 +489,7 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `HelloMsg` | `protocol_version, schema_version, owned_tables, last_seq` | **Stable** |
-| `ChangesetMsg` | `seq, data, scoped, deletes` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise) |
+| `ChangesetMsg` | `seq, data, scoped, deletes, part, parts` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise. `part`, `parts` **Fluid** (new): one changeset larger than a message, as parts under one sequence number; absent from the wire when `parts` is 1) |
 | `AckMsg` | `seq` | **Stable** |
 | `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `BucketHashEntry` | `table, bucket_lo, bucket_hi, hash, row_count` | **Stable** |
@@ -524,6 +524,8 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | `kDefaultBucketSize` | `1024` | **Stable** |
 | `kDefaultDiffChunkBytes` | `16 * 1024 * 1024` (16 MiB) | **Fluid** (new) |
 | `kMaxMessageSize` | `64 * 1024 * 1024` (64 MB) | **Stable** |
+| `kMessageOverheadBytes` | `1024 * 1024` (1 MiB) | **Fluid** (new) |
+| `kMaxChangesetBytes` | `kMaxMessageSize - kMessageOverheadBytes` (63 MiB) | **Fluid** (new: the largest changeset or patchset in one message; a row larger than this as an insert is never sent) |
 | `kMaxArrayCount` | `10'000'000` (10 M) | **Stable** |
 
 ### Error class
@@ -552,10 +554,11 @@ class Master {
     Seq current_seq() const noexcept;
     SchemaVersion schema_version() const;
     HashStats hash_stats() const;
+    std::uint64_t rows_too_large() const noexcept;  // Fluid (new)
 };
 ```
 
-**Stability**: **Stable**
+**Stability**: **Stable** (`rows_too_large` **Fluid**, new: rows left out because no message carries them; Go `Master.RowsTooLarge`, Swift `Master.rowsTooLarge`, C `sqlpipe_master_rows_too_large`)
 
 ### Replica class
 

@@ -260,6 +260,18 @@ func deserializeChangeset(r *reader) (ChangesetMsg, error) {
 		return ChangesetMsg{}, err
 	}
 	msg := ChangesetMsg{Seq: Seq(seq), Data: data}
+	if !r.atEnd() && r.data[r.pos] == changesetParts {
+		r.pos++
+		if msg.Part, err = r.readU32(); err != nil {
+			return ChangesetMsg{}, err
+		}
+		if msg.Parts, err = r.readU32(); err != nil {
+			return ChangesetMsg{}, err
+		}
+		if msg.Parts < 2 || msg.Part >= msg.Parts {
+			return ChangesetMsg{}, errorf(ErrProtocol, "invalid Changeset part")
+		}
+	}
 	if !r.atEnd() {
 		flag, err := r.readU8()
 		if err != nil {

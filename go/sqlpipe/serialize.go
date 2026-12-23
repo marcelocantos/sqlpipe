@@ -31,8 +31,14 @@ func Serialize(msg Message) []byte {
 		buf = append(buf, byte(TagChangeset))
 		buf = putI64(buf, int64(m.Seq))
 		buf = putChangeset(buf, m.Data)
-		// Present only for a scoped changeset, so every other one keeps
-		// its encoding.
+		// Each present only when it applies, so every other changeset
+		// keeps its encoding. Parts come first, so a reader that predates
+		// them refuses the message rather than apply one part as a whole.
+		if m.Parts > 1 {
+			buf = append(buf, changesetParts)
+			buf = putU32(buf, m.Part)
+			buf = putU32(buf, m.Parts)
+		}
 		if m.Scoped {
 			buf = append(buf, changesetScoped)
 			buf = putDeletes(buf, m.Deletes)
@@ -196,9 +202,12 @@ const (
 )
 
 // changesetScoped is the byte that follows a scoped Changeset's data, ahead
-// of its deletes. bucketHashesScope is the byte ahead of a BucketHashes scope.
+// of its deletes. changesetParts is the byte ahead of a part's number and
+// count of parts, before any changesetScoped. bucketHashesScope is the byte
+// ahead of a BucketHashes scope.
 const (
 	changesetScoped   byte = 1
+	changesetParts    byte = 2
 	bucketHashesScope byte = 1
 )
 
