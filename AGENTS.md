@@ -360,12 +360,19 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   Computing it parses every table's SQL, so a Master and a Replica keep
   it (`detail::FingerprintCache`, `schema_now()`) and work it out again
   only when `detail::SchemaWatch` sees another schema.
-- **Protocol versions**: SQLite engine speaks 9 (`kProtocolVersion`) and
-  still serves 7 (`kBaseProtocolVersion`); 8 is the Postgres engine. A
-  session runs at the version the replica offers; a replica refused at 9
-  offers 7 by itself. Version 9 adds partial diffs. Anything a 7 peer
-  cannot read must be gated on the session's version (`round_version` on
-  the master, `wire_version` on the replica).
+- **Protocol versions**: SQLite engine speaks 10 (`kProtocolVersion`) and
+  still serves 9 (`kPartialDiffProtocolVersion`) and 7
+  (`kBaseProtocolVersion`); the Postgres engine speaks 11
+  (`kPostgresProtocolVersion`) and still serves 8
+  (`kPostgresBaseProtocolVersion`). A session runs at the version the
+  replica offers; a replica refused at 10 offers 9, then 7, by itself.
+  Version 9 adds partial diffs; 10 (Postgres 11) adds large commits
+  travelling as parts, applied atomically. A replica below that gets the
+  commit by diff (9) or as consecutive changesets (7, Postgres 8).
+  Anything an older peer cannot read must be gated on the session's
+  version (`round_version` on the master, `wire_version` on the
+  replica). An application that ships `Master::flush` output itself must
+  call `share_for_version` per session.
 - **Early changesets are held.** A changeset that reaches a replica
   before it is Live is kept (up to 64) and applied, in sequence order,
   when it becomes Live. The master's replay answer sends an empty diff
