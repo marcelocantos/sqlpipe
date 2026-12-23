@@ -8,6 +8,7 @@ package sqlpipe
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -84,52 +85,39 @@ func TestConcurrentExecAndFlushLoseNothing(t *testing.T) {
 	}
 }
 
-// A row too large for any message is written like any other (the Master
-// does not change the connection's limits, which would also stop reads),
-// left out of the flush, logged, and counted where the application can
-// see it; the rows written with it still go.
-func TestOversizedRowIsCountedAndTheRestFlows(t *testing.T) {
+// A row no message could carry is refused where it is written, on a
+// table the Master publishes: the application sees the error, the
+// transaction goes on, and the rows written with it still go. Before, the
+// write was accepted and the row was left out of every changeset and diff
+// for ever. A table the Master does not publish takes it.
+func TestOversizedWriteIsRefusedAndTheRestFlows(t *testing.T) {
 	db := openMemory(t)
 	mustExec(t, db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)")
-	var mu sync.Mutex
-	var logged []string
-	master, err := NewMaster(db, MasterConfig{OnLog: func(level LogLevel, msg string) {
-		if level == LogError {
-			mu.Lock()
-			logged = append(logged, msg)
-			mu.Unlock()
-		}
-	}})
+	mustExec(t, db, "CREATE TABLE local (id INTEGER PRIMARY KEY, v BLOB)")
+	master, err := NewMaster(db, MasterConfig{TableFilter: &TableFilter{Tables: map[string]bool{"t": true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer master.Close()
 	mustExec(t, db, "BEGIN")
-	if err := db.Exec(fmt.Sprintf("INSERT INTO t VALUES (1, randomblob(%d))", MaxChangesetBytes+1024)); err != nil {
-		t.Fatalf("writing a large row: %v", err)
+	err = db.Exec(fmt.Sprintf("INSERT INTO t VALUES (1, randomblob(%d))", MaxChangesetBytes+1024))
+	if err == nil || !strings.Contains(err.Error(), "could never be replicated") {
+		t.Fatalf("writing a row no message carries: %v", err)
 	}
 	mustExec(t, db, "INSERT INTO t VALUES (2, x'00')")
+	mustExec(t, db, fmt.Sprintf("INSERT INTO local VALUES (1, randomblob(%d))", MaxChangesetBytes+1024))
 	mustExec(t, db, "COMMIT")
-	if got := count(t, db, "SELECT length(v) FROM t WHERE id = 1"); got != int64(MaxChangesetBytes+1024) {
-		t.Fatalf("reading the large row back: length %d", got)
-	}
 	msgs, err := master.Flush()
 	if err != nil {
 		t.Fatalf("flush: %v", err)
 	}
-	if master.RowsTooLarge() == 0 {
-		t.Fatal("RowsTooLarge is 0 after a row no message carries")
-	}
-	mu.Lock()
-	n := len(logged)
-	mu.Unlock()
-	if n == 0 {
-		t.Fatal("nothing logged at LogError")
+	if master.RowsTooLarge() != 0 {
+		t.Fatalf("RowsTooLarge is %d after a refused write", master.RowsTooLarge())
 	}
 	sawRow := false
 	for _, out := range msgs {
-		if len(Serialize(out.Msg)) > int(MaxMessageSize)+4 {
-			t.Fatalf("a message of %d bytes", len(Serialize(out.Msg)))
+		if _, err := SerializeChecked(out.Msg); err != nil {
+			t.Fatal(err)
 		}
 		if cs, ok := out.Msg.(ChangesetMsg); ok && len(cs.Data) > 0 {
 			sawRow = true
@@ -137,6 +125,80 @@ func TestOversizedRowIsCountedAndTheRestFlows(t *testing.T) {
 	}
 	if !sawRow {
 		t.Fatal("the small row written with it was not sent")
+	}
+}
+
+// A parent no message carries, there before the Master, and a child that
+// refers to it, on a replica that enforces foreign keys: the replica holds
+// every other row, stays Live, and RowsWithheld says what it lacks.
+// Before, the replica cleared every replicated row and stopped in Error.
+func TestWithheldParentLeavesReplicaLive(t *testing.T) {
+	const schema = "CREATE TABLE parent (id INTEGER PRIMARY KEY, v BLOB);" +
+		"CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id))"
+	mDB, rDB := openMemory(t), openMemory(t)
+	mustExec(t, mDB, schema)
+	mustExec(t, rDB, schema)
+	mustExec(t, rDB, "PRAGMA foreign_keys = ON")
+	mustExec(t, mDB, fmt.Sprintf("INSERT INTO parent VALUES (1, randomblob(%d)), (2, x'02')", MaxChangesetBytes+1024))
+	mustExec(t, mDB, "INSERT INTO child VALUES (1, 1), (2, 2)")
+	master, err := NewMaster(mDB, MasterConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	replica, err := NewReplica(rDB, ReplicaConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	probe, err := replica.Converge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pumpReplica(t, master, replica, []OutMessage{probe})
+	if replica.State() != ReplicaLive {
+		t.Fatalf("replica state %v, want Live", replica.State())
+	}
+	if got := count(t, rDB, "SELECT count(*) FROM child"); got != 2 {
+		t.Fatalf("replica holds %d children of 2", got)
+	}
+	if got := count(t, rDB, "SELECT count(*) FROM parent"); got != 1 {
+		t.Fatalf("replica holds %d parents, want 1", got)
+	}
+	if replica.RowsWithheld() != 1 {
+		t.Fatalf("RowsWithheld %d, want 1", replica.RowsWithheld())
+	}
+}
+
+// DiffReadyMsg.Withheld goes on the wire under its flag, and only when it
+// is not 0; SerializeChecked refuses what no message may be.
+func TestWithheldAndSizeOnTheWire(t *testing.T) {
+	m := DiffReadyMsg{Seq: 9, Patchset: Changeset{1, 2}, Round: 5, Withheld: 3}
+	back, err := Deserialize(Serialize(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := back.(DiffReadyMsg); got.Withheld != 3 || got.Round != 5 || got.Partial {
+		t.Fatalf("round trip: %+v", got)
+	}
+	plain := Serialize(DiffReadyMsg{Seq: 9, Patchset: Changeset{1, 2}, Round: 5})
+	if len(Serialize(m)) != len(plain)+8 {
+		t.Fatalf("withheld costs %d bytes, want 8", len(Serialize(m))-len(plain))
+	}
+	data := make(Changeset, MaxMessageSize)
+	x := uint64(0x9E3779B97F4A7C15)
+	for i := range data { // incompressible
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		data[i] = byte(x)
+	}
+	big := ChangesetMsg{Seq: 1, Data: data}
+	if _, err := SerializeChecked(big); err == nil {
+		t.Fatal("SerializeChecked took a message larger than MaxMessageSize")
+	}
+	if _, err := SerializeChecked(m); err != nil {
+		t.Fatal(err)
 	}
 }
 

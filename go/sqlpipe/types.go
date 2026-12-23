@@ -200,8 +200,8 @@ const (
 	PostgresProtocolVersion            = 11
 	PostgresBaseProtocolVersion        = 8
 	DefaultBucketSize           int64  = 1024
-	MaxMessageSize          uint32 = 64 * 1024 * 1024
-	MaxArrayCount           uint32 = 10_000_000
+	MaxMessageSize              uint32 = 64 * 1024 * 1024
+	MaxArrayCount               uint32 = 10_000_000
 
 	// MessageOverheadBytes is the part of MaxMessageSize kept for what a
 	// message holds besides its rows.
