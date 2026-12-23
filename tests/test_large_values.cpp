@@ -986,8 +986,10 @@ TEST_CASE("large values: a peer refuses inside an open transaction and flushes a
     a.exec(kSchema);
     b.exec(kSchema);
     PeerConfig ca;
+    ca.approve_any_ownership = true;  // the tests own both ends
     ca.owned_tables = {"t"};
     PeerConfig cb;
+    cb.approve_any_ownership = true;  // the tests own both ends
     cb.owned_tables = {"notes"};
     Peer pa(a.db, ca);
     Peer pb(b.db, cb);
@@ -1041,7 +1043,10 @@ TEST_CASE("large values: a peer refuses inside an open transaction and flushes a
 // applied and the replica converges. Before, a peer could claim 2^32-1
 // parts and send 64 MiB messages until the replica ran out of memory.
 TEST_CASE("large values: a replica gathers no more parts than the bound") {
-    ChangesetMsg claim{5, {1, 2, 3}};
+    // A well-formed part (an insert into t of key 1): a malformed one is
+    // refused before anything gathers it (test_peer_input.cpp).
+    ChangesetMsg claim{5, {0x54, 1, 1, 't', 0, SQLITE_INSERT, 0, SQLITE_INTEGER,
+                           0, 0, 0, 0, 0, 0, 0, 1}};
     claim.part = 0;
     claim.parts = kMaxChangesetParts + 1;
     CHECK_THROWS_AS(deserialize(serialize(Message{claim})), Error);
@@ -1120,6 +1125,7 @@ TEST_CASE("large values: Peer::reset refuses an open transaction") {
     DB p;
     p.exec(kSchema);
     PeerConfig pc;
+    pc.approve_any_ownership = true;  // the tests own both ends
     pc.owned_tables = {"t"};
     Peer peer(p.db, pc);
     p.exec("BEGIN");
@@ -1159,6 +1165,8 @@ TEST_CASE("large values: a Peer offers 9 and its large commit reaches the other 
     a.exec(kSchema);
     b.exec(kSchema);
     PeerConfig ac, bc;
+    ac.approve_any_ownership = true;  // the tests own both ends
+    bc.approve_any_ownership = true;  // the tests own both ends
     ac.owned_tables = {"t"};
     bc.owned_tables = {"notes"};
     Peer client(a.db, ac), server(b.db, bc);
@@ -1337,6 +1345,8 @@ TEST_CASE("large values: a foreign key across the split reaches a replica at 9 a
         b.exec(schema);
         b.exec("PRAGMA foreign_keys = ON");
         PeerConfig ac, bc;
+        ac.approve_any_ownership = true;  // the tests own both ends
+        bc.approve_any_ownership = true;  // the tests own both ends
         ac.owned_tables = {"child", "parent"};
         bc.owned_tables = {"notes"};
         Peer client(a.db, ac), server(b.db, bc);

@@ -422,8 +422,11 @@ client.reset();                          // return to Init for reconnect
 - `owned_tables` — tables this side wants to own. An entry with `*`, `?`
   or `[` is a GLOB (matched by case); any other is a table's name, in any
   case SQLite takes for it
-- `approve_ownership` — server-side callback; non-null marks this peer as
-  server. `nullptr` = auto-approve.
+- `approve_ownership` — decides, on the side that accepts the hello, the
+  tables the other side may own. With neither it nor `table_filter`, a claim
+  is refused (`OwnershipRejected`) unless `approve_any_ownership` is true.
+- `approve_any_ownership` — accept any claim when nothing else decides (the
+  behaviour before 0.46.0). Default false.
 - `on_conflict` — forwarded to internal Replica
 
 `PeerMessage` wraps `Message` with `SenderRole` (`AsMaster`/`AsReplica`) for

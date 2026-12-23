@@ -857,6 +857,8 @@ TEST_CASE("schema change: on one side of a peer, whose other direction goes on")
         for (auto* db : {&c, &s}) db->exec(kTables + theirs);
         c.exec(kRows);
         PeerConfig cc, sc;
+        cc.approve_any_ownership = true;  // the tests own both ends
+        sc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"a", "t", "z"};
         sc.role = PeerRole::Server;
         sc.approve_ownership = [](const std::set<std::string>&) { return true; };
@@ -1505,6 +1507,8 @@ TEST_CASE("received schema change: at either end of a peer, found at the next fl
         c.exec(kRows);
         s.exec("INSERT INTO s VALUES (1, 'back')");
         PeerConfig cc, sc;
+        cc.approve_any_ownership = true;  // the tests own both ends
+        sc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"a", "t", "z"};
         sc.role = PeerRole::Server;
         sc.approve_ownership = [](const std::set<std::string>&) { return true; };

@@ -75,11 +75,13 @@ struct Link {
 
     static PeerConfig client_cfg() {
         PeerConfig c;
+        c.approve_any_ownership = true;  // the tests own both ends
         c.owned_tables = {"c_rows"};
         return c;
     }
     static PeerConfig server_cfg() {
         PeerConfig c;
+        c.approve_any_ownership = true;  // the tests own both ends
         c.role = PeerRole::Server;
         c.approve_ownership = [](const std::set<std::string>& t) {
             return t == std::set<std::string>{"c_rows"};

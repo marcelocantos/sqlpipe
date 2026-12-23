@@ -632,9 +632,11 @@ TEST_CASE("postgres peer ownership handshake (T34.4)") {
     b.exec("CREATE TABLE right_t (id BIGINT PRIMARY KEY, v TEXT)");
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.role = PeerRole::Client;
     client_cfg.owned_tables = {"left_t"};
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
 
     Peer client(a.conn, client_cfg);
@@ -1188,6 +1190,8 @@ TEST_CASE("postgres: a foreign key across the split reaches a replica at 8 and a
         a.exec(schema);
         b.exec(schema);
         PeerConfig cc, sc;
+        cc.approve_any_ownership = true;  // the tests own both ends
+        sc.approve_any_ownership = true;  // the tests own both ends
         cc.role = PeerRole::Client;
         cc.owned_tables = {"parent", "child"};
         sc.role = PeerRole::Server;

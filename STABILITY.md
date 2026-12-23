@@ -516,7 +516,7 @@ Snapshot as of v0.45.0. Items annotated with stability assessments.
 | `Origin`, `Master::origin()`, `origin_tables_sql()`, `stable_row_id()` | row-partitioned shared tables, and the two reserved tables `sqlpipe_origin_claim` and `sqlpipe_origin_grant` | **New** (SQLite engine) |
 | `SchemaRole`, `migrate_schema()`, `define()`, `schema_tables()`, `schema_sql()` | named schemas on one database (docs/schema-as-rows.md section 4), and the local tables `_sqlpipe_member` and `_sqlpipe_kept` | **New** (SQLite engine; C++ only until protocol 12) |
 | `set_authorizer()` | the application's authorizer, put back after each moment sqlpipe sets its own (SQLite cannot read one back) | **New** |
-| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new) |
+| `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy, approve_any_ownership` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new; `approve_any_ownership` is new, last so positional initialisation is unchanged: since 0.46.0 a peer with neither `approve_ownership` nor `table_filter` refuses a claim unless it is set) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
 
 ### Constants

@@ -3,6 +3,7 @@ ccache = $[shell command -v ccache 2>/dev/null]
 cc  = $ccache cc
 cxx = $ccache c++ -std=c++23
 fuzz_cxx = $ccache $[shell command -v clang++-21 2>/dev/null || (if test -x /opt/homebrew/opt/llvm/bin/clang++; then echo /opt/homebrew/opt/llvm/bin/clang++; else command -v clang++; fi)] -std=c++23
+fuzz_cc  = $ccache $[shell command -v clang-21 2>/dev/null || (if test -x /opt/homebrew/opt/llvm/bin/clang; then echo /opt/homebrew/opt/llvm/bin/clang; else command -v clang; fi)]
 ar  = ar
 
 sqlite_flags = -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_DESERIALIZE
@@ -55,9 +56,17 @@ inner_models = Notify
 !example: build/loopback
     ./$input
 
-!fuzz: build/fuzz_deserialize
-    mkdir -p build/fuzz-corpus
-    ./$input build/fuzz-corpus -artifact_prefix=build/fuzz-corpus/ -max_total_time=60
+# Two harnesses, 60 seconds each: the decoder, and the handlers after a real
+# handshake (tests/fuzz_handlers.cpp), seeded with honest traffic and with
+# the inputs that once hung or crashed a replica (tests/fuzz-seeds/handlers).
+# A single allocation past 128 MiB is a finding: no message may cost more
+# than kMaxMessageSize (64 MiB) to decode.
+fuzz_flags = -malloc_limit_mb=128 -timeout=10
+!fuzz: build/fuzz_deserialize build/fuzz_handlers build/fuzz_handlers_seeds
+    mkdir -p build/fuzz-corpus build/fuzz-handlers-corpus
+    ./build/fuzz_deserialize build/fuzz-corpus -artifact_prefix=build/fuzz-corpus/ -max_total_time=60 $fuzz_flags
+    ./build/fuzz_handlers_seeds build/fuzz-handlers-corpus
+    ./build/fuzz_handlers build/fuzz-handlers-corpus tests/fuzz-seeds/handlers -artifact_prefix=build/fuzz-handlers-corpus/ -max_total_time=60 $fuzz_flags
 
 !wasm: build/wasm/sqlpipe.js web/dist/sqlpipe.mjs
 
@@ -91,6 +100,23 @@ build/mutant/sqlpipe.o: build/mutant/sqlpipe.cpp dist/sqlpipe_pg.cpp dist/sqlpip
 
 build/fuzz_deserialize: build/tests/fuzz_deserialize.o build/fuzz/sqlpipe.o build/sqlite3.o build/lz4.o $dp_objs
     $fuzz_cxx $cxxflags -fsanitize=fuzzer,address -o $target $inputs $pq_libs
+
+# SQLite instrumented too: the faults the handler harness found were reads
+# inside SQLite's session reader.
+build/fuzz_handlers: build/tests/fuzz_handlers.o build/fuzz/sqlpipe.o build/fuzz/sqlite3.o build/lz4.o $dp_objs
+    $fuzz_cxx $cxxflags -fsanitize=fuzzer,address -o $target $inputs $pq_libs
+
+build/fuzz_handlers_seeds: build/tests/fuzz_handlers_seeds.o build/fuzz/sqlpipe.o build/fuzz/sqlite3.o build/lz4.o $dp_objs
+    $fuzz_cxx $cxxflags -fsanitize=fuzzer-no-link,address -o $target $inputs $pq_libs
+
+build/tests/fuzz_handlers.o: tests/fuzz_handlers.cpp dist/sqlpipe.h
+    $fuzz_cxx $cxxflags $incflags -fsanitize=fuzzer,address -g -c $input -o $target
+
+build/tests/fuzz_handlers_seeds.o: tests/fuzz_handlers.cpp dist/sqlpipe.h
+    $fuzz_cxx $cxxflags $incflags -DMAKE_SEEDS -fsanitize=fuzzer-no-link,address -g -c $input -o $target
+
+build/fuzz/sqlite3.o: $vendor/src/sqlite3.c
+    $fuzz_cc $cflags -fsanitize=fuzzer-no-link,address -g -c $input -o $target
 
 build/fuzz/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe.h dist/sqlpipe_pg.cpp
     $fuzz_cxx $cxxflags $incflags $pq_cflags $pq_def -fsanitize=fuzzer-no-link,address -g -c $input -o $target

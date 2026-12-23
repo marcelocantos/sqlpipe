@@ -33,7 +33,7 @@ cv test-sanitize  # the C++ suite under ASan + UBSan, in parallel parts (scripts
 cv test     # C++ doctest suite (tests/test_*.cpp)
 cv wasm     # Wasm module (requires emscripten)
 cv clean    # remove build/
-cv fuzz     # libFuzzer harness (tests/fuzz_deserialize.cpp); owner-gated
+cv fuzz     # libFuzzer: the decoder and the handlers (tests/fuzz_*.cpp); owner-gated
 ```
 
 Build system is [cv](https://github.com/marcelocantos/cv) (`cvfile`).
@@ -44,8 +44,10 @@ SQLite is compiled with `-DSQLITE_ENABLE_SESSION
 unoptimised, the suite took eight times as long to run.
 
 `cv example` runs a handshake and live insert/update/delete, checks final
-convergence, and runs in the owner gate. Fuzz uses an instrumented core
-and a 60-second budget. `scripts/run-tlc.sh` model-checks the session
+convergence, and runs in the owner gate. Fuzz runs two harnesses, 60 seconds each, on an
+instrumented core: the decoder, and the handlers after a real handshake
+(with SQLite instrumented too). One allocation past 128 MiB or an input
+that takes 10 seconds is a finding. `scripts/run-tlc.sh` model-checks the session
 machines and runs in the owner gate (Java required; it fetches a pinned
 `tla2tools.jar`). A pass is reused when every input to it is byte-identical to
 one already recorded (see "TLC reuse" below); `SQLPIPE_GATE_FORCE=1 make gate`
@@ -629,7 +631,7 @@ reliable channels.
 dist/sqlpipe.h                 Public C++ API
 dist/sqlpipe.cpp               Implementation (sqlift + sqldeep bundled)
 dist/sqlpipe-agents-guide.md   Condensed C++ consumer / agent API
-tests/                         doctest files + fuzz_deserialize.cpp
+tests/                         doctest files + fuzz_deserialize.cpp, fuzz_handlers.cpp
 tests/world_trace.cpp          Harness: records runs of a real Master and Replicas for TLC
 examples/loopback.cpp          Owner-gated loopback replication
 vendor/                        sqlite3, lz4, json, doctest, submodules
@@ -702,7 +704,9 @@ Add new tests to the file matching the component:
 - `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view, now and then a temporary index with a table's name), queries of 30 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order, aggregates, `DISTINCT` and `GROUP BY`, orders with ties, an application's function that reads a table, an alias with the key's name), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows as a multiset, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does, by the same comparison. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
 - `upgrade/peer.cpp` with `scripts/check-upgrade.py` — one master or replica as a process, built against v0.39.0 and against the tree and joined by pipes in all four pairings under `Adopt` and `Refuse`: no pairing loses a table's rows
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)
+- `test_peer_input.cpp` — bytes from the other side (deep scan, 2026-12-24): every changeset and patchset a session writes passes the format check, and what the check passes of a cut or changed one SQLite reads to its end; the inputs that hung or crashed a replica are refused in every phase with nothing changed; counts are held to the bytes that follow them; a peer with no say on ownership refuses the claim
 - `fuzz_deserialize.cpp` — libFuzzer; `cv fuzz`; owner-gated
+- `fuzz_handlers.cpp` — libFuzzer over the replica, master and peer handlers after a real handshake, SQLite instrumented, seeded with honest traffic and `tests/fuzz-seeds/handlers/`; `cv fuzz`; owner-gated
 
 Do not cite a frozen case count in docs; read `cv test` output.
 

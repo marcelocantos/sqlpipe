@@ -1621,6 +1621,9 @@ func NewPeer(db *Database, config PeerConfig) (*Peer, error) {
 	p := &Peer{db: db}
 	var cfg C.sqlpipe_peer_config
 	cfg.schema_policy = C.uint8_t(config.SchemaPolicy)
+	if config.ApproveAnyOwnership {
+		cfg.approve_any_ownership = 1
+	}
 
 	otPtrs, otCount := toCStrings(config.OwnedTables)
 	defer freeCStrings(otPtrs, otCount)

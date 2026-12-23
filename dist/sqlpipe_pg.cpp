@@ -326,14 +326,14 @@ void pg_put_str(std::vector<std::uint8_t>& buf, const std::string& s) {
 }
 
 std::uint16_t pg_get_u16(const std::uint8_t*& p, const std::uint8_t* end) {
-    if (p + 2 > end) throw Error(ErrorCode::ProtocolError, "short u16");
+    if (end - p < 2) throw Error(ErrorCode::ProtocolError, "short u16");
     std::uint16_t v = static_cast<std::uint16_t>(p[0] | (p[1] << 8));
     p += 2;
     return v;
 }
 
 std::uint32_t pg_get_u32(const std::uint8_t*& p, const std::uint8_t* end) {
-    if (p + 4 > end) throw Error(ErrorCode::ProtocolError, "short u32");
+    if (end - p < 4) throw Error(ErrorCode::ProtocolError, "short u32");
     std::uint32_t v = static_cast<std::uint32_t>(
         p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
     p += 4;
@@ -341,7 +341,7 @@ std::uint32_t pg_get_u32(const std::uint8_t*& p, const std::uint8_t* end) {
 }
 
 std::int64_t pg_get_i64(const std::uint8_t*& p, const std::uint8_t* end) {
-    if (p + 8 > end) throw Error(ErrorCode::ProtocolError, "short i64");
+    if (end - p < 8) throw Error(ErrorCode::ProtocolError, "short i64");
     std::uint64_t u = 0;
     for (int i = 0; i < 8; ++i)
         u |= static_cast<std::uint64_t>(p[i]) << (i * 8);
@@ -351,7 +351,7 @@ std::int64_t pg_get_i64(const std::uint8_t*& p, const std::uint8_t* end) {
 
 std::string pg_get_str(const std::uint8_t*& p, const std::uint8_t* end) {
     auto n = pg_get_u32(p, end);
-    if (p + n > end) throw Error(ErrorCode::ProtocolError, "short str");
+    if (static_cast<std::size_t>(end - p) < n) throw Error(ErrorCode::ProtocolError, "short str");
     std::string s(reinterpret_cast<const char*>(p), n);
     p += n;
     return s;
@@ -431,7 +431,7 @@ Value get_pg_value(const std::uint8_t*& p, const std::uint8_t* end) {
     case 0x03: return pg_get_str(p, end);
     case 0x04: {
         auto n = pg_get_u32(p, end);
-        if (p + n > end) throw Error(ErrorCode::ProtocolError, "short bytes");
+        if (static_cast<std::size_t>(end - p) < n) throw Error(ErrorCode::ProtocolError, "short bytes");
         std::vector<std::uint8_t> b(p, p + n);
         p += n;
         return b;
@@ -490,12 +490,22 @@ std::vector<PgOp> decode_pg_ops(const Changeset& data) {
     if (p >= end || *p++ != 1)
         throw Error(ErrorCode::ProtocolError, "bad pg changeset version");
     auto n = pg_get_u32(p, end);
+    // The least an op takes: its kind, a name's length, its key and two
+    // field counts. Nothing is reserved for ops the bytes cannot hold.
+    constexpr std::size_t kMinOpBytes = 1 + 4 + 8 + 2 + 2;
+    if (n > static_cast<std::size_t>(end - p) / kMinOpBytes)
+        throw Error(ErrorCode::ProtocolError, "pg changeset op count is more than it holds");
     std::vector<PgOp> ops;
     ops.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         if (p >= end) throw Error(ErrorCode::ProtocolError, "short op");
         PgOp op;
-        op.op = static_cast<OpType>(*p++);
+        const auto kind = *p++;
+        if (kind != static_cast<std::uint8_t>(OpType::Insert) &&
+            kind != static_cast<std::uint8_t>(OpType::Update) &&
+            kind != static_cast<std::uint8_t>(OpType::Delete))
+            throw Error(ErrorCode::ProtocolError, "unknown pg changeset op " + std::to_string(kind));
+        op.op = static_cast<OpType>(kind);
         op.table = pg_get_str(p, end);
         op.pk = pg_get_i64(p, end);
         auto nold = pg_get_u16(p, end);

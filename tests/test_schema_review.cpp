@@ -275,12 +275,14 @@ TEST_CASE("schema review: a peer is not taken apart by its own callback") {
     std::unique_ptr<Peer> client, server;
     std::string why;
     PeerConfig cc;
+    cc.approve_any_ownership = true;  // the tests own both ends
     cc.role = PeerRole::Client;
     cc.owned_tables = {"m"};
     cc.on_changes = [&](const auto&) {
         try { client->reset(); } catch (const Error& e) { why = e.what(); }
     };
     PeerConfig sc;
+    sc.approve_any_ownership = true;  // the tests own both ends
     sc.role = PeerRole::Server;
     client = std::make_unique<Peer>(a, cc);
     server = std::make_unique<Peer>(b, sc);

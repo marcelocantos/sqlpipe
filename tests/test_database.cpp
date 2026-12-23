@@ -606,9 +606,11 @@ TEST_CASE("database: a peer made by the Database fires its subscriptions") {
     Database client_db(":memory:", ddl);
     Database server_db(":memory:", ddl);
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"mine"};
     Peer client = client_db.peer(client_cfg);
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer server = server_db.peer(server_cfg);
 

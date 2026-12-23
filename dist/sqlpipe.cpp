@@ -720,9 +720,33 @@ OpType sqlite_op_to_optype(int sqlite_op);
 /// Collect all row-level changes from a changeset into a vector.
 std::vector<ChangeEvent> collect_events(const Changeset& data);
 
-/// Throw ProtocolError if a changeset or patchset names a table outside
-/// `allowed`. A sender may only change the tables this side replicates
-/// from it; sqlite3changeset_apply itself applies to any table it finds.
+/// Throw ProtocolError unless `data` is a well-formed SQLite changeset or
+/// patchset (https://sqlite.org/session/changesetfmt), read to its end with
+/// every length bounded by the buffer. SQLite's session reader trusts its
+/// input: a table name with no terminating NUL loops forever, a record cut
+/// short reads past the buffer, and an update whose old primary key is
+/// undefined dereferences null (SQLite 3.48; the copy of SQLite an embedder
+/// links may be older still). Bytes from the other side of a link pass this
+/// before any sqlite3changeset_* or sqlite3changegroup_* call sees them.
+/// The rules, per change, are the ones SQLite's own writers keep:
+///  - a table header ('T' changeset, 'P' patchset) has 1 to 32767 columns,
+///    at least one of them in the primary key, and a non-empty name that
+///    ends in NUL inside the buffer;
+///  - a change follows a header, is an INSERT, UPDATE or DELETE, and has an
+///    indirect flag of 0 or 1;
+///  - every value is complete: a known type, eight bytes for an integer or
+///    real, and a text or blob length that fits what is left;
+///  - an INSERT's values, a DELETE's (in a patchset, its key's) and an
+///    UPDATE's primary key are all defined.
+void check_changeset_format(std::span<const std::uint8_t> data, const char* what);
+
+/// Throw ProtocolError if a changeset or patchset is malformed
+/// (check_changeset_format) or names a table outside `allowed`. A sender
+/// may only change the tables this side replicates from it;
+/// sqlite3changeset_apply itself applies to any table it finds. A table of
+/// another shape than this side's (a schema change racing its rows) is not
+/// refused here: SQLite's apply skips it safely, and the session protocol
+/// deals with the schema (test_schema_rows.cpp).
 void require_tables(const Changeset& data,
                     const NameSet& allowed,
                     const char* what);
@@ -888,6 +912,9 @@ public:
     Changeset read_changeset() {
         auto len = read_u32();
         if (len == 0) return {};
+        if (len > kMaxMessageSize) {
+            throw Error(ErrorCode::ProtocolError, "changeset length exceeds limit");
+        }
         check(len);
         auto type = read_u8();
         auto payload_len = len - 1;
@@ -897,7 +924,10 @@ public:
             pos_ += payload_len;
             return cs;
         } else if (type == 0x01) {
-            // LZ4
+            // LZ4: the decompressed length, then the compressed bytes.
+            if (payload_len < 4) {
+                throw Error(ErrorCode::ProtocolError, "LZ4 changeset has no length");
+            }
             auto original_len = read_u32();
             auto compressed_len = payload_len - 4;
             check(compressed_len);
@@ -932,9 +962,30 @@ public:
 
     bool at_end() const { return pos_ >= size_; }
 
+    std::size_t remaining() const { return size_ - pos_; }
+
+    /// A count of elements that follow, each at least `min_bytes` long on
+    /// the wire. Refused when above `limit` or when the bytes left could
+    /// not hold that many, so that nothing is allocated for elements a
+    /// message does not carry.
+    std::uint32_t read_count(std::uint32_t limit, std::size_t min_bytes, const char* what) {
+        auto n = read_u32();
+        if (n > limit) {
+            throw Error(ErrorCode::ProtocolError,
+                        std::string(what) + " count exceeds limit (" + std::to_string(n) + ")");
+        }
+        if (n > (size_ - pos_) / min_bytes) {
+            throw Error(ErrorCode::ProtocolError,
+                        std::string(what) + " count " + std::to_string(n) +
+                        " is more than the message holds");
+        }
+        return n;
+    }
+
 private:
+    // Written so that a length near SIZE_MAX cannot wrap (32-bit builds).
     void check(std::size_t n) {
-        if (pos_ + n > size_) {
+        if (n > size_ - pos_) {
             throw Error(ErrorCode::ProtocolError, "unexpected end of message");
         }
     }
@@ -996,21 +1047,20 @@ void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope) {
 }
 
 Scope read_scope(Reader& r) {
-    auto bounded = [&](std::uint32_t limit, const char* what) {
-        auto n = r.read_u32();
-        if (n > limit) {
-            throw Error(ErrorCode::ProtocolError,
-                        std::string("scope has too many ") + what);
-        }
-        return n;
+    // The least each element takes on the wire: a string is its u32 length,
+    // a count a u32, a value its type byte and at least four bytes.
+    constexpr std::size_t kTableBytes = 4 + 4, kClauseBytes = 4 + 4, kTermBytes = 4 + 1 + 4,
+                          kValueBytes = 1 + 4, kFollowBytes = 4 + 4;
+    auto bounded = [&](std::uint32_t limit, std::size_t min_bytes, const char* what) {
+        return r.read_count(limit, min_bytes, (std::string("scope ") + what).c_str());
     };
     Scope scope;
-    scope.tables.resize(bounded(kMaxScopeTables, "tables"));
+    scope.tables.resize(bounded(kMaxScopeTables, kTableBytes, "tables"));
     for (auto& table : scope.tables) {
         table.table = r.read_string();
-        table.any_of.resize(bounded(kMaxScopeClauses, "clauses"));
+        table.any_of.resize(bounded(kMaxScopeClauses, kClauseBytes, "clauses"));
         for (auto& clause : table.any_of) {
-            clause.terms.resize(bounded(kMaxScopeTerms, "terms"));
+            clause.terms.resize(bounded(kMaxScopeTerms, kTermBytes, "terms"));
             for (auto& term : clause.terms) {
                 term.column = r.read_string();
                 auto op = r.read_u8();
@@ -1018,7 +1068,7 @@ Scope read_scope(Reader& r) {
                     throw Error(ErrorCode::ProtocolError, "unknown scope operator");
                 }
                 term.op = static_cast<ScopeOp>(op);
-                term.values.resize(bounded(kMaxScopeValues, "values"));
+                term.values.resize(bounded(kMaxScopeValues, kValueBytes, "values"));
                 for (auto& value : term.values) {
                     switch (static_cast<ScopeValueTag>(r.read_u8())) {
                     case ScopeValueTag::Integer:
@@ -1042,7 +1092,7 @@ Scope read_scope(Reader& r) {
                     }
                 }
             }
-            clause.follows.resize(bounded(kMaxScopeTerms, "follows"));
+            clause.follows.resize(bounded(kMaxScopeTerms, kFollowBytes, "follows"));
             for (auto& follow : clause.follows) {
                 follow.column = r.read_string();
                 follow.parent = r.read_string();
@@ -1065,19 +1115,12 @@ void put_deletes(std::vector<std::uint8_t>& buf,
 }
 
 std::vector<TableDeletes> read_deletes(Reader& r) {
-    auto check_count = [](std::uint32_t n) {
-        if (n > kMaxArrayCount) {
-            throw Error(ErrorCode::ProtocolError,
-                        "array count exceeds limit (" + std::to_string(n) + ")");
-        }
-    };
-    auto del_count = r.read_u32();
-    check_count(del_count);
+    // A table's deletes: its name's length and a count of row ids.
+    auto del_count = r.read_count(kMaxArrayCount, 4 + 4, "delete table");
     std::vector<TableDeletes> deletes(del_count);
     for (auto& td : deletes) {
         td.table = r.read_string();
-        auto rid_count = r.read_u32();
-        check_count(rid_count);
+        auto rid_count = r.read_count(kMaxArrayCount, 8, "deleted row id");
         td.rowids.resize(rid_count);
         for (auto& rid : td.rowids) rid = r.read_i64();
     }
@@ -1252,14 +1295,9 @@ Message deserialize(std::span<const std::uint8_t> buf) {
 
     auto tag = static_cast<MessageTag>(r.read_u8());
 
-    auto check_count = [](std::uint32_t n) {
-        if (n > kMaxArrayCount) {
-            throw Error(ErrorCode::ProtocolError,
-                        "array count exceeds limit (" +
-                        std::to_string(n) + ")");
-        }
-    };
-
+    // Each count below is checked against the bytes left for the least an
+    // element takes on the wire (Reader::read_count) before anything is
+    // allocated for it.
     Message msg = [&]() -> Message {
         switch (tag) {
         case MessageTag::Hello: {
@@ -1267,8 +1305,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             m.protocol_version = r.read_u32();
             m.schema_version = r.read_fingerprint();
             {
-                auto count = r.read_u32();
-                check_count(count);
+                auto count = r.read_count(kMaxArrayCount, 4, "owned table");
                 for (std::uint32_t i = 0; i < count; ++i) {
                     m.owned_tables.insert(r.read_string());
                 }
@@ -1317,8 +1354,8 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             m.last_seq = r.read_i64();
             m.protocol_version = r.read_u32();
             m.schema_version = r.read_fingerprint();
-            auto count = r.read_u32();
-            check_count(count);
+            // A name's length, lo, hi, hash and row count.
+            auto count = r.read_count(kMaxArrayCount, 4 + 8 + 8 + 8 + 8, "bucket hash");
             m.buckets.resize(count);
             for (std::uint32_t i = 0; i < count; ++i) {
                 m.buckets[i].table = r.read_string();
@@ -1339,8 +1376,8 @@ Message deserialize(std::span<const std::uint8_t> buf) {
         }
         case MessageTag::NeedBuckets: {
             NeedBucketsMsg m;
-            auto count = r.read_u32();
-            check_count(count);
+            // A name's length, lo and hi.
+            auto count = r.read_count(kMaxArrayCount, 4 + 8 + 8, "bucket range");
             m.ranges.resize(count);
             for (std::uint32_t i = 0; i < count; ++i) {
                 m.ranges[i].table = r.read_string();
@@ -1352,15 +1389,15 @@ Message deserialize(std::span<const std::uint8_t> buf) {
         }
         case MessageTag::RowHashes: {
             RowHashesMsg m;
-            auto entry_count = r.read_u32();
-            check_count(entry_count);
+            // A name's length, lo, hi and a count of runs.
+            auto entry_count = r.read_count(kMaxArrayCount, 4 + 8 + 8 + 4, "row hash entry");
             m.entries.resize(entry_count);
             for (std::uint32_t i = 0; i < entry_count; ++i) {
                 m.entries[i].table = r.read_string();
                 m.entries[i].lo = r.read_i64();
                 m.entries[i].hi = r.read_i64();
-                auto run_count = r.read_u32();
-                check_count(run_count);
+                // A start row id and a count of hashes.
+                auto run_count = r.read_count(kMaxArrayCount, 8 + 8, "row hash run");
                 m.entries[i].runs.resize(run_count);
                 for (std::uint32_t j = 0; j < run_count; ++j) {
                     m.entries[i].runs[j].start_rowid = r.read_i64();
@@ -1373,6 +1410,11 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                         static_cast<std::uint64_t>(run_len) > kMaxArrayCount) {
                         throw Error(ErrorCode::ProtocolError,
                                     "row hash run count out of range");
+                    }
+                    // Eight bytes a hash, all of them in this message.
+                    if (static_cast<std::uint64_t>(run_len) > r.remaining() / 8) {
+                        throw Error(ErrorCode::ProtocolError,
+                                    "row hash run count is more than the message holds");
                     }
                     m.entries[i].runs[j].count = run_len;
                     m.entries[i].runs[j].hashes.resize(
@@ -4179,10 +4221,130 @@ std::vector<ChangeEvent> collect_events(const Changeset& data) {
     return events;
 }
 
+void check_changeset_format(std::span<const std::uint8_t> data, const char* what) {
+    // SQLite counts a changeset's bytes in an int.
+    if (data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw Error(ErrorCode::ProtocolError, std::string(what) + " is too large to read");
+    }
+    const std::size_t size = data.size();
+    std::size_t pos = 0;
+    auto refuse = [&](const std::string& why) {
+        throw Error(ErrorCode::ProtocolError,
+                    std::string(what) + " is malformed at byte " + std::to_string(pos) +
+                    ": " + why);
+    };
+    // SQLite's varint: seven bits a byte, high bit set to go on, and all
+    // eight bits of a ninth.
+    auto varint = [&]() -> std::uint64_t {
+        std::uint64_t v = 0;
+        for (int i = 0; i < 9; ++i) {
+            if (pos >= size) refuse("a length runs past the end");
+            const std::uint8_t b = data[pos++];
+            if (i == 8) return (v << 8) | b;
+            v = (v << 7) | (b & 0x7f);
+            if (!(b & 0x80)) return v;
+        }
+        return v;  // not reached
+    };
+    // SQLite caps a table at 32767 columns (SQLITE_MAX_COLUMN's ceiling).
+    constexpr std::uint64_t kMaxColumns = 32767;
+    // The value types of the record format; 0 is "undefined".
+    constexpr std::uint8_t kUndefined = 0, kInteger = SQLITE_INTEGER, kReal = SQLITE_FLOAT,
+                           kText = SQLITE_TEXT, kBlob = SQLITE_BLOB, kNull = SQLITE_NULL;
+    // One value; whether it is defined.
+    auto value = [&]() -> bool {
+        if (pos >= size) refuse("a record ends early");
+        const std::uint8_t type = data[pos++];
+        switch (type) {
+        case kUndefined: return false;
+        case kNull: return true;
+        case kInteger:
+        case kReal:
+            if (size - pos < 8) refuse("a number runs past the end");
+            pos += 8;
+            return true;
+        case kText:
+        case kBlob: {
+            const auto n = varint();
+            if (n > size - pos) refuse("a text or blob runs past the end");
+            pos += static_cast<std::size_t>(n);
+            return true;
+        }
+        default:
+            refuse("unknown value type " + std::to_string(type));
+        }
+        return false;  // not reached
+    };
+
+    bool in_table = false;
+    bool patchset = false;
+    std::size_t ncol = 0;
+    std::size_t pk_at = 0;  // where the header's primary-key flags start
+    // One record of `ncol` values, or of the key's alone; refused when a
+    // value `must` names is undefined.
+    enum class Must { All, Key, Nothing };
+    auto record = [&](bool key_only, Must must) {
+        for (std::size_t c = 0; c < ncol; ++c) {
+            const bool key = data[pk_at + c] != 0;
+            if (key_only && !key) continue;
+            const bool defined = value();
+            if (!defined && (must == Must::All || (must == Must::Key && key))) {
+                refuse(must == Must::All ? "a value that must be there is undefined"
+                                         : "a primary key value is undefined");
+            }
+        }
+    };
+    while (pos < size) {
+        const std::uint8_t op = data[pos++];
+        if (op == 'T' || op == 'P') {
+            patchset = op == 'P';
+            const auto n = varint();
+            if (n == 0 || n > kMaxColumns) refuse("table header has " + std::to_string(n) + " columns");
+            ncol = static_cast<std::size_t>(n);
+            if (ncol > size - pos) refuse("table header's key flags run past the end");
+            pk_at = pos;
+            if (std::none_of(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                             data.begin() + static_cast<std::ptrdiff_t>(pos + ncol),
+                             [](std::uint8_t f) { return f != 0; })) {
+                refuse("table header has no primary key column");
+            }
+            pos += ncol;
+            const std::size_t name_at = pos;
+            while (pos < size && data[pos] != 0) ++pos;
+            if (pos >= size) refuse("table name has no terminating NUL");
+            if (pos == name_at) refuse("table name is empty");
+            ++pos;  // the NUL
+            in_table = true;
+            continue;
+        }
+        if (!in_table) refuse("a change comes before any table header");
+        if (op != SQLITE_INSERT && op != SQLITE_UPDATE && op != SQLITE_DELETE) {
+            --pos;
+            refuse("unknown operation " + std::to_string(op));
+        }
+        if (pos >= size) refuse("a change has no indirect flag");
+        if (data[pos] > 1) refuse("indirect flag is " + std::to_string(data[pos]));
+        ++pos;
+        if (op == SQLITE_INSERT) {
+            record(false, Must::All);
+        } else if (op == SQLITE_DELETE) {
+            // A patchset's delete carries its key alone.
+            record(patchset, Must::All);
+        } else if (patchset) {
+            // One record: the key and the columns the update sets.
+            record(false, Must::Key);
+        } else {
+            record(false, Must::Key);       // old: the key, and what changed
+            record(false, Must::Nothing);   // new: what changed
+        }
+    }
+}
+
 void require_tables(const Changeset& data,
                     const NameSet& allowed,
                     const char* what) {
     if (data.empty()) return;
+    check_changeset_format(data, what);
     sqlite3_changeset_iter* iter = nullptr;
     int rc = sqlite3changeset_start(
         &iter,
@@ -4191,23 +4353,23 @@ void require_tables(const Changeset& data,
     if (rc != SQLITE_OK) {
         throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
     }
-    std::optional<std::string> refused;
+    std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
+        guard(iter, sqlite3changeset_finalize);
     const char* last = nullptr;  // rows of one table are contiguous
-    while (!refused && sqlite3changeset_next(iter) == SQLITE_ROW) {
+    while ((rc = sqlite3changeset_next(iter)) == SQLITE_ROW) {
         const char* table = nullptr;
         int ncol = 0, op = 0, indirect = 0;
         sqlite3changeset_op(iter, &table, &ncol, &op, &indirect);
         if (table == last) continue;
         last = table;
         if (!table || !allowed.contains(std::string_view(table))) {
-            refused = table ? table : "";
+            throw Error(ErrorCode::ProtocolError,
+                        std::string(what) + " names a table this side does not "
+                        "replicate from the sender: " + (table ? table : ""));
         }
     }
-    sqlite3changeset_finalize(iter);
-    if (refused) {
-        throw Error(ErrorCode::ProtocolError,
-                    std::string(what) + " names a table this side does not "
-                    "replicate from the sender: " + *refused);
+    if (rc != SQLITE_DONE) {
+        throw Error(ErrorCode::ProtocolError, std::string(what) + ": cannot read");
     }
 }
 
@@ -19628,8 +19790,22 @@ struct Replica::Impl {
         return whole;
     }
 
+    /// Refuse rows from the master that are not well formed, before
+    /// anything reads them: SQLite's session reader assumes well-formed
+    /// input. Postgres rows are in sqlpipe's own format, which its bounded
+    /// decoder checks as it reads.
+    void check_inbound(const Message& msg) const {
+        if (pg) return;
+        if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
+            detail::check_changeset_format(cs->data, "changeset");
+        } else if (auto* diff = std::get_if<DiffReadyMsg>(&msg)) {
+            detail::check_changeset_format(diff->patchset, "diff patchset");
+        }
+    }
+
     /// One message from the master.
     HandleResult visit_master_message(const Message& msg) {
+        check_inbound(msg);
         if (auto* cs = std::get_if<ChangesetMsg>(&msg); cs && cs->parts > 1) {
             bool broken = false;
             auto whole = gather_part(*cs, broken);
@@ -19783,6 +19959,8 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         impl_->prediction = Impl::PredictionState::None;
     }
     impl_->refuse_open_transaction("handle_messages");
+    // A malformed message refuses the batch before any of it is applied.
+    for (const auto& msg : msgs) impl_->check_inbound(msg);
     HandleResult combined;
 
     for (const auto& msg : msgs) {
@@ -20283,8 +20461,15 @@ struct Peer::Impl {
                     }
                 }
             }
-            if (self.config.approve_ownership &&
-                !self.config.approve_ownership(hello.owned_tables)) {
+            if (self.config.approve_ownership) {
+                if (!self.config.approve_ownership(hello.owned_tables)) return O::rejected;
+            } else if (!self.config.table_filter && !self.config.approve_any_ownership) {
+                // Fail closed: nothing says what the other side may own.
+                SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
+                            "peer: refused the other side's claim to {} table(s): this peer "
+                            "has neither PeerConfig::approve_ownership nor table_filter; set "
+                            "one, or approve_any_ownership to give whoever connects every "
+                            "table it names", hello.owned_tables.size());
                 return O::rejected;
             }
             // Theirs is what they claimed; ours is the rest.

@@ -1609,6 +1609,7 @@ TEST_CASE("review: rowid alias validation covers every role") {
                 if (role == "relay") { Relay value(db.db); }
                 if (role == "client") {
                     PeerConfig cfg;
+                    cfg.approve_any_ownership = true;  // the tests own both ends
                     cfg.owned_tables = {"t"};
                     Peer value(db.db, cfg);
                     value.start();
@@ -1617,9 +1618,11 @@ TEST_CASE("review: rowid alias validation covers every role") {
                     DB remote;
                     remote.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
                     PeerConfig client_cfg;
+                    client_cfg.approve_any_ownership = true;  // the tests own both ends
                     client_cfg.owned_tables = {"t"};
                     Peer client(remote.db, client_cfg);
                     PeerConfig server_cfg;
+                    server_cfg.approve_any_ownership = true;  // the tests own both ends
                     server_cfg.role = PeerRole::Server;
                     Peer server(db.db, server_cfg);
                     server.handle_message(client.start().front().msg);

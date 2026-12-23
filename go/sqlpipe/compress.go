@@ -29,6 +29,9 @@ func (r *reader) readChangeset() (Changeset, error) {
 	if length == 0 {
 		return nil, nil
 	}
+	if length > MaxMessageSize {
+		return nil, errorf(ErrProtocol, "changeset length exceeds limit")
+	}
 	typ, err := r.readU8()
 	if err != nil {
 		return nil, err
@@ -43,7 +46,10 @@ func (r *reader) readChangeset() (Changeset, error) {
 		}
 		return Changeset(data), nil
 
-	case 0x01: // LZ4.
+	case 0x01: // LZ4: the decompressed length, then the compressed bytes.
+		if payloadLen < 4 {
+			return nil, errorf(ErrProtocol, "LZ4 changeset has no length")
+		}
 		origLen, err := r.readU32()
 		if err != nil {
 			return nil, err
@@ -79,8 +85,8 @@ func (r *reader) readChangeset() (Changeset, error) {
 // reader helpers that compress.go needs from deserialize.go.
 // readBytes reads exactly n bytes from the reader.
 func (r *reader) readBytes(n uint32) ([]byte, error) {
-	if err := r.check(int(n)); err != nil {
-		return nil, err
+	if uint64(n) > uint64(len(r.data)-r.pos) {
+		return nil, errorf(ErrProtocol, "unexpected end of message")
 	}
 	data := make([]byte, n)
 	copy(data, r.data[r.pos:r.pos+int(n)])

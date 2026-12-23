@@ -329,7 +329,9 @@ func putScope(buf []byte, s *Scope) []byte {
 	return buf
 }
 
-func (r *reader) readBounded(limit uint32, what string) (uint32, error) {
+// readBounded reads a count of scope elements, each at least minBytes on
+// the wire: above limit, or more than the bytes left hold, it is refused.
+func (r *reader) readBounded(limit uint32, minBytes int, what string) (uint32, error) {
 	n, err := r.readU32()
 	if err != nil {
 		return 0, err
@@ -337,12 +339,15 @@ func (r *reader) readBounded(limit uint32, what string) (uint32, error) {
 	if n > limit {
 		return 0, errorf(ErrProtocol, "scope has too many %s", what)
 	}
+	if uint64(n) > uint64((len(r.data)-r.pos)/minBytes) {
+		return 0, errorf(ErrProtocol, "scope %s count is more than the message holds", what)
+	}
 	return n, nil
 }
 
 func (r *reader) readScope() (*Scope, error) {
 	s := &Scope{}
-	tables, err := r.readBounded(maxScopeTables, "tables")
+	tables, err := r.readBounded(maxScopeTables, 4+4, "tables")
 	if err != nil {
 		return nil, err
 	}
@@ -352,14 +357,14 @@ func (r *reader) readScope() (*Scope, error) {
 		if t.Table, err = r.readString(); err != nil {
 			return nil, err
 		}
-		clauses, err := r.readBounded(maxScopeClauses, "clauses")
+		clauses, err := r.readBounded(maxScopeClauses, 4+4, "clauses")
 		if err != nil {
 			return nil, err
 		}
 		t.AnyOf = make([]ScopeClause, clauses)
 		for ci := range t.AnyOf {
 			c := &t.AnyOf[ci]
-			terms, err := r.readBounded(maxScopeTerms, "terms")
+			terms, err := r.readBounded(maxScopeTerms, 4+1+4, "terms")
 			if err != nil {
 				return nil, err
 			}
@@ -376,7 +381,7 @@ func (r *reader) readScope() (*Scope, error) {
 					return nil, errorf(ErrProtocol, "unknown scope operator")
 				}
 				term.Op = ScopeOp(op)
-				values, err := r.readBounded(maxScopeValues, "values")
+				values, err := r.readBounded(maxScopeValues, 1+4, "values")
 				if err != nil {
 					return nil, err
 				}
@@ -389,7 +394,7 @@ func (r *reader) readScope() (*Scope, error) {
 				}
 				c.Terms = append(c.Terms, term)
 			}
-			follows, err := r.readBounded(maxScopeTerms, "follows")
+			follows, err := r.readBounded(maxScopeTerms, 4+4, "follows")
 			if err != nil {
 				return nil, err
 			}

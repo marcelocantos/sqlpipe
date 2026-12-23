@@ -542,6 +542,7 @@ export class Peer {
           registerSchemaMismatchCb(M, config.onSchemaMismatch, this.fns), 0,
           registerLogCb(M, config.onLog, this.fns), 0,
           config.schemaPolicy === 'adopt' ? 1 : 0,
+          config.approveAnyOwnership ? 1 : 0,
           outPtr, this.errPtr);
         checkError(M, this.errPtr);
 

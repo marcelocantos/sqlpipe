@@ -80,6 +80,11 @@ int main(int argc, char** argv) {
         const bool client = std::string(argv[1]) == "client";
         config.role = client ? PeerRole::Client : PeerRole::Server;
         if (client) config.owned_tables = {"c"};
+        // The server approves what its client owns, as an application does:
+        // since 0.46.0 a server with no approval refuses every claim.
+        else config.approve_ownership = [](const auto& tables) {
+            return tables.size() == 1 && *tables.begin() == "c";
+        };
         config.schema_policy = SchemaPolicy::Adopt;
         run(db, "CREATE TABLE c (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT, w);"
                 "CREATE TABLE s (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT, w)");

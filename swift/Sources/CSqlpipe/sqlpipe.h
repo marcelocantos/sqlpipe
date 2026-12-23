@@ -2104,8 +2104,15 @@ struct PeerConfig {
     /// Complement (remote tables) is computed within this filtered set.
     std::optional<std::set<std::string>> table_filter;
 
-    /// Server-side ownership validation callback (server role only).
-    /// nullptr = auto-approve any request.
+    /// Decides the tables the other side may own, on the side that
+    /// accepts its hello (a Server, or any Peer that has not called
+    /// start()). Return true to approve. Every claim is also held to
+    /// table_filter when that is set.
+    ///
+    /// With neither this nor table_filter, a claim is refused
+    /// (OwnershipRejected) unless approve_any_ownership is set: a peer that
+    /// says nothing about what the other side may own does not hand it
+    /// every table it names.
     ApproveOwnershipCallback approve_ownership = nullptr;
 
     /// Conflict callback for the internal Replica.
@@ -2130,6 +2137,13 @@ struct PeerConfig {
     /// Log callback. nullptr = discard all log output.
     /// Forwarded to both the internal Master and Replica.
     LogCallback on_log = nullptr;
+
+    /// Accept any claim when neither approve_ownership nor table_filter is
+    /// set: whoever connects may become master of every table it names, and
+    /// replace their rows. The behaviour before 0.46.0, for a link whose
+    /// other end is trusted with the whole database. Default false. Last,
+    /// so positional initialisation is unchanged.
+    bool approve_any_ownership = false;
 };
 
 /// Identifies whether the sender was acting as master or replica.

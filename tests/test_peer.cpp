@@ -83,6 +83,7 @@ TEST_CASE("peer: client start produces hello with owned_tables") {
     d.exec("CREATE TABLE t2 (id INTEGER PRIMARY KEY, val TEXT)");
 
     PeerConfig cfg;
+    cfg.approve_any_ownership = true;  // the tests own both ends
     cfg.owned_tables = {"t1"};
     Peer client(d.db, cfg);
 
@@ -97,6 +98,7 @@ TEST_CASE("peer: client start produces hello with owned_tables") {
 TEST_CASE("peer: server rejects start()") {
     DB d;
     PeerConfig cfg;
+    cfg.approve_any_ownership = true;  // the tests own both ends
     cfg.role = PeerRole::Server;
     cfg.approve_ownership = [](const std::set<std::string>&) { return true; };
     Peer server(d.db, cfg);
@@ -113,10 +115,12 @@ TEST_CASE("peer: fresh handshake both sides go live") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>& t) {
         return t == std::set<std::string>{"t1"};
@@ -142,10 +146,12 @@ TEST_CASE("peer: ownership rejection") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return false;
@@ -171,10 +177,12 @@ TEST_CASE("peer: client-owned table live streaming") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return true;
@@ -209,10 +217,12 @@ TEST_CASE("peer: server-owned table live streaming") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return true;
@@ -245,10 +255,12 @@ TEST_CASE("peer: bidirectional live streaming") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return true;
@@ -277,7 +289,7 @@ TEST_CASE("peer: bidirectional live streaming") {
     CHECK(server_db.query_val("SELECT val FROM t1 WHERE id=1") == "from_client");
 }
 
-TEST_CASE("peer: auto-approve when callback is null") {
+TEST_CASE("peer: approve_any_ownership approves when there is no callback") {
     DB client_db, server_db;
     const char* schema =
         "CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT);"
@@ -286,11 +298,14 @@ TEST_CASE("peer: auto-approve when callback is null") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
-    // Server with no approve_ownership callback → auto-approve.
+    // Server with no approve_ownership callback and no table_filter: it
+    // approves only when asked to (test_peer_input.cpp: refused otherwise).
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;
     server_cfg.role = PeerRole::Server;
     Peer server(server_db.db, server_cfg);
 
@@ -311,10 +326,12 @@ TEST_CASE("peer: flush on non-owned table produces nothing") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer server(server_db.db, server_cfg);
     auto initial = client.start();
@@ -338,10 +355,12 @@ TEST_CASE("peer: one side owns all tables") {
 
     // Client owns both tables.
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1", "t2"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer server(server_db.db, server_cfg);
     auto initial = client.start();
@@ -378,9 +397,11 @@ TEST_CASE("peer: diff sync after reconnect") {
     // First connection: exchange some data.
     {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"t1"};
         Peer client(client_db.db, client_cfg);
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         Peer server(server_db.db, server_cfg);
         auto initial = client.start();
@@ -411,9 +432,11 @@ TEST_CASE("peer: diff sync after reconnect") {
     // Second connection: diff sync discovers the missing data.
     {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"t1"};
         Peer client(client_db.db, client_cfg);
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         server_cfg.approve_ownership =
             [](const std::set<std::string>&) { return true; };
@@ -438,10 +461,12 @@ TEST_CASE("peer: reset and reconnect") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return true;
@@ -497,11 +522,13 @@ TEST_CASE("peer: table_filter excludes tables from replication") {
 
     // Client owns t1, filter includes only t1 and t2; t3 is excluded.
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     client_cfg.table_filter = std::set<std::string>{"t1", "t2"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.table_filter = std::set<std::string>{"t1", "t2"};
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
@@ -542,11 +569,13 @@ TEST_CASE("peer: server rejects client ownership outside table_filter") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     // Server filter only includes t2 — t1 is outside.
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.table_filter = std::set<std::string>{"t2"};
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
@@ -571,6 +600,7 @@ TEST_CASE("peer: owned_tables patterns respect table_filter") {
 
     SUBCASE("pattern resolves within filter") {
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = {"t*"};
         cfg.table_filter = std::set<std::string>{"t1"};
         Peer peer(d.db, cfg);
@@ -580,6 +610,7 @@ TEST_CASE("peer: owned_tables patterns respect table_filter") {
 
     SUBCASE("pattern matches nothing → error") {
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = {"nonexistent"};
         Peer peer(d.db, cfg);
         CHECK_THROWS_AS(peer.start(), Error);
@@ -597,10 +628,12 @@ TEST_CASE("peer: owned_tables glob patterns") {
 
     SUBCASE("wildcard * owns all tables") {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"*"};
         Peer client(client_db.db, client_cfg);
 
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         server_cfg.approve_ownership =
             [](const std::set<std::string>&) { return true; };
@@ -614,10 +647,12 @@ TEST_CASE("peer: owned_tables glob patterns") {
 
     SUBCASE("prefix glob d*") {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"d*"};
         Peer client(client_db.db, client_cfg);
 
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         server_cfg.approve_ownership =
             [](const std::set<std::string>&) { return true; };
@@ -632,10 +667,12 @@ TEST_CASE("peer: owned_tables glob patterns") {
 
     SUBCASE("? single-char glob") {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"doc?"};
         Peer client(client_db.db, client_cfg);
 
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         server_cfg.approve_ownership =
             [](const std::set<std::string>&) { return true; };
@@ -647,10 +684,12 @@ TEST_CASE("peer: owned_tables glob patterns") {
 
     SUBCASE("multiple patterns combine") {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"draft*", "settings"};
         Peer client(client_db.db, client_cfg);
 
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         server_cfg.approve_ownership =
             [](const std::set<std::string>&) { return true; };
@@ -668,6 +707,7 @@ TEST_CASE("peer: owned_tables glob patterns") {
             "CREATE TABLE IF NOT EXISTS _sqlpipe_meta ("
             "  key TEXT PRIMARY KEY, value TEXT)");
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = {"*"};
         Peer peer(client_db.db, cfg);
         auto msgs = peer.start();
@@ -684,10 +724,12 @@ TEST_CASE("peer: subscribe receives updates through handle_message") {
     Database server_db(":memory:", schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client = client_db.peer(client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership =
         [](const std::set<std::string>&) { return true; };
@@ -738,9 +780,11 @@ TEST_CASE("peer schema mismatch does not finish the handshake in Diffing") {
     server_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
                    "CREATE TABLE theirs(id INTEGER PRIMARY KEY, val NUMERIC);");
     PeerConfig cc;
+    cc.approve_any_ownership = true;  // the tests own both ends
     cc.role = PeerRole::Client;
     cc.owned_tables = {"mine"};
     PeerConfig sc;
+    sc.approve_any_ownership = true;  // the tests own both ends
     sc.role = PeerRole::Server;
     Peer client(client_db.db, cc);
     Peer server(server_db.db, sc);
@@ -756,8 +800,10 @@ TEST_CASE("review: peer reflects a thrown inner replica failure") {
                  "CREATE TABLE theirs(id INTEGER PRIMARY KEY, v TEXT)");
     }
     PeerConfig cc;
+    cc.approve_any_ownership = true;  // the tests own both ends
     cc.owned_tables = {"mine"};
     PeerConfig sc;
+    sc.approve_any_ownership = true;  // the tests own both ends
     sc.role = PeerRole::Server;
     Peer client(client_db.db, cc);
     Peer server(server_db.db, sc);
@@ -783,9 +829,11 @@ TEST_CASE("peer: a changeset or diff on a table the sender does not own is refus
     forger_db.exec("INSERT INTO t2 VALUES (1, 'server truth')");
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer server(server_db.db, server_cfg);
     exchange(client, server, client.start());
@@ -856,10 +904,12 @@ TEST_CASE("peer: a schema mismatch on their table never touches ours") {
                        "CREATE TABLE theirs (id INTEGER PRIMARY KEY, v TEXT, extra TEXT);"
                        "INSERT INTO theirs VALUES (1, 'x', 'y')");
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"mine"};
         if (adopt) client_cfg.schema_policy = SchemaPolicy::Adopt;
         Peer client(client_db.db, client_cfg);
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         Peer server(server_db.db, server_cfg);
 
@@ -908,6 +958,7 @@ TEST_CASE("peer: start() twice is refused") {
     DB d;
     d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
     PeerConfig cfg;
+    cfg.approve_any_ownership = true;  // the tests own both ends
     cfg.owned_tables = {"t1"};
     Peer client(d.db, cfg);
     REQUIRE(client.start().size() == 1);
@@ -919,6 +970,7 @@ TEST_CASE("peer: a message before ownership is settled is answered with an error
     DB d;
     d.exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT)");
     PeerConfig cfg;
+    cfg.approve_any_ownership = true;  // the tests own both ends
     cfg.role = PeerRole::Server;
     Peer server(d.db, cfg);
 
@@ -957,9 +1009,11 @@ TEST_CASE("peer: either handshake may finish first without going Live") {
         server_db.exec("INSERT INTO s_rows VALUES (1, 's')");
 
         PeerConfig cc;
+        cc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"c_rows"};
         Peer client(client_db.db, cc);
         PeerConfig sc;
+        sc.approve_any_ownership = true;  // the tests own both ends
         sc.role = PeerRole::Server;
         sc.approve_ownership = [](const std::set<std::string>& t) {
             return t == std::set<std::string>{"c_rows"};

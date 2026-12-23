@@ -14,8 +14,10 @@ type reader struct {
 	pos  int
 }
 
+// check refuses n when fewer than n bytes are left. Written so that a
+// negative n (a uint32 length past 2^31 on a 32-bit build) cannot pass.
 func (r *reader) check(n int) error {
-	if r.pos+n > len(r.data) {
+	if n < 0 || n > len(r.data)-r.pos {
 		return errorf(ErrProtocol, "unexpected end of message")
 	}
 	return nil
@@ -108,9 +110,15 @@ func (r *reader) readFingerprint() (SchemaVersion, error) {
 	return fp, nil
 }
 
-func checkCount(n uint32) error {
+// checkCount refuses a count of elements above MaxArrayCount, or more than
+// the bytes left could hold at minBytes each, so that nothing is allocated
+// for elements the message does not carry.
+func (r *reader) checkCount(n uint32, minBytes int) error {
 	if n > MaxArrayCount {
 		return errorf(ErrProtocol, "array count exceeds limit (%d)", n)
+	}
+	if uint64(n) > uint64((len(r.data)-r.pos)/minBytes) {
+		return errorf(ErrProtocol, "array count %d is more than the message holds", n)
 	}
 	return nil
 }
@@ -229,7 +237,7 @@ func deserializeHello(r *reader) (HelloMsg, error) {
 	if err != nil {
 		return HelloMsg{}, err
 	}
-	if err := checkCount(count); err != nil {
+	if err := r.checkCount(count, 4); err != nil {
 		return HelloMsg{}, err
 	}
 	m.OwnedTables = make([]string, count)
@@ -294,7 +302,8 @@ func (r *reader) readDeletes() ([]TableDeletes, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkCount(delCount); err != nil {
+	// A table's name length and count of row ids.
+	if err := r.checkCount(delCount, 4+4); err != nil {
 		return nil, err
 	}
 	deletes := make([]TableDeletes, delCount)
@@ -307,7 +316,7 @@ func (r *reader) readDeletes() ([]TableDeletes, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := checkCount(ridCount); err != nil {
+		if err := r.checkCount(ridCount, 8); err != nil {
 			return nil, err
 		}
 		rowids := make([]int64, ridCount)
@@ -378,7 +387,8 @@ func deserializeBucketHashes(r *reader) (BucketHashesMsg, error) {
 	if err != nil {
 		return BucketHashesMsg{}, err
 	}
-	if err := checkCount(count); err != nil {
+	// A name's length, lo, hi, hash and row count.
+	if err := r.checkCount(count, 4+8+8+8+8); err != nil {
 		return BucketHashesMsg{}, err
 	}
 	buckets := make([]BucketHashEntry, count)
@@ -439,7 +449,8 @@ func deserializeNeedBuckets(r *reader) (NeedBucketsMsg, error) {
 	if err != nil {
 		return NeedBucketsMsg{}, err
 	}
-	if err := checkCount(count); err != nil {
+	// A name's length, lo and hi.
+	if err := r.checkCount(count, 4+8+8); err != nil {
 		return NeedBucketsMsg{}, err
 	}
 	ranges := make([]NeedBucketRange, count)
@@ -470,7 +481,8 @@ func deserializeRowHashes(r *reader) (RowHashesMsg, error) {
 	if err != nil {
 		return RowHashesMsg{}, err
 	}
-	if err := checkCount(entryCount); err != nil {
+	// A name's length, lo, hi and a count of runs.
+	if err := r.checkCount(entryCount, 4+8+8+4); err != nil {
 		return RowHashesMsg{}, err
 	}
 	entries := make([]RowHashesEntry, entryCount)
@@ -491,7 +503,8 @@ func deserializeRowHashes(r *reader) (RowHashesMsg, error) {
 		if err != nil {
 			return RowHashesMsg{}, err
 		}
-		if err := checkCount(runCount); err != nil {
+		// A start row id and a count of hashes.
+		if err := r.checkCount(runCount, 8+8); err != nil {
 			return RowHashesMsg{}, err
 		}
 		runs := make([]RowHashRun, runCount)
@@ -510,6 +523,11 @@ func deserializeRowHashes(r *reader) (RowHashesMsg, error) {
 			if count < 0 || uint64(count) > uint64(MaxArrayCount) {
 				return RowHashesMsg{}, errorf(ErrProtocol,
 					"row hash run count out of range")
+			}
+			// Eight bytes a hash, all of them in this message.
+			if uint64(count) > uint64((len(r.data)-r.pos)/8) {
+				return RowHashesMsg{}, errorf(ErrProtocol,
+					"row hash run count is more than the message holds")
 			}
 			hashes := make([]uint64, count)
 			for k := int64(0); k < count; k++ {

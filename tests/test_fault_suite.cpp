@@ -648,9 +648,11 @@ TEST_CASE("fault-suite: a watch over a peer's database follows a reconnect") {
     client_db.exec(peer_schema);
     server_db.exec(peer_schema);
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.role = PeerRole::Client;
     client_cfg.owned_tables = {"local_t"};
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer client(client_db.db, client_cfg);
     Peer server(server_db.db, server_cfg);
@@ -831,9 +833,11 @@ TEST_CASE("fault-suite: delayed NeedBuckets after DiffReady still converges") {
     server_shadow.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"client_t"};
     Peer client(client_db.db, client_cfg);
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     Peer server(server_db.db, server_cfg);
 
@@ -910,9 +914,11 @@ TEST_CASE("fault-suite: scalar override after peer closure matches a direct quer
 
     {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"providers"};
         Peer client(db.handle(), client_cfg);
         PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;  // the tests own both ends
         server_cfg.role = PeerRole::Server;
         Peer server(remote.handle(), server_cfg);
         sync_handshake(client, server);

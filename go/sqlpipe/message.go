@@ -314,9 +314,12 @@ type ReplicaConfig struct {
 
 // PeerConfig configures a Peer.
 type PeerConfig struct {
-	OwnedTables      map[string]bool          // Tables this peer owns.
-	TableFilter      *TableFilter             // nil = all tables.
-	ApproveOwnership ApproveOwnershipCallback // Non-nil = server side.
+	OwnedTables map[string]bool // Tables this peer owns.
+	TableFilter *TableFilter    // nil = all tables.
+	// ApproveOwnership decides the tables the other side may own, on the
+	// peer that accepts its hello. With neither it nor TableFilter, a claim
+	// is refused (ErrOwnershipReject) unless ApproveAnyOwnership is set.
+	ApproveOwnership ApproveOwnershipCallback
 	OnConflict       ConflictCallback
 	OnProgress       ProgressCallback
 	OnSchemaMismatch SchemaMismatchCallback
@@ -324,4 +327,8 @@ type PeerConfig struct {
 	// SchemaPolicy says what the inner Replica does about a schema
 	// mismatch on the other side's tables when OnSchemaMismatch is nil.
 	SchemaPolicy SchemaPolicy
+	// ApproveAnyOwnership accepts any claim when neither ApproveOwnership
+	// nor TableFilter is set: whoever connects may become master of every
+	// table it names. The behaviour before v0.46.0. Default false.
+	ApproveAnyOwnership bool
 }

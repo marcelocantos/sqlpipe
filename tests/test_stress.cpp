@@ -248,10 +248,12 @@ TEST_CASE("stress: peer bidirectional random operations") {
     server_db.exec(schema);
 
     PeerConfig client_cfg;
+    client_cfg.approve_any_ownership = true;  // the tests own both ends
     client_cfg.owned_tables = {"t1"};
     Peer client(client_db.db, client_cfg);
 
     PeerConfig server_cfg;
+    server_cfg.approve_any_ownership = true;  // the tests own both ends
     server_cfg.role = PeerRole::Server;
     server_cfg.approve_ownership = [](const std::set<std::string>&) {
         return true;
@@ -367,9 +369,12 @@ TEST_CASE("stress: peer diff sync after random divergence") {
     // First session: populate some data.
     {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"t1"};
         Peer client(client_db.db, client_cfg);
-        Peer server(server_db.db);
+        PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;
+        Peer server(server_db.db, server_cfg);
         auto initial = client.start();
         exchange(client, server, initial);
 
@@ -420,9 +425,12 @@ TEST_CASE("stress: peer diff sync after random divergence") {
     // Reconnect: diff sync should catch up.
     {
         PeerConfig client_cfg;
+        client_cfg.approve_any_ownership = true;  // the tests own both ends
         client_cfg.owned_tables = {"t1"};
         Peer client(client_db.db, client_cfg);
-        Peer server(server_db.db);
+        PeerConfig server_cfg;
+        server_cfg.approve_any_ownership = true;
+        Peer server(server_db.db, server_cfg);
         auto initial = client.start();
         exchange(client, server, initial);
 

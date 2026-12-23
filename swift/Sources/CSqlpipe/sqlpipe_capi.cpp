@@ -276,6 +276,7 @@ sqlpipe::ReplicaConfig to_replica_config(sqlpipe_replica_config cfg) {
 sqlpipe::PeerConfig to_peer_config(sqlpipe_peer_config cfg) {
     sqlpipe::PeerConfig pc;
     if (cfg.schema_policy != 0) pc.schema_policy = sqlpipe::SchemaPolicy::Adopt;
+    pc.approve_any_ownership = cfg.approve_any_ownership != 0;
     for (size_t i = 0; i < cfg.owned_table_count; ++i)
         pc.owned_tables.insert(cfg.owned_tables[i]);
     if (cfg.table_filter && cfg.table_filter_count > 0) {

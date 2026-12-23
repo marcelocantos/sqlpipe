@@ -662,7 +662,7 @@ int sqlpipe_peer_new(
     sqlpipe_progress_fn on_progress, int progress_ctx,
     sqlpipe_schema_mismatch_fn on_schema_mismatch, int schema_mismatch_ctx,
     sqlpipe_log_fn on_log, int log_ctx,
-    int schema_policy,
+    int schema_policy, int approve_any_ownership,
     sqlpipe_peer** out, sqlpipe_error* err) {
     *out = nullptr;
     return guard(err, [&] {
@@ -675,6 +675,7 @@ int sqlpipe_peer_new(
             on_schema_mismatch, schema_mismatch_ctx,
             on_log, log_ctx);
         if (schema_policy != 0) config.schema_policy = sqlpipe::SchemaPolicy::Adopt;
+        config.approve_any_ownership = approve_any_ownership != 0;
         *out = new sqlpipe_peer(db, std::move(config));
     });
 }

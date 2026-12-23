@@ -129,11 +129,16 @@ public final class SyncPeer: @unchecked Sendable {
     ///   - logHandler: Optional log callback.
     ///   - schemaPolicy: What to do when the other side's schema for its
     ///     tables differs from this database's. The default refuses.
+    ///   - approveAnyOwnership: When this peer accepts the other side's
+    ///     hello, give it every table it claims. The default refuses a
+    ///     claim: this initializer sets neither an approval callback nor a
+    ///     table filter (PeerConfig::approve_any_ownership).
     public init(
         dbPath: String,
         ownedTables: [String],
         logHandler: LogHandler? = nil,
-        schemaPolicy: SchemaPolicy = .refuse
+        schemaPolicy: SchemaPolicy = .refuse,
+        approveAnyOwnership: Bool = false
     ) throws {
         logContext = logHandler.map(LogContext.init)
         // FULLMUTEX: the class is Sendable, so its calls may come from any
@@ -163,6 +168,7 @@ public final class SyncPeer: @unchecked Sendable {
 
         var cfg = sqlpipe_peer_config()
         cfg.schema_policy = schemaPolicy.rawValue
+        cfg.approve_any_ownership = approveAnyOwnership ? 1 : 0
 
         let cStrings = ownedTables.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }

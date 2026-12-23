@@ -750,6 +750,7 @@ TEST_CASE("second review: an ownership pattern is a GLOB or a name, never both")
                 "CREATE TABLE \"log[ab]\" (id INTEGER PRIMARY KEY);"
                 "CREATE TABLE Users (id INTEGER PRIMARY KEY)");
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = std::move(patterns);
         Peer client(db.db, cfg);
         client.start();

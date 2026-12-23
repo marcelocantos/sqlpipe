@@ -422,9 +422,11 @@ TEST_CASE("foreign writes: a peer's partner gets rows another connection wrote")
     b.exec(schema);
 
     PeerConfig ca;
+    ca.approve_any_ownership = true;  // the tests own both ends
     ca.owned_tables = {"mine"};
     Peer client(a.db, ca);
     PeerConfig cb;
+    cb.approve_any_ownership = true;  // the tests own both ends
     cb.role = PeerRole::Server;
     Peer server(b.db, cb);
 

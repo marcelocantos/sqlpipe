@@ -111,6 +111,19 @@ ChangesetMsg valid_insert_changeset() {
     return std::get<ChangesetMsg>(flushed[0].msg);
 }
 
+// A well-formed change whose apply SQLite refuses: a text key for t's
+// INTEGER PRIMARY KEY ("datatype mismatch", not a conflict). A malformed
+// one no longer reaches apply: it is refused as it arrives
+// (test_peer_input.cpp).
+// 'T' or 'P', two columns, the first the key, "t"; INSERT ('x', 'a').
+const std::vector<std::uint8_t> kUnappliable{0x54, 2, 1, 0, 't', 0, SQLITE_INSERT, 0,
+                                             SQLITE_TEXT, 1, 'x', SQLITE_TEXT, 1, 'a'};
+std::vector<std::uint8_t> unappliable(bool patchset) {
+    auto out = kUnappliable;
+    if (patchset) out[0] = 0x50;
+    return out;
+}
+
 void reach(Replica& replica, Replica::State phase) {
     switch (phase) {
     case Replica::State::Init:
@@ -244,7 +257,11 @@ Message stimulus(Replica& replica, const Cell& cell) {
         return DiffReadyMsg{replica.current_seq() + 1, {}, {}};
     case Event::Changeset:
         if (cell.phase == Replica::State::Live) return valid_insert_changeset();
-        return ChangesetMsg{replica.current_seq() + 1, {1, 2, 3}};
+        {
+            auto cs = valid_insert_changeset();
+            cs.seq = replica.current_seq() + 1;
+            return cs;
+        }
     case Event::SchemaResolve:
         return ErrorMsg{ErrorCode::SchemaMismatch, "schema"};
     case Event::OtherError:
@@ -253,8 +270,8 @@ Message stimulus(Replica& replica, const Cell& cell) {
         return AckMsg{0};
     case Event::ApplyFail:
         if (cell.phase == Replica::State::Live)
-            return ChangesetMsg{replica.current_seq() + 1, {1, 2, 3}};
-        return DiffReadyMsg{replica.current_seq(), {1, 2, 3}, {}};
+            return ChangesetMsg{replica.current_seq() + 1, unappliable(false), false, {}};
+        return DiffReadyMsg{replica.current_seq(), unappliable(true), {}};
     case Event::HelloCall:
     case Event::Converge:
     case Event::Reset:
@@ -469,8 +486,8 @@ const Cell kReplicaCells[] = {
     // Apply-failure omitted for Init, Handshake, and Error (both entry
     // points): the handlers reject those phases before apply. See
     // apply_fail_unreachable.
-    // The cells' patchset is malformed: a failure that says nothing about
-    // the rows, so the replica stops with them as they were. Only rows its
+    // The cells' rows cannot be applied (kUnappliable): a failure that says
+    // nothing about the rows, so the replica stops with them as they were. Only rows its
     // tables refuse clear them and start a round from empty
     // (machines/replica.yaml, `rejected`; test_field_faults.cpp).
     {"DiffBuckets/apply-fail/single", St::DiffBuckets, Event::ApplyFail, false, St::Error, kNone, Ec::SqliteError, false},
@@ -1090,6 +1107,7 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         DB db;
         db.exec(kSchema);
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = {"t"};
         Peer client(db.db, cfg);
         CHECK(client.state() == Peer::State::Init);
@@ -1102,6 +1120,7 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         DB db;
         db.exec(kSchema);
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.role = PeerRole::Server;
         Peer server(db.db, cfg);
         std::optional<ErrorCode> thrown;
@@ -1118,6 +1137,7 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         DB db;
         db.exec(kSchema);
         PeerConfig cfg;
+        cfg.approve_any_ownership = true;  // the tests own both ends
         cfg.owned_tables = {"missing"};
         Peer client(db.db, cfg);
         std::optional<ErrorCode> thrown;
@@ -1135,9 +1155,11 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         client_db.exec(kSchema);
         server_db.exec(kSchema);
         PeerConfig cc;
+        cc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"t"};
         Peer client(client_db.db, cc);
         PeerConfig sc;
+        sc.approve_any_ownership = true;  // the tests own both ends
         sc.role = PeerRole::Server;
         sc.approve_ownership = [](const std::set<std::string>&) { return false; };
         Peer server(server_db.db, sc);
@@ -1160,9 +1182,11 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         server_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
                        "CREATE TABLE theirs(id INTEGER PRIMARY KEY, v TEXT)");
         PeerConfig cc;
+        cc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"mine"};
         Peer client(client_db.db, cc);
         PeerConfig sc;
+        sc.approve_any_ownership = true;  // the tests own both ends
         sc.role = PeerRole::Server;
         Peer server(server_db.db, sc);
         auto hello = client.start();
@@ -1178,9 +1202,11 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         server_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
                        "CREATE TABLE theirs(id INTEGER PRIMARY KEY, v TEXT)");
         PeerConfig cc;
+        cc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"mine"};
         Peer client(client_db.db, cc);
         PeerConfig sc;
+        sc.approve_any_ownership = true;  // the tests own both ends
         sc.role = PeerRole::Server;
         Peer server(server_db.db, sc);
         sync_handshake(client, server);
@@ -1200,9 +1226,11 @@ TEST_CASE("session ratchet: sqlite peer public state") {
         server_db.exec("CREATE TABLE mine(id INTEGER PRIMARY KEY, v TEXT);"
                        "CREATE TABLE theirs(id INTEGER PRIMARY KEY, v NUMERIC);");
         PeerConfig cc;
+        cc.approve_any_ownership = true;  // the tests own both ends
         cc.owned_tables = {"mine"};
         Peer client(client_db.db, cc);
         PeerConfig sc;
+        sc.approve_any_ownership = true;  // the tests own both ends
         sc.role = PeerRole::Server;
         Peer server(server_db.db, sc);
         std::optional<ErrorCode> thrown;

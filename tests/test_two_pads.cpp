@@ -2030,6 +2030,7 @@ TEST_CASE("fallback: a caller tries 12, speaks 9 on one link when refused, and f
     for (auto* f : {&hub, &pad}) f->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
     hub.exec("INSERT INTO t VALUES (1, 'x')");
     PeerConfig owns;
+    owns.approve_any_ownership = true;  // the tests own both ends
     owns.owned_tables = {"t"};
     for (bool peer : {false, true}) {
         CAPTURE(peer);
@@ -2081,6 +2082,7 @@ TEST_CASE("fallback: the first message says which protocol an old or a newer cal
     REQUIRE(std::holds_alternative<BucketHashesMsg>(first));
     CHECK(runs_at(first) == 9);
     PeerConfig owns;
+    owns.approve_any_ownership = true;  // the tests own both ends
     owns.owned_tables = {"t"};
     Peer peer(p.db, owns);
     CHECK(runs_at(peer.start().at(0).msg.payload) == 9);
@@ -2178,6 +2180,7 @@ TEST_CASE("fallback: the protocol-12 offer, byte for byte, to each kind of v0.42
     File p(":memory:");
     p.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY)");
     PeerConfig pc;
+    pc.approve_any_ownership = true;  // the tests own both ends
     int asked = 0;
     pc.approve_ownership = [&](const std::set<std::string>&) { ++asked; return true; };
     Peer server(p.db, pc);
@@ -2192,6 +2195,7 @@ TEST_CASE("fallback: the protocol-12 offer, byte for byte, to each kind of v0.42
     File q(":memory:");
     q.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1, 'x')");
     PeerConfig qc;
+    qc.approve_any_ownership = true;  // the tests own both ends
     qc.owned_tables = {"t"};
     Peer client(q.db, qc);
     auto up = client.start();
