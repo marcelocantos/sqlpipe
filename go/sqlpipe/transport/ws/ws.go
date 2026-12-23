@@ -177,7 +177,7 @@ type Server struct {
 
 	mu sync.Mutex
 	// Each connection, with its view if it is served through one.
-	conns   map[*Conn]*sqlpipe.MasterView
+	conns   map[*Conn]*session
 	closed  bool
 	serving sync.WaitGroup
 }
@@ -217,9 +217,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.conns == nil {
-		s.conns = map[*Conn]*sqlpipe.MasterView{}
+		s.conns = map[*Conn]*session{}
 	}
-	s.conns[conn] = view
+	sess := &session{view: view}
+	s.conns[conn] = sess
 	s.serving.Add(1)
 	s.mu.Unlock()
 	defer func() {
@@ -232,14 +233,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serving.Done()
 	}()
 
-	err = s.serve(r.Context(), conn, view)
+	err = s.serve(r.Context(), conn, sess)
 	if s.OnError != nil && err != nil && websocket.CloseStatus(err) == -1 &&
 		!errors.Is(err, context.Canceled) {
 		s.OnError(err)
 	}
 }
 
-func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView) error {
+// session is what the server keeps of one connected replica: its view, if
+// it has one, and the protocol version it runs at, which decides its share
+// of each flush (sqlpipe.ShareForVersion).
+type session struct {
+	view    *sqlpipe.MasterView
+	version uint32
+}
+
+func (s *Server) serve(ctx context.Context, conn *Conn, sess *session) error {
+	view := sess.view
 	for {
 		data, err := conn.Recv(ctx)
 		if err != nil {
@@ -252,6 +262,7 @@ func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView
 		// The answer is written under the lock, so it cannot be overtaken
 		// by a changeset that Flush broadcasts.
 		s.mu.Lock()
+		sess.version = sqlpipe.SessionVersion(msg, sess.version)
 		var replies []sqlpipe.OutMessage
 		if view != nil {
 			replies, err = view.HandleMessage(msg)
@@ -281,18 +292,22 @@ func (s *Server) Flush(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for conn, view := range s.conns {
-		share := msgs
-		if view != nil {
-			// A view must see every flush, so one that fails here is of
-			// no further use: its replica converges when it dials again.
-			if share, err = view.Filter(msgs); err != nil {
-				if s.OnError != nil {
-					s.OnError(err)
-				}
-				conn.Close()
-				continue
+	for conn, sess := range s.conns {
+		// Each replica's share: a view's, or the one for its version.
+		// A view must see every flush, so one that fails here is of no
+		// further use: its replica converges when it dials again.
+		var share []sqlpipe.OutMessage
+		if sess.view != nil {
+			share, err = sess.view.Filter(msgs)
+		} else {
+			share, err = sqlpipe.ShareForVersion(msgs, sess.version)
+		}
+		if err != nil {
+			if s.OnError != nil {
+				s.OnError(err)
 			}
+			conn.Close()
+			continue
 		}
 		if err := sendAll(ctx, conn, share); err != nil {
 			conn.Close() // its ServeHTTP removes it

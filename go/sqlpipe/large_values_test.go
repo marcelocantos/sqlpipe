@@ -165,8 +165,8 @@ func TestWithheldParentLeavesReplicaLive(t *testing.T) {
 	if got := count(t, rDB, "SELECT count(*) FROM parent"); got != 1 {
 		t.Fatalf("replica holds %d parents, want 1", got)
 	}
-	if replica.RowsWithheld() != 1 {
-		t.Fatalf("RowsWithheld %d, want 1", replica.RowsWithheld())
+	if n, err := replica.RowsWithheld(); err != nil || n != 1 {
+		t.Fatalf("RowsWithheld %d (%v), want 1", n, err)
 	}
 }
 
@@ -233,12 +233,19 @@ func TestLargeFlushGoesAsPartsThroughGo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) < 2 {
-		t.Fatalf("%d messages, want parts", len(msgs))
+	// n parts take n sequence numbers: n-1 empty changesets, then the parts
+	// under the last.
+	if len(msgs) < 3 || len(msgs)%2 == 0 {
+		t.Fatalf("%d messages, want parts after empty changesets", len(msgs))
 	}
+	n := (len(msgs) + 1) / 2
 	for i, out := range msgs {
 		cs, ok := out.Msg.(ChangesetMsg)
-		if !ok || cs.Parts != uint32(len(msgs)) || cs.Part != uint32(i) {
+		if i < n-1 {
+			if !ok || cs.Parts > 1 || len(cs.Data) != 0 {
+				t.Fatalf("message %d: %+v, want an empty changeset", i, out.Msg)
+			}
+		} else if !ok || cs.Parts != uint32(n) || cs.Part != uint32(i-(n-1)) {
 			t.Fatalf("message %d: %+v", i, out.Msg)
 		}
 		back, err := Deserialize(Serialize(out.Msg))
@@ -256,6 +263,92 @@ func TestLargeFlushGoesAsPartsThroughGo(t *testing.T) {
 				t.Fatalf("after part %d of %d the replica holds %d rows", i+1, len(msgs), got)
 			}
 		}
+	}
+	if got := count(t, rDB, "SELECT count(*) FROM t"); got != 4 {
+		t.Fatalf("replica holds %d rows of 4", got)
+	}
+}
+
+// One flush, each session's share. 10 takes the parts as they are; 9 is
+// left out of them and asked to converge; 7 (and 8, on Postgres, and a
+// session not yet known) gets each part under its own sequence number, in
+// place of the empty changesets that held them, and applies them in order.
+func TestShareForVersionGivesEachVersionItsShare(t *testing.T) {
+	const schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)"
+	mDB, rDB := openMemory(t), openMemory(t)
+	mustExec(t, mDB, schema)
+	mustExec(t, rDB, schema)
+	master, err := NewMaster(mDB, MasterConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	replica, err := NewReplica(rDB, ReplicaConfig{ProtocolVersion: BaseProtocolVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	hello, err := replica.Hello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := SessionVersion(hello.Msg, 0); v != BaseProtocolVersion {
+		t.Fatalf("SessionVersion %d, want %d", v, BaseProtocolVersion)
+	}
+	pumpReplica(t, master, replica, []OutMessage{hello})
+	before := master.CurrentSeq()
+	mustExec(t, mDB, "BEGIN")
+	for i := 1; i <= 4; i++ {
+		mustExec(t, mDB, fmt.Sprintf("INSERT INTO t VALUES (%d, randomblob(%d))", i, 20<<20))
+	}
+	mustExec(t, mDB, "COMMIT")
+	msgs, err := master.Flush()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := (len(msgs) + 1) / 2
+	for _, v := range []uint32{ProtocolVersion, PostgresProtocolVersion} {
+		share, err := ShareForVersion(msgs, v)
+		if err != nil || len(share) != len(msgs) {
+			t.Fatalf("version %d: %d messages (%v), want the flush itself", v, len(share), err)
+		}
+	}
+	share, err := ShareForVersion(msgs, PartialDiffProtocolVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := false
+	for _, out := range share {
+		if cs, ok := out.Msg.(ChangesetMsg); ok && cs.Parts > 1 {
+			t.Fatalf("version 9 was sent part %d of %d", cs.Part, cs.Parts)
+		}
+		if e, ok := out.Msg.(ErrorMsg); ok && e.Code == ErrResyncNeeded {
+			asked = true
+		}
+	}
+	if !asked {
+		t.Fatal("version 9 was not asked to converge")
+	}
+	for _, v := range []uint32{BaseProtocolVersion, PostgresBaseProtocolVersion, 0} {
+		share, err := ShareForVersion(msgs, v)
+		if err != nil || len(share) != n {
+			t.Fatalf("version %d: %d messages (%v), want %d", v, len(share), err, n)
+		}
+		for i, out := range share {
+			cs, ok := out.Msg.(ChangesetMsg)
+			if !ok || cs.Parts > 1 || cs.Seq != before+Seq(i)+1 || len(cs.Data) == 0 {
+				t.Fatalf("version %d, message %d: %+v", v, i, out.Msg)
+			}
+		}
+	}
+	share, _ = ShareForVersion(msgs, BaseProtocolVersion)
+	for _, out := range share {
+		if _, err := replica.HandleMessage(out.Msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if replica.State() != ReplicaLive || replica.CurrentSeq() != master.CurrentSeq() {
+		t.Fatalf("replica %v at %d, master at %d", replica.State(), replica.CurrentSeq(), master.CurrentSeq())
 	}
 	if got := count(t, rDB, "SELECT count(*) FROM t"); got != 4 {
 		t.Fatalf("replica holds %d rows of 4", got)

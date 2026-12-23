@@ -850,6 +850,9 @@ struct PgMasterState {
     /// cut between changes, as detail::split_changeset does for SQLite's.
     /// A change larger than `limit` by itself is in none; `too_big` is told
     /// its table, operation and size.
+    /// A changeset that changes nothing, in this engine's format.
+    Changeset empty_changeset() const { return encode_pg_ops({}); }
+
     std::vector<Changeset> split(
             const Changeset& cs, std::size_t limit,
             const std::function<void(const std::string&, int, std::size_t)>& too_big) {

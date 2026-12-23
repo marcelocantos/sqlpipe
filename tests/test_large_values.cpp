@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <set>
 #include <cstdint>
 #include <sqlite3.h>
@@ -537,12 +538,11 @@ TEST_CASE("large values: a parent no message carries leaves the replica Live, in
 
 // ── Mixed versions ────────────────────────────────────────────────────
 
-// A replica at a version that takes no parts (9 and 7; v0.44.0 speaks 9)
-// gets a commit larger than one message as consecutive sequence numbers,
-// each a whole changeset it can apply. Before, it was sent parts under one
-// sequence number, which v0.44.0 refuses as unknown Changeset flags, and
-// fell back to a whole diff that could not carry the rows either.
-TEST_CASE("large values: a replica that takes no parts gets a large commit as consecutive sequences") {
+// A session at a version that takes no parts is never sent them: its share
+// of the flush leaves the commit out, and it converges for it, applying the
+// commit as a diff rather than in pieces. Before, a master that had served
+// such a replica sent every large commit as consecutive sequence numbers.
+TEST_CASE("large values: a replica that takes no parts gets a large commit by diff") {
     for (std::uint32_t version : {kPartialDiffProtocolVersion, kBaseProtocolVersion}) {
         CAPTURE(version);
         DB m, r;
@@ -553,9 +553,11 @@ TEST_CASE("large values: a replica that takes no parts gets a large commit as co
         rc.protocol_version = version;
         Replica replica(r.db, rc);
         Wire wire;
-        pump(master, replica, {replica.hello()}, wire);
+        auto hello = replica.hello();
+        const auto session = session_version(hello.msg, 0);
+        CHECK(session == version);
+        pump(master, replica, {hello}, wire);
         REQUIRE(replica.state() == Replica::State::Live);
-        const Seq before = master.current_seq();
         m.exec("BEGIN");
         for (int i = 1; i <= 5; ++i) {
             m.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", " +
@@ -565,19 +567,33 @@ TEST_CASE("large values: a replica that takes no parts gets a large commit as co
         m.exec("COMMIT");
         auto msgs = master.flush();
         REQUIRE(msgs.size() >= 2);
-        Seq expect = before;
-        for (auto& out : msgs) {
-            auto* cs = std::get_if<ChangesetMsg>(&out.msg);
-            REQUIRE(cs);
-            CHECK(cs->parts <= 1);
-            CHECK(cs->seq == ++expect);
+        auto share = share_for_version(msgs, session);
+        bool asked = false;
+        for (auto& out : share) {
+            if (auto* cs = std::get_if<ChangesetMsg>(&out.msg)) CHECK(cs->parts <= 1);
+            if (auto* e = std::get_if<ErrorMsg>(&out.msg)) {
+                asked = asked || e->code == ErrorCode::ResyncNeeded;
+            }
         }
-        CHECK(master.current_seq() == expect);
-        deliver(replica, msgs, wire);
+        // 9 is asked to converge now; 7, which a notice would stop, meets
+        // the gap at the next changeset.
+        CHECK(asked == (version == kPartialDiffProtocolVersion));
+        std::vector<OutMessage> back;
+        auto take = [&](const std::vector<OutMessage>& out) {
+            for (auto& om : out) {
+                auto hr = replica.handle_message(wire.pass(om.msg));
+                back.insert(back.end(), hr.messages.begin(), hr.messages.end());
+            }
+        };
+        take(share);
+        m.exec("INSERT INTO notes VALUES (2, 2)");
+        take(share_for_version(master.flush(), session));
+        REQUIRE_FALSE(back.empty());
+        pump(master, replica, std::move(back), wire);
         CHECK(replica.state() == Replica::State::Live);
         CHECK(replica.current_seq() == master.current_seq());
         CHECK(digest(r, "t") == digest(m, "t"));
-        CHECK(r.one("SELECT count(*) FROM notes") == "1");
+        CHECK(r.one("SELECT count(*) FROM notes") == "2");
     }
 }
 
@@ -651,6 +667,38 @@ std::vector<OutMessage> big_flush(DB& m, Master& master, int rows, std::size_t b
     return master.flush();
 }
 
+/// A flush of one commit in n parts: the n - 1 empty changesets that hold
+/// its first sequence numbers after `before`, and the parts, under the last.
+struct Split {
+    std::vector<OutMessage> empties, parts;
+    Seq last = 0;
+};
+
+Split split_of(const std::vector<OutMessage>& msgs, Seq before) {
+    Split s;
+    for (auto& out : msgs) {
+        auto* cs = std::get_if<ChangesetMsg>(&out.msg);
+        REQUIRE(cs);
+        (cs->parts > 1 ? s.parts : s.empties).push_back(out);
+    }
+    const auto n = s.parts.size();
+    REQUIRE(n >= 2);
+    REQUIRE(s.empties.size() == n - 1);
+    s.last = before + static_cast<Seq>(n);
+    for (std::size_t i = 0; i < s.empties.size(); ++i) {
+        auto& cs = std::get<ChangesetMsg>(s.empties[i].msg);
+        CHECK(cs.seq == before + 1 + static_cast<Seq>(i));
+        CHECK(cs.data.empty());
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        auto& cs = std::get<ChangesetMsg>(s.parts[i].msg);
+        CHECK(cs.seq == s.last);
+        CHECK(cs.part == i);
+        CHECK(cs.parts == n);
+    }
+    return s;
+}
+
 } // namespace
 
 // A flush of more than one message carries goes as parts of one changeset,
@@ -668,23 +716,19 @@ TEST_CASE("large values: the parts of a flush are applied together, never one by
     converge(master, replica, wire);
     const Seq before = master.current_seq();
     auto msgs = big_flush(m, master, 5, 20 * kMiB);
-    REQUIRE(msgs.size() >= 2);
-    CHECK(master.current_seq() == before + 1);
-    for (std::size_t i = 0; i < msgs.size(); ++i) {
-        auto* cs = std::get_if<ChangesetMsg>(&msgs[i].msg);
-        REQUIRE(cs);
-        CHECK(cs->seq == before + 1);
-        CHECK(cs->part == i);
-        CHECK(cs->parts == msgs.size());
-        CHECK(serialize(msgs[i].msg).size() <= kMaxMessageSize + 4);
-    }
-    for (std::size_t i = 0; i < msgs.size(); ++i) {
-        auto hr = replica.handle_message(wire.pass(msgs[i].msg));
-        if (i + 1 < msgs.size()) {
+    auto split = split_of(msgs, before);
+    CHECK(master.current_seq() == split.last);
+    for (auto& out : msgs) CHECK(serialize(out.msg).size() <= kMaxMessageSize + 4);
+    // The empty changesets that hold the numbers change nothing.
+    deliver(replica, split.empties, wire);
+    CHECK(replica.current_seq() == split.last - 1);
+    for (std::size_t i = 0; i < split.parts.size(); ++i) {
+        auto hr = replica.handle_message(wire.pass(split.parts[i].msg));
+        if (i + 1 < split.parts.size()) {
             // Nothing yet: no reader sees part of the commit.
             CHECK(r.one("SELECT count(*) FROM t") == "0");
             CHECK(r.one("SELECT count(*) FROM notes") == "0");
-            CHECK(replica.current_seq() == before);
+            CHECK(replica.current_seq() == split.last - 1);
             CHECK(hr.messages.empty());
         }
     }
@@ -771,12 +815,17 @@ TEST_CASE("large values: a scoped replica's share of a split flush is applied wh
     m.exec("COMMIT");
     auto shares = view.filter(master.flush());
     REQUIRE(shares.size() >= 2);
+    const auto parts = static_cast<std::size_t>(std::ranges::count_if(shares, [](auto& out) {
+        return std::get<ChangesetMsg>(out.msg).parts > 1;
+    }));
+    REQUIRE(parts >= 2);
     std::vector<OutMessage> back;
     for (std::size_t i = 0; i < shares.size(); ++i) {
         auto* cs = std::get_if<ChangesetMsg>(&shares[i].msg);
         REQUIRE(cs);
         CHECK(cs->scoped);
-        CHECK(cs->parts == shares.size());
+        // The empty changesets that hold the numbers, then the parts.
+        CHECK(cs->parts == (i + parts < shares.size() ? 1 : parts));
         auto hr = replica.handle_message(wire.pass(shares[i].msg));
         back.insert(back.end(), hr.messages.begin(), hr.messages.end());
         if (i + 1 < shares.size()) CHECK(r.one("SELECT count(*) FROM t") == "0");
@@ -802,10 +851,12 @@ TEST_CASE("large values: a part out of order is never applied; the replica conve
     Replica replica(r.db);
     Wire wire;
     converge(master, replica, wire);
-    auto msgs = big_flush(m, master, 8, 20 * kMiB);
-    REQUIRE(msgs.size() >= 3);
-    replica.handle_message(wire.pass(msgs[0].msg));
-    auto hr = replica.handle_message(wire.pass(msgs[2].msg));  // part 1 is lost
+    const Seq before = master.current_seq();
+    auto split = split_of(big_flush(m, master, 8, 20 * kMiB), before);
+    REQUIRE(split.parts.size() >= 3);
+    deliver(replica, split.empties, wire);
+    replica.handle_message(wire.pass(split.parts[0].msg));
+    auto hr = replica.handle_message(wire.pass(split.parts[2].msg));  // part 1 is lost
     CHECK(r.one("SELECT count(*) FROM t") == "0");
     REQUIRE_FALSE(hr.messages.empty());  // it asks to converge
     pump(master, replica, std::move(hr.messages), wire);
@@ -1030,14 +1081,15 @@ TEST_CASE("large values: a converge the replica starts drops the parts it gather
     Replica replica(r.db, rc);
     Wire wire;
     converge(master, replica, wire);
-    auto msgs = big_flush(m, master, 5, 20 * kMiB);
-    REQUIRE(msgs.size() >= 2);
-    replica.handle_message(wire.pass(msgs[0].msg));
+    const Seq before = master.current_seq();
+    auto split = split_of(big_flush(m, master, 5, 20 * kMiB), before);
+    deliver(replica, split.empties, wire);
+    replica.handle_message(wire.pass(split.parts[0].msg));
     auto hr = replica.handle_message(Message{ErrorMsg{
         ErrorCode::ResyncNeeded, "rows changed outside change capture", {}, {}}});
     REQUIRE_FALSE(hr.messages.empty());  // a round starts
     said.clear();
-    replica.handle_message(wire.pass(msgs[1].msg));
+    replica.handle_message(wire.pass(split.parts[1].msg));
     CHECK(std::ranges::any_of(said, [](const std::string& s) {
         return s.find("came without the parts before it") != std::string::npos;
     }));
@@ -1076,11 +1128,33 @@ TEST_CASE("large values: Peer::reset refuses an open transaction") {
     CHECK_NOTHROW(peer.reset());
 }
 
+namespace {
+
+/// Two Peers' messages back and forth until neither has more to say.
+void peer_pump(Peer& from, Peer& to, std::vector<PeerOutMessage> msgs) {
+    Peer* sender = &from;
+    Peer* receiver = &to;
+    for (int n = 0; n < 200 && !msgs.empty(); ++n) {
+        std::vector<PeerOutMessage> back;
+        for (auto& x : msgs) {
+            for (auto& y : receiver->handle_message(deserialize_peer(serialize(x.msg))).messages) {
+                back.push_back(y);
+            }
+        }
+        msgs = std::move(back);
+        std::swap(sender, receiver);
+    }
+    CHECK(msgs.empty());
+}
+
+} // namespace
+
 // A Peer stops on any error in its link, a refused version included, so it
 // offers 9, which every Peer since v0.38.0 speaks, and not 10: a Peer of this
 // build and one of v0.44.0 still meet (scripts/check-upgrade.py runs the two
-// releases). Its Master then sends a large commit as consecutive sequences.
-TEST_CASE("large values: a Peer offers 9 and sends a large commit as consecutive sequences") {
+// releases). A commit larger than one message reaches the other Peer by
+// diff, as at any version that takes no parts.
+TEST_CASE("large values: a Peer offers 9 and its large commit reaches the other Peer by diff") {
     DB a, b;
     a.exec(kSchema);
     b.exec(kSchema);
@@ -1106,14 +1180,279 @@ TEST_CASE("large values: a Peer offers 9 and sends a large commit as consecutive
     }
     a.exec("COMMIT");
     auto msgs = client.flush();
-    REQUIRE(msgs.size() >= 2);
+    REQUIRE_FALSE(msgs.empty());
     for (auto& out : msgs) {
-        auto* cs = std::get_if<ChangesetMsg>(&out.msg.payload);
-        REQUIRE(cs);
-        CHECK(cs->parts <= 1);
+        if (auto* cs = std::get_if<ChangesetMsg>(&out.msg.payload)) CHECK(cs->parts <= 1);
         CHECK(serialize(out.msg).size() <= kMaxMessageSize + 5);
-        server.handle_message(out.msg);
     }
+    peer_pump(client, server, std::move(msgs));
+    CHECK(client.state() == Peer::State::Live);
     CHECK(server.state() == Peer::State::Live);
     CHECK(digest(b, "t") == digest(a, "t"));
+}
+
+// ── One encoding for every replica; versions decided per session ───────
+
+namespace {
+
+/// Hand `msgs` to the replica and gather what it says back.
+std::vector<OutMessage> take(Replica& replica, const std::vector<OutMessage>& msgs, Wire& wire) {
+    std::vector<OutMessage> back;
+    for (auto& out : msgs) {
+        auto hr = replica.handle_message(wire.pass(out.msg));
+        back.insert(back.end(), hr.messages.begin(), hr.messages.end());
+    }
+    return back;
+}
+
+/// Deliver the parts of one commit to a replica that takes them, and check
+/// that no reader sees any of it before the last.
+void apply_parts_as_one(Replica& replica, DB& r, const std::vector<OutMessage>& msgs,
+                        Wire& wire) {
+    const auto rows_before = r.one("SELECT count(*) FROM t");
+    auto split = split_of(msgs, replica.current_seq());
+    for (auto& out : split.empties) {
+        replica.handle_message(wire.pass(out.msg));
+        CHECK(r.one("SELECT count(*) FROM t") == rows_before);
+    }
+    for (std::size_t i = 0; i < split.parts.size(); ++i) {
+        replica.handle_message(wire.pass(split.parts[i].msg));
+        if (i + 1 < split.parts.size()) {
+            CHECK(r.one("SELECT count(*) FROM t") == rows_before);
+            CHECK(replica.current_seq() == split.last - 1);
+        }
+    }
+    CHECK(replica.current_seq() == split.last);
+}
+
+} // namespace
+
+// A replica at 9 and one at 10 on one master. The commit goes once, as
+// parts: the replica at 10 applies it as one transaction, and the one at 9
+// is left out of the parts (share_for_version) and converges for it. When
+// the older session has gone, the newer one still gets parts. Before, the
+// first hello at 9 made the master send every large commit, to every
+// replica, for the rest of its life, as consecutive sequence numbers that
+// each replica applied one by one.
+TEST_CASE("large values: in a mixed fleet the replica at 10 applies a large commit as one") {
+    DB m, r10, r9;
+    m.exec(kSchema);
+    r10.exec(kSchema);
+    r9.exec(kSchema);
+    Master master(m.db);
+    Wire wire;
+    Replica newer(r10.db);
+    pump(master, newer, {newer.hello()}, wire);
+    REQUIRE(newer.state() == Replica::State::Live);
+    {
+        ReplicaConfig rc;
+        rc.protocol_version = kPartialDiffProtocolVersion;
+        Replica older(r9.db, rc);
+        auto hello = older.hello();
+        const auto v9 = session_version(hello.msg, 0);
+        REQUIRE(v9 == kPartialDiffProtocolVersion);
+        pump(master, older, {hello}, wire);
+        REQUIRE(older.state() == Replica::State::Live);
+
+        auto msgs = big_flush(m, master, 5, 20 * kMiB);
+        apply_parts_as_one(newer, r10, msgs, wire);
+        CHECK(newer.state() == Replica::State::Live);
+        CHECK(digest(r10, "t") == digest(m, "t"));
+
+        auto share = share_for_version(msgs, v9);
+        for (auto& out : share) {
+            if (auto* cs = std::get_if<ChangesetMsg>(&out.msg)) CHECK(cs->parts <= 1);
+        }
+        auto back = take(older, share, wire);
+        REQUIRE_FALSE(back.empty());  // it converges
+        pump(master, older, std::move(back), wire);
+        CHECK(older.state() == Replica::State::Live);
+        CHECK(older.current_seq() == master.current_seq());
+        CHECK(digest(r9, "t") == digest(m, "t"));
+        CHECK(r9.one("SELECT count(*) FROM notes") == "1");
+    }
+    // The older session has gone.
+    m.exec("DELETE FROM t");
+    m.exec("DELETE FROM notes");
+    deliver(newer, master.flush(), wire);
+    auto msgs = big_flush(m, master, 5, 20 * kMiB);
+    apply_parts_as_one(newer, r10, msgs, wire);
+    CHECK(newer.state() == Replica::State::Live);
+    CHECK(digest(r10, "t") == digest(m, "t"));
+}
+
+// Children ahead of their parents in a commit larger than one message, on
+// a replica that checks foreign keys. A replica at 9 and a Peer (which runs
+// at 9) take no parts: they get the commit by diff, applied with its
+// foreign keys checked once. Before, it went to them as consecutive
+// sequence numbers, the children's first: that changeset was refused (a
+// foreign key constraint failed), and the replica stopped in Error.
+TEST_CASE("large values: a foreign key across the split reaches a replica at 9 and a Peer") {
+    const char* schema =
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), v BLOB);"
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, v BLOB);"
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, v INTEGER);";
+    auto commit = [](DB& db) {
+        db.exec("BEGIN");
+        for (int i = 1; i <= 4; ++i) {
+            db.exec("INSERT INTO child VALUES (" + std::to_string(i) + ", " + std::to_string(i) +
+                    ", " + random_blob(20 * kMiB) + ")");
+        }
+        for (int i = 1; i <= 4; ++i) {
+            db.exec("INSERT INTO parent VALUES (" + std::to_string(i) + ", " +
+                    random_blob(20 * kMiB) + ")");
+        }
+        db.exec("COMMIT");
+    };
+    auto holds_all = [](DB& db) {
+        CHECK(db.one("SELECT count(*) FROM child") == "4");
+        CHECK(db.one("SELECT count(*) FROM parent") == "4");
+        CHECK(db.one("SELECT count(*) FROM pragma_foreign_key_check") == "0");
+    };
+
+    SUBCASE("a replica at 9") {
+        DB m, r;
+        m.exec(schema);
+        r.exec(schema);
+        r.exec("PRAGMA foreign_keys = ON");
+        Master master(m.db);
+        ReplicaConfig rc;
+        rc.protocol_version = kPartialDiffProtocolVersion;
+        Replica replica(r.db, rc);
+        Wire wire;
+        auto hello = replica.hello();
+        const auto v = session_version(hello.msg, 0);
+        pump(master, replica, {hello}, wire);
+        REQUIRE(replica.state() == Replica::State::Live);
+        commit(m);
+        auto back = take(replica, share_for_version(master.flush(), v), wire);
+        pump(master, replica, std::move(back), wire);
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master.current_seq());
+        holds_all(r);
+    }
+    SUBCASE("a Peer") {
+        DB a, b;
+        a.exec(schema);
+        b.exec(schema);
+        b.exec("PRAGMA foreign_keys = ON");
+        PeerConfig ac, bc;
+        ac.owned_tables = {"child", "parent"};
+        bc.owned_tables = {"notes"};
+        Peer client(a.db, ac), server(b.db, bc);
+        peer_pump(client, server, client.start());
+        REQUIRE(client.state() == Peer::State::Live);
+        REQUIRE(server.state() == Peer::State::Live);
+        commit(a);
+        peer_pump(client, server, client.flush());
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        holds_all(b);
+    }
+}
+
+// A commit larger than a replica gathers (kMaxGatheredChangesetBytes) goes
+// by diff to every replica, whatever versions the master has served.
+// Before, once a replica at 9 had said hello, the commit went as
+// consecutive sequence numbers, past the bound, and never by diff.
+TEST_CASE("large values: a commit larger than a replica gathers goes by diff at every version") {
+    DB m, r;
+    m.exec(kSchema);
+    r.exec(kSchema);
+    Logged log;
+    MasterConfig mc;
+    mc.on_log = [&](LogLevel level, std::string_view msg) {
+        if (level == LogLevel::Warn) log.errors.emplace_back(msg);
+    };
+    Master master(m.db, mc);
+    Replica replica(r.db);
+    Wire wire;
+    pump(master, replica, {replica.hello()}, wire);
+    REQUIRE(replica.state() == Replica::State::Live);
+    // A replica at 9 says hello.
+    auto answer = master.handle_message(
+        HelloMsg{kPartialDiffProtocolVersion, master.schema_version(), {}, -1});
+    REQUIRE(std::holds_alternative<HelloMsg>(answer.at(0).msg));
+
+    // 18 rows of 60 MiB: one a part, past the bound in bytes.
+    constexpr std::size_t kRow = 60 * kMiB;
+    constexpr int kRows = static_cast<int>(kMaxGatheredChangesetBytes / kRow) + 1;
+    const Seq before = master.current_seq();
+    m.exec("BEGIN");
+    for (int i = 1; i <= kRows; ++i) {
+        m.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", zeroblob(" +
+               std::to_string(kRow) + "))");
+    }
+    m.exec("COMMIT");
+    auto msgs = master.flush();
+    for (auto& out : msgs) CHECK_FALSE(std::holds_alternative<ChangesetMsg>(out.msg));
+    CHECK(master.current_seq() > before);
+    bool asked = false;
+    for (auto& out : msgs) {
+        if (auto* e = std::get_if<ErrorMsg>(&out.msg)) asked = e->code == ErrorCode::ResyncNeeded;
+    }
+    CHECK(asked);
+    CHECK_FALSE(log.errors.empty());
+    // The replica at 10 converges for it.
+    pump(master, replica, take(replica, msgs, wire), wire);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(r.one("SELECT count(*) FROM t") == std::to_string(kRows));
+}
+
+// Two Masters on one connection, each publishing its own table. Once one is
+// destroyed, its size checks refuse nothing: the table it published takes
+// rows of any size, while the other Master's table still refuses them.
+// Before, its triggers called the function the live Master kept, and went on
+// refusing rows in a table no Master publishes.
+TEST_CASE("large values: the size checks of a Master that is gone refuse nothing") {
+    DB db;
+    db.exec("CREATE TABLE a (id INTEGER PRIMARY KEY, v BLOB);"
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, v BLOB)");
+    const auto big = "zeroblob(" + std::to_string(kMaxMessageSize + 1024) + ")";
+    MasterConfig bc;
+    bc.table_filter = std::set<std::string>{"b"};
+    bc.seq_key = "b";
+    Master keeps(db.db, bc);
+    {
+        MasterConfig ac;
+        ac.table_filter = std::set<std::string>{"a"};
+        ac.seq_key = "a";
+        Master goes(db.db, ac);
+        CHECK(db.try_exec("INSERT INTO a VALUES (1, " + big + ")") == SQLITE_TOOBIG);
+    }
+    CHECK(db.try_exec("INSERT INTO a VALUES (1, " + big + ")") == SQLITE_OK);
+    CHECK(db.try_exec("INSERT INTO b VALUES (1, " + big + ")") == SQLITE_TOOBIG);
+    CHECK(db.one("SELECT count(*) FROM b") == "0");
+}
+
+// A Master is made only between transactions, as its calls are. Before, one
+// made inside the caller's transaction put its size checks in it: a rollback
+// took them, the Master went on believing them there, and a row no message
+// carries was written and then withheld for ever.
+TEST_CASE("large values: a Master is not made inside an open transaction") {
+    DB m;
+    m.exec(kSchema);
+    std::optional<Master> master;
+    m.exec("BEGIN");
+    CHECK(code_of([&] { master.emplace(m.db); }) == ErrorCode::InvalidState);
+    m.exec("ROLLBACK");
+    if (!master) master.emplace(m.db);
+    CHECK(m.try_exec("INSERT INTO t VALUES (1, zeroblob(" +
+                     std::to_string(kMaxMessageSize + 1024) + "))") == SQLITE_TOOBIG);
+    CHECK(m.one("SELECT count(*) FROM t") == "0");
+}
+
+// A count of withheld rows that cannot be read is an error, never zero:
+// zero says the replica holds everything. Before, any failure, a locked
+// database included, read as zero.
+TEST_CASE("large values: rows_withheld reports a failure to read it") {
+    TempFile file("withheld");
+    DB r(file.path), other(file.path);
+    r.exec(kSchema);
+    Replica replica(r.db);
+    other.exec("BEGIN EXCLUSIVE");
+    CHECK_THROWS_AS((void)replica.rows_withheld(), Error);
+    other.exec("ROLLBACK");
+    CHECK(replica.rows_withheld() == 0);
 }

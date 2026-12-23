@@ -483,3 +483,78 @@ func TestStoppedReaderIsDropped(t *testing.T) {
 		t.Fatalf("gave up after %v", took)
 	}
 }
+
+// A replica at protocol version 9 dials beside one at 10, and the master
+// commits more than one message carries. The server gives each connection
+// the share for its version (sqlpipe.ShareForVersion): the replica at 10
+// takes the parts and applies them as one; the one at 9, which predates
+// parts, is never sent one, and is asked to converge instead.
+func TestEachConnectionGetsTheShareForItsVersion(t *testing.T) {
+	f := newFixture(t, nil)
+	newer := startReplica(t, f.url)
+	eventually(t, "the replica at 10", func() bool { return f.server.Replicas() == 1 })
+
+	ctx := context.Background()
+	raw, _, err := websocket.Dial(ctx, f.url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := ws.NewConn(raw)
+	defer older.Close()
+	sv, err := f.server.Master.SchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := older.Send(ctx, sqlpipe.Serialize(sqlpipe.HelloMsg{
+		ProtocolVersion: sqlpipe.PartialDiffProtocolVersion, SchemaVersion: sv, LastSeq: -1,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	data, err := older.Recv(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := sqlpipe.Deserialize(data); err != nil {
+		t.Fatal(err)
+	} else if _, ok := msg.(sqlpipe.HelloMsg); !ok {
+		t.Fatalf("answer to hello: %+v", msg)
+	}
+	eventually(t, "both connected", func() bool { return f.server.Replicas() == 2 })
+
+	if err := f.masterDB.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		if err := f.masterDB.Exec("INSERT INTO t VALUES (?, hex(randomblob(?)))", i, 10<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.masterDB.Exec("COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	asked := false
+	for !asked {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		data, err := older.Recv(rctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := sqlpipe.Deserialize(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch m := msg.(type) {
+		case sqlpipe.ChangesetMsg:
+			if m.Parts > 1 {
+				t.Fatalf("the replica at 9 was sent part %d of %d", m.Part, m.Parts)
+			}
+		case sqlpipe.ErrorMsg:
+			asked = m.Code == sqlpipe.ErrResyncNeeded
+		}
+	}
+	eventually(t, "the replica at 10", func() bool { return newer.rows() == 4 })
+}

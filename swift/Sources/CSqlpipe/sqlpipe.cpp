@@ -1425,6 +1425,86 @@ Message deserialize(std::span<const std::uint8_t> buf) {
     return msg;
 }
 
+std::vector<OutMessage> share_for_version(const std::vector<OutMessage>& flushed,
+                                          std::uint32_t protocol_version) {
+    if (protocol_takes_parts(protocol_version)) return flushed;
+    // A session at 9 takes a partial diff, so it converges for the commit,
+    // which a diff brings as the master holds it: applied as one, never in
+    // pieces whose foreign keys and unique values are checked alone. A
+    // session at 7 or at 8 (Postgres) cannot take a diff larger than one
+    // message: it takes each part under its own sequence number, applied
+    // one by one. Postgres applies them with its triggers off, foreign key
+    // checks included, so a key across the split stops nothing there.
+    const bool by_diff = protocol_version == kPartialDiffProtocolVersion;
+    // A flush with no parts in it is its own share at every version.
+    if (std::ranges::none_of(flushed, [](const OutMessage& om) {
+            auto* cs = std::get_if<ChangesetMsg>(&om.msg);
+            return cs && cs->parts > 1;
+        })) {
+        return flushed;
+    }
+    std::vector<OutMessage> out;
+    out.reserve(flushed.size());
+    // One request to converge is enough: the master's own, or the one put
+    // in place of the parts.
+    bool asked = std::ranges::any_of(flushed, [](const OutMessage& om) {
+        auto* e = std::get_if<ErrorMsg>(&om.msg);
+        return e && e->code == ErrorCode::ResyncNeeded && e->round == 0;
+    });
+    for (std::size_t i = 0; i < flushed.size(); ++i) {
+        const auto& om = flushed[i];
+        auto* cs = std::get_if<ChangesetMsg>(&om.msg);
+        if (cs && cs->parts > 1) {
+            // A commit of n parts under seq s follows the n - 1 empty
+            // changesets s - n + 1 .. s - 1 (Master::flush).
+            const Seq last = cs->seq;
+            const auto n = cs->parts;
+            const Seq first = last - static_cast<Seq>(n) + 1;
+            std::size_t end = i;
+            bool whole = cs->part == 0;
+            while (end < flushed.size()) {
+                auto* p = std::get_if<ChangesetMsg>(&flushed[end].msg);
+                if (!p || p->parts != n || p->seq != last) break;
+                whole = whole && p->part == end - i;
+                ++end;
+            }
+            whole = whole && end - i == n;
+            if (by_diff || !whole) {
+                // Left out. A session at 9 is asked to converge now; one
+                // that is sent part of a commit's parts (never, from
+                // Master::flush) meets the gap.
+                if (by_diff && !asked) {
+                    out.push_back(tagged(Message{ErrorMsg{
+                        ErrorCode::ResyncNeeded,
+                        "a commit larger than one message goes to protocol version 9 by diff",
+                        {}, {}}}));
+                    asked = true;
+                }
+                i = end - 1;
+                continue;
+            }
+            // The empty changesets that hold the numbers are dropped; each
+            // part takes one.
+            while (!out.empty()) {
+                auto* e = std::get_if<ChangesetMsg>(&out.back().msg);
+                if (!e || e->seq < first || e->seq >= last) break;
+                out.pop_back();
+            }
+            for (std::size_t k = i; k < end; ++k) {
+                auto part = std::get<ChangesetMsg>(flushed[k].msg);
+                part.seq = first + static_cast<Seq>(part.part);
+                part.part = 0;
+                part.parts = 1;
+                out.push_back(OutMessage{Message{std::move(part)}, flushed[k].delivery});
+            }
+            i = end - 1;
+            continue;
+        }
+        out.push_back(om);
+    }
+    return out;
+}
+
 } // namespace sqlpipe
 
 // ── meta.cpp ────────────────────────────────────────────────────
@@ -2799,15 +2879,19 @@ struct CheckFailed {
 // ── Rows no message can carry, refused at the write ─────────────────
 //
 // A Master puts a TEMP trigger on each table it publishes, after insert
-// and after update, that calls sqlpipe_row_fits(table, rowid, cookie). The
+// and after update, that calls sqlpipe_row_fits(table, rowid, cookie,
+// owner), owner naming the Master (by its seq_key). The
 // function measures the row as an insert into a changeset (as
 // split_changeset does) and fails the statement with SQLITE_TOOBIG when no
 // message could carry it, so the application sees the error at the write
 // and the row never exists to be withheld. The triggers name no column, so
 // the application's DDL (DROP COLUMN included) never meets them; they are
-// the connection's own, no part of the schema; and a schema change since
+// the connection's own, no part of the schema; a schema change since
 // they were made (the cookie) turns the check off until the Master makes
-// them again at its next flush. What they cannot see (another
+// them again at its next flush; and the triggers of a Master that is gone
+// check nothing, though another Master on the connection lives. They are
+// made only between transactions, so no rollback takes them while the
+// Master believes them there. What they cannot see (another
 // connection's write, a row already there) is withheld where it would be
 // sent, and counted (Master::rows_too_large, Replica::rows_withheld).
 
@@ -2828,7 +2912,9 @@ struct RowFits {
         std::size_t fixed = 0;  ///< Bytes besides the values' own.
     };
     std::map<std::string, Measure> measures;
-    int masters = 0;
+    /// The live Masters on the connection, by the owner their triggers
+    /// name, with how many share it.
+    std::map<std::string, int> owners;
 };
 
 inline std::mutex& row_fits_mutex() {
@@ -2881,7 +2967,7 @@ inline std::optional<std::size_t> measure_row(RowFits& fits, const std::string& 
 }
 
 inline void row_fits_function(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
-    if (applying_rows > 0 || argc != 3) return;
+    if (applying_rows > 0 || argc != 4) return;
     std::string refusal;
     try {
         sqlite3* db = sqlite3_context_db_handle(ctx);
@@ -2891,6 +2977,10 @@ inline void row_fits_function(sqlite3_context* ctx, int argc, sqlite3_value** ar
             if (auto it = row_fits_by_db().find(db); it != row_fits_by_db().end()) fits = it->second;
         }
         if (!fits) return;
+        // A trigger whose Master is gone checks nothing: the tables it was
+        // made on may be none another Master publishes.
+        const auto* owner = sqlite3_value_text(argv[3]);
+        if (!owner || !fits->owners.contains(reinterpret_cast<const char*>(owner))) return;
         if (!fits->cookie.get()) fits->cookie = prepare(db, "PRAGMA main.schema_version");
         sqlite3_reset(fits->cookie.get());
         const bool same_schema = step_row(fits->cookie.get()) &&
@@ -7010,6 +7100,7 @@ struct PgMasterState {
     std::vector<Changeset> split(
         const Changeset&, std::size_t,
         const std::function<void(const std::string&, int, std::size_t)>&) { return {}; }
+    Changeset empty_changeset() const { return {}; }
     std::uint64_t rows_too_large = 0;
 };
 struct PgReplicaState {
@@ -8916,10 +9007,6 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     bool through_view = false;
     /// A replica has offered the base protocol version to this master.
     bool served_base_version = false;
-    /// A replica at a version that takes no changeset in parts
-    /// (protocol_takes_parts) has said hello to this master since it
-    /// started.
-    bool served_partless = false;
     /// A replica that vanishes mid-round leaves its round behind. Past this
     /// many, the oldest is dropped; its replica simply converges again.
     static constexpr std::size_t kMaxOpenRounds = 64;
@@ -9064,7 +9151,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// logged; rows it would have refused are withheld where they would be
     /// sent instead.
     void keep_size_checks() {
-        if (pg || !db) return;
+        // Inside a transaction, a rollback would take the triggers while
+        // the cookie still says they are there.
+        if (pg || !db || !sqlite3_get_autocommit(db)) return;
         try {
             const auto cookie = schema_cookie();
             if (row_fits && cookie == size_checked_cookie && size_checked == tracked_tables) return;
@@ -9076,9 +9165,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     slot->db = db;
                 }
                 row_fits = slot;
-                ++row_fits->masters;
+                ++row_fits->owners[size_check_prefix()];
             }
-            if (sqlite3_create_function_v2(db, detail::kRowFitsFunction, 3, SQLITE_UTF8,
+            if (sqlite3_create_function_v2(db, detail::kRowFitsFunction, 4, SQLITE_UTF8,
                                            nullptr, detail::row_fits_function, nullptr,
                                            nullptr, nullptr) != SQLITE_OK) {
                 throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
@@ -9087,6 +9176,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             // Columns may have changed: measure afresh.
             row_fits->measures.clear();
             const auto prefix = size_check_prefix();
+            const auto owner = "'" + prefix + "'";  // hex digits and underscores
             std::size_t n = 0;
             for (const auto& table : tracked_tables) {
                 std::string literal = "'";
@@ -9097,7 +9187,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                         detail::quote_ident(prefix + std::to_string(n++)) + " AFTER " + when +
                         " ON main." + detail::quote_ident(table) + " BEGIN SELECT " +
                         detail::kRowFitsFunction + "(" + literal + ", NEW.rowid, " +
-                        std::to_string(cookie) + "); END";
+                        std::to_string(cookie) + ", " + owner + "); END";
                     detail::exec(db, sql.c_str());
                 }
             }
@@ -9131,14 +9221,19 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
 
     /// The triggers stay: dropping them would commit on the application's
     /// connection, which its commit hook would see, and might land inside
-    /// its transaction. With no Master left the function they call returns
-    /// at once; they go with the connection, or when a Master of the same
-    /// seq_key makes them again.
+    /// its transaction. With their Master gone the function they call
+    /// returns at once, whatever other Masters live on the connection; they
+    /// go with the connection, or when a Master of the same seq_key makes
+    /// them again.
     void drop_size_checks() noexcept {
         if (!row_fits) return;
         detail::ConnectionLock lock(db);
         std::lock_guard g(detail::row_fits_mutex());
-        if (--row_fits->masters == 0) {
+        if (auto it = row_fits->owners.find(size_check_prefix());
+                it != row_fits->owners.end() && --it->second == 0) {
+            row_fits->owners.erase(it);
+        }
+        if (row_fits->owners.empty()) {
             row_fits->measures.clear();
             row_fits->cookie = detail::StmtGuard{};
             detail::row_fits_by_db().erase(db);
@@ -9765,13 +9860,15 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// together; no message the master sends is ever larger than
     /// kMaxMessageSize, so none can stop a link. Parts are never queued
     /// for replay, and the queue is emptied: a replica that missed them
-    /// converges instead. Once a replica at a version without parts (7 or
-    /// 9 on SQLite, 8 on Postgres) has said hello (served_partless), each
-    /// part goes instead as a changeset of its own under consecutive
-    /// sequence numbers, which every version applies and the queue
-    /// replays. A change too large for any message is left out and `dropped`
-    /// set; an insert that large is counted (rows_too_large), since no diff
-    /// can carry that row either.
+    /// converges instead. Whatever versions the replicas run, the commit
+    /// is encoded once, the same for all, and numbered the same for all: n
+    /// parts take n sequence numbers, the first n - 1 empty changesets and
+    /// the parts under the last, so share_for_version can give a session
+    /// that takes no parts each part under its own number instead. More
+    /// parts or bytes than a replica gathers go by diff, at every version.
+    /// A change too large for any message is left out and `dropped` set;
+    /// an insert that large is counted (rows_too_large), since no diff can
+    /// carry that row either.
     void withhold_parts(Changeset cs, const std::function<void(Seq)>& write_seq,
                         bool& dropped) {
         const auto too_big = [&](const std::string& table, int op, std::size_t bytes) {
@@ -9803,24 +9900,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             return;
         }
         if (parts.empty()) return;
-        if (parts.size() == 1 || served_partless) {
-            // One changeset; or, once a replica that takes no parts has
-            // dialled, each part a changeset of its own under the next
-            // sequence number, as a replica of any version applies it.
-            // Those are applied one by one, so a reader may see part of
-            // the commit, and foreign keys are checked part by part.
-            if (parts.size() > 1) {
-                SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                            "changeset of {} bytes goes as {} consecutive sequence numbers "
-                            "from seq={}, since a replica takes no parts",
-                            cs.size(), parts.size(), seq + 1);
-            }
-            for (auto& part : parts) {
-                seq++;
-                enqueue_changeset(seq, part);
-                withheld.push_back(Withheld{seq, std::move(part)});
-            }
+        if (parts.size() == 1) {
+            seq++;
             write_seq(seq);
+            enqueue_changeset(seq, parts.front());
+            withheld.push_back(Withheld{seq, std::move(parts.front())});
             return;
         }
         std::size_t total = 0;
@@ -9835,13 +9919,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             dropped = true;
             return;
         }
-        seq++;
+        const auto n = static_cast<std::uint32_t>(parts.size());
+        const Seq first = seq + 1;
+        seq += n;
         write_seq(seq);
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                    "changeset seq={} of {} bytes goes as {} parts", seq, cs.size(),
-                    parts.size());
+                    "changeset of {} bytes goes as {} parts under seq={}, after {} empty "
+                    "changesets from seq={}", cs.size(), n, seq, n - 1, first);
         changeset_queue.clear();
-        const auto n = static_cast<std::uint32_t>(parts.size());
+        const Changeset empty = pg ? pg->empty_changeset() : Changeset{};
+        for (Seq s = first; s < seq; ++s) withheld.push_back(Withheld{s, empty});
         for (std::uint32_t i = 0; i < n; ++i) {
             withheld.push_back(Withheld{seq, std::move(parts[i]), i, n});
         }
@@ -10018,6 +10105,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     }
 
     void init() {
+        // What a Master makes on its connection (its meta rows, the TEMP
+        // triggers that refuse rows no message carries) would go with the
+        // caller's transaction if it rolled back, while the Master went on
+        // believing them there.
+        refuse_open_transaction("constructing a Master");
         // Rows of any size are written and read as SQLite allows: this
         // Master never changes the connection's limits, which govern every
         // table and every reader on it. A row too large to send is left out
@@ -11084,18 +11176,6 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         if (event == machine::MasterEvent::recv_hello ||
             event == machine::MasterEvent::recv_bucket_hashes) {
             if (in.version < kPartialDiffProtocolVersion) served_base_version = true;
-            // From now on a changeset too large for one message goes as
-            // consecutive sequence numbers, which this replica can take
-            // (withhold_parts).
-            if (in.version_supported && !protocol_takes_parts(in.version) &&
-                !served_partless) {
-                served_partless = true;
-                SQLPIPE_LOG(config.on_log, LogLevel::Info,
-                            "a replica at protocol version {} takes no changeset in parts: "
-                            "a changeset larger than one message goes from now on as "
-                            "consecutive sequence numbers, applied one by one",
-                            in.version);
-            }
         }
         // A replica that vanishes mid-round leaves its round behind. Before
         // another can open, the oldest is dropped.
@@ -11228,6 +11308,8 @@ struct MasterView::Impl {
     MasterViewConfig config;
     /// The scope the replica asked for in its last round.
     std::optional<Scope> requested;
+    /// The version the replica's session runs at (session_version).
+    std::uint32_t version = 0;
 
     bool scoped() const {
         return config.limit || config.fixed || requested;
@@ -11274,6 +11356,7 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     auto& m = *impl_->master->impl_;
     detail::ConnectionLock lock(m.db);
     m.refuse_open_transaction();
+    impl_->version = session_version(msg, impl_->version);
     auto* buckets = std::get_if<BucketHashesMsg>(&msg);
     if (buckets) impl_->requested = buckets->scope;
     if (!impl_->scoped()) return m.handle(msg);
@@ -11293,12 +11376,13 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
 }
 
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
-    if (!impl_->scoped()) return flushed;
+    if (!impl_->scoped()) return share_for_version(flushed, impl_->version);
     detail::ConnectionLock lock(impl_->master->impl_->db);
     // The share is read from the rows as they stand: not from rows a
     // transaction opened since the flush may yet roll back.
     impl_->master->impl_->refuse_open_transaction();
-    return impl_->master->impl_->scoped_share(flushed, impl_->compile());
+    return share_for_version(impl_->master->impl_->scoped_share(flushed, impl_->compile()),
+                             impl_->version);
 }
 
 std::optional<std::string> Master::origin() {
@@ -19870,18 +19954,16 @@ Seq Replica::current_seq() const noexcept {
     return impl_->vars.seq;
 }
 
-std::uint64_t Replica::rows_withheld() const noexcept {
+std::uint64_t Replica::rows_withheld() const {
     auto& i = *impl_;
-    try {
-        detail::ConnectionLock lock(i.db);
-        if (!i.withheld) {
-            i.withheld = i.pg ? i.pg->read_withheld()
-                              : static_cast<std::uint64_t>(detail::read_seq(i.db, i.withheld_key()));
-        }
-        return *i.withheld;
-    } catch (...) {
-        return 0;  // no meta table yet: no diff has been applied
+    detail::ConnectionLock lock(i.db);
+    // The meta table is made when the Replica is; a count that cannot be
+    // read (the database locked, say) is an error, never zero.
+    if (!i.withheld) {
+        i.withheld = i.pg ? i.pg->read_withheld()
+                          : static_cast<std::uint64_t>(detail::read_seq(i.db, i.withheld_key()));
     }
+    return *i.withheld;
 }
 
 std::optional<Seq> Replica::observed_remote_seq() const {
@@ -20096,17 +20178,21 @@ struct Peer::Impl {
         master = std::make_unique<Master>(db, mc);
     }
 
+    /// A Peer stops on any error in its link, a refused version included,
+    /// so it offers what every Peer since v0.38.0 speaks: 9 (8 on
+    /// Postgres). That version takes no parts, so a commit larger than one
+    /// message goes to the remote Peer by diff (share_for_version). Parts
+    /// between Peers wait for a Peer that falls back within the link.
+    std::uint32_t link_version() const {
+#if defined(SQLPIPE_HAVE_POSTGRES) && !defined(EMSCRIPTEN)
+        if (pg) return kPostgresBaseProtocolVersion;
+#endif
+        return kPartialDiffProtocolVersion;
+    }
+
     void create_replica() {
         ReplicaConfig rc;
-        // A Peer stops on any error in its link, a refused version
-        // included, so it offers what every Peer since v0.38.0 speaks: 9
-        // (8 on Postgres). Its Master then sends a commit larger than one
-        // message as consecutive sequence numbers, not parts. Parts between
-        // Peers wait for a Peer that falls back within the link.
-        rc.protocol_version = kPartialDiffProtocolVersion;
-#if defined(SQLPIPE_HAVE_POSTGRES) && !defined(EMSCRIPTEN)
-        if (pg) rc.protocol_version = kPostgresBaseProtocolVersion;
-#endif
+        rc.protocol_version = link_version();
         rc.on_conflict = config.on_conflict;
         rc.on_changes = config.on_changes;
         rc.table_filter = their_tables;
@@ -20375,7 +20461,10 @@ struct Peer::Impl {
                         PeerMessage{SenderRole::AsReplica, std::move(om.msg)},
                         om.delivery});
                 }
-                for (auto& om : master->flush()) {
+                // The remote Peer's Replica runs at the version every Peer
+                // offers (create_replica), which takes no parts: a commit
+                // larger than one message reaches it by diff.
+                for (auto& om : share_for_version(master->flush(), link_version())) {
                     out.messages.push_back(PeerOutMessage{
                         PeerMessage{SenderRole::AsMaster, std::move(om.msg)},
                         om.delivery});

@@ -239,22 +239,38 @@ SQLite protocol 10 and Postgres protocol 11 (`protocol_takes_parts`).
 v0.44.0 speaks 9 (SQLite) and 8 (Postgres) and refuses both as unknown
 flags. A replica refused offers the version before its own: 10, 9, 7 on
 SQLite; 11, 8 on Postgres (the Postgres replica did not fall back at all
-before). Once a replica at 7, 9 or 8 has said hello to a Master, a commit
-larger than one message goes, from then on, as consecutive sequence
-numbers, each a whole changeset that any version applies and the queue
-replays; those are applied one by one, so a reader may see part of the
-commit and foreign keys are checked part by part, as before parts. A
+before).
+
+**One stream, a share per session.** A Master has no per-session state
+and sends one stream to every replica, so nothing that depends on a
+replica's version may be decided by the Master for all of them: an
+earlier build switched every replica to consecutive sequence numbers for
+the Master's lifetime once one old replica said hello. A commit in n
+parts takes n sequence numbers: n - 1 empty changesets hold S + 1 to
+S + n - 1, and the parts all go under S + n. `share_for_version` turns
+that stream into each session's share, from the version the session
+offered (`session_version`): at 10 or 11 it is the stream, applied as one
+transaction; at 9 the parts are left out and the session is sent
+`ResyncNeeded`, so it gets the commit by diff; at 7, 8 (Postgres) or not
+yet known the empty changesets are dropped and each part goes as a
+changeset of its own under S + 1 + part, applied one by one. That last
+form is the residue: a reader may see part of the commit, and on SQLite
+a foreign key whose parent is in a later part fails (Postgres applies
+with its triggers off). Version 7 cannot take a diff larger than one
+message, and Postgres diffs are not chunked, so neither can be sent the
+commit by diff. Every form carries the same sequence numbers. MasterView,
+Peer, Go's `ws.Server` and `transport.Link.RunMaster` apply it per
+connection; a transport that sends `Master::flush` itself calls it. A
 replica at 9 is not told of withheld rows, and its foreign keys decide as
 they did. A Peer stops on any error in its link, a refused version
 included, so it still offers 9 (8 on Postgres), which every Peer since
-v0.38.0 speaks; between Peers a large commit goes as consecutive sequence
-numbers until a Peer falls back within the link. Schema as rows
+v0.38.0 speaks; between SQLite Peers a large commit goes by diff. Schema as rows
 (🎯T155.4) was planned as protocol 10 and is to take 12.
 
 **Bounds.** A replica gathers at most `kMaxChangesetParts` (1024) parts
 and `kMaxGatheredChangesetBytes` (1 GiB); past either it drops them, logs
 at Error and converges. A Master does not send a commit larger than that
-as parts: it goes by diff. Every converge, the replica's own included,
+as parts: it goes by diff, to every version, before any share is made. Every converge, the replica's own included,
 drops the parts gathered. If `split_changeset` meets a change its estimate
 put under the limit that does not fit, the capture goes by diff rather than
 being lost.

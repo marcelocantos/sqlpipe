@@ -493,7 +493,7 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `HelloMsg` | `protocol_version, schema_version, owned_tables, last_seq` | **Stable** |
-| `ChangesetMsg` | `seq, data, scoped, deletes, part, parts` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise. `part`, `parts` **Fluid** (new): one changeset larger than a message, as parts under one sequence number, protocol 10 and Postgres 11 only (a master that has served an older replica sends consecutive sequence numbers instead); absent from the wire when `parts` is 1) |
+| `ChangesetMsg` | `seq, data, scoped, deletes, part, parts` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise. `part`, `parts` **Fluid** (new): one changeset larger than a message, as parts under one sequence number, protocol 10 and Postgres 11 only, after empty changesets that hold the commit's other sequence numbers; `share_for_version` gives an older session its own form; absent from the wire when `parts` is 1) |
 | `AckMsg` | `seq` | **Stable** |
 | `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `BucketHashEntry` | `table, bucket_lo, bucket_hi, hash, row_count` | **Stable** |
@@ -588,7 +588,7 @@ class Replica {
     bool queues_while_predicting() const noexcept;
     void reset();
     Seq current_seq() const noexcept;
-    std::uint64_t rows_withheld() const noexcept;  // Fluid (new)
+    std::uint64_t rows_withheld() const;  // Fluid (new); throws Error when it cannot be read
     HashStats hash_stats() const;
     void set_scope(std::optional<Scope> scope);
     void set_scope_queries(std::vector<std::string> queries);  // new; replaces scope_from_subscriptions
@@ -602,8 +602,9 @@ class Replica {
 
 **Stability**: **Stable** (`rows_withheld` **Fluid**, new: rows the last
 complete diff left out because no message carries them; Go
-`Replica.RowsWithheld`, Swift `TruthReplica.rowsWithheld`, C
-`sqlpipe_replica_rows_withheld`; converge() added v0.16.0; `end_prediction` /
+`Replica.RowsWithheld` (returns an error), Swift `TruthReplica.rowsWithheld`
+(throws), C `sqlpipe_replica_rows_withheld` (returns `sqlpipe_error`, count
+through an out parameter); converge() added v0.16.0; `end_prediction` /
 `prediction_queue_size` / `queues_while_predicting` /
 `queue_while_predicting` added for optional inbound queue during prediction)
 
@@ -727,6 +728,7 @@ class Subscription {
 | `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
 | `std::string scope_to_json(const Scope&)`, `Scope scope_from_json(std::string_view)` | **Fluid** (new; the form the bindings pass a scope in) |
 | `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; SQLite only; also in Go, Swift and TypeScript) |
+| `std::uint32_t session_version(const Message&, std::uint32_t so_far)`, `std::vector<OutMessage> share_for_version(const std::vector<OutMessage>&, std::uint32_t)` | **Fluid** (new: one session's share of a flush for its protocol version; Go `SessionVersion`, `ShareForVersion`; Swift `shareForVersion`; C `sqlpipe_share_for_version`) |
 | `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
 | `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |
 | `void sync_handshake(Master&, Relay&)` | **Stable** (throws if the exchange includes an `ErrorMsg`) |

@@ -73,8 +73,16 @@ public final class TruthReplica: @unchecked Sendable {
     /// Rows the master holds that this replica does not, because no message
     /// carries one of them, as of the last complete diff
     /// (Replica::rows_withheld). While it is not zero the replica is Live but
-    /// incomplete; each such diff is logged as an error.
-    public var rowsWithheld: UInt64 { sqlpipe_replica_rows_withheld(replica) }
+    /// incomplete; each such diff is logged as an error. Throws when the
+    /// count cannot be read, never a guessed zero.
+    public var rowsWithheld: UInt64 {
+        get throws {
+            guard let replica else { throw SqlpipeError.closed }
+            var n: UInt64 = 0
+            try check(sqlpipe_replica_rows_withheld(replica, &n), SqlpipeError.execFailed)
+            return n
+        }
+    }
 
     public func beginPrediction() throws {
         guard let replica else { throw SqlpipeError.closed }

@@ -763,8 +763,13 @@ is lost (SQLite cannot hand one back).
   triggers `sqlpipe_fits_*`), SQLSTATE 54000 in any Postgres session. A
   big flush goes as the parts of one changeset (`ChangesetMsg::parts`, one
   sequence number, protocol 10 / Postgres 11), which the replica applies
-  together in one transaction; once an older replica has said hello, and
-  always between Peers (which offer 9), as consecutive sequence numbers. A change too large for one message (an
+  together in one transaction. An older session gets its own form
+  (`share_for_version`, per connection): at 9, and between SQLite Peers,
+  by diff; at 7 or Postgres 8 as one changeset per part under consecutive
+  sequence numbers. A transport that sends `Master::flush` to replicas
+  itself calls `share_for_version` with each connection's
+  `session_version` (Go `ShareForVersion`; `ws.Server` and
+  `Link.RunMaster` do it). A change too large for one message (an
   update carries old and new) is left out and the replica converges for
   the row. A too-large row that got past the refusal (another SQLite
   connection, or written before the Master) is never sent: logged at

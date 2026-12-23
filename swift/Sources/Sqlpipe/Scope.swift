@@ -370,3 +370,17 @@ public final class MasterView: @unchecked Sendable {
     /// Whether this view restricts its replica.
     public var scoped: Bool { sqlpipe_master_view_scoped(view) != 0 }
 }
+
+/// One session's share of a `Master.flush()`, for a replica at
+/// `protocolVersion` (0 while it is unknown; sqlpipe::share_for_version).
+/// A transport that sends one master's flush to several replicas that hold
+/// everything calls it for each; `MasterView.filter` already does.
+public func shareForVersion(_ flushed: Data?, protocolVersion: UInt32) throws -> Data? {
+    guard let flushed, !flushed.isEmpty else { return nil }
+    var buf = sqlpipe_buf()
+    try check(flushed.withUnsafeBytes { raw in
+        sqlpipe_share_for_version(
+            raw.bindMemory(to: UInt8.self).baseAddress, flushed.count, protocolVersion, &buf)
+    }, SqlpipeError.execFailed)
+    return take(buf)
+}

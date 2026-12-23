@@ -190,11 +190,42 @@ final class SqlpipeTests: XCTestCase {
         let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
         try replica.execute(schema)
         try replica.execute("PRAGMA foreign_keys = ON")
-        XCTAssertEqual(replica.rowsWithheld, 0)
+        XCTAssertEqual(try replica.rowsWithheld, 0)
         try run(master, replica, try XCTUnwrap(replica.converge()).dropLast()) { _ in }
         XCTAssertEqual(replica.query("SELECT count(*) AS n FROM child")?.first?["n"] as? Int64, 2)
         XCTAssertEqual(replica.query("SELECT count(*) AS n FROM parent")?.first?["n"] as? Int64, 1)
-        XCTAssertEqual(replica.rowsWithheld, 1)
+        XCTAssertEqual(try replica.rowsWithheld, 1)
+    }
+
+    // One commit larger than a message reaches a replica at 9, which takes
+    // no parts, through its share of the flush, and a replica at 10 that
+    // shares the master with it still gets the commit as it was flushed.
+    func testEachReplicaGetsTheShareForItsVersion() throws {
+        let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)"
+        let master = try Master(dbPath: ":memory:", schema: schema)
+        var replicas: [(TruthReplica, UInt32)] = []
+        for version: UInt32 in [9, 10] {
+            let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false,
+                                           protocolVersion: version)
+            try replica.execute(schema)
+            try run(master, replica, try XCTUnwrap(replica.converge()).dropLast()) { _ in }
+            replicas.append((replica, version))
+        }
+        let half = 40 * 1024 * 1024
+        try master.execute("INSERT INTO t VALUES (1, randomblob(\(half))), (2, randomblob(\(half)))")
+        let flushed = try master.flush()
+        XCTAssertEqual(try shareForVersion(flushed, protocolVersion: 10), flushed)
+        XCTAssertNotEqual(try shareForVersion(flushed, protocolVersion: 9), flushed)
+        for (replica, version) in replicas {
+            for message in messages(in: try shareForVersion(flushed, protocolVersion: version)) {
+                for reply in messages(in: replica.handleMessage(message)) {
+                    try run(master, replica, reply) { _ in }
+                }
+            }
+            XCTAssertEqual(replica.query("SELECT count(*) AS n FROM t")?.first?["n"] as? Int64, 2,
+                           "the replica at \(version)")
+            XCTAssertEqual(try replica.rowsWithheld, 0)
+        }
     }
 
     // A buffer shorter than its framing says is an error, not zeros.

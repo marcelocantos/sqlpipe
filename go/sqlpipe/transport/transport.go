@@ -200,6 +200,9 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 		}
 		return nil
 	}
+	// The version the replica runs at, which decides its share of each
+	// flush (sqlpipe.ShareForVersion).
+	var version uint32
 	for {
 		select {
 		case <-ctx.Done():
@@ -213,6 +216,9 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 			lock.Lock()
 			messages, err := m.Flush()
 			lock.Unlock()
+			if err == nil {
+				messages, err = sqlpipe.ShareForVersion(messages, version)
+			}
 			if err != nil {
 				return err
 			}
@@ -231,6 +237,7 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 				return err
 			}
 			lock.Lock()
+			version = sqlpipe.SessionVersion(msg, version)
 			resp, err := m.HandleMessage(msg)
 			lock.Unlock()
 			if err != nil {

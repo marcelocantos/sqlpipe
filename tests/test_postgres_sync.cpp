@@ -950,13 +950,24 @@ TEST_CASE("postgres: a flush larger than one message goes as parts, applied toge
                     .c_str());
     std::vector<OutMessage> msgs;
     REQUIRE_NOTHROW(msgs = master.flush());
-    REQUIRE(msgs.size() >= 2);
-    CHECK(master.current_seq() == before + 1);
+    REQUIRE(msgs.size() >= 3);
+    // n parts take n sequence numbers: n - 1 empty changesets, then the
+    // parts under the last.
+    const auto n = std::get<ChangesetMsg>(msgs.back().msg).parts;
+    REQUIRE(n >= 2);
+    REQUIRE(msgs.size() == 2 * n - 1);
+    CHECK(master.current_seq() == before + static_cast<Seq>(n));
     for (std::size_t i = 0; i < msgs.size(); ++i) {
         auto* cs = std::get_if<ChangesetMsg>(&msgs[i].msg);
         REQUIRE(cs);
-        CHECK(cs->parts == msgs.size());
-        CHECK(cs->part == i);
+        if (i + 1 < n) {
+            CHECK(cs->parts == 1);
+            CHECK(cs->seq == before + 1 + static_cast<Seq>(i));
+        } else {
+            CHECK(cs->parts == n);
+            CHECK(cs->part == i + 1 - n);
+            CHECK(cs->seq == before + static_cast<Seq>(n));
+        }
         auto wire = serialize(msgs[i].msg);
         CHECK(wire.size() <= kMaxMessageSize + 4);
         replica.handle_message(deserialize(wire));
@@ -1062,10 +1073,10 @@ TEST_CASE("postgres: a parent no message carries leaves the replica Live and say
 }
 
 // Protocol 11 tells a Postgres replica that takes parts from one built
-// before them (8). Once an 8 has said hello, a commit larger than one
-// message goes as consecutive sequence numbers, each a whole changeset, as
-// an 8 applies them; a refused 11 offers 8. Before, both spoke 8, and the
-// older replica was sent parts it could not take.
+// before them (8). A session at 8 gets a commit larger than one message as
+// consecutive sequence numbers, each a whole changeset, as an 8 applies
+// them (share_for_version); a refused 11 offers 8. Before, both spoke 8,
+// and the older replica was sent parts it could not take.
 TEST_CASE("postgres: a replica at 8 gets a large commit as consecutive sequences") {
     if (!server_ready()) {
         MESSAGE("no Postgres server — skipped");
@@ -1107,7 +1118,7 @@ TEST_CASE("postgres: a replica at 8 gets a large commit as consecutive sequences
                  std::to_string(17 * kMiB) + ") FROM generate_series(1, 4) AS i; COMMIT")
                     .c_str());
     std::vector<OutMessage> msgs;
-    REQUIRE_NOTHROW(msgs = master.flush());
+    REQUIRE_NOTHROW(msgs = share_for_version(master.flush(), kPostgresBaseProtocolVersion));
     REQUIRE(msgs.size() >= 2);
     Seq expect = before;
     for (auto& out : msgs) {
@@ -1122,6 +1133,84 @@ TEST_CASE("postgres: a replica at 8 gets a large commit as consecutive sequences
     CHECK(replica.state() == Replica::State::Live);
     CHECK(replica.current_seq() == master.current_seq());
     CHECK(replica_db.count("blobs") == 4);
+}
+
+// Children ahead of their parents (a deferred key) in a commit larger than
+// one message. A replica at 8 and a Peer (which runs at 8) take each part
+// as a changeset of its own; Postgres applies them with its triggers off,
+// foreign key checks included, so the children's part is not refused and
+// the rows all arrive. A replica at 11 takes the parts as one.
+TEST_CASE("postgres: a foreign key across the split reaches a replica at 8 and a Peer") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    const char* schema =
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY, v TEXT);"
+        "CREATE TABLE child (id BIGINT PRIMARY KEY, "
+        "p BIGINT REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, v TEXT);"
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, v TEXT)";
+    const std::string big = std::to_string(17 * kMiB);
+    const std::string commit =
+        "BEGIN; INSERT INTO child SELECT i, i, repeat('c', " + big +
+        ") FROM generate_series(1, 4) AS i; INSERT INTO parent SELECT i, 'p' "
+        "FROM generate_series(1, 4) AS i; COMMIT";
+    auto holds_all = [](Pg& db) {
+        CHECK(db.count("child") == 4);
+        CHECK(db.count("parent") == 4);
+        CHECK(db.count("child WHERE p NOT IN (SELECT id FROM parent)") == 0);
+    };
+
+    SUBCASE("a replica at 8") {
+        Pg master_db("sqlpipe_m");
+        Pg replica_db("sqlpipe_r");
+        master_db.exec(schema);
+        replica_db.exec(schema);
+        Master master(master_db.conn);
+        ReplicaConfig rc;
+        rc.protocol_version = kPostgresBaseProtocolVersion;
+        Replica replica(replica_db.conn, rc);
+        handshake(master, replica);
+        REQUIRE(replica.state() == Replica::State::Live);
+        master.exec(commit.c_str());
+        auto share = share_for_version(master.flush(), kPostgresBaseProtocolVersion);
+        REQUIRE(share.size() >= 2);
+        for (auto& out : share) CHECK(std::get<ChangesetMsg>(out.msg).parts == 1);
+        auto hr = deliver(share, replica);
+        pg_pump(master, replica, std::move(hr.messages));
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master.current_seq());
+        holds_all(replica_db);
+    }
+    SUBCASE("a Peer") {
+        Pg a("sqlpipe_m");
+        Pg b("sqlpipe_r");
+        a.exec(schema);
+        b.exec(schema);
+        PeerConfig cc, sc;
+        cc.role = PeerRole::Client;
+        cc.owned_tables = {"parent", "child"};
+        sc.role = PeerRole::Server;
+        sc.owned_tables = {"notes"};
+        Peer client(a.conn, cc);
+        Peer server(b.conn, sc);
+        sync_handshake(client, server);
+        REQUIRE(client.state() == Peer::State::Live);
+        a.exec(commit.c_str());
+        std::vector<PeerOutMessage> msgs = client.flush();
+        REQUIRE(msgs.size() >= 2);
+        for (int n = 0; n < 50 && !msgs.empty(); ++n) {
+            std::vector<PeerOutMessage> back;
+            for (auto& x : msgs) {
+                auto* receiver = n % 2 == 0 ? &server : &client;
+                for (auto& y : receiver->handle_message(x.msg).messages) back.push_back(y);
+            }
+            msgs = std::move(back);
+        }
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        holds_all(b);
+    }
 }
 
 #endif

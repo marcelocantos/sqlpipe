@@ -542,16 +542,18 @@ TEST_CASE("named schemas: a migration reads no table into memory") {
         migrate_schema(pad, "talk", "CREATE TABLE note (id INTEGER PRIMARY KEY, v TEXT, big TEXT)", {.sends = true});
         pad.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) "
                  "INSERT INTO note SELECT i, 'v', randomblob(100000) FROM n");  // 40 MB
-        sqlite3_int64 now = 0, high = 0;
-        int cur = 0, hi = 0;
-        sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &now, &high, 1);
-        (void)cur;
-        (void)hi;
+        // What the migration itself adds: the counter is the process's, and
+        // what came before (another test's) is not this migration's. After
+        // a session changeset larger than 1 GiB, SQLite's count stays 4 GiB
+        // (2^32) above what is allocated.
+        sqlite3_int64 before = 0, high = 0, now = 0;
+        sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &before, &high, 1);
         migrate_schema(pad, "talk", "CREATE TABLE note (id INTEGER PRIMARY KEY, v TEXT)", {.sends = true});
         sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &now, &high, 0);
         CHECK(pad.text("SELECT count(*) FROM _sqlpipe_kept") == "400\n");
-        MESSAGE("SQLite's memory at most " << high / 1024 << " KiB during the migration");
-        CHECK(high < 16 * 1024 * 1024);
+        MESSAGE("SQLite's memory at most " << (high - before) / 1024
+                << " KiB above where it was, during the migration");
+        CHECK(high - before < 16 * 1024 * 1024);
     }
     std::filesystem::remove_all(dir);
 }

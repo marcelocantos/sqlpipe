@@ -900,9 +900,8 @@ inline constexpr bool postgres_protocol_supported(std::uint32_t v) {
 
 /// Whether a session at version `v` (either engine) takes a changeset in
 /// parts (ChangesetMsg::parts) and a diff's count of withheld rows. A
-/// master that has served a session that does not sends a changeset
-/// larger than one message as consecutive sequence numbers instead
-/// (Master::flush).
+/// session that does not gets a commit larger than one message in the form
+/// share_for_version gives its version.
 inline constexpr bool protocol_takes_parts(std::uint32_t v) {
     return v == kProtocolVersion || v == kPostgresProtocolVersion;
 }
@@ -1049,13 +1048,14 @@ struct ChangesetMsg {
     /// of them in one transaction, as the master committed them: no reader
     /// sees part of a commit, and foreign keys are checked once, at the
     /// end. A part that arrives out of order drops what was gathered, and
-    /// the missing sequence number makes the replica converge. Parts go
-    /// only to replicas at a version that takes them
-    /// (protocol_takes_parts): a master that has served a replica at an
-    /// older version sends each part instead as a changeset of its own,
-    /// under consecutive sequence numbers, applied one by one. The master
-    /// never replays parts from its changeset queue; a replica that missed
-    /// them gets the rows by diff.
+    /// the missing sequence number makes the replica converge. A commit
+    /// in n parts takes n sequence numbers: n - 1 empty changesets hold
+    /// the first n - 1, and the parts all go under the last. Parts go only
+    /// to sessions at a version that takes them (protocol_takes_parts);
+    /// share_for_version gives an older session its own form of the
+    /// commit. The master never replays parts or their empty changesets
+    /// from its changeset queue; a replica that missed them gets the rows
+    /// by diff.
     std::uint32_t part = 0;
     std::uint32_t parts = 1;
 };
@@ -1216,6 +1216,43 @@ inline std::vector<OutMessage> tagged(std::vector<Message> msgs) {
     }
     return result;
 }
+
+/// The protocol version a replica's session runs at, given the version it
+/// was at (`so_far`, 0 before any) and the next message the replica sent:
+/// the version its HelloMsg offered, or that its BucketHashesMsg carries.
+/// A transport keeps one per connection for share_for_version.
+inline std::uint32_t session_version(const Message& from_replica, std::uint32_t so_far) {
+    if (auto* h = std::get_if<HelloMsg>(&from_replica)) return h->protocol_version;
+    if (auto* b = std::get_if<BucketHashesMsg>(&from_replica); b && b->protocol_version != 0) {
+        return b->protocol_version;
+    }
+    return so_far;
+}
+
+/// One session's share of what Master::flush returned, for a replica at
+/// `protocol_version` (session_version; 0 while it is unknown). A master
+/// sends one stream to every replica; what depends on a replica's version
+/// is decided here, per session, never by the master for all of them.
+///
+/// A commit larger than one message is flushed as n parts under sequence
+/// number S + n, after n - 1 empty changesets that hold S + 1 to S + n - 1
+/// (ChangesetMsg::parts). At a version that takes parts
+/// (protocol_takes_parts) the share is that stream, and the replica applies
+/// the commit as one. At 9 the parts are left out and the session is sent
+/// ResyncNeeded, so it gets the commit by diff, the path that
+/// brings a replica from any state to the master's. At 7 (no partial
+/// diff), 8 (Postgres, whose diffs are not chunked) or 0 (not yet known)
+/// the empty changesets are dropped and each part goes as a changeset of
+/// its own under S + 1 + part: those are applied one by one, so a foreign
+/// key whose parent is in a later part is checked before the parent is
+/// there (Postgres applies with its triggers off and checks none).
+/// Every encoding carries the same sequence numbers, so a session that
+/// changes version keeps its place. MasterView::filter applies it for its
+/// replica, and Peer for its link; a transport that sends Master::flush to
+/// replicas itself calls it for each. Sent to a replica built before
+/// parts, a part is refused ("unknown Changeset flags").
+std::vector<OutMessage> share_for_version(const std::vector<OutMessage>& flushed,
+                                          std::uint32_t protocol_version);
 
 // ── Wire format tags ────────────────────────────────────────────────
 
@@ -1594,11 +1631,10 @@ struct MasterConfig {
 /// sqlpipe_fits_*, which name no column, so the application's DDL never
 /// meets them). Tables it does not publish take rows of any size. A flush
 /// larger than one message goes as parts of one changeset
-/// (ChangesetMsg::parts) at a version that takes them (protocol_takes_parts;
-/// a replica gathers at most kMaxChangesetParts and
-/// kMaxGatheredChangesetBytes, and a larger commit goes by diff); once a
-/// replica at a version that does not has said hello, as consecutive
-/// sequence numbers, applied one by one. A diff round stops at
+/// (ChangesetMsg::parts), which a replica applies as one (it gathers at most
+/// kMaxChangesetParts and kMaxGatheredChangesetBytes, and a larger commit
+/// goes by diff); a session at a version that takes no parts gets the
+/// form share_for_version gives its version. A diff round stops at
 /// MasterConfig::diff_chunk_bytes. A row too large that got past the
 /// refusal (written on another SQLite connection, or before the Master)
 /// is left out of every diff and changeset: it is logged at Error each
@@ -1700,7 +1736,9 @@ public:
 
     /// This replica's share of what Master::flush() returned. Call it for
     /// every flush, in order: a scoped replica is sent a message for each
-    /// sequence number even when none of its rows changed.
+    /// sequence number even when none of its rows changed. It is also
+    /// share_for_version for the version this view's replica runs at, as
+    /// its messages through handle_message said.
     std::vector<OutMessage> filter(const std::vector<OutMessage>& flushed);
 
     /// Whether this replica currently receives less than everything.
@@ -1967,7 +2005,9 @@ public:
     /// incomplete, and its foreign keys may name a parent it lacks; each
     /// such diff is logged at Error. A session at a version without the
     /// count (protocol_takes_parts) says nothing, and counts as zero.
-    std::uint64_t rows_withheld() const noexcept;
+    /// Throws Error when the count cannot be read (the database is locked,
+    /// say): a failure is never reported as zero.
+    std::uint64_t rows_withheld() const;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;

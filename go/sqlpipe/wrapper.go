@@ -1533,9 +1533,15 @@ func (r *Replica) CurrentSeq() Seq {
 // complete diff (stored with the rows, so it survives a restart). While it
 // is not zero the replica is Live but incomplete, and its foreign keys may
 // name a parent it lacks; each such diff is logged at LogError. A master
-// too old to say counts as zero (Replica::rows_withheld in sqlpipe.h).
-func (r *Replica) RowsWithheld() uint64 {
-	return uint64(C.sqlpipe_replica_rows_withheld(r.ptr))
+// too old to say counts as zero (Replica::rows_withheld in sqlpipe.h). It
+// fails when the count cannot be read (the database locked, say): a
+// failure is never reported as zero.
+func (r *Replica) RowsWithheld() (uint64, error) {
+	var n C.uint64_t
+	if err := convertError(C.sqlpipe_replica_rows_withheld(r.ptr, &n)); err != nil {
+		return 0, err
+	}
+	return uint64(n), nil
 }
 
 // SchemaVersion returns the current schema fingerprint (opaque bytes). It
