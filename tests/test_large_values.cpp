@@ -1075,3 +1075,45 @@ TEST_CASE("large values: Peer::reset refuses an open transaction") {
     p.exec("COMMIT");
     CHECK_NOTHROW(peer.reset());
 }
+
+// A Peer stops on any error in its link, a refused version included, so it
+// offers 9, which every Peer since v0.38.0 speaks, and not 10: a Peer of this
+// build and one of v0.44.0 still meet (scripts/check-upgrade.py runs the two
+// releases). Its Master then sends a large commit as consecutive sequences.
+TEST_CASE("large values: a Peer offers 9 and sends a large commit as consecutive sequences") {
+    DB a, b;
+    a.exec(kSchema);
+    b.exec(kSchema);
+    PeerConfig ac, bc;
+    ac.owned_tables = {"t"};
+    bc.owned_tables = {"notes"};
+    Peer client(a.db, ac), server(b.db, bc);
+    auto up = client.start();
+    REQUIRE_FALSE(up.empty());
+    auto* hello = std::get_if<HelloMsg>(&up.front().msg.payload);
+    REQUIRE(hello);
+    CHECK(hello->protocol_version == kPartialDiffProtocolVersion);
+    for (int n = 0; n < 20 && !up.empty(); ++n) {
+        std::vector<PeerOutMessage> down;
+        for (auto& x : up) for (auto& y : server.handle_message(x.msg).messages) down.push_back(y);
+        up.clear();
+        for (auto& x : down) for (auto& y : client.handle_message(x.msg).messages) up.push_back(y);
+    }
+    REQUIRE(client.state() == Peer::State::Live);
+    a.exec("BEGIN");
+    for (int i = 1; i <= 4; ++i) {
+        a.exec("INSERT INTO t VALUES (" + std::to_string(i) + ", " + random_blob(20 * kMiB) + ")");
+    }
+    a.exec("COMMIT");
+    auto msgs = client.flush();
+    REQUIRE(msgs.size() >= 2);
+    for (auto& out : msgs) {
+        auto* cs = std::get_if<ChangesetMsg>(&out.msg.payload);
+        REQUIRE(cs);
+        CHECK(cs->parts <= 1);
+        CHECK(serialize(out.msg).size() <= kMaxMessageSize + 5);
+        server.handle_message(out.msg);
+    }
+    CHECK(server.state() == Peer::State::Live);
+    CHECK(digest(b, "t") == digest(a, "t"));
+}

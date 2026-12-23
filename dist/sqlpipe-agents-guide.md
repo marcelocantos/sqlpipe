@@ -276,7 +276,7 @@ Clear the fault and call `notify({})` on the watch to retry.
 
 Place `sqlpipe_pg.cpp` beside `sqlpipe.cpp` (which includes it), define `SQLPIPE_HAVE_POSTGRES`, and supply libpq headers
 and linkage. Use `Database::postgres(conninfo)` or the `PGconn*` overloads.
-Postgres protocol v8 cannot replicate with SQLite protocol v7 or v9. The Go
+Postgres protocols 8 and 11 cannot replicate with SQLite protocols 7, 9 or 10. The Go
 constructors require the `postgres` build tag and libpq via `pkg-config`.
 This experimental surface has no Swift or Wasm wrapper. `Database::query`
 on Postgres runs sqldeep JSON objects, join paths, and `RECURSE`. XML,
@@ -689,7 +689,8 @@ than v0.38.0 cannot read that version's `converge()` and never answers, so
 upgrade masters first. A replica that must reach one offers protocol 7:
 `ReplicaConfig::protocol_version = kBaseProtocolVersion`, Go
 `ProtocolVersion: 7`, Swift `protocolVersion: 7`, TypeScript
-`protocolVersion: 7`. Over `hello()` it falls back by itself.
+`protocolVersion: 7`. Over `hello()` it falls back by itself, to the
+version before its own: 10, 9, 7 on SQLite, 11, 8 on Postgres.
 
 After a mismatch resolved during a handshake or a round the replica is in
 `Init`: call `converge()` again.
@@ -722,7 +723,7 @@ SchemaPolicy::Adopt, .schema = "notes", .schema_role = {.sends = true}}`
 Each schema is its own channel, so a mismatch, refusal or DDL in one leaves
 the others Live. A follower that sends keeps the values of a column the
 definer drops in `_sqlpipe_kept`; one that only receives clears and fetches
-again. Views and index-only changes do not reach followers yet (protocol 10).
+again. Views and index-only changes do not reach followers yet (protocol 12).
 A definition, or a sender's schema text, runs first in a sandboxed scratch
 database: it cannot attach or write a file, use most pragmas, load an
 extension or run without end. sqlpipe sets an authorizer of its own for a
@@ -756,13 +757,20 @@ is lost (SQLite cannot hand one back).
   MasterView, Replica or Peer alike. End the transaction and call again. A
   Replica's prediction still queues or rolls back as before.
 - Size: no message is larger than `kMaxMessageSize`, and no row stops a
-  link. sqlpipe never changes the connection's limits. A big flush goes as
-  the parts of one changeset (`ChangesetMsg::parts`, one sequence number),
-  which the replica applies together in one transaction. A change too
-  large for one message (an update carries old and new) is left out and
-  the replica converges for the row; a row larger than `kMaxChangesetBytes`
-  even as an insert is never sent: logged at Error and counted by
-  `Master::rows_too_large()`. Store a larger value as rows of pieces.
+  link. sqlpipe never changes the connection's limits. A write that makes
+  a row of a published table larger than `kMaxChangesetBytes` as an insert
+  is refused: `SQLITE_TOOBIG` on the Master's own SQLite connection (TEMP
+  triggers `sqlpipe_fits_*`), SQLSTATE 54000 in any Postgres session. A
+  big flush goes as the parts of one changeset (`ChangesetMsg::parts`, one
+  sequence number, protocol 10 / Postgres 11), which the replica applies
+  together in one transaction; once an older replica has said hello, and
+  always between Peers (which offer 9), as consecutive sequence numbers. A change too large for one message (an
+  update carries old and new) is left out and the replica converges for
+  the row. A too-large row that got past the refusal (another SQLite
+  connection, or written before the Master) is never sent: logged at
+  Error, counted by `Master::rows_too_large()`, and reported to the replica
+  by the complete diff (`Replica::rows_withheld()`), which stays Live and
+  skips its foreign key check. Store a larger value as rows of pieces.
 - Replica returns `AckMsg` in `result.messages` after each `ChangesetMsg` —
   forward to the master. After `end_prediction()` drain, forward **all**
   acks in the returned `HandleResult` as well.

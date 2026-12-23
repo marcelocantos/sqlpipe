@@ -2873,7 +2873,7 @@ inline std::optional<std::size_t> measure_row(RowFits& fits, const std::string& 
     sqlite3_reset(stmt);
     sqlite3_bind_int64(stmt, 1, rowid);
     std::optional<std::size_t> size;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (step_row(stmt)) {
         size = it->second.fixed + static_cast<std::size_t>(sqlite3_column_int64(stmt, 0));
     }
     sqlite3_reset(stmt);
@@ -2893,7 +2893,7 @@ inline void row_fits_function(sqlite3_context* ctx, int argc, sqlite3_value** ar
         if (!fits) return;
         if (!fits->cookie.get()) fits->cookie = prepare(db, "PRAGMA main.schema_version");
         sqlite3_reset(fits->cookie.get());
-        const bool same_schema = sqlite3_step(fits->cookie.get()) == SQLITE_ROW &&
+        const bool same_schema = step_row(fits->cookie.get()) &&
                                  sqlite3_column_int64(fits->cookie.get(), 0) ==
                                      sqlite3_value_int64(argv[2]);
         sqlite3_reset(fits->cookie.get());
@@ -17226,8 +17226,10 @@ struct Replica::Impl {
         config = pg->config;
         // This engine's newest version: round ids, parts and withheld
         // rows. A master that refuses it is offered
-        // kPostgresBaseProtocolVersion (machines/replica.yaml, fallback).
-        vars.wire_version = kPostgresProtocolVersion;
+        // kPostgresBaseProtocolVersion (machines/replica.yaml, fallback),
+        // which is also what ReplicaConfig::protocol_version may pin.
+        vars.wire_version = config.protocol_version == kPostgresBaseProtocolVersion
+            ? kPostgresBaseProtocolVersion : kPostgresProtocolVersion;
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
     }
 #endif
@@ -20096,6 +20098,15 @@ struct Peer::Impl {
 
     void create_replica() {
         ReplicaConfig rc;
+        // A Peer stops on any error in its link, a refused version
+        // included, so it offers what every Peer since v0.38.0 speaks: 9
+        // (8 on Postgres). Its Master then sends a commit larger than one
+        // message as consecutive sequence numbers, not parts. Parts between
+        // Peers wait for a Peer that falls back within the link.
+        rc.protocol_version = kPartialDiffProtocolVersion;
+#if defined(SQLPIPE_HAVE_POSTGRES) && !defined(EMSCRIPTEN)
+        if (pg) rc.protocol_version = kPostgresBaseProtocolVersion;
+#endif
         rc.on_conflict = config.on_conflict;
         rc.on_changes = config.on_changes;
         rc.table_filter = their_tables;

@@ -177,7 +177,8 @@ Items 1, 2, 3 and 5 are done on branch `no-wedge` (🎯T164.1). No
 message is larger than `kMaxMessageSize`, and the Master leaves the
 connection's limits alone, so rows of any size are written and read as
 SQLite allows. A flush larger than one message goes as the parts of one
-changeset under one sequence number (`ChangesetMsg::parts`); the replica
+changeset under one sequence number (`ChangesetMsg::parts`, at a version
+that takes them: see Mixed versions below); the replica
 applies none of it until it holds every part, then all of it in one
 transaction, with foreign keys checked once at the end, so no reader sees
 part of a commit. Parts are never replayed from the changeset queue: a
@@ -201,10 +202,62 @@ A first version of item 1 lowered the Master's connection's
 `SQLITE_LIMIT_LENGTH` to 31.5 MiB so a large row failed at the write. That
 limit covers reads as well, on every table: a larger value already in the
 database could then not be read, by the application or by the diff, and a
-replica converging from empty never got past it. It was withdrawn. Refusing
-at the write would need a trigger per table (which a schema migration then
-has to know about) or a pre-update hook (which the session extension owns),
-so the write is accepted and the row is reported where it would be sent.
+replica converging from empty never got past it. It was withdrawn.
+
+**Refused at the write (round 3).** A row of a published table that no
+message could carry even as an insert is now refused where it is written,
+without that limit. On SQLite the Master puts a TEMP trigger
+(`sqlpipe_fits_<hash of seq_key>_<n>`, AFTER INSERT and AFTER UPDATE) on
+each table it publishes. The trigger names no column: it calls
+`sqlpipe_row_fits(table, rowid, schema cookie)`, which measures the row as
+`split_changeset` counts an insert and fails the statement with
+`SQLITE_TOOBIG`. So the application's DDL (ADD, DROP and RENAME COLUMN,
+RENAME TABLE) never meets it, and the next flush makes the triggers again
+for the tables as they are; between a schema change and that flush the
+cookie no longer matches and the check is off. Rows the library writes
+itself (a Replica or Peer applying what came over the wire) are not
+measured. A Master that goes leaves its triggers, since dropping them would
+commit on the application's connection, and its function then refuses
+nothing; a Master of the same `seq_key` makes them again. On Postgres the
+outbox trigger raises `program_limit_exceeded` (54000) in any session,
+measuring exactly only near the limit. Tables the Master does not publish
+take rows of any size.
+
+**What gets past it** (on SQLite, another connection's writes, and on both
+engines rows written before the Master) is still left out and counted by
+`rows_too_large()`. A complete diff that left rows out says how many
+(`DiffReadyMsg::withheld`, flag 4 and a u64). The replica stores the count
+with the rows (`Replica::rows_withheld()`, meta key `<seq_key>_withheld`),
+logs at Error, stays Live, and skips its foreign key check for that diff,
+since the parent it lacks may be the row left out. Before, a child that
+fits with a parent that does not made the SQLite replica clear every
+replicated row, meet the same diff, and stop in Error; the Postgres replica
+committed the orphan and said nothing.
+
+**Mixed versions.** Parts and the withheld count are on the wire only at
+SQLite protocol 10 and Postgres protocol 11 (`protocol_takes_parts`).
+v0.44.0 speaks 9 (SQLite) and 8 (Postgres) and refuses both as unknown
+flags. A replica refused offers the version before its own: 10, 9, 7 on
+SQLite; 11, 8 on Postgres (the Postgres replica did not fall back at all
+before). Once a replica at 7, 9 or 8 has said hello to a Master, a commit
+larger than one message goes, from then on, as consecutive sequence
+numbers, each a whole changeset that any version applies and the queue
+replays; those are applied one by one, so a reader may see part of the
+commit and foreign keys are checked part by part, as before parts. A
+replica at 9 is not told of withheld rows, and its foreign keys decide as
+they did. A Peer stops on any error in its link, a refused version
+included, so it still offers 9 (8 on Postgres), which every Peer since
+v0.38.0 speaks; between Peers a large commit goes as consecutive sequence
+numbers until a Peer falls back within the link. Schema as rows
+(🎯T155.4) was planned as protocol 10 and is to take 12.
+
+**Bounds.** A replica gathers at most `kMaxChangesetParts` (1024) parts
+and `kMaxGatheredChangesetBytes` (1 GiB); past either it drops them, logs
+at Error and converges. A Master does not send a commit larger than that
+as parts: it goes by diff. Every converge, the replica's own included,
+drops the parts gathered. If `split_changeset` meets a change its estimate
+put under the limit that does not fit, the capture goes by diff rather than
+being lost.
 
 1. **A row too big to send must not wedge the link** (64 MB case). Refuse
    it at commit with a clear error, or skip it and report it through

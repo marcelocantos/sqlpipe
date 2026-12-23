@@ -1577,7 +1577,8 @@ struct MasterConfig {
 /// (any thread's) returns nothing and keeps what is recorded for the first
 /// flush after it ends. Every other call that reads or writes replicated
 /// rows, on a Master, MasterView, Replica or Peer (handle_message, hello,
-/// converge, look_at_schema, start), throws InvalidState inside one, since
+/// converge, look_at_schema, start, begin_prediction, Peer::reset), throws
+/// InvalidState inside one, since
 /// what it read or wrote would be joined to a transaction that may yet
 /// roll back. The caller ends the transaction and calls again; a transport
 /// that drops the link for it has the replica converge when it dials
@@ -1586,15 +1587,24 @@ struct MasterConfig {
 /// first, as before, and refuses only while one is still being drafted.
 ///
 /// Size. No message a Master sends is larger than kMaxMessageSize, so no
-/// row can stop a link. Rows of any size are written and read as SQLite
-/// allows. A flush larger than one message goes as parts of one changeset
-/// (ChangesetMsg::parts), and a diff round stops at
-/// MasterConfig::diff_chunk_bytes. A change too large for any message is
-/// left out of the changeset and logged, and replicas are asked to
-/// converge, which brings them the row by diff. A row too large for any
-/// message even as an insert is left out of every diff and changeset: it
-/// is logged at Error each time, counted by rows_too_large(), and the
-/// round and the link go on without it.
+/// row can stop a link. A write that would make a row of a published table
+/// too large for any message, even as an insert, is refused where it is
+/// made: on Postgres in any session (SQLSTATE 54000), on SQLite on the
+/// Master's own connection (SQLITE_TOOBIG, from TEMP triggers named
+/// sqlpipe_fits_*, which name no column, so the application's DDL never
+/// meets them). Tables it does not publish take rows of any size. A flush
+/// larger than one message goes as parts of one changeset
+/// (ChangesetMsg::parts) at a version that takes them (protocol_takes_parts;
+/// a replica gathers at most kMaxChangesetParts and
+/// kMaxGatheredChangesetBytes, and a larger commit goes by diff); once a
+/// replica at a version that does not has said hello, as consecutive
+/// sequence numbers, applied one by one. A diff round stops at
+/// MasterConfig::diff_chunk_bytes. A row too large that got past the
+/// refusal (written on another SQLite connection, or before the Master)
+/// is left out of every diff and changeset: it is logged at Error each
+/// time, counted by rows_too_large(), and a complete diff tells the replica
+/// how many it left out (DiffReadyMsg::withheld, Replica::rows_withheld),
+/// which then skips its foreign key check rather than clear its rows.
 class Master {
 public:
     // By const reference, not by value. Passing MasterConfig by value
@@ -1955,8 +1965,8 @@ public:
     /// the rows. Zero when this replica holds everything the master
     /// publishes to it. While it is not zero the replica is Live but
     /// incomplete, and its foreign keys may name a parent it lacks; each
-    /// such diff is logged at Error. A master too old to say counts as
-    /// zero.
+    /// such diff is logged at Error. A session at a version without the
+    /// count (protocol_takes_parts) says nothing, and counts as zero.
     std::uint64_t rows_withheld() const noexcept;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
