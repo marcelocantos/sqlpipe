@@ -600,6 +600,10 @@ int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r) {
     return SQLPIPE_NOTHROW(r->impl.current_seq());
 }
 
+uint64_t sqlpipe_replica_rows_withheld(sqlpipe_replica* r) {
+    return SQLPIPE_NOTHROW(r->impl.rows_withheld());
+}
+
 sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out) {
     return guard([&] {
         *out = to_buf(Buf(r->impl.schema_version()));

@@ -34,6 +34,9 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
     ChangesetMsg scoped_part = scoped_changeset;
     scoped_part.part = 0;
     scoped_part.parts = 2;
+    // A complete diff that left rows out (DiffReadyMsg::withheld).
+    DiffReadyMsg withheld_diff{99, {1, 2, 255}, {{"t", {-2, 4}}}, false, kRound};
+    withheld_diff.withheld = 3;
     std::vector<Message> cases{
         HelloMsg{kProtocolVersion, {1, 3}, {"a", "z"}, -1},
         ChangesetMsg{7, {1, 2, 255}},
@@ -60,13 +63,14 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         scoped_changeset,
         scoped_diff,
         part,
-        scoped_part
+        scoped_part,
+        withheld_diff
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 14);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 15);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);
@@ -162,7 +166,7 @@ TEST_CASE("a protocol-7 peer is still served") {
         const auto& err = std::get<ErrorMsg>(refused[0].msg);
         CHECK(err.code == ErrorCode::ProtocolError);
         CHECK(err.detail == "unsupported protocol version: 6 "
-                            "(this side speaks 7 and 9)");
+                            "(this side speaks 7, 9 and 10)");
         // 8 is the Postgres engine's protocol, not a SQLite version.
         refused = master.handle_message(
             Message{HelloMsg{8, master.schema_version(), {}, -1}});

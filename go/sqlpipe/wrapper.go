@@ -1528,6 +1528,16 @@ func (r *Replica) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_replica_current_seq(r.ptr))
 }
 
+// RowsWithheld reports how many rows the master holds that this replica
+// does not, because no message carries one of them, as of the last
+// complete diff (stored with the rows, so it survives a restart). While it
+// is not zero the replica is Live but incomplete, and its foreign keys may
+// name a parent it lacks; each such diff is logged at LogError. A master
+// too old to say counts as zero (Replica::rows_withheld in sqlpipe.h).
+func (r *Replica) RowsWithheld() uint64 {
+	return uint64(C.sqlpipe_replica_rows_withheld(r.ptr))
+}
+
 // SchemaVersion returns the current schema fingerprint (opaque bytes). It
 // reads the database, so it fails when the database does: locked by
 // another connection, say.

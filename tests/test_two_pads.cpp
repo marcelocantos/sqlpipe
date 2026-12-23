@@ -1988,12 +1988,14 @@ TEST_CASE("random: rules the library keeps by itself since T155.1 need no help")
     }
 }
 
-// ── Protocol 10 and v0.42.0 ─────────────────────────────────────────
+// ── Protocol 12 and v0.42.0 ─────────────────────────────────────────
+// Schema as rows (🎯T155.4) was planned as 10; parts took 10 (SQLite) and
+// 11 (Postgres), so it is to take 12.
 
 namespace {
 
 /// The side that speaks first: which protocol it opens the next link at.
-/// A refusal of 10 is good for one link and is kept in the database, so an
+/// A refusal of 12 is good for one link and is kept in the database, so an
 /// application may make a new object for every link.
 struct Caller {
     File& db;
@@ -2001,13 +2003,13 @@ struct Caller {
     int opens() {
         const bool nine = db.one("SELECT retry FROM _sqlpipe_peer WHERE name = " + lit(peer)) == "1";
         db.exec("UPDATE _sqlpipe_peer SET retry = 0 WHERE name = " + lit(peer));
-        return nine ? 9 : 10;
+        return nine ? 9 : 12;
     }
-    /// The first answer to an offer of 10. False: close the link.
+    /// The first answer to an offer of 12. False: close the link.
     bool answered(const Message& m) {
         const auto* e = std::get_if<ErrorMsg>(&m);
         const bool ten = std::holds_alternative<HelloMsg>(m) || (e && e->code == kNameTaken);
-        db.exec("INSERT OR REPLACE INTO _sqlpipe_peer VALUES (" + lit(peer) + ", " + (ten ? "10, 0)" : "9, 1)"));
+        db.exec("INSERT OR REPLACE INTO _sqlpipe_peer VALUES (" + lit(peer) + ", " + (ten ? "12, 0)" : "9, 1)"));
         return std::holds_alternative<HelloMsg>(m);
     }
     /// The next code after ResyncNeeded. No other v0.42.0 end sends it.
@@ -2016,13 +2018,13 @@ struct Caller {
 /// The side that listens: the first message decides, once.
 std::uint32_t runs_at(const Message& first) {
     const auto* h = std::get_if<HelloMsg>(&first);
-    return h && h->protocol_version >= 10 ? 10 : 9;
+    return h && h->protocol_version >= 12 ? 12 : 9;
 }
-HelloMsg offer(const std::string& name, std::uint32_t version = 10) { return {version, SchemaVersion(name.begin(), name.end()), {}, -1}; }
+HelloMsg offer(const std::string& name, std::uint32_t version = 12) { return {version, SchemaVersion(name.begin(), name.end()), {}, -1}; }
 
 }  // namespace
 
-TEST_CASE("fallback: a caller tries 10, speaks 9 on one link when refused, and finds the upgrade by itself") {
+TEST_CASE("fallback: a caller tries 12, speaks 9 on one link when refused, and finds the upgrade by itself") {
     File db(":memory:"), hub(":memory:"), pad(":memory:");
     db.exec(kSystemTables);
     for (auto* f : {&hub, &pad}) f->exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
@@ -2038,34 +2040,34 @@ TEST_CASE("fallback: a caller tries 10, speaks 9 on one link when refused, and f
             const int at = c.opens();
             spoke += std::to_string(at) + " ";
             if (link >= 4) {  // The hub has been upgraded.
-                if (at == 10) { REQUIRE(runs_at(deserialize(serialize(offer("pad")))) == 10); CHECK(c.answered(offer("hub"))); }
+                if (at == 12) { REQUIRE(runs_at(deserialize(serialize(offer("pad")))) == 12); CHECK(c.answered(offer("hub"))); }
                 continue;
             }
             // A v0.42.0 end, new for every link.
             if (peer) {
                 Peer server(hub.db, {});
-                if (at == 10) {
+                if (at == 12) {
                     auto a = server.handle_message(deserialize_peer(serialize(PeerMessage{SenderRole::AsReplica, offer("pad")})));
                     REQUIRE(a.messages.size() == 1);
                     CHECK(!c.answered(a.messages[0].msg.payload));
                 }
             } else {
                 Master server(hub.db, {});
-                if (at == 10) CHECK(!c.answered(server.handle_message(Message{offer("pad")}).at(0).msg));
+                if (at == 12) CHECK(!c.answered(server.handle_message(Message{offer("pad")}).at(0).msg));
                 else {
                     Replica r(pad.db, {});
                     CHECK(std::holds_alternative<NeedBucketsMsg>(server.handle_message(r.converge()[0].msg).at(0).msg));
                 }
             }
         }
-        CHECK(spoke == "10 9 10 9 10 10 ");
+        CHECK(spoke == "12 9 12 9 12 12 ");
     }
-    // A name that is another's is an answer at 10, not a refusal of it.
+    // A name that is another's is an answer at 12, not a refusal of it.
     ErrorMsg taken{Caller::kNameTaken, "pad"};
     CHECK(static_cast<int>(taken.code) == 11);
     Caller c{db, "hub"};
     CHECK(!c.answered(deserialize(serialize(Message{taken}))));
-    CHECK(c.opens() == 10);
+    CHECK(c.opens() == 12);
 }
 
 TEST_CASE("fallback: the first message says which protocol an old or a newer caller speaks") {
@@ -2082,11 +2084,11 @@ TEST_CASE("fallback: the first message says which protocol an old or a newer cal
     owns.owned_tables = {"t"};
     Peer peer(p.db, owns);
     CHECK(runs_at(peer.start().at(0).msg.payload) == 9);
-    CHECK(runs_at(offer("pad", 10)) == 10);
-    CHECK(runs_at(offer("pad", 11)) == 10);
+    CHECK(runs_at(offer("pad", 12)) == 12);
+    CHECK(runs_at(offer("pad", 13)) == 12);
 }
 
-TEST_CASE("fallback: a pad returns on protocol 9 with unsent rows, then moves to 10 with the same database") {
+TEST_CASE("fallback: a pad returns on protocol 9 with unsent rows, then moves to 12 with the same database") {
     Net net;
     two_pads(net);
     auto& H = net["H"];
@@ -2140,14 +2142,14 @@ TEST_CASE("fallback: a pad returns on protocol 9 with unsent rows, then moves to
     CHECK(notes(net, "H", "B") == "101|B|edited|calm|\n103|B|b3|calm|\n104|B|unsent|calm|\n105|B|later|calm|\n");
     CHECK(notes(net, "H", "B") == notes(net, "B", "B"));
 }
-TEST_CASE("fallback: the protocol-10 offer, byte for byte, to each kind of v0.42.0 end") {
-    // A Hello as v0.42.0 reads it: version 10, the name where the
+TEST_CASE("fallback: the protocol-12 offer, byte for byte, to each kind of v0.42.0 end") {
+    // A Hello as v0.42.0 reads it: version 12, the name where the
     // fingerprint was, no tables, sequence -1.
-    HelloMsg offer{10, {'p', 'a', 'd'}, {}, -1};
+    HelloMsg offer{12, {'p', 'a', 'd'}, {}, -1};
     const std::vector<std::uint8_t> golden{
         0x18, 0, 0, 0,                                            // length 24
         0x01,                                                     // Hello
-        10, 0, 0, 0,                                              // version
+        12, 0, 0, 0,                                              // version
         3, 0, 0, 0, 'p', 'a', 'd',                                // name
         0, 0, 0, 0,                                               // no tables
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};          // no sequence
@@ -2163,7 +2165,7 @@ TEST_CASE("fallback: the protocol-10 offer, byte for byte, to each kind of v0.42
     Master master(m.db, {});
     auto a = master.handle_message(msg);
     REQUIRE(a.size() == 1);
-    CHECK(refusal(a[0].msg) == "unsupported protocol version: 10 (this side speaks 7 and 9)");
+    CHECK(refusal(a[0].msg) == "unsupported protocol version: 12 (this side speaks 7, 9 and 10)");
     Replica replica(r.db, {});
     CHECK(std::holds_alternative<NeedBucketsMsg>(master.handle_message(replica.converge()[0].msg)[0].msg));
     // So the receiver offers, as it speaks first today. The other way about
@@ -2201,7 +2203,7 @@ TEST_CASE("fallback: the protocol-10 offer, byte for byte, to each kind of v0.42
     }
     CHECK(p.dump("SELECT * FROM t") == "1|x|\n");
     // The name could be anything up to what the field takes.
-    CHECK_NOTHROW(deserialize(serialize(HelloMsg{10, SchemaVersion(255, 0xee), {}, -1})));
+    CHECK_NOTHROW(deserialize(serialize(HelloMsg{12, SchemaVersion(255, 0xee), {}, -1})));
 }
 
 // ── Smaller points of the review ────────────────────────────────────

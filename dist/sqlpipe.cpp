@@ -1089,6 +1089,9 @@ std::vector<TableDeletes> read_deletes(Reader& r) {
 /// Bits of the optional flags byte that follows a DiffReady's deletes.
 constexpr std::uint8_t kDiffReadyPartial = 1;
 constexpr std::uint8_t kDiffReadyScoped = 2;
+/// The round id is followed by a count of rows withheld
+/// (DiffReadyMsg::withheld). A reader that predates it refuses the flag.
+constexpr std::uint8_t kDiffReadyWithheld = 4;
 /// The byte that introduces a scoped changeset's deletes, and a scope
 /// after a BucketHashes round id.
 constexpr std::uint8_t kChangesetScoped = 1;
@@ -1201,11 +1204,13 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             put_deletes(buf, m.deletes);
             // A flags byte and the round id, present only when one is
             // set, so a protocol-7 diff keeps its encoding.
-            if (m.partial || m.scoped || m.round != 0) {
+            if (m.partial || m.scoped || m.round != 0 || m.withheld != 0) {
                 put_u8(buf, static_cast<std::uint8_t>(
                     (m.partial ? kDiffReadyPartial : 0) |
-                    (m.scoped ? kDiffReadyScoped : 0)));
+                    (m.scoped ? kDiffReadyScoped : 0) |
+                    (m.withheld != 0 ? kDiffReadyWithheld : 0)));
                 put_u64(buf, m.round);
+                if (m.withheld != 0) put_u64(buf, m.withheld);
             }
         }
     }, msg);
@@ -1279,7 +1284,7 @@ Message deserialize(std::span<const std::uint8_t> buf) {
                 r.read_u8();
                 m.part = r.read_u32();
                 m.parts = r.read_u32();
-                if (m.parts < 2 || m.part >= m.parts) {
+                if (m.parts < 2 || m.part >= m.parts || m.parts > kMaxChangesetParts) {
                     throw Error(ErrorCode::ProtocolError, "invalid Changeset part");
                 }
             }
@@ -1388,13 +1393,20 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             m.deletes = read_deletes(r);
             if (!r.at_end()) {
                 auto flags = r.read_u8();
-                if (flags & ~(kDiffReadyPartial | kDiffReadyScoped)) {
+                if (flags & ~(kDiffReadyPartial | kDiffReadyScoped | kDiffReadyWithheld)) {
                     throw Error(ErrorCode::ProtocolError,
                                 "unknown DiffReady flags");
                 }
                 m.partial = (flags & kDiffReadyPartial) != 0;
                 m.scoped = (flags & kDiffReadyScoped) != 0;
                 m.round = r.read_u64();
+                if (flags & kDiffReadyWithheld) {
+                    m.withheld = r.read_u64();
+                    if (m.withheld == 0) {
+                        throw Error(ErrorCode::ProtocolError,
+                                    "DiffReady withholds no rows under its flag");
+                    }
+                }
             }
             return m;
         }
@@ -2784,16 +2796,143 @@ struct CheckFailed {
     std::exception_ptr cause;
 };
 
+// ── Rows no message can carry, refused at the write ─────────────────
+//
+// A Master puts a TEMP trigger on each table it publishes, after insert
+// and after update, that calls sqlpipe_row_fits(table, rowid, cookie). The
+// function measures the row as an insert into a changeset (as
+// split_changeset does) and fails the statement with SQLITE_TOOBIG when no
+// message could carry it, so the application sees the error at the write
+// and the row never exists to be withheld. The triggers name no column, so
+// the application's DDL (DROP COLUMN included) never meets them; they are
+// the connection's own, no part of the schema; and a schema change since
+// they were made (the cookie) turns the check off until the Master makes
+// them again at its next flush. What they cannot see (another
+// connection's write, a row already there) is withheld where it would be
+// sent, and counted (Master::rows_too_large, Replica::rows_withheld).
+
+/// The function the triggers call.
+inline constexpr const char* kRowFitsFunction = "sqlpipe_row_fits";
+/// The start of every such trigger's name.
+inline constexpr const char* kRowFitsPrefix = "sqlpipe_fits_";
+
+/// The statements that measure rows, kept per connection and shared by
+/// the Masters on it, so a write costs one step and no prepare. Used only
+/// with the connection's mutex held: by a Master's call, or by the
+/// function inside a statement on that connection.
+struct RowFits {
+    sqlite3* db = nullptr;
+    StmtGuard cookie;
+    struct Measure {
+        StmtGuard stmt;
+        std::size_t fixed = 0;  ///< Bytes besides the values' own.
+    };
+    std::map<std::string, Measure> measures;
+    int masters = 0;
+};
+
+inline std::mutex& row_fits_mutex() {
+    static std::mutex m;
+    return m;
+}
+inline std::map<sqlite3*, std::shared_ptr<RowFits>>& row_fits_by_db() {
+    static std::map<sqlite3*, std::shared_ptr<RowFits>> m;
+    return m;
+}
+/// Rows the library itself is writing (a Replica or Peer applying what
+/// came over the wire, which some message already carried): not measured.
+inline thread_local int applying_rows = 0;
+
+/// The size of the row `rowid` of `table` as an insert in a changeset,
+/// as split_changeset counts it; nullopt if it cannot be measured.
+inline std::optional<std::size_t> measure_row(RowFits& fits, const std::string& table,
+                                              std::int64_t rowid) {
+    auto it = fits.measures.find(table);
+    if (it == fits.measures.end()) {
+        // A value's bytes: a type byte, a length of up to nine, and its own
+        // (split_changeset); the operation and flag; the table's header.
+        constexpr std::size_t kValueOverhead = 10;
+        std::string sum;
+        std::size_t ncol = 0;
+        for (const auto& column : table_columns(fits.db, table)) {
+            if (column.generated) continue;
+            ++ncol;
+            const auto c = quote_ident(column.name);
+            sum += (sum.empty() ? "" : " + ") + std::string("CASE typeof(") + c +
+                   ") WHEN 'blob' THEN length(" + c + ") WHEN 'text' THEN length(CAST(" + c +
+                   " AS BLOB)) ELSE 0 END";
+        }
+        if (ncol == 0) return std::nullopt;
+        RowFits::Measure m;
+        m.stmt = prepare(fits.db, ("SELECT " + sum + " FROM main." + quote_ident(table) +
+                                   " WHERE rowid = ?").c_str());
+        m.fixed = 2 + ncol * kValueOverhead + (1 + 9 + ncol + table.size() + 1);
+        it = fits.measures.emplace(table, std::move(m)).first;
+    }
+    auto* stmt = it->second.stmt.get();
+    sqlite3_reset(stmt);
+    sqlite3_bind_int64(stmt, 1, rowid);
+    std::optional<std::size_t> size;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        size = it->second.fixed + static_cast<std::size_t>(sqlite3_column_int64(stmt, 0));
+    }
+    sqlite3_reset(stmt);
+    return size;
+}
+
+inline void row_fits_function(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+    if (applying_rows > 0 || argc != 3) return;
+    std::string refusal;
+    try {
+        sqlite3* db = sqlite3_context_db_handle(ctx);
+        std::shared_ptr<RowFits> fits;
+        {
+            std::lock_guard g(row_fits_mutex());
+            if (auto it = row_fits_by_db().find(db); it != row_fits_by_db().end()) fits = it->second;
+        }
+        if (!fits) return;
+        if (!fits->cookie.get()) fits->cookie = prepare(db, "PRAGMA main.schema_version");
+        sqlite3_reset(fits->cookie.get());
+        const bool same_schema = sqlite3_step(fits->cookie.get()) == SQLITE_ROW &&
+                                 sqlite3_column_int64(fits->cookie.get(), 0) ==
+                                     sqlite3_value_int64(argv[2]);
+        sqlite3_reset(fits->cookie.get());
+        // The tables may not be the ones the trigger was made for: no check
+        // until the Master makes them again.
+        if (!same_schema) return;
+        const auto* name = sqlite3_value_text(argv[0]);
+        if (!name) return;
+        const std::string table(reinterpret_cast<const char*>(name));
+        const auto size = measure_row(*fits, table, sqlite3_value_int64(argv[1]));
+        if (size && *size > kMaxChangesetBytes) {
+            refusal = "sqlpipe: a row of table '" + table + "' is " + std::to_string(*size) +
+                      " bytes, more than one message carries (" +
+                      std::to_string(kMaxChangesetBytes) +
+                      " bytes): it could never be replicated, so it is not written";
+        }
+    } catch (...) {
+        return;  // Measuring failed: the write goes on, and is withheld if it must be.
+    }
+    if (!refusal.empty()) {
+        sqlite3_result_error(ctx, refusal.c_str(), -1);
+        sqlite3_result_error_code(ctx, SQLITE_TOOBIG);
+    }
+}
+
 // Disable trigger programs, including DELETE and RAISE bodies, without
 // replacing the caller's authorizer. Since SQLite 3.35 this setting leaves
 // TEMP triggers enabled. Refuse that connection rather than silently replay
 // one during apply; the caller can remove it before resetting/retrying.
+// A Master's own size checks (kRowFitsPrefix) are no such trigger: they
+// write nothing, and measure nothing while rows are applied.
 struct IgnoreTriggerWrites {
     sqlite3* db;
     int was_enabled = 0;
     explicit IgnoreTriggerWrites(sqlite3* db_) : db(db_) {
         auto stmt = prepare(db,
-            "SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' LIMIT 1");
+            (std::string("SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' "
+                         "AND substr(name, 1, ") + std::to_string(std::strlen(kRowFitsPrefix)) +
+             ") <> '" + kRowFitsPrefix + "' LIMIT 1").c_str());
         if (step_row(stmt.get())) {
             throw Error(ErrorCode::InvalidState,
                         "replication apply does not support TEMP triggers");
@@ -2806,8 +2945,10 @@ struct IgnoreTriggerWrites {
             throw Error(ErrorCode::SqliteError,
                         std::string("disable triggers: ") + sqlite3_errmsg(db));
         }
+        ++applying_rows;
     }
     ~IgnoreTriggerWrites() {
+        --applying_rows;
         sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, was_enabled, nullptr);
     }
     IgnoreTriggerWrites(const IgnoreTriggerWrites&) = delete;
@@ -4316,7 +4457,7 @@ MasterStep master_step(MasterState state, const MasterVars& v, MasterEvent event
             step.log = "ignoring row hashes that answer a different NeedBuckets";
             return step;
         }
-        if ((state == S::AwaitingRowHashes) && ((v.version >= kProtocolVersion) && fx.chunking())) {
+        if ((state == S::AwaitingRowHashes) && ((v.version >= kPartialDiffProtocolVersion) && fx.chunking())) {
             switch (fx.build_bounded_diff()) {
             case MasterBuildBoundedDiffOutcome::complete:
                 {
@@ -5935,8 +6076,8 @@ struct ReplicaVars {
     /// replica back to hash rows for a round the master has closed.
     bool round_open = false;
     /// Protocol version this replica is offering. Starts at
-    /// ReplicaConfig::protocol_version and drops to base_version when a
-    /// master refuses it.
+    /// ReplicaConfig::protocol_version (or pg_version) and steps down
+    /// (`fallback()`) each time a master refuses it, to base_version.
     std::uint32_t wire_version = kProtocolVersion;
     /// The rows have moved without the sequence: a partial diff was
     /// applied, or a schema change here may have taken rows with it. Until
@@ -6080,7 +6221,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         {
             step.transition = ReplicaTransition::converge_called;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.vars.dirty = fx.stored_dirty();
             step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6105,7 +6246,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if (state == S::DiffBuckets || state == S::DiffRows || state == S::Live) {
             step.transition = ReplicaTransition::schema_moved;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.vars.dirty = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6140,7 +6281,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if (state == S::Handshake) {
             step.transition = ReplicaTransition::hello_begin_round;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::note_remote_seq});
             step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6237,7 +6378,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 {
                     step.transition = ReplicaTransition::diff_partial;
                     step.next = S::DiffBuckets;
-                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
                     step.vars.dirty = true;
                     step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6261,7 +6402,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                         {
                             step.transition = ReplicaTransition::diff_partial;
                             step.next = S::DiffBuckets;
-                            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
                             step.vars.round_open = true;
                             step.vars.dirty = true;
                             step.vars.cleared = true;
@@ -6329,7 +6470,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                         {
                             step.transition = ReplicaTransition::diff_complete;
                             step.next = S::DiffBuckets;
-                            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
                             step.vars.round_open = true;
                             step.vars.dirty = true;
                             step.vars.cleared = true;
@@ -6375,7 +6516,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if ((state == S::Live) && (msg.seq != (v.seq + 1))) {
             step.transition = ReplicaTransition::changeset_gap;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
@@ -6462,7 +6603,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if ((state == S::Live) && (msg.seq > (v.seq + 1))) {
             step.transition = ReplicaTransition::held_gap;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
@@ -6484,7 +6625,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if (state == S::Live) {
             step.transition = ReplicaTransition::shed_behind;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
@@ -6507,7 +6648,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
         if ((state == S::DiffBuckets || state == S::DiffRows || state == S::Live) && msg.resync_needed) {
             step.transition = ReplicaTransition::error_resync;
             step.next = S::DiffBuckets;
-            step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+            step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
@@ -6527,7 +6668,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 {
                     step.transition = ReplicaTransition::error_schema_changed;
                     step.next = S::DiffBuckets;
-                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
                     step.vars.dirty = fx.stored_dirty();
                     step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6554,7 +6695,7 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 {
                     step.transition = ReplicaTransition::error_schema_mismatch_in_round;
                     step.next = S::DiffBuckets;
-                    step.vars.round = (((v.wire_version >= kProtocolVersion) ? fx.fresh_round() : 0));
+                    step.vars.round = (((v.wire_version >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0));
                     step.vars.round_open = true;
                     step.vars.dirty = fx.stored_dirty();
                     step.cmds.push_back({ReplicaCmdKind::drop_held});
@@ -6599,25 +6740,25 @@ ReplicaStep replica_step(Replica::State state, const ReplicaVars& v, ReplicaEven
                 break;
             }
         }
-        if ((state == S::Handshake) && (msg.version_refusal && (v.wire_version != kBaseProtocolVersion))) {
+        if ((state == S::Handshake) && ((msg.version_refusal && (v.wire_version != kBaseProtocolVersion)) && (v.wire_version != kPostgresBaseProtocolVersion))) {
             step.transition = ReplicaTransition::error_version_refused_hello;
             step.next = S::Handshake;
-            step.vars.wire_version = kBaseProtocolVersion;
+            step.vars.wire_version = (((v.wire_version == kProtocolVersion) ? kPartialDiffProtocolVersion : ((v.wire_version == kPostgresProtocolVersion) ? kPostgresBaseProtocolVersion : kBaseProtocolVersion)));
             step.cmds.push_back({ReplicaCmdKind::send_hello});
             step.log_level = LogLevel::Info;
-            step.log = "master refused the offered protocol version; offering the base version";
+            step.log = "master refused the offered protocol version; offering the one before it";
             return step;
         }
-        if ((state == S::DiffBuckets) && (msg.version_refusal && (v.wire_version != kBaseProtocolVersion))) {
+        if ((state == S::DiffBuckets) && ((msg.version_refusal && (v.wire_version != kBaseProtocolVersion)) && (v.wire_version != kPostgresBaseProtocolVersion))) {
             step.transition = ReplicaTransition::error_version_refused_round;
             step.next = S::DiffBuckets;
-            step.vars.wire_version = kBaseProtocolVersion;
-            step.vars.round = 0;
+            step.vars.wire_version = (((v.wire_version == kProtocolVersion) ? kPartialDiffProtocolVersion : ((v.wire_version == kPostgresProtocolVersion) ? kPostgresBaseProtocolVersion : kBaseProtocolVersion)));
+            step.vars.round = (((((v.wire_version == kProtocolVersion) ? kPartialDiffProtocolVersion : ((v.wire_version == kPostgresProtocolVersion) ? kPostgresBaseProtocolVersion : kBaseProtocolVersion))) >= kPartialDiffProtocolVersion) ? fx.fresh_round() : 0);
             step.vars.round_open = true;
             step.cmds.push_back({ReplicaCmdKind::drop_held});
             step.cmds.push_back({ReplicaCmdKind::send_bucket_hashes});
             step.log_level = LogLevel::Info;
-            step.log = "master refused the offered protocol version; offering the base version";
+            step.log = "master refused the offered protocol version; offering the one before it";
             return step;
         }
         {
@@ -6863,7 +7004,9 @@ struct PgMasterState {
     bool tracks(const std::string&) const { return false; }
     std::vector<BucketHashEntry> buckets() { return {}; }
     Changeset capture() { return {}; }
-    void build_diff(const RowHashesMsg&, Changeset&, std::vector<TableDeletes>&) {}
+    std::uint64_t build_diff(const RowHashesMsg&, Changeset&, std::vector<TableDeletes>&) {
+        return 0;
+    }
     std::vector<Changeset> split(
         const Changeset&, std::size_t,
         const std::function<void(const std::string&, int, std::size_t)>&) { return {}; }
@@ -6872,6 +7015,7 @@ struct PgMasterState {
 struct PgReplicaState {
     SchemaVersion fingerprint() { return {}; }
     Seq read_seq() { return 0; }
+    std::uint64_t read_withheld() { return 0; }
     void rescan() {}
     std::set<std::string> tracked() const { return {}; }
     std::vector<BucketHashEntry> buckets() { return {}; }
@@ -8772,6 +8916,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     bool through_view = false;
     /// A replica has offered the base protocol version to this master.
     bool served_base_version = false;
+    /// A replica at a version that takes no changeset in parts
+    /// (protocol_takes_parts) has said hello to this master since it
+    /// started.
+    bool served_partless = false;
     /// A replica that vanishes mid-round leaves its round behind. Past this
     /// many, the oldest is dropped; its replica simply converges again.
     static constexpr std::size_t kMaxOpenRounds = 64;
@@ -8886,6 +9034,116 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
 
     ~Impl() override {
         if (probe_registered) detail::master_probes().erase(db);
+        drop_size_checks();
+    }
+
+    // ── Rows no message can carry, refused at the write ─────────────
+    // (detail::RowFits.) This Master's triggers, the tables and schema
+    // cookie they were made for, and its share of the connection's
+    // statements.
+    std::shared_ptr<detail::RowFits> row_fits;
+    std::vector<std::string> size_checked;
+    std::int64_t size_checked_cookie = -1;
+
+    std::string size_check_prefix() const {
+        std::uint64_t h = detail::kFnv64Offset;
+        detail::fnv64_bytes(h, config.seq_key.data(), config.seq_key.size());
+        char buf[17];
+        std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+        return std::string(detail::kRowFitsPrefix) + buf + "_";
+    }
+
+    std::int64_t schema_cookie() const {
+        auto stmt = detail::prepare(db, "PRAGMA main.schema_version");
+        return detail::step_row(stmt.get()) ? sqlite3_column_int64(stmt.get(), 0) : -1;
+    }
+
+    /// Make this Master's triggers again when the tables it publishes, or
+    /// the schema they were made under, have changed since. Run between
+    /// transactions (init, emit_pending). A check that cannot be made is
+    /// logged; rows it would have refused are withheld where they would be
+    /// sent instead.
+    void keep_size_checks() {
+        if (pg || !db) return;
+        try {
+            const auto cookie = schema_cookie();
+            if (row_fits && cookie == size_checked_cookie && size_checked == tracked_tables) return;
+            if (!row_fits) {
+                std::lock_guard g(detail::row_fits_mutex());
+                auto& slot = detail::row_fits_by_db()[db];
+                if (!slot) {
+                    slot = std::make_shared<detail::RowFits>();
+                    slot->db = db;
+                }
+                row_fits = slot;
+                ++row_fits->masters;
+            }
+            if (sqlite3_create_function_v2(db, detail::kRowFitsFunction, 3, SQLITE_UTF8,
+                                           nullptr, detail::row_fits_function, nullptr,
+                                           nullptr, nullptr) != SQLITE_OK) {
+                throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+            }
+            drop_size_triggers();
+            // Columns may have changed: measure afresh.
+            row_fits->measures.clear();
+            const auto prefix = size_check_prefix();
+            std::size_t n = 0;
+            for (const auto& table : tracked_tables) {
+                std::string literal = "'";
+                for (char c : table) literal += c == '\'' ? std::string("''") : std::string(1, c);
+                literal += "'";
+                for (const char* when : {"INSERT", "UPDATE"}) {
+                    const auto sql = "CREATE TEMP TRIGGER " +
+                        detail::quote_ident(prefix + std::to_string(n++)) + " AFTER " + when +
+                        " ON main." + detail::quote_ident(table) + " BEGIN SELECT " +
+                        detail::kRowFitsFunction + "(" + literal + ", NEW.rowid, " +
+                        std::to_string(cookie) + "); END";
+                    detail::exec(db, sql.c_str());
+                }
+            }
+            size_checked = tracked_tables;
+            size_checked_cookie = cookie;
+        } catch (const std::exception& e) {
+            size_checked_cookie = -1;
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "rows too large for any message cannot be refused at the write "
+                        "({}): they are withheld where they would be sent", e.what());
+        }
+    }
+
+    void drop_size_triggers() {
+        const auto prefix = size_check_prefix();
+        std::vector<std::string> names;
+        {
+            auto stmt = detail::prepare(db,
+                "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'");
+            while (detail::step_row(stmt.get())) {
+                auto* t = sqlite3_column_text(stmt.get(), 0);
+                std::string name = t ? reinterpret_cast<const char*>(t) : "";
+                if (name.starts_with(prefix)) names.push_back(std::move(name));
+            }
+        }
+        for (const auto& name : names) {
+            const auto sql = "DROP TRIGGER IF EXISTS temp." + detail::quote_ident(name);
+            detail::exec(db, sql.c_str());
+        }
+    }
+
+    /// The triggers stay: dropping them would commit on the application's
+    /// connection, which its commit hook would see, and might land inside
+    /// its transaction. With no Master left the function they call returns
+    /// at once; they go with the connection, or when a Master of the same
+    /// seq_key makes them again.
+    void drop_size_checks() noexcept {
+        if (!row_fits) return;
+        detail::ConnectionLock lock(db);
+        std::lock_guard g(detail::row_fits_mutex());
+        if (--row_fits->masters == 0) {
+            row_fits->measures.clear();
+            row_fits->cookie = detail::StmtGuard{};
+            detail::row_fits_by_db().erase(db);
+        }
+        row_fits.reset();
     }
 
     // ── Origin (🎯T152) ─────────────────────────────────────────────
@@ -9505,10 +9763,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// sequence number, as one commit. A changeset larger than one message
     /// carries goes as parts (ChangesetMsg::parts) that a replica applies
     /// together; no message the master sends is ever larger than
-    /// kMaxMessageSize, so none can stop a link. Parts are never queued for
-    /// replay, and the queue is emptied: a replica that missed them
-    /// converges instead, and so does one that predates parts and refused
-    /// them. A change too large for any message is left out and `dropped`
+    /// kMaxMessageSize, so none can stop a link. Parts are never queued
+    /// for replay, and the queue is emptied: a replica that missed them
+    /// converges instead. Once a replica at a version without parts (7 or
+    /// 9 on SQLite, 8 on Postgres) has said hello (served_partless), each
+    /// part goes instead as a changeset of its own under consecutive
+    /// sequence numbers, which every version applies and the queue
+    /// replays. A change too large for any message is left out and `dropped`
     /// set; an insert that large is counted (rows_too_large), since no diff
     /// can carry that row either.
     void withhold_parts(Changeset cs, const std::function<void(Seq)>& write_seq,
@@ -9528,16 +9789,54 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                             table, bytes, kMaxChangesetBytes);
             }
         };
-        auto parts = pg ? pg->split(cs, kMaxChangesetBytes, too_big)
-                        : detail::split_changeset(cs, kMaxChangesetBytes, too_big);
-        if (parts.empty()) return;
-        seq++;
-        write_seq(seq);
-        if (parts.size() == 1) {
-            enqueue_changeset(seq, parts.front());
-            withheld.push_back(Withheld{seq, std::move(parts.front())});
+        std::vector<Changeset> parts;
+        try {
+            parts = pg ? pg->split(cs, kMaxChangesetBytes, too_big)
+                       : detail::split_changeset(cs, kMaxChangesetBytes, too_big);
+        } catch (const std::exception& e) {
+            // The capture has already left the session: rather than lose
+            // it, the change goes by diff, as one too large does.
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "a changeset of {} bytes could not be split ({}): replicas "
+                        "converge for it", cs.size(), e.what());
+            dropped = true;
             return;
         }
+        if (parts.empty()) return;
+        if (parts.size() == 1 || served_partless) {
+            // One changeset; or, once a replica that takes no parts has
+            // dialled, each part a changeset of its own under the next
+            // sequence number, as a replica of any version applies it.
+            // Those are applied one by one, so a reader may see part of
+            // the commit, and foreign keys are checked part by part.
+            if (parts.size() > 1) {
+                SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                            "changeset of {} bytes goes as {} consecutive sequence numbers "
+                            "from seq={}, since a replica takes no parts",
+                            cs.size(), parts.size(), seq + 1);
+            }
+            for (auto& part : parts) {
+                seq++;
+                enqueue_changeset(seq, part);
+                withheld.push_back(Withheld{seq, std::move(part)});
+            }
+            write_seq(seq);
+            return;
+        }
+        std::size_t total = 0;
+        for (const auto& part : parts) total += part.size();
+        if (parts.size() > kMaxChangesetParts || total > kMaxGatheredChangesetBytes) {
+            // More than a replica gathers before it applies: it would drop
+            // the parts and converge anyway. They go by diff now instead.
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "a commit of {} bytes in {} parts is more than a replica gathers "
+                        "({} bytes, {} parts): replicas converge for it",
+                        total, parts.size(), kMaxGatheredChangesetBytes, kMaxChangesetParts);
+            dropped = true;
+            return;
+        }
+        seq++;
+        write_seq(seq);
         SQLPIPE_LOG(config.on_log, LogLevel::Info,
                     "changeset seq={} of {} bytes goes as {} parts", seq, cs.size(),
                     parts.size());
@@ -9602,11 +9901,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// back, and an answer built from them would give the replica rows the
     /// database never kept. The caller sees why; a transport that drops the
     /// link for it has the replica dial again and converge.
-    void refuse_open_transaction() const {
+    void refuse_open_transaction(const char* call = nullptr) const {
         if (!db || sqlite3_get_autocommit(db)) return;
         throw Error(ErrorCode::InvalidState,
-                    "a transaction is open on the master's connection: a replica's "
-                    "message is answered only between transactions");
+                    call ? std::string("a transaction is open on the master's connection: ") +
+                               call + " runs only between transactions"
+                         : std::string("a transaction is open on the master's connection: a "
+                                       "replica's message is answered only between transactions"));
     }
 
     std::vector<OutMessage> emit_pending() {
@@ -9646,6 +9947,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         if (schema_changed) note_schema();
         stash_session();
         captured_under = schema_seen;
+        keep_size_checks();
 
         // The notices go ahead of the changesets. A replica that takes one
         // first starts a round (or stops) and holds what follows; one that
@@ -9758,6 +10060,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             watch_link.emplace(db, this);
             refresh_origins();
         }
+        keep_size_checks();
         if (config.on_flush) {
             flush_link.emplace(db, this, config.on_log);
         }
@@ -9912,6 +10215,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         Changeset                 patchset;
         std::vector<TableDeletes> deletes;
         std::size_t               built_bytes = 0;
+        /// Rows the diff left out because no message carries them.
+        std::uint64_t             withheld = 0;
         std::exception_ptr        error;
 
         Seq master_seq() { return self.seq; }
@@ -10094,7 +10399,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     if (!self.pg->tracks(e.table)) return Build::untracked;
                 }
                 deletes.clear();
-                self.pg->build_diff(msg, patchset, deletes);
+                withheld = self.pg->build_diff(msg, patchset, deletes);
                 built_bytes = patchset.size();
                 return Build::complete;
             }
@@ -10279,6 +10584,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     // out, logged and counted, so the rest converge and the
                     // link goes on.
                     ++self.rows_too_large;
+                    ++withheld;
                     SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
                                 "row {} of table '{}' is {} bytes as a patchset, larger "
                                 "than one message carries ({} bytes): it is not sent",
@@ -10375,7 +10681,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             if constexpr (std::is_same_v<T, HelloMsg>) {
                 in.version = m.protocol_version;
                 in.version_supported = pg
-                    ? m.protocol_version == kPostgresProtocolVersion
+                    ? postgres_protocol_supported(m.protocol_version)
                     : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
                 in.trusted = trusts(m.last_seq);
@@ -10383,7 +10689,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             } else if constexpr (std::is_same_v<T, BucketHashesMsg>) {
                 in.version = m.protocol_version;
                 in.version_supported = pg
-                    ? m.protocol_version == kPostgresProtocolVersion
+                    ? postgres_protocol_supported(m.protocol_version)
                     : protocol_supported(m.protocol_version);
                 in.last_seq = m.last_seq;
                 in.trusted = trusts(m.last_seq);
@@ -10445,7 +10751,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         if (auto slot = rounds.find(id); slot != rounds.end()) held = slot->second;
         const auto was = held ? held->state : S::Idle;
         const auto vars = held ? held->vars : machine::MasterVars{};
-        Fx fx{*this, msg, held, 0, {}, {}, {}, {}, 0, {}};
+        Fx fx{*this, msg, held, 0, {}, {}, {}, {}, 0, 0, {}};
         auto step = machine::master_step_traced(was, vars, event, in, fx);
 
         std::vector<OutMessage> out;
@@ -10462,8 +10768,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 answer(ErrorMsg{ErrorCode::ProtocolError,
                     "unsupported protocol version: " +
                     std::to_string(in.version) + " (this side speaks " +
-                    (pg ? std::to_string(kPostgresProtocolVersion)
-                        : std::to_string(kBaseProtocolVersion) + " and " +
+                    (pg ? std::to_string(kPostgresBaseProtocolVersion) + " and " +
+                              std::to_string(kPostgresProtocolVersion)
+                        : std::to_string(kBaseProtocolVersion) + ", " +
+                          std::to_string(kPartialDiffProtocolVersion) + " and " +
                           std::to_string(kProtocolVersion)) + ")"});
                 break;
             case K::reply_schema_mismatch: {
@@ -10490,7 +10798,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     "Adopt, or an on_schema_mismatch callback"),
                     fx.my_sv,
                     pg ? std::string()
-                    : version >= kProtocolVersion
+                    : version >= kPartialDiffProtocolVersion
                         ? detail::get_adoptable_schema_sql(db, filter())
                         : detail::get_schema_sql(db, filter())});
                 break;
@@ -10557,16 +10865,15 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             case K::send_need_buckets:
                 answer(std::move(fx.need));
                 break;
-            case K::send_diff: {
-                DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes)};
-                diff.scoped = held->through_view;
-                answer(std::move(diff));
-                break;
-            }
+            case K::send_diff:
             case K::send_partial_diff: {
-                DiffReadyMsg diff{seq, std::move(fx.patchset),
-                                  std::move(fx.deletes), true};
+                DiffReadyMsg diff{seq, std::move(fx.patchset), std::move(fx.deletes),
+                                  cmd.kind == K::send_partial_diff};
                 diff.scoped = held->through_view;
+                // An older replica cannot read the count; it is told
+                // nothing, as before, and the master's log and
+                // rows_too_large() are the only signal.
+                if (protocol_takes_parts(held->vars.version)) diff.withheld = fx.withheld;
                 answer(std::move(diff));
                 break;
             }
@@ -10774,10 +11081,21 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         auto [event, in] = classify(msg);
         if (through_view) in.trusted = false;
-        if ((event == machine::MasterEvent::recv_hello ||
-             event == machine::MasterEvent::recv_bucket_hashes) &&
-            in.version < kProtocolVersion) {
-            served_base_version = true;
+        if (event == machine::MasterEvent::recv_hello ||
+            event == machine::MasterEvent::recv_bucket_hashes) {
+            if (in.version < kPartialDiffProtocolVersion) served_base_version = true;
+            // From now on a changeset too large for one message goes as
+            // consecutive sequence numbers, which this replica can take
+            // (withhold_parts).
+            if (in.version_supported && !protocol_takes_parts(in.version) &&
+                !served_partless) {
+                served_partless = true;
+                SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                            "a replica at protocol version {} takes no changeset in parts: "
+                            "a changeset larger than one message goes from now on as "
+                            "consecutive sequence numbers, applied one by one",
+                            in.version);
+            }
         }
         // A replica that vanishes mid-round leaves its round behind. Before
         // another can open, the oldest is dropped.
@@ -16808,6 +17126,11 @@ struct Replica::Impl {
     /// The parts of one changeset gathered so far (ChangesetMsg::parts).
     /// Nothing of them is applied until the last arrives.
     std::vector<ChangesetMsg> parts_held;
+    std::size_t parts_held_bytes = 0;
+    void drop_parts() {
+        parts_held.clear();
+        parts_held_bytes = 0;
+    }
 
     /// A call that reads or writes replicated rows runs only between
     /// transactions, as on a Master ("Threads" in sqlpipe.h). Inside one,
@@ -16901,8 +17224,9 @@ struct Replica::Impl {
         : db(nullptr), config(cfg) {
         pg = std::make_unique<PgReplicaState>(conn, std::move(cfg));
         config = pg->config;
-        // The one version this engine speaks. Being below
-        // kProtocolVersion, it also means no round ids and no fallback.
+        // This engine's newest version: round ids, parts and withheld
+        // rows. A master that refuses it is offered
+        // kPostgresBaseProtocolVersion (machines/replica.yaml, fallback).
         vars.wire_version = kPostgresProtocolVersion;
         dispatch(machine::ReplicaEvent::start, {}, nullptr);
     }
@@ -16954,6 +17278,10 @@ struct Replica::Impl {
     /// Where the database records that a partial diff moved the rows
     /// without the sequence (machines/replica.yaml, `dirty`).
     std::string dirty_key() const { return config.seq_key + "_dirty"; }
+    /// Where the last complete diff's DiffReadyMsg::withheld is stored.
+    std::string withheld_key() const { return config.seq_key + "_withheld"; }
+    /// Replica::rows_withheld, once read or set.
+    std::optional<std::uint64_t> withheld;
     /// Where the database keeps the schema as this replica last saw it.
     std::string schema_key() const { return config.seq_key + "_schema"; }
 
@@ -18453,7 +18781,10 @@ struct Replica::Impl {
         // own tables that disagree did so before it, and are no reason to
         // refuse the master's rows, still less to clear them (Gemini
         // review, 2026-12-14).
-        if (fk_was_on && !m.partial && !m.scoped && !step.rows) {
+        // Nor one the master left rows out of (DiffReadyMsg::withheld): a
+        // row it holds may be the parent of one sent, and refusing would
+        // clear this replica and meet the same diff again.
+        if (fk_was_on && !m.partial && !m.scoped && !step.rows && m.withheld == 0) {
             const auto replicated = tracked_set();
             auto broken = detail::foreign_key_violation(db, [&](const auto& v) {
                 return replicated.contains(v.child) || replicated.contains(v.parent);
@@ -18471,6 +18802,9 @@ struct Replica::Impl {
         // that the rows no longer correspond to it.
         if (!m.partial) detail::write_seq(db, m.seq, config.seq_key);
         detail::write_seq(db, m.partial ? 1 : 0, dirty_key());
+        if (!m.partial && !share) {
+            detail::write_seq(db, static_cast<Seq>(m.withheld), withheld_key());
+        }
         detail::exec(db, "COMMIT");
         committed = true;
         if (fk_was_on) {
@@ -18639,14 +18973,26 @@ struct Replica::Impl {
             const auto& m = std::get<DiffReadyMsg>(*msg);
             self.report(DiffPhase::ApplyingPatchset, {},
                         0, static_cast<std::int64_t>(m.deletes.size()) + 1);
-            if (self.pg) {
-                return guarded<machine::ReplicaApplyDiffOutcome>(
-                    [&] { self.pg->check_diff(m); },
-                    [&] { return self.pg->apply_diff(m); });
+            const auto outcome = self.pg
+                ? guarded<machine::ReplicaApplyDiffOutcome>(
+                      [&] { self.pg->check_diff(m); },
+                      [&] { return self.pg->apply_diff(m); })
+                : guarded<machine::ReplicaApplyDiffOutcome>(
+                      [&] { self.check_diff_tables(m); self.refresh_origins(); },
+                      [&] { return self.apply_diff_rows(m); });
+            if (outcome == machine::ReplicaApplyDiffOutcome::ok) {
+                // Stored with the rows (apply_diff_rows, PgReplicaState::
+                // apply_diff); kept here for rows_withheld().
+                self.withheld = m.withheld;
+                if (m.withheld != 0) {
+                    SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
+                                "the master left {} row(s) out of the diff because no "
+                                "message carries them: this replica holds every other "
+                                "row, and no foreign key was checked for this diff",
+                                m.withheld);
+                }
             }
-            return guarded<machine::ReplicaApplyDiffOutcome>(
-                [&] { self.check_diff_tables(m); self.refresh_origins(); },
-                [&] { return self.apply_diff_rows(m); });
+            return outcome;
         }
 
         machine::ReplicaApplyPartialDiffOutcome apply_partial_diff() {
@@ -18815,10 +19161,10 @@ struct Replica::Impl {
         BucketHashesMsg msg{
             std::move(buckets), machine::replica_claimed_seq(v),
             v.wire_version, sv, v.round, {}};
-        if (scope && v.wire_version < kProtocolVersion) {
+        if (scope && v.wire_version < kPartialDiffProtocolVersion) {
             throw Error(ErrorCode::InvalidState,
                         "a scope needs protocol version " +
-                        std::to_string(kProtocolVersion) +
+                        std::to_string(kPartialDiffProtocolVersion) +
                         "; this session runs at " +
                         std::to_string(v.wire_version));
         }
@@ -18826,7 +19172,7 @@ struct Replica::Impl {
         // master serving this replica through a MasterView sends only it.
         // An older session relies on the master holding only that origin;
         // anything else it sends is refused by check_origins.
-        if (v.wire_version >= kProtocolVersion) msg.scope = wire_scope();
+        if (v.wire_version >= kPartialDiffProtocolVersion) msg.scope = wire_scope();
         if (config.origin) {
             own_rows_left_out = config.origin->kind != Origin::Kind::ExceptGranted ||
                                 (msg.scope && excepted_origin);
@@ -18932,9 +19278,9 @@ struct Replica::Impl {
                 in.schema_mismatch = m.code == ErrorCode::SchemaMismatch;
                 in.resync_needed = m.code == ErrorCode::ResyncNeeded;
                 // A master that predates this build's version refuses the
-                // offer by name (T115). The Postgres engine speaks one
-                // version and has nothing to fall back to.
-                in.version_refusal = !pg &&
+                // offer by name (T115), on either engine: a Postgres
+                // replica refused at 11 offers 8.
+                in.version_refusal =
                     m.code == ErrorCode::ProtocolError &&
                     m.detail.starts_with("unsupported protocol version");
                 return E::recv_error;
@@ -18965,6 +19311,7 @@ struct Replica::Impl {
         state = step.next;
         vars = step.vars;
         last_transition = step.transition;
+        if (state == Replica::State::Error) drop_parts();
 
         HandleResult out;
         out.changes = std::move(fx.events);
@@ -18973,11 +19320,15 @@ struct Replica::Impl {
         for (const auto& cmd : step.cmds) {
             switch (cmd.kind) {
             case K::send_hello:
+                // A handshake or a round starts over from the master's
+                // rows: no part gathered before it is applied after it.
+                drop_parts();
                 out.messages.push_back(tagged(Message{HelloMsg{
                     step.vars.wire_version, fingerprint(), {},
                     machine::replica_claimed_seq(step.vars)}}));
                 break;
             case K::send_bucket_hashes:
+                drop_parts();
                 out.messages.push_back(bucket_hashes_msg(step.vars));
                 break;
             case K::send_row_hashes:
@@ -19035,6 +19386,7 @@ struct Replica::Impl {
                 shed = 0;
                 break;
             case K::drop_held:
+                drop_parts();
                 held.clear();
                 shed = 0;
                 held_full_logged = false;
@@ -19148,16 +19500,32 @@ struct Replica::Impl {
     std::optional<ChangesetMsg> gather_part(const ChangesetMsg& m, bool& broken) {
         if (m.part == 0) {
             parts_held.clear();
+            parts_held_bytes = 0;
         } else if (parts_held.empty() || parts_held.back().seq != m.seq ||
                    parts_held.size() != m.part || parts_held.front().parts != m.parts ||
                    parts_held.front().scoped != m.scoped) {
             SQLPIPE_LOG(config.on_log, LogLevel::Info,
                         "part {} of {} of changeset seq={} came without the parts before "
                         "it; none of it is applied, converging", m.part + 1, m.parts, m.seq);
-            parts_held.clear();
+            drop_parts();
             broken = true;
             return std::nullopt;
         }
+        // Held in memory until the last arrives: bounded, whatever the
+        // sender claims. Past the bound the rows come by diff instead.
+        std::size_t bytes = m.data.size();
+        for (const auto& d : m.deletes) bytes += d.table.size() + d.rowids.size() * sizeof(std::int64_t);
+        if (m.parts > kMaxChangesetParts ||
+            parts_held_bytes + bytes > kMaxGatheredChangesetBytes) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "changeset seq={} in {} parts is larger than a replica gathers "
+                        "({} parts, {} bytes): none of it is applied, converging",
+                        m.seq, m.parts, kMaxChangesetParts, kMaxGatheredChangesetBytes);
+            drop_parts();
+            broken = true;
+            return std::nullopt;
+        }
+        parts_held_bytes += bytes;
         parts_held.push_back(m);
         if (parts_held.size() < m.parts) return std::nullopt;
         ChangesetMsg whole{m.seq, {}, m.scoped, {}};
@@ -19166,7 +19534,7 @@ struct Replica::Impl {
             data.push_back(std::move(part.data));
             for (auto& d : part.deletes) whole.deletes.push_back(std::move(d));
         }
-        parts_held.clear();
+        drop_parts();
         whole.data = pg ? pg->join(data) : detail::combine_patchsets(data);
         SQLPIPE_LOG(config.on_log, LogLevel::Debug,
                     "changeset seq={} gathered from {} parts ({} bytes)", whole.seq, m.parts,
@@ -19244,7 +19612,7 @@ std::vector<OutMessage> Replica::look_at_schema() {
 OutMessage Replica::hello() const {
     detail::ConnectionLock lock(impl_->db);
     impl_->refuse_open_transaction("hello");
-    impl_->parts_held.clear();
+    impl_->drop_parts();
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_hello, {}, nullptr)
         .messages.front();
@@ -19255,7 +19623,7 @@ std::vector<OutMessage> Replica::converge() {
     // the master's NeedBuckets response. Can be called in any state.
     detail::ConnectionLock lock(impl_->db);
     impl_->refuse_open_transaction("converge");
-    impl_->parts_held.clear();
+    impl_->drop_parts();
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
         .messages;
@@ -19370,6 +19738,10 @@ void Replica::begin_prediction() {
         throw Error(ErrorCode::InvalidState,
                     "prediction queue not empty; call end_prediction first");
     }
+    // A savepoint inside the caller's transaction would be released by the
+    // caller's COMMIT, and the prediction committed with it while this
+    // replica still took it for a draft.
+    impl_->refuse_open_transaction("begin_prediction");
     detail::exec(impl_->db, "SAVEPOINT _sqlpipe_prediction");
     impl_->prediction = PS::Drafting;
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug, "prediction begun");
@@ -19439,7 +19811,7 @@ bool Replica::queues_while_predicting() const noexcept {
 void Replica::reset() {
     detail::ConnectionLock lock(impl_->db);
     impl_->observed_remote_seq.reset();
-    impl_->parts_held.clear();
+    impl_->drop_parts();
 #ifdef SQLPIPE_HAVE_POSTGRES
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
@@ -19494,6 +19866,20 @@ const std::optional<Scope>& Replica::scope() const { return impl_->scope; }
 
 Seq Replica::current_seq() const noexcept {
     return impl_->vars.seq;
+}
+
+std::uint64_t Replica::rows_withheld() const noexcept {
+    auto& i = *impl_;
+    try {
+        detail::ConnectionLock lock(i.db);
+        if (!i.withheld) {
+            i.withheld = i.pg ? i.pg->read_withheld()
+                              : static_cast<std::uint64_t>(detail::read_seq(i.db, i.withheld_key()));
+        }
+        return *i.withheld;
+    } catch (...) {
+        return 0;  // no meta table yet: no diff has been applied
+    }
 }
 
 std::optional<Seq> Replica::observed_remote_seq() const {
@@ -20090,6 +20476,7 @@ PeerHandleResult Peer::handle_message(const PeerMessage& msg) {
 
 void Peer::reset() {
     detail::ConnectionLock lock(impl_->db);
+    peer_refuse_open_transaction(impl_->db, "reset");
     impl_->dispatch(machine::PeerEvent::call_reset, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "peer reset to Init");
 }

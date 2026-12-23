@@ -294,6 +294,9 @@ uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v);
 sqlpipe_error sqlpipe_replica_reset(sqlpipe_replica* r);
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r);
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r);
+// Rows the master holds that this replica does not, because no message
+// carries one of them, as of the last complete diff (Replica::rows_withheld).
+uint64_t sqlpipe_replica_rows_withheld(sqlpipe_replica* r);
 sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out);
 
 // Prediction (optimistic local truth on Replica). See agents guide.

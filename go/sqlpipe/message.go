@@ -43,9 +43,13 @@ type ChangesetMsg struct {
 	Scoped  bool
 	Deletes []TableDeletes
 	// A changeset larger than one message carries goes as Parts messages
-	// under one Seq, Part 0 to Parts-1, in order; Parts is 0 or 1 for a
-	// whole one. The replica applies them together, in one transaction,
-	// once it has every part (ChangesetMsg::parts in sqlpipe.h).
+	// under one Seq, Part 0 to Parts-1, in order. A whole changeset has
+	// Parts 0 (Go's zero value) or 1 (what C++ uses): both mean one
+	// message, and neither is put on the wire. The replica applies the
+	// parts together, in one transaction, once it has every part
+	// (ChangesetMsg::parts in sqlpipe.h). Parts go only to a replica at
+	// a version that takes them; a master that has served an older one
+	// sends each part as a changeset of its own, under consecutive Seqs.
 	Part  uint32
 	Parts uint32
 }
@@ -156,6 +160,12 @@ type DiffReadyMsg struct {
 	// Scoped is true when the diff was computed against a scope: the
 	// replica holds part of the database and skips its foreign-key check.
 	Scoped bool
+	// Withheld counts rows the master holds that this diff leaves out
+	// because no message carries one of them (Master.RowsTooLarge). Sent
+	// only at a version that takes parts. A replica applying a complete
+	// diff with rows withheld checks no foreign key for it and reports the
+	// count (Replica.RowsWithheld).
+	Withheld uint64
 }
 
 func (DiffReadyMsg) messageTag() MessageTag { return TagDiffReady }

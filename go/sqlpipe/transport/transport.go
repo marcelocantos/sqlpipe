@@ -103,7 +103,10 @@ func (l *Link) reConvergeInterval() time.Duration {
 
 // send routes an OutMessage to the appropriate channel by delivery hint.
 func (l *Link) send(ctx context.Context, om sqlpipe.OutMessage) error {
-	wire := sqlpipe.Serialize(om.Msg)
+	wire, err := sqlpipe.SerializeChecked(om.Msg)
+	if err != nil {
+		return err
+	}
 	if om.Delivery == sqlpipe.DeliveryBestEffort {
 		return l.t.SendDatagram(wire)
 	}

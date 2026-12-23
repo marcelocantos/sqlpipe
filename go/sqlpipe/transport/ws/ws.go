@@ -323,7 +323,11 @@ func (s *Server) Replicas() int {
 
 func sendAll(ctx context.Context, conn *Conn, msgs []sqlpipe.OutMessage) error {
 	for _, om := range msgs {
-		if err := conn.Send(ctx, sqlpipe.Serialize(om.Msg)); err != nil {
+		wire, err := sqlpipe.SerializeChecked(om.Msg)
+		if err != nil {
+			return err
+		}
+		if err := conn.Send(ctx, wire); err != nil {
 			return err
 		}
 	}

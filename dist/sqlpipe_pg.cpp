@@ -224,10 +224,40 @@ void pg_ensure_catalog(PGconn* c) {
         "pk bigint NOT NULL,"
         "old_row jsonb,"
         "new_row jsonb)");
+    // A row too large for any message, as an insert in this engine's
+    // changeset (encode_pg_ops), is refused at the write, by any
+    // connection: the application sees the error, and no replica is left
+    // without a row it can never get. The bound first, from the row's JSON
+    // text, which is never shorter than the values (a number is short in
+    // JSON and nine bytes here: at most 16 bytes a column, for 1600
+    // columns); only a row near the limit is measured as encode_pg_ops
+    // would write it.
+    const auto limit = std::to_string(kMaxChangesetBytes);
     pg_exec(c,
         "CREATE OR REPLACE FUNCTION sqlpipe.outbox_trig() RETURNS trigger AS $$\n"
-        "DECLARE pk bigint;\n"
+        "DECLARE pk bigint; j jsonb; n bigint; k text; t regtype; s text;\n"
         "BEGIN\n"
+        "  IF TG_OP <> 'DELETE' THEN\n"
+        "    j := to_jsonb(NEW);\n"
+        "    IF octet_length(j::text) + 25600 + 64 + octet_length(TG_TABLE_NAME) > " + limit + " THEN\n"
+        "      n := 22 + octet_length(TG_TABLE_NAME);\n"
+        "      FOR k, t IN SELECT a.attname, a.atttypid::regtype FROM pg_attribute a\n"
+        "          WHERE a.attrelid = TG_RELID AND a.attnum > 0 AND NOT a.attisdropped LOOP\n"
+        "        s := j ->> k;\n"
+        "        n := n + 4 + octet_length(k) + CASE\n"
+        "          WHEN s IS NULL THEN 1\n"
+        "          WHEN t IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype,\n"
+        "                     'float4'::regtype, 'float8'::regtype, 'bool'::regtype) THEN 9\n"
+        "          WHEN t = 'bytea'::regtype THEN 5 + (octet_length(s) - 2) / 2\n"
+        "          ELSE 5 + octet_length(s) END;\n"
+        "      END LOOP;\n"
+        "      IF n > " + limit + " THEN\n"
+        "        RAISE EXCEPTION 'sqlpipe: a row of table % is % bytes, more than one message "
+        "carries (" + limit + " bytes): it could never be replicated, so it is not written',\n"
+        "          TG_TABLE_NAME, n USING ERRCODE = 'program_limit_exceeded';\n"
+        "      END IF;\n"
+        "    END IF;\n"
+        "  END IF;\n"
         "  IF TG_OP = 'DELETE' THEN\n"
         "    pk := (to_jsonb(OLD) ->> TG_ARGV[0])::bigint;\n"
         "    INSERT INTO sqlpipe.outbox(table_name, op, pk, old_row, new_row)\n"
@@ -834,7 +864,7 @@ struct PgMasterState {
                 too_big(op.table,
                         op.op == OpType::Insert ? SQLITE_INSERT
                         : op.op == OpType::Delete ? SQLITE_DELETE : SQLITE_UPDATE,
-                        size);
+                        size + kHeader);
                 continue;
             }
             if (!part.empty() && kHeader + bytes + size > limit) {
@@ -851,9 +881,11 @@ struct PgMasterState {
 
     /// The diff for the ranges the replica hashed: rows to insert or
     /// replace, and rowids to delete. A row too large for one message is
-    /// left out, logged and counted, so the rest still go.
-    void build_diff(const RowHashesMsg& msg, Changeset& patchset,
-                    std::vector<TableDeletes>& deletes) {
+    /// left out, logged and counted, so the rest still go. Returns how
+    /// many were left out (DiffReadyMsg::withheld).
+    std::uint64_t build_diff(const RowHashesMsg& msg, Changeset& patchset,
+                             std::vector<TableDeletes>& deletes) {
+        std::uint64_t withheld = 0;
         std::vector<PgOp> upserts;
         for (const auto& e : msg.entries) {
             auto* tbl = find_table(tables, e.table);
@@ -879,6 +911,7 @@ struct PgMasterState {
                     if (const auto size = encode_pg_ops({op}).size();
                             size > kMaxChangesetBytes) {
                         ++rows_too_large;
+                        ++withheld;
                         SQLPIPE_LOG(config.on_log, LogLevel::Error,
                                     "row {} of table '{}' is {} bytes, larger than one "
                                     "message carries ({} bytes): it is not sent",
@@ -895,6 +928,7 @@ struct PgMasterState {
                 deletes.push_back({e.table, std::move(del)});
         }
         patchset = encode_pg_ops(upserts);
+        return withheld;
     }
 };
 
@@ -924,6 +958,11 @@ struct PgReplicaState {
     }
 
     Seq read_seq() { return pg_read_seq(pg, config.seq_key); }
+    /// Where the last complete diff's DiffReadyMsg::withheld is stored.
+    std::string withheld_key() const { return config.seq_key + "_withheld"; }
+    std::uint64_t read_withheld() {
+        return static_cast<std::uint64_t>(pg_read_seq(pg, withheld_key()));
+    }
 
     std::set<std::string> tracked() const {
         std::set<std::string> names;
@@ -1066,7 +1105,10 @@ struct PgReplicaState {
                                               " refused: " + e.what());
                 }
             }
-            if (!m.partial) pg_write_seq(pg, m.seq, config.seq_key);
+            if (!m.partial) {
+                pg_write_seq(pg, m.seq, config.seq_key);
+                pg_write_seq(pg, static_cast<Seq>(m.withheld), withheld_key());
+            }
             pg_exec(pg, "COMMIT");
         } catch (...) {
             try { pg_exec(pg, "ROLLBACK"); } catch (...) {}

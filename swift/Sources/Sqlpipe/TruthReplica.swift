@@ -70,6 +70,12 @@ public final class TruthReplica: @unchecked Sendable {
     /// Raw sqlite3* for advanced use (schema migrate, etc.).
     public var sqliteHandle: OpaquePointer? { db }
 
+    /// Rows the master holds that this replica does not, because no message
+    /// carries one of them, as of the last complete diff
+    /// (Replica::rows_withheld). While it is not zero the replica is Live but
+    /// incomplete; each such diff is logged as an error.
+    public var rowsWithheld: UInt64 { sqlpipe_replica_rows_withheld(replica) }
+
     public func beginPrediction() throws {
         guard let replica else { throw SqlpipeError.closed }
         let err = sqlpipe_replica_begin_prediction(replica)

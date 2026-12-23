@@ -314,9 +314,19 @@ inline constexpr std::size_t kMessageOverheadBytes = 1024 * 1024;
 /// short of it. One change larger than this (an insert, or an update's old
 /// and new values) is in no changeset: replicas are asked to converge and
 /// get the row by diff, and a row whose insert is larger than this is not
-/// sent at all (Master::rows_too_large). A value that large is stored as
-/// rows of pieces (docs/design/large-values.md).
+/// sent at all (Master::rows_too_large), and a Master refuses the write
+/// that would make one in a table it publishes (SQLITE_TOOBIG). A value that
+/// large is stored as rows of pieces (docs/design/large-values.md).
 inline constexpr std::size_t kMaxChangesetBytes = kMaxMessageSize - kMessageOverheadBytes;
+
+/// The most parts one changeset is sent in (ChangesetMsg::parts), and the
+/// most bytes of them a replica gathers before it applies them. A commit
+/// larger than either goes by diff instead: the Master asks replicas to
+/// converge rather than send it, and a replica sent more drops what it
+/// gathered and converges. Either way the rows arrive, in bounded rounds,
+/// though not as one transaction.
+inline constexpr std::uint32_t kMaxChangesetParts = 1024;
+inline constexpr std::size_t kMaxGatheredChangesetBytes = std::size_t{1} << 30;
 
 /// Maximum number of elements in a deserialized array (10 M).
 inline constexpr std::uint32_t kMaxArrayCount = 10'000'000;
@@ -854,21 +864,47 @@ BoundaryError guard(Body&& body) noexcept {
 namespace sqlpipe {
 
 /// Newest protocol version this build speaks on the SQLite engine.
-/// Version 9 adds partial diffs (DiffReadyMsg::partial).
-inline constexpr std::uint32_t kProtocolVersion         = 9;
+/// Version 9 adds round ids, scopes and partial diffs
+/// (DiffReadyMsg::partial). Version 10 adds the parts of one changeset
+/// (ChangesetMsg::parts) and a diff's count of withheld rows
+/// (DiffReadyMsg::withheld). Schema as rows (🎯T155.4) is to take 12.
+inline constexpr std::uint32_t kProtocolVersion            = 10;
+/// The first version with round ids, scopes and partial diffs.
+inline constexpr std::uint32_t kPartialDiffProtocolVersion = 9;
 /// Oldest SQLite-engine version this build still serves.
-inline constexpr std::uint32_t kBaseProtocolVersion     = 7;
-inline constexpr std::uint32_t kPostgresProtocolVersion = 8;
+inline constexpr std::uint32_t kBaseProtocolVersion        = 7;
+/// The Postgres engine's versions. They are numbers no SQLite-engine
+/// session uses, so neither engine accepts the other's replica. 11 adds
+/// parts and withheld rows, as 10 does on SQLite.
+inline constexpr std::uint32_t kPostgresProtocolVersion     = 11;
+inline constexpr std::uint32_t kPostgresBaseProtocolVersion = 8;
 
-/// Whether this build can run a SQLite-engine session at version `v`.
-/// The two endpoints run at the version the replica offers; a replica
-/// refused at kProtocolVersion offers kBaseProtocolVersion next. Version 8
-/// is the Postgres engine's and is never accepted here.
 /// Default MasterConfig::diff_chunk_bytes.
 inline constexpr std::size_t kDefaultDiffChunkBytes = 16u * 1024 * 1024;
 
+/// Whether this build can run a SQLite-engine session at version `v`.
+/// The two endpoints run at the version the replica offers; a replica
+/// refused offers the version before it (10, then 9, then
+/// kBaseProtocolVersion). The Postgres engine's versions are never
+/// accepted here.
 inline constexpr bool protocol_supported(std::uint32_t v) {
-    return v == kBaseProtocolVersion || v == kProtocolVersion;
+    return v == kBaseProtocolVersion || v == kPartialDiffProtocolVersion ||
+           v == kProtocolVersion;
+}
+
+/// Whether this build can run a Postgres-engine session at version `v`.
+/// A Postgres replica refused at 11 offers 8 next.
+inline constexpr bool postgres_protocol_supported(std::uint32_t v) {
+    return v == kPostgresBaseProtocolVersion || v == kPostgresProtocolVersion;
+}
+
+/// Whether a session at version `v` (either engine) takes a changeset in
+/// parts (ChangesetMsg::parts) and a diff's count of withheld rows. A
+/// master that has served a session that does not sends a changeset
+/// larger than one message as consecutive sequence numbers instead
+/// (Master::flush).
+inline constexpr bool protocol_takes_parts(std::uint32_t v) {
+    return v == kProtocolVersion || v == kPostgresProtocolVersion;
 }
 
 // ── Message types ───────────────────────────────────────────────────
@@ -1013,10 +1049,13 @@ struct ChangesetMsg {
     /// of them in one transaction, as the master committed them: no reader
     /// sees part of a commit, and foreign keys are checked once, at the
     /// end. A part that arrives out of order drops what was gathered, and
-    /// the missing sequence number makes the replica converge. A replica
-    /// that predates parts refuses such a message (ProtocolError); the
-    /// master never replays one from its changeset queue, so that replica
-    /// gets the rows by diff when it dials again.
+    /// the missing sequence number makes the replica converge. Parts go
+    /// only to replicas at a version that takes them
+    /// (protocol_takes_parts): a master that has served a replica at an
+    /// older version sends each part instead as a changeset of its own,
+    /// under consecutive sequence numbers, applied one by one. The master
+    /// never replays parts from its changeset queue; a replica that missed
+    /// them gets the rows by diff.
     std::uint32_t part = 0;
     std::uint32_t parts = 1;
 };
@@ -1117,6 +1156,14 @@ struct DiffReadyMsg {
     /// The diff was computed against a scope: the replica holds part of
     /// the database, so a row may refer to a parent it was not sent.
     bool                       scoped = false;
+    /// Rows the master holds that this diff leaves out because no message
+    /// carries one of them, even alone (Master::rows_too_large). Sent only
+    /// at a version that takes parts (protocol_takes_parts). A replica that
+    /// applies a complete diff with rows withheld holds every other row,
+    /// checks no foreign key for that diff (a withheld row may be the
+    /// parent of one it holds), logs at Error and reports the count
+    /// (Replica::rows_withheld) until a complete diff withholds none.
+    std::uint64_t              withheld = 0;
 };
 
 using Message = std::variant<
@@ -1901,6 +1948,16 @@ public:
     void reset();
 
     Seq current_seq() const noexcept;
+
+    /// Rows the master holds that this replica does not, because no
+    /// message carries one of them (DiffReadyMsg::withheld, Master::
+    /// rows_too_large), as of the last complete diff, which stores it with
+    /// the rows. Zero when this replica holds everything the master
+    /// publishes to it. While it is not zero the replica is Live but
+    /// incomplete, and its foreign keys may name a parent it lacks; each
+    /// such diff is logged at Error. A master too old to say counts as
+    /// zero.
+    std::uint64_t rows_withheld() const noexcept;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;
