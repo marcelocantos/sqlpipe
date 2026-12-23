@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	sqlpipe "github.com/marcelocantos/sqlpipe/go/sqlpipe"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws"
 )
@@ -361,4 +363,198 @@ func TestViewScopesEachConnection(t *testing.T) {
 	if n := nobody.rows(); n != 0 {
 		t.Errorf("an unknown tenant holds %d rows", n)
 	}
+}
+
+// throttledConn paces what is read from it to rate bytes a second, as a
+// slow downstream link would. Once stopped it reads nothing at all.
+type throttledConn struct {
+	net.Conn
+	rate    int
+	stopped *atomic.Bool
+}
+
+func (c *throttledConn) Read(p []byte) (int, error) {
+	if c.stopped.Load() {
+		select {} // a peer that has stopped reading
+	}
+	if len(p) > 16<<10 {
+		p = p[:16<<10]
+	}
+	n, err := c.Conn.Read(p)
+	time.Sleep(time.Duration(float64(n) / float64(c.rate) * float64(time.Second)))
+	return n, err
+}
+
+// sendOverLink serves one connection that sends msg, and dials it through
+// a throttledConn. It returns the server side's Send error and, unless the
+// reader stops, the message as the client received it.
+func sendOverLink(t *testing.T, msg []byte, rate int, stop bool) (error, []byte) {
+	t.Helper()
+	sent := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			sent <- err
+			return
+		}
+		conn := ws.NewConn(c)
+		defer conn.Close()
+		sent <- conn.Send(r.Context(), msg)
+		// Hold the connection until the client has read.
+		conn.Recv(r.Context())
+	}))
+	defer srv.Close()
+	dialer := &net.Dialer{}
+	stopped := &atomic.Bool{}
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				tc.SetReadBuffer(64 << 10) // keep the kernel from soaking it all up
+			}
+			return &throttledConn{Conn: c, rate: rate, stopped: stopped}, nil
+		},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"),
+		&websocket.DialOptions{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := ws.NewConn(c)
+	defer conn.Close()
+	if stop {
+		stopped.Store(true)
+		select {
+		case err := <-sent:
+			return err, nil
+		case <-ctx.Done():
+			t.Fatal("Send to a peer that stopped reading never gave up")
+		}
+	}
+	got, err := conn.Recv(ctx)
+	if err != nil {
+		t.Fatalf("receiving: %v", err)
+	}
+	return <-sent, got
+}
+
+// A message that takes far longer than the stall timeout to cross a slow
+// link still arrives, because it keeps moving. Before, the transport gave
+// every message 10 s whatever its size, so a 32 MB changeset at 2 MB/s
+// was cut off and sent again for ever.
+func TestSlowLinkCarriesALargeMessage(t *testing.T) {
+	defer ws.SetStallTimeout(time.Second)()
+	msg := make([]byte, 6<<20)
+	for i := range msg {
+		msg[i] = byte(i * 7)
+	}
+	start := time.Now()
+	// 3 s at 2 MiB/s; a frame takes 32 ms, far inside the stall timeout.
+	err, got := sendOverLink(t, msg, 2<<20, false)
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if string(got) != string(msg) {
+		t.Fatalf("received %d bytes, want the %d sent", len(got), len(msg))
+	}
+	if took := time.Since(start); took < 2*time.Second {
+		t.Fatalf("took %v: the link was not slow, so this proves nothing", took)
+	}
+}
+
+// A peer that stops reading is given up on once nothing has moved for the
+// stall timeout, so it cannot hold a Server's lock for good.
+func TestStoppedReaderIsDropped(t *testing.T) {
+	defer ws.SetStallTimeout(time.Second)()
+	start := time.Now()
+	err, _ := sendOverLink(t, make([]byte, 48<<20), 1<<20, true)
+	if err == nil {
+		t.Fatal("Send to a peer that stopped reading succeeded")
+	}
+	if !strings.Contains(err.Error(), "no progress") {
+		t.Fatalf("error %q does not say why", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("gave up after %v", took)
+	}
+}
+
+// A replica at protocol version 9 dials beside one at 10, and the master
+// commits more than one message carries. The server gives each connection
+// the share for its version (sqlpipe.ShareForVersion): the replica at 10
+// takes the parts and applies them as one; the one at 9, which predates
+// parts, is never sent one, and is asked to converge instead.
+func TestEachConnectionGetsTheShareForItsVersion(t *testing.T) {
+	f := newFixture(t, nil)
+	newer := startReplica(t, f.url)
+	eventually(t, "the replica at 10", func() bool { return f.server.Replicas() == 1 })
+
+	ctx := context.Background()
+	raw, _, err := websocket.Dial(ctx, f.url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := ws.NewConn(raw)
+	defer older.Close()
+	sv, err := f.server.Master.SchemaVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := older.Send(ctx, sqlpipe.Serialize(sqlpipe.HelloMsg{
+		ProtocolVersion: sqlpipe.PartialDiffProtocolVersion, SchemaVersion: sv, LastSeq: -1,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	data, err := older.Recv(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := sqlpipe.Deserialize(data); err != nil {
+		t.Fatal(err)
+	} else if _, ok := msg.(sqlpipe.HelloMsg); !ok {
+		t.Fatalf("answer to hello: %+v", msg)
+	}
+	eventually(t, "both connected", func() bool { return f.server.Replicas() == 2 })
+
+	if err := f.masterDB.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		if err := f.masterDB.Exec("INSERT INTO t VALUES (?, hex(randomblob(?)))", i, 10<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.masterDB.Exec("COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	asked := false
+	for !asked {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		data, err := older.Recv(rctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := sqlpipe.Deserialize(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch m := msg.(type) {
+		case sqlpipe.ChangesetMsg:
+			if m.Parts > 1 {
+				t.Fatalf("the replica at 9 was sent part %d of %d", m.Part, m.Parts)
+			}
+		case sqlpipe.ErrorMsg:
+			asked = m.Code == sqlpipe.ErrResyncNeeded
+		}
+	}
+	eventually(t, "the replica at 10", func() bool { return newer.rows() == 4 })
 }

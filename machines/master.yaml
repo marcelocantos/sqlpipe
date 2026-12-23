@@ -18,7 +18,7 @@ states: [Idle, AwaitingRowHashes]
 initial: Idle
 
 constants:
-  current_version: {cpp: kProtocolVersion, tla: '9', desc: newest protocol version}
+  partial_version: {cpp: kPartialDiffProtocolVersion, tla: '9', desc: 'first protocol version with round ids and partial diffs'}
   base_version: {cpp: kBaseProtocolVersion, tla: '7', desc: oldest protocol version still spoken}
 
 vars:
@@ -220,7 +220,7 @@ transitions:
   - name: rows_bounded
     on: recv_row_hashes
     from: [AwaitingRowHashes]
-    guard: 'version >= current_version && chunking()'
+    guard: 'version >= partial_version && chunking()'
     effect: build_bounded_diff
     outcomes:
       complete:

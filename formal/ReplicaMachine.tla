@@ -9,7 +9,7 @@ EXTENDS Integers, Sequences
 ReplicaStates == {"Init", "Handshake", "DiffBuckets", "DiffRows", "Live", "Error"}
 ReplicaInitialState == "Init"
 
-ReplicaInitialVars == [seq |-> 0, round |-> 0, round_open |-> FALSE, wire_version |-> 9, dirty |-> FALSE, cleared |-> FALSE, unpaired |-> 0]
+ReplicaInitialVars == [seq |-> 0, round |-> 0, round_open |-> FALSE, wire_version |-> 10, dirty |-> FALSE, cleared |-> FALSE, unpaired |-> 0]
 
 \* Every input field at its zero value. The model fills in the ones an
 \* event defines with EXCEPT.
@@ -199,11 +199,11 @@ ReplicaStep(state, v, event, msg, fx) ==
             [] fx.resolve_schema = "unresolved" ->
                  [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_schema_mismatch", ran |-> <<"resolve_schema">>])
         ELSE
-        IF state \in {"Handshake"} /\ (msg.version_refusal /\ (v.wire_version /= 7)) THEN
-          [next |-> "Handshake", vars |-> [v EXCEPT !.wire_version = 7], cmds |-> <<"send_hello">>, transition |-> "error_version_refused_hello", ran |-> <<>>]
+        IF state \in {"Handshake"} /\ ((msg.version_refusal /\ (v.wire_version /= 7)) /\ (v.wire_version /= 8)) THEN
+          [next |-> "Handshake", vars |-> [v EXCEPT !.wire_version = ((IF (v.wire_version = 10) THEN 9 ELSE (IF (v.wire_version = 11) THEN 8 ELSE 7)))], cmds |-> <<"send_hello">>, transition |-> "error_version_refused_hello", ran |-> <<>>]
         ELSE
-        IF state \in {"DiffBuckets"} /\ (msg.version_refusal /\ (v.wire_version /= 7)) THEN
-          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.wire_version = 7, !.round = 0, !.round_open = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "error_version_refused_round", ran |-> <<>>]
+        IF state \in {"DiffBuckets"} /\ ((msg.version_refusal /\ (v.wire_version /= 7)) /\ (v.wire_version /= 8)) THEN
+          [next |-> "DiffBuckets", vars |-> [v EXCEPT !.wire_version = ((IF (v.wire_version = 10) THEN 9 ELSE (IF (v.wire_version = 11) THEN 8 ELSE 7))), !.round = (IF (((IF (v.wire_version = 10) THEN 9 ELSE (IF (v.wire_version = 11) THEN 8 ELSE 7))) >= 9) THEN fx.fresh_round ELSE 0), !.round_open = TRUE], cmds |-> <<"drop_held", "send_bucket_hashes">>, transition |-> "error_version_refused_round", ran |-> <<>>]
         ELSE
         [next |-> "Error", vars |-> v, cmds |-> <<>>, transition |-> "error_fatal", ran |-> <<>>]
     [] event = "recv_other" ->

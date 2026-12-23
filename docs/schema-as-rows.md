@@ -134,7 +134,7 @@ no sequence. For a database named `pad`:
 
 ```
 18 00 00 00   length            01            Hello
-0a 00 00 00   version 10        03 00 00 00 70 61 64   the name
+0c 00 00 00   version 12        03 00 00 00 70 61 64   the name
 00 00 00 00   no tables         ff ff ff ff ff ff ff ff   no sequence
 ```
 
@@ -166,15 +166,19 @@ error's text.
 **Who speaks 9.** Whoever speaks first today offers: the Replica, or the Peer
 that starts.
 
-- *Listening:* the first message decides. A Hello of version 10 or more is
-  answered with 10. Anything else, a bare BucketHashes included (v0.42.0's
-  transport opens with one), is served at 9.
+- *Listening:* the first message decides. A Hello of version 12 or more is
+  answered with 12. Anything else, a bare BucketHashes included (v0.42.0's
+  transport opens with one), is served as today (10, 9 or 7).
 - *Offering:* an Error other than `NameTaken` means the other end speaks 9.
   The link is closed, and the next one speaks 9 from its first byte. That is
   remembered in `_sqlpipe_peer.retry`, under the name the application has for
   the peer, and is **used up when that link opens**, so the one after offers
-  10 again. An application may make a new Peer for each connection. While the
+  12 again. An application may make a new Peer for each connection. While the
   other end is old, every second link is a refused offer. Upgrade hubs first.
+  (This was planned as protocol 10. Large values took 10 for the parts of a
+  changeset on SQLite and 11 on Postgres (docs/design/large-values.md), so
+  the refused link speaks the newest of 10, 9 and 7 the other end takes,
+  as a Replica already falls back today.)
 
 ## 3. One rule for histories, and the order of things
 
@@ -335,7 +339,7 @@ empty. The saved state must be tables the player owns and sends.
 
 ## 7. Build steps
 
-All wire changes are in step 4, one release, protocol 10. Every step runs the
+All wire changes are in step 4, one release, protocol 12. Every step runs the
 gate and moves its cases out of the prototype files into the suite. The
 acceptance of each step is in `bullseye.yaml` (T155.1 to T155.5).
 
@@ -397,7 +401,7 @@ acceptance of each step is in `bullseye.yaml` (T155.1 to T155.5).
    remade; scoped bucket caches still drop on any schema change.
 3. **System tables, parameters and `sqlpipe_param`, locally.** No wire change:
    the tables are written and can be queried, but do not travel.
-4. **Protocol 10. Breaks the wire.** Sections 1 to 3. Any other wire change
+4. **Protocol 12. Breaks the wire.** Sections 1 to 3. Any other wire change
    that is ready, such as text keys (branch `pipes`), ships with it. First
    extend `formal/Sync.tla`. *Deletes* protocol 7.
 5. **Delete protocol 9**, once every device is seen on 10.

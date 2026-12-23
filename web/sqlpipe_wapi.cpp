@@ -442,6 +442,11 @@ int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
 }
 
 EMSCRIPTEN_KEEPALIVE
+uint64_t sqlpipe_master_rows_too_large(sqlpipe_master* m) {
+    return SQLPIPE_NOTHROW(m->impl.rows_too_large());
+}
+
+EMSCRIPTEN_KEEPALIVE
 int sqlpipe_master_schema_version(sqlpipe_master* m, sqlpipe_buf* out, sqlpipe_error* err) {
     return guard(err, [&] {
         *out = to_buf(Buf(m->impl.schema_version()));

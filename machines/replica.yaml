@@ -32,8 +32,11 @@ states: [Init, Handshake, DiffBuckets, DiffRows, Live, Error]
 initial: Init
 
 constants:
-  current_version: {cpp: kProtocolVersion, tla: '9', desc: newest protocol version}
+  current_version: {cpp: kProtocolVersion, tla: '10', desc: newest protocol version}
+  partial_version: {cpp: kPartialDiffProtocolVersion, tla: '9', desc: 'first protocol version with round ids and partial diffs'}
   base_version: {cpp: kBaseProtocolVersion, tla: '7', desc: oldest protocol version still spoken}
+  pg_version: {cpp: kPostgresProtocolVersion, tla: '11', desc: newest Postgres-engine protocol version}
+  pg_base_version: {cpp: kPostgresBaseProtocolVersion, tla: '8', desc: oldest Postgres-engine protocol version still spoken}
 
 vars:
   seq:
@@ -56,11 +59,11 @@ vars:
   wire_version:
     type: u32
     initial: current_version
-    configured: [current_version, base_version, base_version + 1]
+    configured: [current_version, partial_version, base_version, pg_version, pg_base_version]
     desc: >-
       Protocol version this replica is offering. Starts at
-      ReplicaConfig::protocol_version and drops to base_version when a
-      master refuses it.
+      ReplicaConfig::protocol_version (or pg_version) and steps down
+      (`fallback()`) each time a master refuses it, to base_version.
   dirty:
     type: bool
     initial: 'false'
@@ -115,8 +118,15 @@ operators:
       finished. An answer with no id comes from a protocol-7 master and is
       taken as current.
   begin_round:
-    expr: 'wire_version >= current_version ? fresh_round() : 0'
+    expr: 'wire_version >= partial_version ? fresh_round() : 0'
     desc: A new id for every round, never 0. Protocol 7 has no round ids.
+  fallback:
+    expr: 'wire_version == current_version ? partial_version : (wire_version == pg_version ? pg_base_version : base_version)'
+    desc: >-
+      The version to offer when a master refuses this one: the one before
+      it on the same engine (10, 9, then 7 on SQLite; 11, then 8 on
+      Postgres). A master that refuses the last too is answered by
+      stopping.
 
 # Values the executor reads from the variables after a step. They are
 # decisions, so they are written here rather than in the executor.
@@ -713,20 +723,20 @@ transitions:
   - name: error_version_refused_hello
     on: recv_error
     from: [Handshake]
-    guard: 'msg.version_refusal && wire_version != base_version'
+    guard: 'msg.version_refusal && wire_version != base_version && wire_version != pg_base_version'
     to: Handshake
-    updates: {wire_version: base_version}
+    updates: {wire_version: 'fallback()'}
     emits: [send_hello]
-    log: {level: Info, text: master refused the offered protocol version; offering the base version}
+    log: {level: Info, text: master refused the offered protocol version; offering the one before it}
 
   - name: error_version_refused_round
     on: recv_error
     from: [DiffBuckets]
-    guard: 'msg.version_refusal && wire_version != base_version'
+    guard: 'msg.version_refusal && wire_version != base_version && wire_version != pg_base_version'
     to: DiffBuckets
-    updates: {wire_version: base_version, round: '0', round_open: 'true'}
+    updates: {wire_version: 'fallback()', round: 'fallback() >= partial_version ? fresh_round() : 0', round_open: 'true'}
     emits: [drop_held, send_bucket_hashes]
-    log: {level: Info, text: master refused the offered protocol version; offering the base version}
+    log: {level: Info, text: master refused the offered protocol version; offering the one before it}
 
   - name: error_fatal
     on: recv_error
@@ -779,7 +789,7 @@ properties:
 
   - name: open_round_has_an_id
     kind: invariant
-    expr: '!round_open || round != 0 || wire_version < current_version'
+    expr: '!round_open || round != 0 || wire_version < partial_version'
     desc: >-
       A round in progress at the current protocol version has an id, so
       answers to an earlier round can be told from its own.

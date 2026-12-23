@@ -132,6 +132,9 @@ typedef struct {
     void*                       flush_ctx;
     // The origin this database writes (MasterConfig::origin).
     sqlpipe_origin              origin;
+    // Largest patchset, in uncompressed bytes, built for one diff round
+    // (MasterConfig::diff_chunk_bytes). 0 = default (16 MiB).
+    uint64_t                    diff_chunk_bytes;
 } sqlpipe_master_config;
 
 typedef struct {
@@ -211,6 +214,10 @@ sqlpipe_error sqlpipe_master_exec(sqlpipe_master* m, const char* sql);
 
 int64_t sqlpipe_master_current_seq(sqlpipe_master* m);
 
+// How many times the master left a row out of a diff or a changeset because
+// no message can carry it (Master::rows_too_large).
+uint64_t sqlpipe_master_rows_too_large(sqlpipe_master* m);
+
 // The origin to write rows with (Master::origin): *has is 0 when none is
 // configured, or none has been granted yet.
 sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out);
@@ -284,9 +291,21 @@ sqlpipe_error sqlpipe_master_view_filter(
     sqlpipe_buf* out);
 uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v);
 
+// One session's share of a flush, for a replica at `protocol_version`
+// (sqlpipe::share_for_version; 0 while it is unknown). `flushed` and the
+// result have the form sqlpipe_master_flush returns. A transport that sends
+// one master's flush to several replicas calls it for each.
+sqlpipe_error sqlpipe_share_for_version(
+    const uint8_t* flushed, size_t flushed_len, uint32_t protocol_version,
+    sqlpipe_buf* out);
+
 sqlpipe_error sqlpipe_replica_reset(sqlpipe_replica* r);
 uint8_t sqlpipe_replica_state(sqlpipe_replica* r);
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r);
+// Rows the master holds that this replica does not, because no message
+// carries one of them, as of the last complete diff (Replica::rows_withheld).
+// Fails, and leaves *out alone, when the count cannot be read.
+sqlpipe_error sqlpipe_replica_rows_withheld(sqlpipe_replica* r, uint64_t* out);
 sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out);
 
 // Prediction (optimistic local truth on Replica). See agents guide.

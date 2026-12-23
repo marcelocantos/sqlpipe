@@ -463,11 +463,12 @@ MasterRestart ==
 \* The master receives a message. `rest` is the network without it (or
 \* with it, when the adversary duplicates).
 
+\* The replicas offer kProtocolVersion (10); a master serves the round at it.
 MasterBuckets(m, rest, base) ==
     LET id == m.round
         rd == m_rounds[id]
         need == (m.rows \ m_rows) \cup (m_rows \ m.rows)
-        input == [MasterNoInput EXCEPT !.version = 9, !.version_supported = TRUE,
+        input == [MasterNoInput EXCEPT !.version = 10, !.version_supported = TRUE,
                                        !.last_seq = m.seq, !.round = id,
                                        \* Not while the schema has moved since the
                                        \* last flush: the queue holds changesets

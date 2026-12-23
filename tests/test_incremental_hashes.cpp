@@ -260,24 +260,30 @@ TEST_CASE("incremental hashes: what the tracker cannot see drops the cache") {
             CHECK(scans() == base + 1);
         }
 
+        // Hashes of rows that may yet be rolled back would tell the master
+        // the replica holds rows it may never keep: converge() refuses
+        // inside a transaction ("Threads" in sqlpipe.h), reads nothing and
+        // keeps nothing, and works as ever once it ends.
         SUBCASE("a computation inside a transaction that is rolled back") {
             d.exec("BEGIN");
             d.exec("UPDATE t SET v = 'uncommitted' WHERE id = 20");
-            // Reads the uncommitted row, in full, and keeps nothing.
-            check_same(cached, plain);
-            CHECK(scans() == base + 1);
+            CHECK_THROWS_AS(cached.converge(), Error);
+            CHECK(scans() == base);
             d.exec("ROLLBACK");
             check_same(cached, plain);
-            CHECK(scans() == base + 1);
+            // Nothing was read under the transaction, so nothing need be
+            // read again.
+            CHECK(scans() == base);
         }
 
         SUBCASE("a computation inside a transaction that commits") {
             d.exec("BEGIN");
             d.exec("UPDATE t SET v = 'committed' WHERE id = 20");
-            check_same(cached, plain);
+            CHECK_THROWS_AS(cached.converge(), Error);
             d.exec("COMMIT");
             check_same(cached, plain);
-            CHECK(scans() == base + 1);
+            // A commit on this connection is one the tracker saw.
+            CHECK(scans() == base);
         }
 
         SUBCASE("a restart") {

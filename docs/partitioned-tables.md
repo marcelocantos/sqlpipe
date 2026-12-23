@@ -378,7 +378,7 @@ refused with that advice.
   enforcement refuses anything else. A partitioned replica, like any scoped
   one, is always answered by a diff round, never from its sequence or the
   changeset queue. This only matters when the master is a MasterView.
-- **Protocol 10 / 🎯T136:** not needed by any of this. T136 is related only
+- **Protocol 12 / 🎯T136:** not needed by any of this. T136 is related only
   in that the reserved `sqlpipe_` tables of section 8 must be in the table
   set of a channel that carries them, and T136 is the work that lets a filtered replica
   follow a master with more tables.
@@ -521,7 +521,7 @@ reverse path.
   must have a path to read.
 
 None of these is needed in Jevons, which has the reverse path. The
-recommendation is the convention, kept out of protocol 10.
+recommendation is the convention, kept out of protocol 12.
 
 ### Other metadata that could move onto reserved tables
 
@@ -539,8 +539,8 @@ arriving that way.
 | Channel claims (T151, in memory per connection) | **Yes, as observability**: `sqlpipe_channel(name, role, tables)` | Low. Lets a hub's topology be queried and replicated. The refusal itself stays local: it is about one connection. |
 | Peer table ownership (each side configured with what it owns) | **Yes**: the same claim facts, or partitioned Peer tables | Medium. Peer's split by whole tables becomes a special case of origins. |
 | Replica scope (`BucketHashesMsg.scope`, replica→master) | Only over a reverse path | The replica→master direction carries no rows. Over a Peer it could be a fact (`sqlpipe_scope`). Gains little over the field. |
-| Published table set (T136) | **Yes**: a channel belongs to a named schema, and each round names that schema's version | A wire change, in protocol 10. |
-| Schema definitions | **Yes**: one row per table, index and trigger, on the system channel | A wire change, in protocol 10. The rows' channel must still name the version it needs. |
+| Published table set (T136) | **Yes**: a channel belongs to a named schema, and each round names that schema's version | A wire change, in protocol 12. |
+| Schema definitions | **Yes**: one row per table, index and trigger, on the system channel | A wire change, in protocol 12. The rows' channel must still name the version it needs. |
 | Schema fingerprint | **Partly**: it stays on each round as the version its rows need, and covers one schema | Without it, rows for a newer layout are skipped in silence. |
 | Protocol version, sequence, bucket and row hashes | **No** | The version says how to read the system tables. The rest is the transport's own position, not facts. |
 

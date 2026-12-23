@@ -1307,12 +1307,13 @@ TEST_CASE("system channel: what a v0.42.0 peer makes of a side that has moved on
     talk(master, replica, replica.converge());
     CHECK(replica.state() == Replica::State::Live);
     CHECK(r.dump("items") == m.dump("items"));
-    // Offered a protocol it does not speak, it says so, as it does today
-    // when 9 meets 7, so the newer side can offer 9.
-    HelloMsg hello{10, master.schema_version(), {}, -1};
+    // Offered a protocol it does not speak (12, which schema as rows is to
+    // take), it says so, as it does today when 9 meets 7, so the newer side
+    // can offer the one before.
+    HelloMsg hello{12, master.schema_version(), {}, -1};
     auto answer = master.handle_message(wire(hello));
     REQUIRE(answer.size() == 1);
     auto* e = std::get_if<ErrorMsg>(&answer[0].msg);
     REQUIRE(e);
-    CHECK(e->detail.find("unsupported protocol version: 10") != std::string::npos);
+    CHECK(e->detail.find("unsupported protocol version: 12") != std::string::npos);
 }

@@ -260,6 +260,18 @@ func deserializeChangeset(r *reader) (ChangesetMsg, error) {
 		return ChangesetMsg{}, err
 	}
 	msg := ChangesetMsg{Seq: Seq(seq), Data: data}
+	if !r.atEnd() && r.data[r.pos] == changesetParts {
+		r.pos++
+		if msg.Part, err = r.readU32(); err != nil {
+			return ChangesetMsg{}, err
+		}
+		if msg.Parts, err = r.readU32(); err != nil {
+			return ChangesetMsg{}, err
+		}
+		if msg.Parts < 2 || msg.Part >= msg.Parts || msg.Parts > MaxChangesetParts {
+			return ChangesetMsg{}, errorf(ErrProtocol, "invalid Changeset part")
+		}
+	}
 	if !r.atEnd() {
 		flag, err := r.readU8()
 		if err != nil {
@@ -533,12 +545,13 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 	}
 	var partial, scoped bool
 	var round RoundID
+	var withheld uint64
 	if !r.atEnd() {
 		flags, err := r.readU8()
 		if err != nil {
 			return DiffReadyMsg{}, err
 		}
-		if flags&^(diffReadyPartial|diffReadyScoped) != 0 {
+		if flags&^(diffReadyPartial|diffReadyScoped|diffReadyWithheld) != 0 {
 			return DiffReadyMsg{}, errorf(ErrProtocol, "unknown DiffReady flags")
 		}
 		partial = flags&diffReadyPartial != 0
@@ -548,6 +561,14 @@ func deserializeDiffReady(r *reader) (DiffReadyMsg, error) {
 			return DiffReadyMsg{}, err
 		}
 		round = RoundID(id)
+		if flags&diffReadyWithheld != 0 {
+			if withheld, err = r.readU64(); err != nil {
+				return DiffReadyMsg{}, err
+			}
+			if withheld == 0 {
+				return DiffReadyMsg{}, errorf(ErrProtocol, "DiffReady withholds no rows under its flag")
+			}
+		}
 	}
-	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial, Scoped: scoped, Round: round}, nil
+	return DiffReadyMsg{Seq: Seq(seq), Patchset: patchset, Deletes: deletes, Partial: partial, Scoped: scoped, Round: round, Withheld: withheld}, nil
 }

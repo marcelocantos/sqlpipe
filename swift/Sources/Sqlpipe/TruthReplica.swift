@@ -24,10 +24,14 @@ public final class TruthReplica: @unchecked Sendable {
     public init(dbPath: String, queueWhilePredicting: Bool = true,
                 schemaPolicy: SchemaPolicy = .refuse,
                 protocolVersion: UInt32 = 0) throws {
+        // FULLMUTEX: the class is Sendable, so its calls may come from any
+        // thread, and sqlpipe holds the connection's mutex for each call so
+        // that a write on one thread is never lost to a flush on another.
+        // Without a mutex (NOMUTEX) two threads on the connection race.
         let rc = sqlite3_open_v2(
             dbPath,
             &db,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
             nil
         )
         guard rc == SQLITE_OK, let db else {
@@ -65,6 +69,20 @@ public final class TruthReplica: @unchecked Sendable {
 
     /// Raw sqlite3* for advanced use (schema migrate, etc.).
     public var sqliteHandle: OpaquePointer? { db }
+
+    /// Rows the master holds that this replica does not, because no message
+    /// carries one of them, as of the last complete diff
+    /// (Replica::rows_withheld). While it is not zero the replica is Live but
+    /// incomplete; each such diff is logged as an error. Throws when the
+    /// count cannot be read, never a guessed zero.
+    public var rowsWithheld: UInt64 {
+        get throws {
+            guard let replica else { throw SqlpipeError.closed }
+            var n: UInt64 = 0
+            try check(sqlpipe_replica_rows_withheld(replica, &n), SqlpipeError.execFailed)
+            return n
+        }
+    }
 
     public func beginPrediction() throws {
         guard let replica else { throw SqlpipeError.closed }

@@ -8,8 +8,21 @@ import (
 	"sort"
 )
 
+// SerializeChecked is Serialize, refusing a message larger than
+// MaxMessageSize, which no receiver takes (Deserialize): the sender sees
+// why, rather than send what will be dropped. Transports use it.
+func SerializeChecked(msg Message) ([]byte, error) {
+	buf := Serialize(msg)
+	if uint64(len(buf)-4) > uint64(MaxMessageSize) {
+		return nil, errorf(ErrProtocol, "message of %d bytes exceeds maximum size (%d)",
+			len(buf)-4, MaxMessageSize)
+	}
+	return buf, nil
+}
+
 // Serialize encodes a Message to a length-prefixed byte buffer.
 // Format: [4-byte LE length][1-byte tag][payload...]
+// It does not check the size; SerializeChecked does.
 func Serialize(msg Message) []byte {
 	buf := make([]byte, 4, 64) // Reserve 4 bytes for length prefix.
 
@@ -31,8 +44,14 @@ func Serialize(msg Message) []byte {
 		buf = append(buf, byte(TagChangeset))
 		buf = putI64(buf, int64(m.Seq))
 		buf = putChangeset(buf, m.Data)
-		// Present only for a scoped changeset, so every other one keeps
-		// its encoding.
+		// Each present only when it applies, so every other changeset
+		// keeps its encoding. Parts come first, so a reader that predates
+		// them refuses the message rather than apply one part as a whole.
+		if m.Parts > 1 {
+			buf = append(buf, changesetParts)
+			buf = putU32(buf, m.Part)
+			buf = putU32(buf, m.Parts)
+		}
 		if m.Scoped {
 			buf = append(buf, changesetScoped)
 			buf = putDeletes(buf, m.Deletes)
@@ -107,7 +126,7 @@ func Serialize(msg Message) []byte {
 		buf = putDeletes(buf, m.Deletes)
 		// A flags byte and the round id, present only when one of them is
 		// set, so a protocol-7 diff keeps its encoding.
-		if m.Partial || m.Scoped || m.Round != 0 {
+		if m.Partial || m.Scoped || m.Round != 0 || m.Withheld != 0 {
 			var flags byte
 			if m.Partial {
 				flags |= diffReadyPartial
@@ -115,8 +134,14 @@ func Serialize(msg Message) []byte {
 			if m.Scoped {
 				flags |= diffReadyScoped
 			}
+			if m.Withheld != 0 {
+				flags |= diffReadyWithheld
+			}
 			buf = append(buf, flags)
 			buf = putU64(buf, uint64(m.Round))
+			if m.Withheld != 0 {
+				buf = putU64(buf, m.Withheld)
+			}
 		}
 	}
 
@@ -191,14 +216,18 @@ func compactTables(tables []string) []string {
 
 // Bits of the optional flags byte after a DiffReady's deletes.
 const (
-	diffReadyPartial byte = 1
-	diffReadyScoped  byte = 2
+	diffReadyPartial  byte = 1
+	diffReadyScoped   byte = 2
+	diffReadyWithheld byte = 4
 )
 
 // changesetScoped is the byte that follows a scoped Changeset's data, ahead
-// of its deletes. bucketHashesScope is the byte ahead of a BucketHashes scope.
+// of its deletes. changesetParts is the byte ahead of a part's number and
+// count of parts, before any changesetScoped. bucketHashesScope is the byte
+// ahead of a BucketHashes scope.
 const (
 	changesetScoped   byte = 1
+	changesetParts    byte = 2
 	bucketHashesScope byte = 1
 )
 

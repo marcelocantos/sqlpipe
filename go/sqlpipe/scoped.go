@@ -167,6 +167,8 @@ func (v *MasterView) HandleMessage(msg Message) ([]OutMessage, error) {
 // Filter turns what Master.Flush returned into this replica's share. Call
 // it for every flush, in order: a scoped replica is sent a message for
 // each, empty if none of its rows changed, so its sequence stays in step.
+// It is also ShareForVersion for the version the view's replica runs at,
+// as its messages through HandleMessage said.
 func (v *MasterView) Filter(flushed []OutMessage) ([]OutMessage, error) {
 	if v.ptr == nil {
 		return nil, fmt.Errorf("sqlpipe: master view closed")
@@ -174,12 +176,7 @@ func (v *MasterView) Filter(flushed []OutMessage) ([]OutMessage, error) {
 	if len(flushed) == 0 {
 		return nil, nil
 	}
-	// The framing Master.Flush's buffer has: [u32 count][[msg][u8 delivery]]...
-	packed := putU32(nil, uint32(len(flushed)))
-	for _, om := range flushed {
-		packed = append(packed, Serialize(om.Msg)...)
-		packed = append(packed, byte(om.Delivery))
-	}
+	packed := packOutMessages(flushed)
 	var buf C.sqlpipe_buf
 	if err := convertError(C.sqlpipe_master_view_filter(
 		v.ptr,
@@ -204,4 +201,75 @@ func (v *MasterView) Close() error {
 		v.ptr = nil
 	}
 	return nil
+}
+
+// packOutMessages frames messages as Master.Flush's buffer is framed:
+// [u32 count][[msg][u8 delivery]]...
+func packOutMessages(msgs []OutMessage) []byte {
+	packed := putU32(nil, uint32(len(msgs)))
+	for _, om := range msgs {
+		packed = append(packed, Serialize(om.Msg)...)
+		packed = append(packed, byte(om.Delivery))
+	}
+	return packed
+}
+
+// SessionVersion returns the protocol version a replica's session runs at,
+// given the version it was at (soFar, 0 before any) and the next message
+// the replica sent: the version its HelloMsg offered, or that its
+// BucketHashesMsg carries. A transport keeps one per connection for
+// ShareForVersion (sqlpipe::session_version).
+func SessionVersion(fromReplica Message, soFar uint32) uint32 {
+	switch m := fromReplica.(type) {
+	case HelloMsg:
+		return m.ProtocolVersion
+	case *HelloMsg:
+		return m.ProtocolVersion
+	case BucketHashesMsg:
+		if m.ProtocolVersion != 0 {
+			return m.ProtocolVersion
+		}
+	case *BucketHashesMsg:
+		if m.ProtocolVersion != 0 {
+			return m.ProtocolVersion
+		}
+	}
+	return soFar
+}
+
+// ShareForVersion returns one session's share of what Master.Flush
+// returned, for a replica at protocolVersion (SessionVersion; 0 while it is
+// unknown). A master sends one stream to every replica; what depends on a
+// replica's version is decided here, per session (sqlpipe::share_for_version).
+//
+// A commit larger than one message goes as Parts, after empty changesets
+// that hold its sequence numbers. A session at 10 or 11 takes that as it
+// is. One at 9 is left out of the parts and asked to converge, so it gets
+// the commit by diff; one at 7, 8 (Postgres) or not yet known gets each
+// part as a changeset of its own, under consecutive sequence numbers.
+// MasterView.Filter applies it for its replica; ws.Server and
+// transport.Link.RunMaster apply it for each connection.
+func ShareForVersion(flushed []OutMessage, protocolVersion uint32) ([]OutMessage, error) {
+	parts := false
+	for _, om := range flushed {
+		if cs, ok := om.Msg.(ChangesetMsg); ok && cs.Parts > 1 {
+			parts = true
+		}
+		if cs, ok := om.Msg.(*ChangesetMsg); ok && cs.Parts > 1 {
+			parts = true
+		}
+	}
+	// A flush with no parts in it is its own share at every version.
+	if !parts || protocolVersion == ProtocolVersion || protocolVersion == PostgresProtocolVersion {
+		return flushed, nil
+	}
+	packed := packOutMessages(flushed)
+	var buf C.sqlpipe_buf
+	if err := convertError(C.sqlpipe_share_for_version(
+		(*C.uint8_t)(unsafe.Pointer(&packed[0])), C.size_t(len(packed)),
+		C.uint32_t(protocolVersion), &buf,
+	)); err != nil {
+		return nil, err
+	}
+	return decodeMessages(buf)
 }

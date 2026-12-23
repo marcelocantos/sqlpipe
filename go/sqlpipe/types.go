@@ -185,12 +185,39 @@ type FlushCallback func(messages []OutMessage)
 // Protocol constants.
 const (
 	// ProtocolVersion is the newest version this build speaks on the SQLite
-	// engine. Version 9 adds partial diffs (DiffReadyMsg.Partial).
-	ProtocolVersion = 9
+	// engine. Version 9 adds round ids, scopes and partial diffs
+	// (DiffReadyMsg.Partial); version 10 adds the parts of one changeset
+	// (ChangesetMsg.Parts) and rows a diff withheld (DiffReadyMsg.Withheld).
+	ProtocolVersion = 10
+	// PartialDiffProtocolVersion is the first with round ids, scopes and
+	// partial diffs.
+	PartialDiffProtocolVersion = 9
 	// BaseProtocolVersion is the oldest SQLite-engine version still served.
-	BaseProtocolVersion            = 7
-	PostgresProtocolVersion        = 8
-	DefaultBucketSize       int64  = 1024
-	MaxMessageSize          uint32 = 64 * 1024 * 1024
-	MaxArrayCount           uint32 = 10_000_000
+	BaseProtocolVersion = 7
+	// PostgresProtocolVersion is the newest Postgres-engine version (parts
+	// and withheld rows, as 10 on SQLite); PostgresBaseProtocolVersion the
+	// oldest still served. Neither engine accepts the other's numbers.
+	PostgresProtocolVersion            = 11
+	PostgresBaseProtocolVersion        = 8
+	DefaultBucketSize           int64  = 1024
+	MaxMessageSize              uint32 = 64 * 1024 * 1024
+	MaxArrayCount               uint32 = 10_000_000
+
+	// MessageOverheadBytes is the part of MaxMessageSize kept for what a
+	// message holds besides its rows.
+	MessageOverheadBytes uint32 = 1024 * 1024
+	// MaxChangesetBytes is the largest changeset or patchset a Master puts
+	// in one message. A flush that recorded more goes as the parts of one
+	// changeset (ChangesetMsg.Parts); a diff round stops short of it. A
+	// row larger than this as an insert is never sent: it is logged and
+	// counted (Master.RowsTooLarge). Store a value that large as rows of
+	// pieces (docs/design/large-values.md).
+	MaxChangesetBytes = MaxMessageSize - MessageOverheadBytes
+
+	// MaxChangesetParts and MaxGatheredChangesetBytes bound one changeset
+	// sent in parts: the most parts, and the most bytes a replica gathers
+	// before it applies them. A commit larger than either goes by diff
+	// instead (kMaxChangesetParts in sqlpipe.h).
+	MaxChangesetParts                = 1024
+	MaxGatheredChangesetBytes uint64 = 1 << 30
 )

@@ -176,6 +176,58 @@ final class SqlpipeTests: XCTestCase {
         XCTAssertEqual(changed, 0, "an identical resync reports nothing")
     }
 
+    // A parent no message carries, there before the Master, and a child
+    // that refers to it: the replica enforces foreign keys, holds every
+    // other row, stays live, and rowsWithheld says what it lacks. Before,
+    // it cleared every replicated row and stopped.
+    func testWithheldParentIsCountedNotCleared() throws {
+        let schema = "CREATE TABLE parent (id INTEGER PRIMARY KEY, v BLOB);" +
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id))"
+        let big = 64 * 1024 * 1024 + 1024
+        let master = try Master(dbPath: ":memory:", schema: schema +
+            "; INSERT INTO parent VALUES (1, randomblob(\(big))), (2, x'02')" +
+            "; INSERT INTO child VALUES (1, 1), (2, 2)")
+        let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+        try replica.execute(schema)
+        try replica.execute("PRAGMA foreign_keys = ON")
+        XCTAssertEqual(try replica.rowsWithheld, 0)
+        try run(master, replica, try XCTUnwrap(replica.converge()).dropLast()) { _ in }
+        XCTAssertEqual(replica.query("SELECT count(*) AS n FROM child")?.first?["n"] as? Int64, 2)
+        XCTAssertEqual(replica.query("SELECT count(*) AS n FROM parent")?.first?["n"] as? Int64, 1)
+        XCTAssertEqual(try replica.rowsWithheld, 1)
+    }
+
+    // One commit larger than a message reaches a replica at 9, which takes
+    // no parts, through its share of the flush, and a replica at 10 that
+    // shares the master with it still gets the commit as it was flushed.
+    func testEachReplicaGetsTheShareForItsVersion() throws {
+        let schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB)"
+        let master = try Master(dbPath: ":memory:", schema: schema)
+        var replicas: [(TruthReplica, UInt32)] = []
+        for version: UInt32 in [9, 10] {
+            let replica = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false,
+                                           protocolVersion: version)
+            try replica.execute(schema)
+            try run(master, replica, try XCTUnwrap(replica.converge()).dropLast()) { _ in }
+            replicas.append((replica, version))
+        }
+        let half = 40 * 1024 * 1024
+        try master.execute("INSERT INTO t VALUES (1, randomblob(\(half))), (2, randomblob(\(half)))")
+        let flushed = try master.flush()
+        XCTAssertEqual(try shareForVersion(flushed, protocolVersion: 10), flushed)
+        XCTAssertNotEqual(try shareForVersion(flushed, protocolVersion: 9), flushed)
+        for (replica, version) in replicas {
+            for message in messages(in: try shareForVersion(flushed, protocolVersion: version)) {
+                for reply in messages(in: replica.handleMessage(message)) {
+                    try run(master, replica, reply) { _ in }
+                }
+            }
+            XCTAssertEqual(replica.query("SELECT count(*) AS n FROM t")?.first?["n"] as? Int64, 2,
+                           "the replica at \(version)")
+            XCTAssertEqual(try replica.rowsWithheld, 0)
+        }
+    }
+
     // A buffer shorter than its framing says is an error, not zeros.
     func testWireReadersFailVisiblyPastTheBuffer() throws {
         let short: [UInt8] = [1, 2, 3]

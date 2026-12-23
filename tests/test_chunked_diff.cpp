@@ -209,8 +209,10 @@ TEST_CASE("negotiation: a replica refused at 9 offers 7 without being asked") {
     // What a protocol-7 master answers to an offer it does not know.
     const Message refusal = ErrorMsg{ErrorCode::ProtocolError,
                                      "unsupported protocol version: 9"};
+    ReplicaConfig at9;
+    at9.protocol_version = kPartialDiffProtocolVersion;
     SUBCASE("converge") {
-        Replica replica(r.db);
+        Replica replica(r.db, at9);
         auto first = replica.converge();
         REQUIRE(std::get<BucketHashesMsg>(first.at(0).msg).protocol_version == 9);
         auto hr = replica.handle_message(refusal);
@@ -223,7 +225,7 @@ TEST_CASE("negotiation: a replica refused at 9 offers 7 without being asked") {
         CHECK(replica.state() == Replica::State::Error);
     }
     SUBCASE("hello") {
-        Replica replica(r.db);
+        Replica replica(r.db, at9);
         REQUIRE(std::get<HelloMsg>(replica.hello().msg).protocol_version == 9);
         auto hr = replica.handle_message(refusal);
         REQUIRE(hr.messages.size() == 1);

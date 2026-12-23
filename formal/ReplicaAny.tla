@@ -18,7 +18,7 @@ vars == <<state, v>>
 
 Init ==
     /\ state = ReplicaInitialState
-    /\ \E c_wire_version \in {9, 7, (7 + 1)} :
+    /\ \E c_wire_version \in {10, 9, 7, 11, 8} :
         v = [ReplicaInitialVars EXCEPT !.wire_version = c_wire_version]
 
 Base == [apply_diff |-> "ok", apply_partial_diff |-> "ok", apply_changeset |-> "ok", clear_rows |-> "ok", resolve_schema |-> "resolved", fresh_round |-> 1, stored_seq |-> v.seq, stored_dirty |-> v.dirty]
@@ -51,7 +51,7 @@ Next ==
     \/ \E m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
          Take("schema_moved", [ReplicaNoInput EXCEPT !.schema_mismatch = m_schema_mismatch],
               [Base EXCEPT !.fresh_round = x_fresh_round])
-    \/ \E m_version \in {0, 9, (9 + 1), 7, (7 + 1)}, m_last_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
+    \/ \E m_version \in {0, 10, (10 + 1), 9, (9 + 1), 7, (7 + 1), 11, (11 + 1), 8, (8 + 1)}, m_last_seq \in (0 - 1)..2, m_schema_mismatch \in BOOLEAN, x_fresh_round \in 1..2 :
          Take("recv_hello", [ReplicaNoInput EXCEPT !.version = m_version, !.last_seq = m_last_seq, !.schema_mismatch = m_schema_mismatch],
               [Base EXCEPT !.fresh_round = x_fresh_round])
     \/ \E m_round \in 0..2, m_ranges_empty \in BOOLEAN, m_tables_known \in BOOLEAN, m_schema_mismatch \in BOOLEAN :

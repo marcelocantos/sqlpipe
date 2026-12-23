@@ -395,8 +395,12 @@ removal of per-channel subscriptions in v0.42.0
   have taken rows with it, and once after a master is opened on a database an
   earlier one used. A Live replica that
   refuses schema changes stops on the first, and a Peer fails on it.
-- The SQLite engine speaks protocol 9 and still serves 7; `kProtocolVersion`
-  is 9. A replica refused at 9 offers 7 by itself over `hello()`. Over
+- The SQLite engine speaks protocol 10 and still serves 9 and 7;
+  `kProtocolVersion` is 10 (parts and withheld counts), and
+  `kPartialDiffProtocolVersion` 9. A replica refused offers the version
+  before its own by itself over `hello()`: 10, 9, 7. The Postgres engine
+  speaks 11 and still serves 8; a Postgres replica refused at 11 offers 8.
+  Schema as rows (🎯T155.4) is to take 12. Over
   `converge()` it cannot: a master older than v0.38.0 cannot read a round
   id, so it never answers. Upgrade masters first, or set
   `ReplicaConfig::protocol_version` to 7 on replicas that must reach one.
@@ -489,7 +493,7 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | Struct | Fields | Stability |
 |---|---|---|
 | `HelloMsg` | `protocol_version, schema_version, owned_tables, last_seq` | **Stable** |
-| `ChangesetMsg` | `seq, data, scoped, deletes` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise) |
+| `ChangesetMsg` | `seq, data, scoped, deletes, part, parts` | **Stable** (`scoped`, `deletes` new: a MasterView's share for a scoped replica; absent from the wire otherwise. `part`, `parts` **Fluid** (new): one changeset larger than a message, as parts under one sequence number, protocol 10 and Postgres 11 only, after empty changesets that hold the commit's other sequence numbers; `share_for_version` gives an older session its own form; absent from the wire when `parts` is 1) |
 | `AckMsg` | `seq` | **Stable** |
 | `ErrorMsg` | `code, detail, remote_schema_version, remote_schema_sql, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `BucketHashEntry` | `table, bucket_lo, bucket_hi, hash, row_count` | **Stable** |
@@ -500,7 +504,7 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | `RowHashesEntry` | `table, lo, hi, runs` | **Stable** |
 | `RowHashesMsg` | `entries, round` | **Stable** (`round` is protocol 9, absent from the wire when 0) |
 | `TableDeletes` | `table, rowids` | **Stable** |
-| `DiffReadyMsg` | `seq, patchset, deletes, partial, round, scoped` | **Stable** (`partial`, `round`, `scoped` are protocol 9, absent from the wire when unset) |
+| `DiffReadyMsg` | `seq, patchset, deletes, partial, round, scoped, withheld` | **Stable** (`partial`, `round`, `scoped` are protocol 9, absent from the wire when unset; `withheld` **Fluid** (new): rows a complete diff left out because no message carries them, protocol 10 and Postgres 11, absent from the wire when 0) |
 | `Message` | `variant<HelloMsg, ChangesetMsg, AckMsg, ErrorMsg, BucketHashesMsg, NeedBucketsMsg, RowHashesMsg, DiffReadyMsg>` | **Stable** |
 
 ### Config structs
@@ -510,7 +514,7 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 | `MasterConfig` | `table_filter, seq_key, bucket_size, diff_chunk_bytes, incremental_hashes, resync_on_foreign_commit, on_progress, on_schema_mismatch, on_log, on_flush, changeset_queue_size, exclusive_replica, origin, origin_columns, schema` | **Stable** (`exclusive_replica` added for single-replica masters; Peer sets it; `origin` and `origin_columns` are new; `schema` is new, last so positional initialisation is unchanged) |
 | `ReplicaConfig` | `on_conflict, table_filter, seq_key, bucket_size, incremental_hashes, on_progress, on_schema_mismatch, on_log, on_changes, queue_while_predicting, protocol_version, schema_policy, origin, origin_columns, receiver, schema, schema_role` | **Stable** (`queue_while_predicting` added for prediction hold; `on_changes`, `protocol_version`, `schema_policy`, `origin`, `origin_columns` and `receiver` are new; `schema` and `schema_role` are new, last so positional initialisation is unchanged) |
 | `Origin`, `Master::origin()`, `origin_tables_sql()`, `stable_row_id()` | row-partitioned shared tables, and the two reserved tables `sqlpipe_origin_claim` and `sqlpipe_origin_grant` | **New** (SQLite engine) |
-| `SchemaRole`, `migrate_schema()`, `define()`, `schema_tables()`, `schema_sql()` | named schemas on one database (docs/schema-as-rows.md section 4), and the local tables `_sqlpipe_member` and `_sqlpipe_kept` | **New** (SQLite engine; C++ only until protocol 10) |
+| `SchemaRole`, `migrate_schema()`, `define()`, `schema_tables()`, `schema_sql()` | named schemas on one database (docs/schema-as-rows.md section 4), and the local tables `_sqlpipe_member` and `_sqlpipe_kept` | **New** (SQLite engine; C++ only until protocol 12) |
 | `set_authorizer()` | the application's authorizer, put back after each moment sqlpipe sets its own (SQLite cannot read one back) | **New** |
 | `PeerConfig` | `role, owned_tables, table_filter, approve_ownership, on_conflict, on_changes, on_progress, on_schema_mismatch, on_log, schema_policy` | **Stable** (owned_tables accepts glob patterns since v0.18.0, and an entry without `*`, `?` or `[` is a name in any case; `on_changes` and `schema_policy` are new) |
 | `RelayConfig` | `table_filter, on_conflict, on_schema_mismatch, on_log` | **Stable** |
@@ -519,11 +523,16 @@ Snapshot as of v0.44.0. Items annotated with stability assessments.
 
 | Name | Value | Stability |
 |---|---|---|
-| `kProtocolVersion` | `9` | **Stable** (newest version offered; 9 adds `DiffReadyMsg::partial`) |
+| `kProtocolVersion` | `10` | **Stable** (newest version offered; 10 adds `ChangesetMsg::parts` and `DiffReadyMsg::withheld`) |
+| `kPartialDiffProtocolVersion` | `9` | **Fluid** (new: the first version with round ids, scopes and `DiffReadyMsg::partial`) |
+| `kPostgresProtocolVersion`, `kPostgresBaseProtocolVersion` | `11`, `8` | **Fluid** (11 adds parts and withheld counts on the Postgres engine; `postgres_protocol_supported(v)` names the set) |
+| `kMaxChangesetParts`, `kMaxGatheredChangesetBytes` | `1024`, `1 << 30` | **Fluid** (new: the most parts, and bytes, a replica gathers for one changeset) |
 | `kBaseProtocolVersion` | `7` | **Stable** (oldest version still served; `protocol_supported(v)` names the set) |
 | `kDefaultBucketSize` | `1024` | **Stable** |
 | `kDefaultDiffChunkBytes` | `16 * 1024 * 1024` (16 MiB) | **Fluid** (new) |
 | `kMaxMessageSize` | `64 * 1024 * 1024` (64 MB) | **Stable** |
+| `kMessageOverheadBytes` | `1024 * 1024` (1 MiB) | **Fluid** (new) |
+| `kMaxChangesetBytes` | `kMaxMessageSize - kMessageOverheadBytes` (63 MiB) | **Fluid** (new: the largest changeset or patchset in one message; a row larger than this as an insert is never sent) |
 | `kMaxArrayCount` | `10'000'000` (10 M) | **Stable** |
 
 ### Error class
@@ -552,10 +561,11 @@ class Master {
     Seq current_seq() const noexcept;
     SchemaVersion schema_version() const;
     HashStats hash_stats() const;
+    std::uint64_t rows_too_large() const noexcept;  // Fluid (new)
 };
 ```
 
-**Stability**: **Stable**
+**Stability**: **Stable** (`rows_too_large` **Fluid**, new: rows left out because no message carries them; Go `Master.RowsTooLarge`, Swift `Master.rowsTooLarge`, C `sqlpipe_master_rows_too_large`)
 
 ### Replica class
 
@@ -578,6 +588,7 @@ class Replica {
     bool queues_while_predicting() const noexcept;
     void reset();
     Seq current_seq() const noexcept;
+    std::uint64_t rows_withheld() const;  // Fluid (new); throws Error when it cannot be read
     HashStats hash_stats() const;
     void set_scope(std::optional<Scope> scope);
     void set_scope_queries(std::vector<std::string> queries);  // new; replaces scope_from_subscriptions
@@ -589,7 +600,11 @@ class Replica {
 };
 ```
 
-**Stability**: **Stable** (converge() added v0.16.0; `end_prediction` /
+**Stability**: **Stable** (`rows_withheld` **Fluid**, new: rows the last
+complete diff left out because no message carries them; Go
+`Replica.RowsWithheld` (returns an error), Swift `TruthReplica.rowsWithheld`
+(throws), C `sqlpipe_replica_rows_withheld` (returns `sqlpipe_error`, count
+through an out parameter); converge() added v0.16.0; `end_prediction` /
 `prediction_queue_size` / `queues_while_predicting` /
 `queue_while_predicting` added for optional inbound queue during prediction)
 
@@ -713,6 +728,7 @@ class Subscription {
 | `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
 | `std::string scope_to_json(const Scope&)`, `Scope scope_from_json(std::string_view)` | **Fluid** (new; the form the bindings pass a scope in) |
 | `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; SQLite only; also in Go, Swift and TypeScript) |
+| `std::uint32_t session_version(const Message&, std::uint32_t so_far)`, `std::vector<OutMessage> share_for_version(const std::vector<OutMessage>&, std::uint32_t)` | **Fluid** (new: one session's share of a flush for its protocol version; Go `SessionVersion`, `ShareForVersion`; Swift `shareForVersion`; C `sqlpipe_share_for_version`) |
 | `void sync_handshake(Master&, Replica&)` | **Stable** (throws if the replica is in `Error` when the exchange stops; an auto-migration back to `Init` does not) |
 | `void sync_handshake(Peer& client, Peer& server)` | **Stable** (throws if the exchange stops before both peers are `Live`) |
 | `void sync_handshake(Master&, Relay&)` | **Stable** (throws if the exchange includes an `ErrorMsg`) |

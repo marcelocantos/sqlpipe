@@ -26,9 +26,11 @@ package ws
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -45,13 +47,21 @@ const (
 	// round while its replica has not reached Live.
 	DefaultReConvergeInterval = 2 * time.Second
 
-	// writeTimeout bounds one write, so a peer that has stopped reading
-	// cannot hold a Server's lock for good.
-	writeTimeout = 10 * time.Second
+	// frameBytes is the most of a message one WebSocket frame carries. A
+	// message goes as frames of this size, and each one sent is progress:
+	// with the stall timeout, a link slower than about 6.5 KB/s is dropped.
+	frameBytes = 64 << 10
 
 	// One frame is one sqlpipe message plus its length prefix.
 	readLimit = int64(sqlpipe.MaxMessageSize) + 16
 )
+
+// stallTimeout is how long a write may go without sending a frame before
+// it is abandoned and its connection closed, so a peer that has stopped
+// reading cannot hold a Server's lock for good. It bounds progress, not
+// the whole message: a large message on a slow link goes on for as long as
+// it moves. A variable so tests can shorten it.
+var stallTimeout = 10 * time.Second
 
 // Conn adapts a WebSocket to transport.Transport, for use with
 // transport.Link (RunPeer, for instance). Everything travels on the one
@@ -68,9 +78,44 @@ func NewConn(c *websocket.Conn) *Conn {
 	return &Conn{c: c}
 }
 
-// Send writes one message.
+// Send writes one message, as frames of at most frameBytes. It stops, and
+// closes the connection, when ctx ends or when no frame has gone out for
+// stallTimeout (10 s unless a test shortens it): a message of any size
+// travels on a slow link, and a peer that has stopped reading is dropped.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
-	return c.c.Write(ctx, websocket.MessageBinary, data)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	limit := stallTimeout
+	var stalled atomic.Bool
+	watchdog := time.AfterFunc(limit, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+	err := func() error {
+		w, err := c.c.Writer(ctx, websocket.MessageBinary)
+		if err != nil {
+			return err
+		}
+		for len(data) > 0 {
+			n := min(len(data), frameBytes)
+			if _, err := w.Write(data[:n]); err != nil {
+				return err
+			}
+			data = data[n:]
+			// Reset on a timer that has already fired would run it again;
+			// a fired watchdog has cancelled ctx, so the send ends here.
+			if !watchdog.Reset(limit) {
+				watchdog.Stop()
+				return ctx.Err()
+			}
+		}
+		return w.Close()
+	}()
+	if err != nil && stalled.Load() {
+		return fmt.Errorf("ws: no progress sending a message for %v: %w", limit, err)
+	}
+	return err
 }
 
 // Recv reads the next binary message, skipping text messages.
@@ -88,9 +133,7 @@ func (c *Conn) Recv(ctx context.Context) ([]byte, error) {
 
 // SendDatagram writes one message on the ordered connection.
 func (c *Conn) SendDatagram(data []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
-	defer cancel()
-	return c.Send(ctx, data)
+	return c.Send(context.Background(), data)
 }
 
 // RecvDatagram blocks until ctx ends: nothing arrives as a datagram.
@@ -134,7 +177,7 @@ type Server struct {
 
 	mu sync.Mutex
 	// Each connection, with its view if it is served through one.
-	conns   map[*Conn]*sqlpipe.MasterView
+	conns   map[*Conn]*session
 	closed  bool
 	serving sync.WaitGroup
 }
@@ -174,9 +217,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if s.conns == nil {
-		s.conns = map[*Conn]*sqlpipe.MasterView{}
+		s.conns = map[*Conn]*session{}
 	}
-	s.conns[conn] = view
+	sess := &session{view: view}
+	s.conns[conn] = sess
 	s.serving.Add(1)
 	s.mu.Unlock()
 	defer func() {
@@ -189,14 +233,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serving.Done()
 	}()
 
-	err = s.serve(r.Context(), conn, view)
+	err = s.serve(r.Context(), conn, sess)
 	if s.OnError != nil && err != nil && websocket.CloseStatus(err) == -1 &&
 		!errors.Is(err, context.Canceled) {
 		s.OnError(err)
 	}
 }
 
-func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView) error {
+// session is what the server keeps of one connected replica: its view, if
+// it has one, and the protocol version it runs at, which decides its share
+// of each flush (sqlpipe.ShareForVersion).
+type session struct {
+	view    *sqlpipe.MasterView
+	version uint32
+}
+
+func (s *Server) serve(ctx context.Context, conn *Conn, sess *session) error {
+	view := sess.view
 	for {
 		data, err := conn.Recv(ctx)
 		if err != nil {
@@ -209,6 +262,7 @@ func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView
 		// The answer is written under the lock, so it cannot be overtaken
 		// by a changeset that Flush broadcasts.
 		s.mu.Lock()
+		sess.version = sqlpipe.SessionVersion(msg, sess.version)
 		var replies []sqlpipe.OutMessage
 		if view != nil {
 			replies, err = view.HandleMessage(msg)
@@ -226,9 +280,11 @@ func (s *Server) serve(ctx context.Context, conn *Conn, view *sqlpipe.MasterView
 }
 
 // Flush sends what the master has recorded since the last flush to every
-// connected replica. Call it after writing to the master's database. A
-// replica that cannot be written to is disconnected; it converges when it
-// dials again.
+// connected replica. Call it after writing to the master's database; the
+// database may be written from other goroutines while it runs (see
+// sqlpipe.Master.Flush). A replica that cannot be written to, or that has
+// taken nothing for the stall timeout, is disconnected; it converges when
+// it dials again.
 func (s *Server) Flush(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -236,18 +292,22 @@ func (s *Server) Flush(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for conn, view := range s.conns {
-		share := msgs
-		if view != nil {
-			// A view must see every flush, so one that fails here is of
-			// no further use: its replica converges when it dials again.
-			if share, err = view.Filter(msgs); err != nil {
-				if s.OnError != nil {
-					s.OnError(err)
-				}
-				conn.Close()
-				continue
+	for conn, sess := range s.conns {
+		// Each replica's share: a view's, or the one for its version.
+		// A view must see every flush, so one that fails here is of no
+		// further use: its replica converges when it dials again.
+		var share []sqlpipe.OutMessage
+		if sess.view != nil {
+			share, err = sess.view.Filter(msgs)
+		} else {
+			share, err = sqlpipe.ShareForVersion(msgs, sess.version)
+		}
+		if err != nil {
+			if s.OnError != nil {
+				s.OnError(err)
 			}
+			conn.Close()
+			continue
 		}
 		if err := sendAll(ctx, conn, share); err != nil {
 			conn.Close() // its ServeHTTP removes it
@@ -278,10 +338,11 @@ func (s *Server) Replicas() int {
 
 func sendAll(ctx context.Context, conn *Conn, msgs []sqlpipe.OutMessage) error {
 	for _, om := range msgs {
-		wctx, cancel := context.WithTimeout(ctx, writeTimeout)
-		err := conn.Send(wctx, sqlpipe.Serialize(om.Msg))
-		cancel()
+		wire, err := sqlpipe.SerializeChecked(om.Msg)
 		if err != nil {
+			return err
+		}
+		if err := conn.Send(ctx, wire); err != nil {
 			return err
 		}
 	}

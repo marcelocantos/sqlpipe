@@ -203,8 +203,13 @@ TEST_CASE("postgres stale DiffReady reports an interrupted round (T52)") {
             deliver(master.flush(), replica);
             REQUIRE(replica.current_seq() == 2);
             REQUIRE(replica.state() == Replica::State::Live);
+            // At 11 rounds have ids, as on SQLite: the stale diff is one a
+            // master with restored history sends in answer to the current
+            // round, so it carries that round's id.
             if (state != Replica::State::Live) {
                 auto current_probe = replica.converge();
+                std::get<DiffReadyMsg>(old_diff.front().msg).round =
+                    std::get<BucketHashesMsg>(current_probe.front().msg).round;
                 if (state == Replica::State::DiffRows) {
                     auto need = master.handle_message(current_probe.front().msg);
                     REQUIRE(!need.empty());
@@ -894,6 +899,318 @@ TEST_CASE("postgres: a subscription on an inheritance parent is told of its chil
     CHECK(ids(watch.notify({"apart"})) == std::set<SubscriptionId>{apart, counted});
     db.exec("INSERT INTO child VALUES (3)");
     CHECK(ids(watch.notify({"child"})) == std::set<SubscriptionId>{parent, child});
+}
+
+
+// ── Large values on the Postgres engine (docs/design/large-values.md) ──
+
+namespace {
+
+const char* kBlobs = "CREATE TABLE blobs (id BIGINT PRIMARY KEY, v TEXT)";
+
+/// Run a replica's messages to the master and back until neither has more.
+void pg_pump(Master& master, Replica& replica, std::vector<OutMessage> to_master) {
+    while (!to_master.empty()) {
+        std::vector<OutMessage> next;
+        for (const auto& out : to_master) {
+            for (const auto& reply : master.handle_message(deserialize(serialize(out.msg)))) {
+                auto r = replica.handle_message(deserialize(serialize(reply.msg)));
+                next.insert(next.end(), r.messages.begin(), r.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+}
+
+constexpr std::size_t kMiB = 1024 * 1024;
+
+} // namespace
+
+// A flush larger than one message goes as parts of one changeset, under one
+// sequence number, and the replica applies them in one transaction. Before,
+// the engine's changeset was cut as if it were SQLite's, which it is not,
+// and the flush threw with the outbox already drained.
+TEST_CASE("postgres: a flush larger than one message goes as parts, applied together") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kBlobs);
+    replica_db.exec(kBlobs);
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    const Seq before = master.current_seq();
+    master.exec(("BEGIN; INSERT INTO blobs SELECT i, repeat(chr(64 + i::int), " +
+                 std::to_string(17 * kMiB) + ") FROM generate_series(1, 4) AS i; COMMIT")
+                    .c_str());
+    std::vector<OutMessage> msgs;
+    REQUIRE_NOTHROW(msgs = master.flush());
+    REQUIRE(msgs.size() >= 3);
+    // n parts take n sequence numbers: n - 1 empty changesets, then the
+    // parts under the last.
+    const auto n = std::get<ChangesetMsg>(msgs.back().msg).parts;
+    REQUIRE(n >= 2);
+    REQUIRE(msgs.size() == 2 * n - 1);
+    CHECK(master.current_seq() == before + static_cast<Seq>(n));
+    for (std::size_t i = 0; i < msgs.size(); ++i) {
+        auto* cs = std::get_if<ChangesetMsg>(&msgs[i].msg);
+        REQUIRE(cs);
+        if (i + 1 < n) {
+            CHECK(cs->parts == 1);
+            CHECK(cs->seq == before + 1 + static_cast<Seq>(i));
+        } else {
+            CHECK(cs->parts == n);
+            CHECK(cs->part == i + 1 - n);
+            CHECK(cs->seq == before + static_cast<Seq>(n));
+        }
+        auto wire = serialize(msgs[i].msg);
+        CHECK(wire.size() <= kMaxMessageSize + 4);
+        replica.handle_message(deserialize(wire));
+        if (i + 1 < msgs.size()) CHECK(replica_db.count("blobs") == 0);
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(replica_db.count("blobs") == 4);
+    CHECK(replica_db.scalar("SELECT sum(length(v)) FROM blobs") ==
+          std::to_string(4 * 17 * kMiB));
+}
+
+// A write no message could carry is refused where it is made, in any
+// session: the outbox trigger raises program_limit_exceeded (54000) and
+// the transaction fails, so the row never exists to be withheld. Before,
+// the commit was accepted, the flush left a gap and asked replicas to
+// converge, and the diff left the row out for ever.
+TEST_CASE("postgres: a write no message could carry is refused") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kBlobs);
+    replica_db.exec(kBlobs);
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+    const Seq before = master.current_seq();
+
+    const auto big = std::to_string(kMaxMessageSize + 1024);
+    std::string what;
+    try {
+        master.exec(("BEGIN; INSERT INTO blobs VALUES (1, repeat('x', " + big + ")); "
+                     "INSERT INTO blobs VALUES (2, 'small'); COMMIT").c_str());
+    } catch (const std::exception& e) {
+        what = e.what();
+    }
+    CHECK(what.find("could never be replicated") != std::string::npos);
+    master_db.exec("ROLLBACK");
+    // An update that grows a row past the limit is refused as well.
+    master.exec("INSERT INTO blobs VALUES (3, 'small')");
+    what.clear();
+    try {
+        master.exec(("UPDATE blobs SET v = repeat('y', " + big + ") WHERE id = 3").c_str());
+    } catch (const std::exception& e) {
+        what = e.what();
+    }
+    CHECK(what.find("could never be replicated") != std::string::npos);
+    master_db.exec("ROLLBACK");
+    CHECK(master_db.count("blobs") == 1);
+    deliver(master.flush(), replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(master.current_seq() == before + 1);
+    CHECK(replica_db.count("blobs") == 1);
+    CHECK(master.rows_too_large() == 0);
+}
+
+// A parent no message carries, there before the Master (so no trigger
+// refused it), and a child that refers to it. The diff leaves the parent
+// out and says so (DiffReadyMsg::withheld, protocol 11): the replica holds
+// every other row, stays Live, and reports what it lacks. Before, the
+// replica committed the orphan and reported nothing; only the master's
+// rows_too_large told anyone.
+TEST_CASE("postgres: a parent no message carries leaves the replica Live and says what it lacks") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    const char* schema =
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY, v TEXT);"
+        "CREATE TABLE child (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent(id))";
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(schema);
+    replica_db.exec(schema);
+    master_db.exec(("INSERT INTO parent VALUES (1, repeat('x', " +
+                    std::to_string(kMaxMessageSize + 1024) + ")), (2, 'small')").c_str());
+    master_db.exec("INSERT INTO child VALUES (1, 1), (2, 2)");
+    Master master(master_db.conn);
+    Replica replica(replica_db.conn);
+    CHECK(replica.rows_withheld() == 0);
+    REQUIRE_NOTHROW(pg_pump(master, replica, replica.converge()));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.scalar("SELECT string_agg(id::text, ',') FROM parent") == "2");
+    CHECK(replica_db.count("child") == 2);
+    CHECK(replica.rows_withheld() == 1);
+    CHECK(master.rows_too_large() >= 1);
+    // Kept with the rows: a new Replica on the same database reads it.
+    {
+        Replica again(replica_db.conn);
+        CHECK(again.rows_withheld() == 1);
+    }
+    // Once the master's rows fit, the next complete diff clears it.
+    master_db.exec("UPDATE parent SET v = 'small now' WHERE id = 1");
+    deliver(master.flush(), replica);
+    REQUIRE_NOTHROW(pg_pump(master, replica, replica.converge()));
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica_db.count("parent") == 2);
+    CHECK(replica.rows_withheld() == 0);
+}
+
+// Protocol 11 tells a Postgres replica that takes parts from one built
+// before them (8). A session at 8 gets a commit larger than one message as
+// consecutive sequence numbers, each a whole changeset, as an 8 applies
+// them (share_for_version); a refused 11 offers 8. Before, both spoke 8,
+// and the older replica was sent parts it could not take.
+TEST_CASE("postgres: a replica at 8 gets a large commit as consecutive sequences") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    Pg master_db("sqlpipe_m");
+    Pg replica_db("sqlpipe_r");
+    master_db.exec(kBlobs);
+    replica_db.exec(kBlobs);
+    Master master(master_db.conn);
+    {
+        // What an older replica says.
+        auto answer = master.handle_message(
+            HelloMsg{kPostgresBaseProtocolVersion, master.schema_version(), {}, -1});
+        REQUIRE(answer.size() == 1);
+        auto* hello = std::get_if<HelloMsg>(&answer[0].msg);
+        REQUIRE(hello);
+        CHECK(hello->protocol_version == kPostgresBaseProtocolVersion);
+        auto refused = master.handle_message(
+            HelloMsg{kProtocolVersion, master.schema_version(), {}, -1});
+        auto* e = std::get_if<ErrorMsg>(&refused.at(0).msg);
+        REQUIRE(e);
+        CHECK(e->detail == "unsupported protocol version: 10 (this side speaks 8 and 11)");
+    }
+    Replica replica(replica_db.conn);
+    CHECK(std::get<HelloMsg>(replica.hello().msg).protocol_version == kPostgresProtocolVersion);
+    // An older master refuses 11; the replica offers 8 next, and then stops.
+    auto hr = replica.handle_message(Message{ErrorMsg{ErrorCode::ProtocolError,
+        "unsupported protocol version: 11 (this side speaks 8)"}});
+    REQUIRE(hr.messages.size() == 1);
+    CHECK(std::get<HelloMsg>(hr.messages[0].msg).protocol_version ==
+          kPostgresBaseProtocolVersion);
+    replica.reset();
+    handshake(master, replica);
+    REQUIRE(replica.state() == Replica::State::Live);
+
+    const Seq before = master.current_seq();
+    master.exec(("BEGIN; INSERT INTO blobs SELECT i, repeat(chr(64 + i::int), " +
+                 std::to_string(17 * kMiB) + ") FROM generate_series(1, 4) AS i; COMMIT")
+                    .c_str());
+    std::vector<OutMessage> msgs;
+    REQUIRE_NOTHROW(msgs = share_for_version(master.flush(), kPostgresBaseProtocolVersion));
+    REQUIRE(msgs.size() >= 2);
+    Seq expect = before;
+    for (auto& out : msgs) {
+        auto* cs = std::get_if<ChangesetMsg>(&out.msg);
+        REQUIRE(cs);
+        CHECK(cs->parts <= 1);
+        CHECK(cs->seq == ++expect);
+        CHECK(serialize(out.msg).size() <= kMaxMessageSize + 4);
+    }
+    CHECK(master.current_seq() == expect);
+    deliver(msgs, replica);
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(replica.current_seq() == master.current_seq());
+    CHECK(replica_db.count("blobs") == 4);
+}
+
+// Children ahead of their parents (a deferred key) in a commit larger than
+// one message. A replica at 8 and a Peer (which runs at 8) take each part
+// as a changeset of its own; Postgres applies them with its triggers off,
+// foreign key checks included, so the children's part is not refused and
+// the rows all arrive. A replica at 11 takes the parts as one.
+TEST_CASE("postgres: a foreign key across the split reaches a replica at 8 and a Peer") {
+    if (!server_ready()) {
+        MESSAGE("no Postgres server — skipped");
+        return;
+    }
+    const char* schema =
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY, v TEXT);"
+        "CREATE TABLE child (id BIGINT PRIMARY KEY, "
+        "p BIGINT REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, v TEXT);"
+        "CREATE TABLE notes (id BIGINT PRIMARY KEY, v TEXT)";
+    const std::string big = std::to_string(17 * kMiB);
+    const std::string commit =
+        "BEGIN; INSERT INTO child SELECT i, i, repeat('c', " + big +
+        ") FROM generate_series(1, 4) AS i; INSERT INTO parent SELECT i, 'p' "
+        "FROM generate_series(1, 4) AS i; COMMIT";
+    auto holds_all = [](Pg& db) {
+        CHECK(db.count("child") == 4);
+        CHECK(db.count("parent") == 4);
+        CHECK(db.count("child WHERE p NOT IN (SELECT id FROM parent)") == 0);
+    };
+
+    SUBCASE("a replica at 8") {
+        Pg master_db("sqlpipe_m");
+        Pg replica_db("sqlpipe_r");
+        master_db.exec(schema);
+        replica_db.exec(schema);
+        Master master(master_db.conn);
+        ReplicaConfig rc;
+        rc.protocol_version = kPostgresBaseProtocolVersion;
+        Replica replica(replica_db.conn, rc);
+        handshake(master, replica);
+        REQUIRE(replica.state() == Replica::State::Live);
+        master.exec(commit.c_str());
+        auto share = share_for_version(master.flush(), kPostgresBaseProtocolVersion);
+        REQUIRE(share.size() >= 2);
+        for (auto& out : share) CHECK(std::get<ChangesetMsg>(out.msg).parts == 1);
+        auto hr = deliver(share, replica);
+        pg_pump(master, replica, std::move(hr.messages));
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(replica.current_seq() == master.current_seq());
+        holds_all(replica_db);
+    }
+    SUBCASE("a Peer") {
+        Pg a("sqlpipe_m");
+        Pg b("sqlpipe_r");
+        a.exec(schema);
+        b.exec(schema);
+        PeerConfig cc, sc;
+        cc.role = PeerRole::Client;
+        cc.owned_tables = {"parent", "child"};
+        sc.role = PeerRole::Server;
+        sc.owned_tables = {"notes"};
+        Peer client(a.conn, cc);
+        Peer server(b.conn, sc);
+        sync_handshake(client, server);
+        REQUIRE(client.state() == Peer::State::Live);
+        a.exec(commit.c_str());
+        std::vector<PeerOutMessage> msgs = client.flush();
+        REQUIRE(msgs.size() >= 2);
+        for (int n = 0; n < 50 && !msgs.empty(); ++n) {
+            std::vector<PeerOutMessage> back;
+            for (auto& x : msgs) {
+                auto* receiver = n % 2 == 0 ? &server : &client;
+                for (auto& y : receiver->handle_message(x.msg).messages) back.push_back(y);
+            }
+            msgs = std::move(back);
+        }
+        CHECK(client.state() == Peer::State::Live);
+        CHECK(server.state() == Peer::State::Live);
+        holds_all(b);
+    }
 }
 
 #endif

@@ -303,6 +303,31 @@ inline constexpr std::int64_t kDefaultBucketSize = 1024;
 /// Maximum serialized message size accepted by deserialize() (64 MB).
 inline constexpr std::size_t kMaxMessageSize = 64 * 1024 * 1024;
 
+/// What a message holds besides its rows (framing, sequence numbers, a
+/// changeset's table headers): kMaxChangesetBytes leaves this much of
+/// kMaxMessageSize for it.
+inline constexpr std::size_t kMessageOverheadBytes = 1024 * 1024;
+
+/// The largest changeset or patchset a Master puts in one message. A flush
+/// that recorded more is sent as several messages, parts of one changeset
+/// under one sequence number (ChangesetMsg::parts), and a diff round stops
+/// short of it. One change larger than this (an insert, or an update's old
+/// and new values) is in no changeset: replicas are asked to converge and
+/// get the row by diff, and a row whose insert is larger than this is not
+/// sent at all (Master::rows_too_large), and a Master refuses the write
+/// that would make one in a table it publishes (SQLITE_TOOBIG). A value that
+/// large is stored as rows of pieces (docs/design/large-values.md).
+inline constexpr std::size_t kMaxChangesetBytes = kMaxMessageSize - kMessageOverheadBytes;
+
+/// The most parts one changeset is sent in (ChangesetMsg::parts), and the
+/// most bytes of them a replica gathers before it applies them. A commit
+/// larger than either goes by diff instead: the Master asks replicas to
+/// converge rather than send it, and a replica sent more drops what it
+/// gathered and converges. Either way the rows arrive, in bounded rounds,
+/// though not as one transaction.
+inline constexpr std::uint32_t kMaxChangesetParts = 1024;
+inline constexpr std::size_t kMaxGatheredChangesetBytes = std::size_t{1} << 30;
+
 /// Maximum number of elements in a deserialized array (10 M).
 inline constexpr std::uint32_t kMaxArrayCount = 10'000'000;
 
@@ -839,21 +864,46 @@ BoundaryError guard(Body&& body) noexcept {
 namespace sqlpipe {
 
 /// Newest protocol version this build speaks on the SQLite engine.
-/// Version 9 adds partial diffs (DiffReadyMsg::partial).
-inline constexpr std::uint32_t kProtocolVersion         = 9;
+/// Version 9 adds round ids, scopes and partial diffs
+/// (DiffReadyMsg::partial). Version 10 adds the parts of one changeset
+/// (ChangesetMsg::parts) and a diff's count of withheld rows
+/// (DiffReadyMsg::withheld). Schema as rows (🎯T155.4) is to take 12.
+inline constexpr std::uint32_t kProtocolVersion            = 10;
+/// The first version with round ids, scopes and partial diffs.
+inline constexpr std::uint32_t kPartialDiffProtocolVersion = 9;
 /// Oldest SQLite-engine version this build still serves.
-inline constexpr std::uint32_t kBaseProtocolVersion     = 7;
-inline constexpr std::uint32_t kPostgresProtocolVersion = 8;
+inline constexpr std::uint32_t kBaseProtocolVersion        = 7;
+/// The Postgres engine's versions. They are numbers no SQLite-engine
+/// session uses, so neither engine accepts the other's replica. 11 adds
+/// parts and withheld rows, as 10 does on SQLite.
+inline constexpr std::uint32_t kPostgresProtocolVersion     = 11;
+inline constexpr std::uint32_t kPostgresBaseProtocolVersion = 8;
 
-/// Whether this build can run a SQLite-engine session at version `v`.
-/// The two endpoints run at the version the replica offers; a replica
-/// refused at kProtocolVersion offers kBaseProtocolVersion next. Version 8
-/// is the Postgres engine's and is never accepted here.
 /// Default MasterConfig::diff_chunk_bytes.
 inline constexpr std::size_t kDefaultDiffChunkBytes = 16u * 1024 * 1024;
 
+/// Whether this build can run a SQLite-engine session at version `v`.
+/// The two endpoints run at the version the replica offers; a replica
+/// refused offers the version before it (10, then 9, then
+/// kBaseProtocolVersion). The Postgres engine's versions are never
+/// accepted here.
 inline constexpr bool protocol_supported(std::uint32_t v) {
-    return v == kBaseProtocolVersion || v == kProtocolVersion;
+    return v == kBaseProtocolVersion || v == kPartialDiffProtocolVersion ||
+           v == kProtocolVersion;
+}
+
+/// Whether this build can run a Postgres-engine session at version `v`.
+/// A Postgres replica refused at 11 offers 8 next.
+inline constexpr bool postgres_protocol_supported(std::uint32_t v) {
+    return v == kPostgresBaseProtocolVersion || v == kPostgresProtocolVersion;
+}
+
+/// Whether a session at version `v` (either engine) takes a changeset in
+/// parts (ChangesetMsg::parts) and a diff's count of withheld rows. A
+/// session that does not gets a commit larger than one message in the form
+/// share_for_version gives its version.
+inline constexpr bool protocol_takes_parts(std::uint32_t v) {
+    return v == kProtocolVersion || v == kPostgresProtocolVersion;
 }
 
 // ── Message types ───────────────────────────────────────────────────
@@ -991,6 +1041,23 @@ struct ChangesetMsg {
     /// a row the replica does not hold is not an error.
     bool                      scoped = false;
     std::vector<TableDeletes> deletes;
+    /// A changeset larger than one message carries goes as `parts`
+    /// messages under one sequence number, `part` 0 to parts - 1, in
+    /// order. Each holds whole changes (and, scoped, its own deletes). The
+    /// replica applies none of them until it holds them all, and then all
+    /// of them in one transaction, as the master committed them: no reader
+    /// sees part of a commit, and foreign keys are checked once, at the
+    /// end. A part that arrives out of order drops what was gathered, and
+    /// the missing sequence number makes the replica converge. A commit
+    /// in n parts takes n sequence numbers: n - 1 empty changesets hold
+    /// the first n - 1, and the parts all go under the last. Parts go only
+    /// to sessions at a version that takes them (protocol_takes_parts);
+    /// share_for_version gives an older session its own form of the
+    /// commit. The master never replays parts or their empty changesets
+    /// from its changeset queue; a replica that missed them gets the rows
+    /// by diff.
+    std::uint32_t part = 0;
+    std::uint32_t parts = 1;
 };
 
 /// Acknowledgement sent by the replica after applying a changeset.
@@ -1089,6 +1156,14 @@ struct DiffReadyMsg {
     /// The diff was computed against a scope: the replica holds part of
     /// the database, so a row may refer to a parent it was not sent.
     bool                       scoped = false;
+    /// Rows the master holds that this diff leaves out because no message
+    /// carries one of them, even alone (Master::rows_too_large). Sent only
+    /// at a version that takes parts (protocol_takes_parts). A replica that
+    /// applies a complete diff with rows withheld holds every other row,
+    /// checks no foreign key for that diff (a withheld row may be the
+    /// parent of one it holds), logs at Error and reports the count
+    /// (Replica::rows_withheld) until a complete diff withholds none.
+    std::uint64_t              withheld = 0;
 };
 
 using Message = std::variant<
@@ -1141,6 +1216,43 @@ inline std::vector<OutMessage> tagged(std::vector<Message> msgs) {
     }
     return result;
 }
+
+/// The protocol version a replica's session runs at, given the version it
+/// was at (`so_far`, 0 before any) and the next message the replica sent:
+/// the version its HelloMsg offered, or that its BucketHashesMsg carries.
+/// A transport keeps one per connection for share_for_version.
+inline std::uint32_t session_version(const Message& from_replica, std::uint32_t so_far) {
+    if (auto* h = std::get_if<HelloMsg>(&from_replica)) return h->protocol_version;
+    if (auto* b = std::get_if<BucketHashesMsg>(&from_replica); b && b->protocol_version != 0) {
+        return b->protocol_version;
+    }
+    return so_far;
+}
+
+/// One session's share of what Master::flush returned, for a replica at
+/// `protocol_version` (session_version; 0 while it is unknown). A master
+/// sends one stream to every replica; what depends on a replica's version
+/// is decided here, per session, never by the master for all of them.
+///
+/// A commit larger than one message is flushed as n parts under sequence
+/// number S + n, after n - 1 empty changesets that hold S + 1 to S + n - 1
+/// (ChangesetMsg::parts). At a version that takes parts
+/// (protocol_takes_parts) the share is that stream, and the replica applies
+/// the commit as one. At 9 the parts are left out and the session is sent
+/// ResyncNeeded, so it gets the commit by diff, the path that
+/// brings a replica from any state to the master's. At 7 (no partial
+/// diff), 8 (Postgres, whose diffs are not chunked) or 0 (not yet known)
+/// the empty changesets are dropped and each part goes as a changeset of
+/// its own under S + 1 + part: those are applied one by one, so a foreign
+/// key whose parent is in a later part is checked before the parent is
+/// there (Postgres applies with its triggers off and checks none).
+/// Every encoding carries the same sequence numbers, so a session that
+/// changes version keeps its place. MasterView::filter applies it for its
+/// replica, and Peer for its link; a transport that sends Master::flush to
+/// replicas itself calls it for each. Sent to a replica built before
+/// parts, a part is refused ("unknown Changeset flags").
+std::vector<OutMessage> share_for_version(const std::vector<OutMessage>& flushed,
+                                          std::uint32_t protocol_version);
 
 // ── Wire format tags ────────────────────────────────────────────────
 
@@ -1368,9 +1480,13 @@ struct MasterConfig {
 
     /// Largest patchset, in uncompressed bytes, the master builds for one
     /// diff round. A larger difference is sent over several rounds as
-    /// partial diffs, so no message approaches kMaxMessageSize and master
-    /// memory stays near this figure. 0 sends any difference in one message.
-    /// A single row larger than kMaxMessageSize cannot be sent at all.
+    /// partial diffs, so master memory stays near this figure. A round
+    /// passes it only when it holds one row larger than it. 0, or a figure
+    /// above kMaxChangesetBytes, means kMaxChangesetBytes: no round is ever
+    /// too large for one message. A replica older than protocol version 9
+    /// cannot take a partial diff and is sent its difference in one message;
+    /// a difference larger than one message carries cannot be sent to it at
+    /// all, and its round fails with InvalidState.
     std::size_t diff_chunk_bytes = kDefaultDiffChunkBytes;
 
     /// Keep bucket hashes between diff rounds and rehash only the buckets
@@ -1484,6 +1600,47 @@ struct MasterConfig {
 ///
 /// Does NOT own the sqlite3* handle. Caller must keep it open for
 /// the Master's lifetime.
+///
+/// Threads. A Master, Replica or Peer is called from one thread at a time,
+/// but its connection may be written from any thread meanwhile, provided
+/// the connection has a mutex (SQLite's default serialized mode; not
+/// SQLITE_OPEN_NOMUTEX). Each call into one holds the connection's mutex
+/// throughout, so another thread's statement runs wholly before the call
+/// or wholly after it: a commit that lands while flush() runs is in that
+/// flush or the next, never lost. A connection without a mutex is the
+/// application's to keep to one thread at a time. Logging and progress
+/// callbacks run with the mutex held, on the calling thread; on_flush runs
+/// without it. flush() (and Peer::flush()) inside an open transaction
+/// (any thread's) returns nothing and keeps what is recorded for the first
+/// flush after it ends. Every other call that reads or writes replicated
+/// rows, on a Master, MasterView, Replica or Peer (handle_message, hello,
+/// converge, look_at_schema, start, begin_prediction, Peer::reset), throws
+/// InvalidState inside one, since
+/// what it read or wrote would be joined to a transaction that may yet
+/// roll back. The caller ends the transaction and calls again; a transport
+/// that drops the link for it has the replica converge when it dials
+/// again. A Replica's prediction is its own transaction: handle_message
+/// queues behind it (queue_while_predicting) or rolls a committed one back
+/// first, as before, and refuses only while one is still being drafted.
+///
+/// Size. No message a Master sends is larger than kMaxMessageSize, so no
+/// row can stop a link. A write that would make a row of a published table
+/// too large for any message, even as an insert, is refused where it is
+/// made: on Postgres in any session (SQLSTATE 54000), on SQLite on the
+/// Master's own connection (SQLITE_TOOBIG, from TEMP triggers named
+/// sqlpipe_fits_*, which name no column, so the application's DDL never
+/// meets them). Tables it does not publish take rows of any size. A flush
+/// larger than one message goes as parts of one changeset
+/// (ChangesetMsg::parts), which a replica applies as one (it gathers at most
+/// kMaxChangesetParts and kMaxGatheredChangesetBytes, and a larger commit
+/// goes by diff); a session at a version that takes no parts gets the
+/// form share_for_version gives its version. A diff round stops at
+/// MasterConfig::diff_chunk_bytes. A row too large that got past the
+/// refusal (written on another SQLite connection, or before the Master)
+/// is left out of every diff and changeset: it is logged at Error each
+/// time, counted by rows_too_large(), and a complete diff tells the replica
+/// how many it left out (DiffReadyMsg::withheld, Replica::rows_withheld),
+/// which then skips its foreign key check rather than clear its rows.
 class Master {
 public:
     // By const reference, not by value. Passing MasterConfig by value
@@ -1507,7 +1664,10 @@ public:
 
     /// Call after committing a write transaction. Extracts the changeset,
     /// assigns a sequence number, and returns the tagged messages to send
-    /// to connected replicas. Returns empty if nothing changed.
+    /// to connected replicas. Returns empty if nothing changed, or if a
+    /// transaction is open on the connection (see "Threads" above). What
+    /// was recorded goes as parts of one changeset (ChangesetMsg::parts)
+    /// when it is larger than one message carries.
     std::vector<OutMessage> flush();
 
     /// Process an incoming message from a replica.
@@ -1522,6 +1682,14 @@ public:
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;
+
+    /// How many times this Master has left a row out of a diff or a
+    /// changeset because no message can carry it (larger than
+    /// kMaxChangesetBytes as an insert), on either engine. Each is also
+    /// logged at Error with its table and key. A replica that converged
+    /// past such a row is Live without it. Zero means every row this
+    /// Master was asked to send was sent.
+    std::uint64_t rows_too_large() const noexcept;
 
 private:
     friend class MasterView;
@@ -1568,7 +1736,9 @@ public:
 
     /// This replica's share of what Master::flush() returned. Call it for
     /// every flush, in order: a scoped replica is sent a message for each
-    /// sequence number even when none of its rows changed.
+    /// sequence number even when none of its rows changed. It is also
+    /// share_for_version for the version this view's replica runs at, as
+    /// its messages through handle_message said.
     std::vector<OutMessage> filter(const std::vector<OutMessage>& flushed);
 
     /// Whether this replica currently receives less than everything.
@@ -1826,6 +1996,18 @@ public:
     void reset();
 
     Seq current_seq() const noexcept;
+
+    /// Rows the master holds that this replica does not, because no
+    /// message carries one of them (DiffReadyMsg::withheld, Master::
+    /// rows_too_large), as of the last complete diff, which stores it with
+    /// the rows. Zero when this replica holds everything the master
+    /// publishes to it. While it is not zero the replica is Live but
+    /// incomplete, and its foreign keys may name a parent it lacks; each
+    /// such diff is logged at Error. A session at a version without the
+    /// count (protocol_takes_parts) says nothing, and counts as zero.
+    /// Throws Error when the count cannot be read (the database is locked,
+    /// say): a failure is never reported as zero.
+    std::uint64_t rows_withheld() const;
 
     /// Row hashing done for diff rounds so far (zero on Postgres).
     HashStats hash_stats() const;

@@ -209,6 +209,8 @@ sqlpipe::MasterConfig to_master_config(sqlpipe_master_config cfg) {
     }
     if (cfg.changeset_queue_size > 0)
         mc.changeset_queue_size = cfg.changeset_queue_size;
+    if (cfg.diff_chunk_bytes > 0)
+        mc.diff_chunk_bytes = static_cast<std::size_t>(cfg.diff_chunk_bytes);
     take_origin(cfg.origin, mc);
     return mc;
 }
@@ -419,6 +421,10 @@ int64_t sqlpipe_master_current_seq(sqlpipe_master* m) {
     return SQLPIPE_NOTHROW(m->impl.current_seq());
 }
 
+uint64_t sqlpipe_master_rows_too_large(sqlpipe_master* m) {
+    return SQLPIPE_NOTHROW(m->impl.rows_too_large());
+}
+
 sqlpipe_error sqlpipe_master_origin(sqlpipe_master* m, uint8_t* has, sqlpipe_buf* out) {
     return guard([&] {
         auto origin = m->impl.origin();
@@ -580,6 +586,15 @@ uint8_t sqlpipe_master_view_scoped(sqlpipe_master_view* v) {
     return SQLPIPE_NOTHROW(v->impl.scoped()) ? 1 : 0;
 }
 
+sqlpipe_error sqlpipe_share_for_version(
+    const uint8_t* flushed, size_t flushed_len, uint32_t protocol_version,
+    sqlpipe_buf* out) {
+    return guard([&] {
+        *out = to_buf(encode_messages(sqlpipe::share_for_version(
+            decode_out_messages(flushed, flushed_len), protocol_version)));
+    });
+}
+
 sqlpipe_error sqlpipe_replica_reset(sqlpipe_replica* r) {
     return guard([&] {
         r->impl.reset();
@@ -592,6 +607,12 @@ uint8_t sqlpipe_replica_state(sqlpipe_replica* r) {
 
 int64_t sqlpipe_replica_current_seq(sqlpipe_replica* r) {
     return SQLPIPE_NOTHROW(r->impl.current_seq());
+}
+
+sqlpipe_error sqlpipe_replica_rows_withheld(sqlpipe_replica* r, uint64_t* out) {
+    return guard([&] {
+        *out = r->impl.rows_withheld();
+    });
 }
 
 sqlpipe_error sqlpipe_replica_schema_version(sqlpipe_replica* r, sqlpipe_buf* out) {

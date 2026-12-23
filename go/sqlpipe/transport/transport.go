@@ -103,7 +103,10 @@ func (l *Link) reConvergeInterval() time.Duration {
 
 // send routes an OutMessage to the appropriate channel by delivery hint.
 func (l *Link) send(ctx context.Context, om sqlpipe.OutMessage) error {
-	wire := sqlpipe.Serialize(om.Msg)
+	wire, err := sqlpipe.SerializeChecked(om.Msg)
+	if err != nil {
+		return err
+	}
 	if om.Delivery == sqlpipe.DeliveryBestEffort {
 		return l.t.SendDatagram(wire)
 	}
@@ -197,6 +200,9 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 		}
 		return nil
 	}
+	// The version the replica runs at, which decides its share of each
+	// flush (sqlpipe.ShareForVersion).
+	var version uint32
 	for {
 		select {
 		case <-ctx.Done():
@@ -210,6 +216,9 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 			lock.Lock()
 			messages, err := m.Flush()
 			lock.Unlock()
+			if err == nil {
+				messages, err = sqlpipe.ShareForVersion(messages, version)
+			}
 			if err != nil {
 				return err
 			}
@@ -228,6 +237,7 @@ func (l *Link) RunMaster(ctx context.Context, m *sqlpipe.Master, flushCh <-chan 
 				return err
 			}
 			lock.Lock()
+			version = sqlpipe.SessionVersion(msg, version)
 			resp, err := m.HandleMessage(msg)
 			lock.Unlock()
 			if err != nil {

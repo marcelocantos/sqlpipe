@@ -1249,6 +1249,7 @@ func NewMaster(db *Database, config MasterConfig) (*Master, error) {
 	}
 	cfg.bucket_size = C.int64_t(config.BucketSize)
 	cfg.changeset_queue_size = C.uint64_t(config.ChangesetQueueSize)
+	cfg.diff_chunk_bytes = C.uint64_t(config.DiffChunkBytes)
 
 	if config.OnProgress != nil {
 		h := m.handles.add(config.OnProgress)
@@ -1291,6 +1292,14 @@ func (m *Master) Exec(sql string) error {
 }
 
 // Flush extracts the changeset since the last flush and returns messages to send.
+//
+// The master's Database may be written from other goroutines while Flush
+// runs: Flush holds the connection's mutex throughout, so a commit lands
+// wholly before it or wholly after it and is never lost. Inside an open
+// transaction Flush returns nothing and keeps the changes for the next
+// flush. Call the Master itself from one goroutine at a time. No message is
+// larger than MaxMessageSize: a large flush returns the parts of one
+// changeset (ChangesetMsg.Parts), which a replica applies together.
 func (m *Master) Flush() ([]OutMessage, error) {
 	var buf C.sqlpipe_buf
 	if err := convertError(C.sqlpipe_master_flush(m.ptr, &buf)); err != nil {
@@ -1316,6 +1325,15 @@ func (m *Master) HandleMessage(msg Message) ([]OutMessage, error) {
 // CurrentSeq returns the latest sequence number.
 func (m *Master) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_master_current_seq(m.ptr))
+}
+
+// RowsTooLarge reports how many times the master left a row out of a diff
+// or a changeset because no message can carry it (larger than
+// MaxChangesetBytes as an insert). Each is also logged at LogError with its
+// table and key. A replica that converged past such a row is Live without
+// it. Zero means every row the master was asked to send was sent.
+func (m *Master) RowsTooLarge() uint64 {
+	return uint64(C.sqlpipe_master_rows_too_large(m.ptr))
 }
 
 // Origin returns the origin to write rows with, and whether there is one:
@@ -1508,6 +1526,22 @@ func (r *Replica) State() ReplicaState {
 // CurrentSeq returns the latest applied sequence number.
 func (r *Replica) CurrentSeq() Seq {
 	return Seq(C.sqlpipe_replica_current_seq(r.ptr))
+}
+
+// RowsWithheld reports how many rows the master holds that this replica
+// does not, because no message carries one of them, as of the last
+// complete diff (stored with the rows, so it survives a restart). While it
+// is not zero the replica is Live but incomplete, and its foreign keys may
+// name a parent it lacks; each such diff is logged at LogError. A master
+// too old to say counts as zero (Replica::rows_withheld in sqlpipe.h). It
+// fails when the count cannot be read (the database locked, say): a
+// failure is never reported as zero.
+func (r *Replica) RowsWithheld() (uint64, error) {
+	var n C.uint64_t
+	if err := convertError(C.sqlpipe_replica_rows_withheld(r.ptr, &n)); err != nil {
+		return 0, err
+	}
+	return uint64(n), nil
 }
 
 // SchemaVersion returns the current schema fingerprint (opaque bytes). It

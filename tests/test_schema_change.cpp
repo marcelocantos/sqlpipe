@@ -1301,8 +1301,9 @@ TEST_CASE("received schema change: inside a transaction, a prediction, or by ano
             if (way == "savepoint") r.exec("SAVEPOINT s;" + change.sql + "; RELEASE s");
             if (way == "undone" || way.starts_with("undone,")) {
                 r.exec("BEGIN;" + change.sql);
-                // A look at the schema as it is for now must not be kept.
-                (void)replica->hello();
+                // A look at the schema as it is for now must not be taken:
+                // hello() refuses inside a transaction.
+                CHECK_THROWS_AS((void)replica->hello(), Error);
                 r.exec("ROLLBACK");
                 reconnect(link);
                 if (way == "undone") CHECK(claimed(*replica) == master.current_seq());

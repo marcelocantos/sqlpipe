@@ -33,21 +33,26 @@ func TestWireCorpus(t *testing.T) {
 		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, 0, nil},
 		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, 0},
 		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, 0},
-		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false, 0, false},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, 0, false},
+		DiffReadyMsg{99, large, []TableDeletes{{"t", []int64{-2, 4}}}, false, 0, false, 0},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, 0, false, 0},
 		// Protocol 9: the same messages carrying a round id.
 		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, nil},
 		NeedBucketsMsg{[]NeedBucketRange{{"t", -2, 1023}}, round},
 		RowHashesMsg{[]RowHashesEntry{{"t", -2, 1023, []RowHashRun{{-2, 2, []uint64{0xaa, 0xffffffffffffffff}}}}}, round},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round, false},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, false},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round, false, 0},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, false, 0},
 		ErrorMsg{ErrInvalidState, "round", nil, "", round},
 		// Scoped replication: a scope with every kind of value, a scoped
 		// changeset, and a scoped diff.
 		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, scope},
 		BucketHashesMsg{nil, -1, ProtocolVersion, SchemaVersion{1, 3}, 0, &Scope{}},
-		ChangesetMsg{7, Changeset{1, 2, 255}, true, []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}},
-		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, true},
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Scoped: true, Deletes: []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}},
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, true, round, true, 0},
+		// Parts of one changeset, whole and scoped.
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Part: 1, Parts: 3},
+		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Scoped: true, Deletes: []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}, Part: 0, Parts: 2},
+		// A complete diff that left rows out.
+		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round, false, 3},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {

@@ -1241,7 +1241,7 @@ TEST_CASE("handshake rejects a mismatched protocol version (T24)") {
     Master master(master_db.db);
 
     auto resp = master.handle_message(
-        HelloMsg{kProtocolVersion - 1, SchemaVersion{0x01}, {}});
+        HelloMsg{kBaseProtocolVersion - 1, SchemaVersion{0x01}, {}});
     REQUIRE(resp.size() == 1);
     REQUIRE(std::holds_alternative<ErrorMsg>(resp[0].msg));
     CHECK(std::get<ErrorMsg>(resp[0].msg).code == ErrorCode::ProtocolError);
