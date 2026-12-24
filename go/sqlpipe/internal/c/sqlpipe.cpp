@@ -4522,27 +4522,18 @@ std::optional<Changeset> keep_tables_that_fit(sqlite3* db, const Changeset& data
                                               std::vector<std::string>& skipped) {
     if (data.empty()) return std::nullopt;
     const auto tables = changeset_tables(data, "changeset");
-    // As sessionChangesetApply decides with sessionTableInfo.
+    // As sessionChangesetApply decides with sessionTableInfo, which reads
+    // PRAGMA table_info: the columns a changeset carries, generated and
+    // hidden ones left out, each with its place in the key as a u8.
     auto fits = [&](const ChangesetTable& t) {
-        const std::string name(t.name);
         // Its stand-in key there is no table of sqlpipe's.
-        if (sqlite3_stricmp(name.c_str(), "sqlite_stat1") == 0) return false;
-        char* sql = sqlite3_mprintf("PRAGMA 'main'.table_info('%q')", name.c_str());
-        if (!sql) throw std::bad_alloc();
-        sqlite3_stmt* raw = nullptr;
-        const int rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
-        sqlite3_free(sql);
-        StmtGuard stmt(raw);
-        if (rc != SQLITE_OK) {
-            throw Error(ErrorCode::SqliteError,
-                        "reading the shape of table '" + name + "': " + sqlite3_errmsg(db));
-        }
+        if (same_name(t.name, "sqlite_stat1")) return false;
         std::vector<std::uint8_t> key;  // each column's place in the key
         bool keyed = false;
-        while (step_row(stmt.get())) {
-            const int place = sqlite3_column_int(stmt.get(), 5);
-            key.push_back(static_cast<std::uint8_t>(place));
-            keyed = keyed || place != 0;
+        for (const auto& column : table_columns(db, std::string(t.name))) {
+            if (column.generated) continue;
+            key.push_back(static_cast<std::uint8_t>(column.pk));
+            keyed = keyed || column.pk != 0;
         }
         if (key.empty()) return false;              // no such table
         if (!keyed) key.insert(key.begin(), 1);    // keyed by its rowid
