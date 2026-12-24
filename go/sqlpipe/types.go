@@ -219,5 +219,5 @@ const (
 	// before it applies them. A commit larger than either goes by diff
 	// instead (kMaxChangesetParts in sqlpipe.h).
 	MaxChangesetParts                = 1024
-	MaxGatheredChangesetBytes uint64 = 1 << 30
+	MaxGatheredChangesetBytes uint64 = 256 << 20
 )

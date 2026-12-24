@@ -526,7 +526,7 @@ Snapshot as of v0.45.0. Items annotated with stability assessments.
 | `kProtocolVersion` | `10` | **Stable** (newest version offered; 10 adds `ChangesetMsg::parts` and `DiffReadyMsg::withheld`) |
 | `kPartialDiffProtocolVersion` | `9` | **Fluid** (new: the first version with round ids, scopes and `DiffReadyMsg::partial`) |
 | `kPostgresProtocolVersion`, `kPostgresBaseProtocolVersion` | `11`, `8` | **Fluid** (11 adds parts and withheld counts on the Postgres engine; `postgres_protocol_supported(v)` names the set) |
-| `kMaxChangesetParts`, `kMaxGatheredChangesetBytes` | `1024`, `1 << 30` | **Fluid** (new: the most parts, and bytes, a replica gathers for one changeset) |
+| `kMaxChangesetParts`, `kMaxGatheredChangesetBytes` | `1024`, `256 << 20` | **Fluid** (new: the most parts, and bytes, a replica gathers for one changeset) |
 | `kBaseProtocolVersion` | `7` | **Stable** (oldest version still served; `protocol_supported(v)` names the set) |
 | `kDefaultBucketSize` | `1024` | **Stable** |
 | `kDefaultDiffChunkBytes` | `16 * 1024 * 1024` (16 MiB) | **Fluid** (new) |

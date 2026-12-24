@@ -912,3 +912,68 @@ TEST_CASE("peer input: a prediction queue past its bound is dropped, and the rep
     }
     CHECK(r.rows("SELECT count(*) FROM t") == "5000,;");
 }
+
+// Every byte a peer sends counts against a bound, whatever kind of message
+// carries it. Before, an ErrorMsg (or a Hello, BucketHashes and the rest)
+// was charged 64 bytes whatever its text: 4,000 of them held 1.1 GiB.
+TEST_CASE("peer input: a flood of large Error messages drops the prediction queue") {
+    DB m, r;
+    m.exec(kLinkSchema);
+    r.exec(kLinkSchema);
+    Master master(m.db);
+    ReplicaConfig rc;
+    rc.queue_while_predicting = true;
+    Replica replica(r.db, rc);
+    sync_handshake(master, replica);
+    replica.begin_prediction();
+    // 300 KiB each: 1,000 of them are 293 MiB, past the 256 MiB bound,
+    // and far below the 4096-message one.
+    ErrorMsg flood{ErrorCode::ProtocolError, std::string(300 * 1024, 'e')};
+    std::size_t peak = 0;
+    for (int i = 0; i < 1000; ++i) {
+        replica.handle_message(flood);
+        peak = std::max(peak, replica.prediction_queue_size());
+    }
+    CHECK(replica.prediction_queue_size() == 0);
+    CHECK(peak < 1000);
+}
+
+// A QueryWatch's caller hands it changeset bytes: they are checked as the
+// ones a peer sends are. The eight bytes that hung SQLite's session reader
+// are refused, and nothing is evaluated.
+TEST_CASE("peer input: QueryWatch::notify refuses a malformed changeset") {
+    DB d;
+    d.exec(kLinkSchema);
+    QueryWatch watch(d.db);
+    watch.subscribe("SELECT id FROM t");
+    watch.notify({});
+    CHECK_THROWS_AS(watch.notify({"t"}, hex("5403010000747474")), Error);
+    // A well-formed one still goes through.
+    CHECK_NOTHROW(watch.notify({"t"}, record("INSERT INTO t VALUES (7,'x',NULL)", false)));
+}
+
+// Changesets held before a replica is Live are bounded in bytes, not only
+// in count: 64 changesets of 64 MiB were 4 GiB.
+TEST_CASE("peer input: changesets held before Live are bounded by bytes") {
+    DB m, r;
+    m.exec(kLinkSchema);
+    r.exec(kLinkSchema);
+    Master master(m.db);
+    std::vector<std::string> logs;
+    ReplicaConfig rc;
+    rc.on_log = [&](LogLevel, std::string_view msg) { logs.emplace_back(msg); };
+    Replica replica(r.db, rc);
+    // Hello sent, no answer yet: not Live.
+    auto hello = replica.hello();
+    (void)hello;
+    Bytes big = record("INSERT INTO t VALUES (100,'x',zeroblob(40000000))", false);
+    for (Seq seq = 5; seq < 13; ++seq) {  // 8 x 40 MB = 320 MB > 256 MiB
+        ChangesetMsg cs;
+        cs.seq = seq;
+        cs.data = big;
+        replica.handle_message(cs);
+    }
+    bool shed = false;
+    for (const auto& l : logs) shed |= l.find("shedding the highest") != std::string::npos;
+    CHECK(shed);
+}

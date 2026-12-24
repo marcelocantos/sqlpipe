@@ -268,7 +268,7 @@ v0.38.0 speaks; between SQLite Peers a large commit goes by diff. Schema as rows
 (🎯T155.4) was planned as protocol 10 and is to take 12.
 
 **Bounds.** A replica gathers at most `kMaxChangesetParts` (1024) parts
-and `kMaxGatheredChangesetBytes` (1 GiB); past either it drops them, logs
+and `kMaxGatheredChangesetBytes` (256 MiB); past either it drops them, logs
 at Error and converges. A Master does not send a commit larger than that
 as parts: it goes by diff, to every version, before any share is made. Every converge, the replica's own included,
 drops the parts gathered. If `split_changeset` meets a change its estimate

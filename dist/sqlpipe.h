@@ -326,7 +326,18 @@ inline constexpr std::size_t kMaxChangesetBytes = kMaxMessageSize - kMessageOver
 /// gathered and converges. Either way the rows arrive, in bounded rounds,
 /// though not as one transaction.
 inline constexpr std::uint32_t kMaxChangesetParts = 1024;
-inline constexpr std::size_t kMaxGatheredChangesetBytes = std::size_t{1} << 30;
+inline constexpr std::size_t kMaxGatheredChangesetBytes = std::size_t{256} << 20;
+
+/// The most memory a Replica holds on a peer's behalf, whatever the peer
+/// sends: the prediction queue (256 MiB), changesets held before it is Live
+/// (256 MiB) and the parts of one changeset (kMaxGatheredChangesetBytes,
+/// 256 MiB). Every message is charged for every byte in it, rows or not
+/// (a flood of small ErrorMsg counts like any other). Joining the gathered
+/// parts needs up to that much again while it runs, so the peak is
+/// kMaxReplicaHeldBytes + kMaxGatheredChangesetBytes (1 GiB). This is the
+/// held state only: the SQLite page cache, the database itself and the
+/// messages a call is handed are the application's.
+inline constexpr std::size_t kMaxReplicaHeldBytes = std::size_t{768} << 20;
 
 /// Maximum number of elements in a deserialized array (10 M).
 inline constexpr std::uint32_t kMaxArrayCount = 10'000'000;
@@ -716,7 +727,9 @@ public:
 
     /// Re-evaluate subscriptions with predicate-aware filtering.
     /// Subscriptions with extractable predicates skip re-evaluation when
-    /// the changeset doesn't contain matching rows.
+    /// the changeset doesn't contain matching rows. Throws ProtocolError, and
+    /// evaluates nothing, if `changeset_data` is not a well-formed changeset
+    /// or patchset: SQLite's session reader assumes well-formed input.
     std::vector<QueryResult> notify(const std::set<std::string>& affected_tables,
                                     const Changeset& changeset_data);
 
@@ -1856,9 +1869,14 @@ struct ReplicaConfig {
     /// Committed prediction is auto-rolled back on the next handle_message.
     /// A message is checked as it arrives, and a malformed one is refused
     /// then rather than queued. The queue holds up to 4096 messages or 256
-    /// MiB of rows; past that, what it held and what comes after are
-    /// dropped, and the end of the prediction brings the rows by a round
-    /// instead (see `end_prediction`).
+    /// MiB; every message is charged for all it carries (an Error's text, a
+    /// BucketHashes' buckets and scope, a Hello's table names), plus the
+    /// fixed size of a message, not just changeset rows. Past either limit,
+    /// what it held and what comes after are dropped, and the end of the
+    /// prediction brings the rows by a round instead (see `end_prediction`).
+    /// With the changesets held before the replica is Live and the parts of
+    /// one changeset, the most a peer can make a Replica hold is
+    /// kMaxReplicaHeldBytes (768 MiB), 1 GiB at the peak of joining parts.
     bool queue_while_predicting = false;
 
     /// The named schema this channel receives (see migrate_schema): its
@@ -1985,8 +2003,15 @@ public:
     /// Any queued inbound messages are still applied afterwards so truth
     /// catches up; their HandleResult is discarded. Prefer `end_prediction`
     /// when you need subscription/change results from the drain. After an
-    /// overflowed queue it starts no round (it has nothing to send one
-    /// with): the master's next changeset shows the replica the gap.
+    /// overflowed queue it starts no round: it returns nothing, so it has no
+    /// way to hand the caller the round's first message (and the C, Go and
+    /// Swift bindings, which return only an error, would drop it). A Live
+    /// replica is shown the gap by the master's next changeset. A replica
+    /// mid-round whose round messages were in the dropped queue waits for
+    /// the round's answer until `reset()` and a new handshake or
+    /// `converge()`. A caller that queues while predicting, and cannot
+    /// promise to reset or converge soon, ends predictions with
+    /// `end_prediction`, which converges.
     void rollback_prediction();
 
     /// Number of inbound messages held while `queue_while_predicting` is

@@ -15814,6 +15814,10 @@ std::vector<QueryResult> QueryWatch::notify(
 std::vector<QueryResult> QueryWatch::notify(
         const std::set<std::string>& affected_tables,
         const Changeset& changeset_data) {
+    // The caller's bytes reach SQLite's session reader, which assumes the
+    // input is well formed: refuse one that is not, as the inbound path
+    // does for a peer's.
+    detail::check_changeset_format(changeset_data, "notify changeset");
     return impl_->evaluate_invalidated(affected_tables, &changeset_data);
 }
 
@@ -17563,19 +17567,65 @@ struct Replica::Impl {
     static constexpr std::size_t kMaxPredictionQueue = 4096;
     static constexpr std::size_t kMaxPredictionQueueBytes = std::size_t{256} << 20;
 
-    /// What a held message costs: its rows, and a little for the rest.
+    /// What a held message costs: every variable-length byte the peer put in
+    /// it, plus the fixed size of the message and a node's worth for each
+    /// element of a container. The bounds are sums of these, so a peer
+    /// cannot hold more memory than they say by sending many small messages
+    /// of a kind that carries no rows.
+    static constexpr std::size_t kElementOverhead = 64;
+    static std::size_t value_bytes(const Value& v) {
+        if (auto* s = std::get_if<std::string>(&v)) return s->size();
+        if (auto* b = std::get_if<std::vector<std::uint8_t>>(&v)) return b->size();
+        return 0;
+    }
+    static std::size_t deletes_bytes(const std::vector<TableDeletes>& ds) {
+        std::size_t n = ds.size() * sizeof(TableDeletes);
+        for (const auto& d : ds) n += d.table.size() + d.rowids.size() * sizeof(std::int64_t);
+        return n;
+    }
+    static std::size_t scope_bytes(const Scope& scope) {
+        std::size_t n = sizeof(Scope) + scope.tables.size() * sizeof(TableScope);
+        for (const auto& t : scope.tables) {
+            n += t.table.size() + t.any_of.size() * sizeof(ScopeClause);
+            for (const auto& c : t.any_of) {
+                n += c.terms.size() * sizeof(ScopeTerm) + c.follows.size() * sizeof(ScopeFollow);
+                for (const auto& term : c.terms) {
+                    n += term.column.size() + term.values.size() * sizeof(Value);
+                    for (const auto& v : term.values) n += value_bytes(v);
+                }
+                for (const auto& f : c.follows) n += f.column.size() + f.parent.size();
+            }
+        }
+        return n;
+    }
+    static std::size_t changeset_bytes(const ChangesetMsg& cs) {
+        return sizeof(Message) + cs.data.size() + deletes_bytes(cs.deletes);
+    }
     static std::size_t held_bytes(const Message& msg) {
-        constexpr std::size_t kOverhead = 64;
-        std::size_t n = kOverhead;
-        auto deletes = [&](const std::vector<TableDeletes>& ds) {
-            for (const auto& d : ds) n += d.table.size() + d.rowids.size() * sizeof(std::int64_t);
-        };
+        std::size_t n = sizeof(Message);
         if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
-            n += cs->data.size();
-            deletes(cs->deletes);
+            n = changeset_bytes(*cs);
         } else if (auto* diff = std::get_if<DiffReadyMsg>(&msg)) {
-            n += diff->patchset.size();
-            deletes(diff->deletes);
+            n += diff->patchset.size() + deletes_bytes(diff->deletes);
+        } else if (auto* hello = std::get_if<HelloMsg>(&msg)) {
+            n += hello->owned_tables.size() * kElementOverhead;
+            for (const auto& t : hello->owned_tables) n += t.size();
+        } else if (auto* err = std::get_if<ErrorMsg>(&msg)) {
+            n += err->detail.size() + err->remote_schema_version.size() +
+                 err->remote_schema_sql.size();
+        } else if (auto* bh = std::get_if<BucketHashesMsg>(&msg)) {
+            n += bh->schema_version.size() + bh->buckets.size() * sizeof(BucketHashEntry);
+            for (const auto& b : bh->buckets) n += b.table.size();
+            if (bh->scope) n += scope_bytes(*bh->scope);
+        } else if (auto* nb = std::get_if<NeedBucketsMsg>(&msg)) {
+            n += nb->ranges.size() * sizeof(NeedBucketRange);
+            for (const auto& r : nb->ranges) n += r.table.size();
+        } else if (auto* rh = std::get_if<RowHashesMsg>(&msg)) {
+            n += rh->entries.size() * sizeof(RowHashesEntry);
+            for (const auto& e : rh->entries) {
+                n += e.table.size() + e.runs.size() * sizeof(RowHashRun);
+                for (const auto& r : e.runs) n += r.hashes.size() * sizeof(std::uint64_t);
+            }
         }
         return n;
     }
@@ -17677,6 +17727,12 @@ struct Replica::Impl {
     /// gap and refused the one that filled it, round after round (Gemini
     /// review, 2026-12-14).
     static constexpr std::size_t kMaxHeldChangesets = 64;
+    /// ... and past this many bytes (changeset_bytes), so 64 changesets of
+    /// 64 MiB cannot be 4 GiB.
+    static constexpr std::size_t kMaxHeldChangesetBytes = std::size_t{256} << 20;
+    static_assert(kMaxPredictionQueueBytes + kMaxHeldChangesetBytes + kMaxGatheredChangesetBytes ==
+                      kMaxReplicaHeldBytes,
+                  "kMaxReplicaHeldBytes (sqlpipe.h) is the sum of what a Replica holds");
     /// The highest sequence shed from `held` since it was last dropped, or
     /// 0. The next round answers for it, and so does a diff that reaches
     /// it. A replica that goes Live below it has neither, and on a
@@ -19864,9 +19920,13 @@ struct Replica::Impl {
             case K::hold_changeset: {
                 const auto& m = std::get<ChangesetMsg>(*msg);
                 held[m.seq] = m;
-                if (held.size() > kMaxHeldChangesets) {
-                    const Seq highest = std::prev(held.end())->first;
-                    held.erase(std::prev(held.end()));
+                std::size_t held_total = 0;
+                for (const auto& [_, h] : held) held_total += changeset_bytes(h);
+                while (held.size() > kMaxHeldChangesets || held_total > kMaxHeldChangesetBytes) {
+                    const auto last = std::prev(held.end());
+                    const Seq highest = last->first;
+                    held_total -= changeset_bytes(last->second);
+                    held.erase(last);
                     shed = std::max(shed, highest);
                     if (!held_full_logged) {
                         held_full_logged = true;
@@ -20017,8 +20077,7 @@ struct Replica::Impl {
         }
         // Held in memory until the last arrives: bounded, whatever the
         // sender claims. Past the bound the rows come by diff instead.
-        std::size_t bytes = m.data.size();
-        for (const auto& d : m.deletes) bytes += d.table.size() + d.rowids.size() * sizeof(std::int64_t);
+        const std::size_t bytes = changeset_bytes(m);
         if (m.parts > kMaxChangesetParts ||
             parts_held_bytes + bytes > kMaxGatheredChangesetBytes) {
             SQLPIPE_LOG(config.on_log, LogLevel::Error,
@@ -20331,8 +20390,10 @@ void Replica::rollback_prediction() {
     // Discard overlay; still drain any deferred truth so the replica
     // does not stay frozen. Callers that need the drain's HandleResult
     // should use end_prediction() instead. After a dropped queue there is
-    // no round to start here, as nothing would send its first message: the
-    // replica stays Live, and the master's next changeset shows it the gap.
+    // no round to start here, as nothing would send its first message (this
+    // returns void, as do the bindings over it): a Live replica stays Live,
+    // and the master's next changeset shows it the gap. A replica that was
+    // mid-round waits until reset() or converge(); see the header.
     detail::ConnectionLock lock(impl_->db);
     if (impl_->prediction != Impl::PredictionState::None &&
         std::exchange(impl_->prediction_queue_dropped, false)) {
