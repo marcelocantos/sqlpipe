@@ -960,9 +960,9 @@ public:
         return b;
     }
 
-    /// A schema fingerprint is an algorithm byte and a SHA-256 (or empty,
-    /// before one is computed): anything longer is not one, and was memory
-    /// a peer could make the receiver hold at 64 MiB a Hello.
+    /// A schema fingerprint is 33 bytes, or a protocol-12 schema name of up
+    /// to 255 (kMaxSchemaFingerprintBytes): anything longer is not one, and
+    /// was memory a peer could make the receiver hold at 64 MiB a Hello.
     SchemaVersion read_fingerprint() {
         auto len = read_u32();
         if (len > kMaxSchemaFingerprintBytes) {

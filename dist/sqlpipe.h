@@ -219,9 +219,11 @@ using Seq = std::int64_t;
 /// compare unequal, which fails the compatibility gate cleanly).
 using SchemaVersion = std::vector<std::uint8_t>;
 
-/// The longest schema fingerprint: an algorithm byte and a SHA-256. A peer's
-/// is refused past this when decoded.
-inline constexpr std::size_t kMaxSchemaFingerprintBytes = 1 + 32;
+/// The longest schema fingerprint a decoder accepts. A real one is 33 bytes
+/// (an algorithm byte and a SHA-256); a protocol-12 Hello carries a schema's
+/// name in the field, up to 255 bytes. Anything longer is refused, where it
+/// was 64 MiB a Hello held.
+inline constexpr std::size_t kMaxSchemaFingerprintBytes = 255;
 
 /// Algorithm ids for the leading byte of a SchemaVersion fingerprint.
 enum class SchemaFingerprintAlgo : std::uint8_t {
