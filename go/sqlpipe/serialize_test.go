@@ -415,6 +415,28 @@ func TestDeserializeRejectsOversizedChangesetLength(t *testing.T) {
 	}
 }
 
+// An LZ4 changeset may not claim more than LZ4 makes of its bytes (255 of
+// each): five bytes asking for 60 MiB are refused before anything is made.
+func TestDeserializeRejectsLZ4LengthPastRatio(t *testing.T) {
+	var b []byte
+	putU32 := func(v uint32) { b = append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24)) }
+	b = make([]byte, 4) // length placeholder
+	b = append(b, byte(TagChangeset))
+	b = append(b, 1, 0, 0, 0, 0, 0, 0, 0) // seq
+	compressed := []byte{0, 0, 0, 0, 0}
+	putU32(uint32(1 + 4 + len(compressed)))
+	b = append(b, 0x01) // LZ4
+	putU32(60 << 20)
+	b = append(b, compressed...)
+	total := uint32(len(b) - 4)
+	b[0], b[1], b[2], b[3] = byte(total), byte(total>>8), byte(total>>16), byte(total>>24)
+
+	_, err := Deserialize(b)
+	if err == nil || !strings.Contains(err.Error(), "more than LZ4") {
+		t.Fatalf("expected the LZ4 ratio refusal, got: %v", err)
+	}
+}
+
 // T19/F5: the Go decoder must validate RowHashRun.count before make() so a
 // negative value returns a ProtocolError instead of panicking.
 func TestDeserializeRejectsNegativeRowHashCount(t *testing.T) {

@@ -1854,6 +1854,11 @@ struct ReplicaConfig {
     /// `rollback_prediction()`) to roll back the savepoint and apply the
     /// queue in order. Default false preserves historical behaviour: a
     /// Committed prediction is auto-rolled back on the next handle_message.
+    /// A message is checked as it arrives, and a malformed one is refused
+    /// then rather than queued. The queue holds up to 4096 messages or 256
+    /// MiB of rows; past that, what it held and what comes after are
+    /// dropped, and the end of the prediction brings the rows by a round
+    /// instead (see `end_prediction`).
     bool queue_while_predicting = false;
 
     /// The named schema this channel receives (see migrate_schema): its
@@ -1971,13 +1976,17 @@ public:
     /// End an active prediction: roll back the savepoint, then apply any
     /// messages queued under `queue_while_predicting`. Returns the combined
     /// HandleResult from applying the queue (empty if none were queued).
-    /// Throws if no prediction is active.
+    /// When the queue overflowed and was dropped, it returns instead the
+    /// messages that start a round (as `converge()`): send them to the
+    /// master. Throws if no prediction is active.
     HandleResult end_prediction();
 
     /// Cancel the prediction (same savepoint rollback as `end_prediction`).
     /// Any queued inbound messages are still applied afterwards so truth
     /// catches up; their HandleResult is discarded. Prefer `end_prediction`
-    /// when you need subscription/change results from the drain.
+    /// when you need subscription/change results from the drain. After an
+    /// overflowed queue it starts no round (it has nothing to send one
+    /// with): the master's next changeset shows the replica the gap.
     void rollback_prediction();
 
     /// Number of inbound messages held while `queue_while_predicting` is
@@ -2109,10 +2118,10 @@ struct PeerConfig {
     /// start()). Return true to approve. Every claim is also held to
     /// table_filter when that is set.
     ///
-    /// With neither this nor table_filter, a claim is refused
-    /// (OwnershipRejected) unless approve_any_ownership is set: a peer that
-    /// says nothing about what the other side may own does not hand it
-    /// every table it names.
+    /// Without it a claim is refused (OwnershipRejected) unless
+    /// approve_any_ownership is set: table_filter bounds what may be
+    /// claimed, and approves nothing. A peer that says nothing about what
+    /// the other side may own does not hand it every table it names.
     ApproveOwnershipCallback approve_ownership = nullptr;
 
     /// Conflict callback for the internal Replica.
@@ -2138,11 +2147,12 @@ struct PeerConfig {
     /// Forwarded to both the internal Master and Replica.
     LogCallback on_log = nullptr;
 
-    /// Accept any claim when neither approve_ownership nor table_filter is
-    /// set: whoever connects may become master of every table it names, and
-    /// replace their rows. The behaviour before 0.46.0, for a link whose
-    /// other end is trusted with the whole database. Default false. Last,
-    /// so positional initialisation is unchanged.
+    /// Accept any claim when approve_ownership is not set: whoever
+    /// connects may become master of every table it names (within
+    /// table_filter, when that is set), and replace their rows. The
+    /// behaviour before 0.46.0, for a link whose other end is trusted with
+    /// those tables. Default false. Last, so positional initialisation is
+    /// unchanged.
     bool approve_any_ownership = false;
 };
 

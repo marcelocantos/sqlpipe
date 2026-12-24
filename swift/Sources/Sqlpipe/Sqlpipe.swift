@@ -131,8 +131,8 @@ public final class SyncPeer: @unchecked Sendable {
     ///     tables differs from this database's. The default refuses.
     ///   - approveAnyOwnership: When this peer accepts the other side's
     ///     hello, give it every table it claims. The default refuses a
-    ///     claim: this initializer sets neither an approval callback nor a
-    ///     table filter (PeerConfig::approve_any_ownership).
+    ///     claim: this initializer sets no approval callback
+    ///     (PeerConfig::approve_any_ownership).
     public init(
         dbPath: String,
         ownedTables: [String],

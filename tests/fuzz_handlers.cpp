@@ -12,6 +12,11 @@
 // Adapted from the 2026-12-24 deep scan's scratch harness, which found a
 // changeset that hangs the replica, one that reads null and one that reads
 // past its buffer (tests/fuzz-seeds/handlers/, kept as regression seeds).
+// The review of that fix found more past its check: a table under two
+// headers, a NULL key in a commit's parts, and a header wider than its
+// bytes; those seeds (replica-*, peer-*) are written by MAKE_SEEDS too.
+// Over one input, the values a side reports may not pass the rows' bytes
+// it was given by more than the harness's own rows hold (check_values).
 //
 // Input: byte 0 picks the target (bits 0-1: replica, master, peer server,
 // peer client; bit 2: complete a peer handshake first). The rest is frames
@@ -77,6 +82,23 @@ std::vector<std::uint8_t> frame(const std::uint8_t* p, std::size_t n, bool peer,
     return buf;
 }
 
+// The bytes of rows a message carries (after LZ4), and a rowid's worth for
+// each row it names to delete.
+std::size_t changeset_bytes(const Message& m) {
+    std::size_t n = 0;
+    auto deletes = [&](const std::vector<TableDeletes>& ds) {
+        for (const auto& d : ds) n += d.rowids.size() * sizeof(std::int64_t);
+    };
+    if (auto* cs = std::get_if<ChangesetMsg>(&m)) {
+        n += cs->data.size();
+        deletes(cs->deletes);
+    } else if (auto* diff = std::get_if<DiffReadyMsg>(&m)) {
+        n += diff->patchset.size();
+        deletes(diff->deletes);
+    }
+    return n;
+}
+
 // The server takes only the table an honest client claims.
 PeerConfig server_config() {
     PeerConfig sc;
@@ -97,6 +119,23 @@ PeerConfig client_config() {
 constexpr int kMaxMessagesPerInput = 16;
 constexpr int kMaxHandshakeRounds = 40;
 
+// A message makes a side build no more values than it has bytes: the
+// replica's events come from the rows a message carries, plus the few rows
+// the harness's databases hold (a cleared or deleted row is reported whole).
+// Past that, something reads a header's claimed width, not its bytes.
+constexpr std::size_t kHeldRowValues = 1024;
+template <typename Result> std::size_t values_in(const Result& r) {
+    std::size_t n = 0;
+    for (const auto& ev : r.changes) n += ev.old_values.size() + ev.new_values.size();
+    return n;
+}
+void check_values(std::size_t values, std::size_t bytes) {
+    if (values > bytes + kHeldRowValues) {
+        std::fprintf(stderr, "%zu values made of %zu bytes\n", values, bytes);
+        std::abort();
+    }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
@@ -107,6 +146,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     std::size_t left = size - 1;
 
     Db a(true), b(mode >= 1);
+    // Rows' bytes given, and values made, over the whole input: a commit in
+    // parts is applied, and reported, at its last part.
+    std::size_t bytes_in = 0, values_out = 0;
     if (mode < 2) {
         std::unique_ptr<Master> master;
         std::unique_ptr<Replica> replica;
@@ -130,7 +172,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             guarded(mode == 0 ? "replica" : "master", [&] {
                 Message m = deserialize(buf);
                 if (mode == 0) {
+                    bytes_in += changeset_bytes(m);
                     auto hr = replica->handle_message(m);
+                    values_out += values_in(hr);
+                    check_values(values_out, bytes_in);
                     for (auto& om : hr.messages) {
                         guarded("master-echo", [&] { master->handle_message(om.msg); });
                     }
@@ -178,7 +223,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             left -= len;
             guarded(mode == 2 ? "peer-server" : "peer-client", [&] {
                 PeerMessage m = deserialize_peer(buf);
-                (void)target.handle_message(m);
+                bytes_in += changeset_bytes(m.payload);
+                auto hr = target.handle_message(m);
+                values_out += values_in(hr);
+                check_values(values_out, bytes_in);
                 guarded("peer-flush", [&] { (void)target.flush(); });
             });
         }
@@ -212,11 +260,151 @@ std::vector<std::uint8_t> one(const std::vector<std::uint8_t>& ser, bool peer) {
     put(out, ser, peer);
     return out;
 }
+
+// A changeset or patchset written by hand (the format:
+// https://sqlite.org/session/changesetfmt).
+struct Writer {
+    std::vector<std::uint8_t> b;
+    Writer& header(char kind, std::size_t ncol, const std::string& name, std::size_t key = 0) {
+        b.push_back(static_cast<std::uint8_t>(kind));
+        varint(ncol);
+        for (std::size_t c = 0; c < ncol; ++c) b.push_back(c == key ? 1 : 0);
+        b.insert(b.end(), name.begin(), name.end());
+        b.push_back(0);
+        return *this;
+    }
+    Writer& op(int code) {
+        b.push_back(static_cast<std::uint8_t>(code));
+        b.push_back(0);
+        return *this;
+    }
+    Writer& integer(std::int64_t v) {
+        b.push_back(SQLITE_INTEGER);
+        for (int i = 7; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(v) >> (8 * i)));
+        return *this;
+    }
+    Writer& text(const std::string& s) {
+        b.push_back(SQLITE_TEXT);
+        varint(s.size());
+        b.insert(b.end(), s.begin(), s.end());
+        return *this;
+    }
+    Writer& null() { b.push_back(SQLITE_NULL); return *this; }
+    Writer& undefined() { b.push_back(0); return *this; }
+    Writer& varint(std::uint64_t v) {
+        std::uint8_t tmp[10];
+        int n = 0;
+        do { tmp[n++] = static_cast<std::uint8_t>(v & 0x7f); v >>= 7; } while (v);
+        for (int i = n - 1; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(tmp[i] | (i ? 0x80 : 0)));
+        return *this;
+    }
+};
+
+// The shapes the 2026-12-24 review of the first fix found past its check,
+// and their honest neighbours (scoped, in parts), each as changesets for a
+// Replica in the harness's state and for a Peer client's inner Replica.
+// Each crashed, read past its buffer, or cost far more than its bytes.
+std::vector<std::pair<std::string, std::vector<ChangesetMsg>>> crafted(Seq seq,
+                                                                      const std::string& a1) {
+    std::vector<std::pair<std::string, std::vector<ChangesetMsg>>> out;
+    auto one = [&](const std::string& name, const Writer& w, bool scoped = false) {
+        ChangesetMsg m{seq, w.b, scoped, {}};
+        out.push_back({name, {m}});
+    };
+    for (const char* again : {"t", "T"}) {
+        Writer w;
+        // Row 1's a as the target holds it, so the first update applies
+        // and the apply reaches the second header.
+        w.header('T', 3, "t").op(SQLITE_UPDATE).integer(1).text(a1).undefined()
+            .undefined().text("w").undefined();
+        w.header('T', 64, again).op(SQLITE_UPDATE).integer(1);
+        for (int c = 1; c < 64; ++c) w.text("o");
+        w.undefined();
+        for (int c = 1; c < 64; ++c) w.text("n");
+        one(std::string("repeated-header-") + (again[0] == 't' ? "same" : "case"), w);
+    }
+    {
+        Writer w;
+        w.header('T', 3, "t").op(SQLITE_INSERT).integer(7).text("a").null();
+        w.header('P', 3, "u").op(SQLITE_INSERT).integer(8).integer(1).null();
+        one("mixed-forms", w);
+    }
+    {
+        Writer w;
+        // As wide as SQLite allows, and as many deletes as compress into a
+        // frame: billions of values before the fix.
+        w.header('P', 32767, "t");
+        for (int i = 0; i < 3000; ++i) w.op(SQLITE_DELETE).integer(1);
+        one("wide-patchset-delete-scoped", w, true);
+    }
+    {
+        Writer w;
+        w.header('T', 4, "t").op(SQLITE_DELETE).integer(1).text("x").null().null();
+        one("shape-skipped", w);
+    }
+    {
+        Writer w;
+        w.header('P', 3, "t").op(SQLITE_INSERT).integer(9).text("s").null();
+        one("scoped-insert", w, true);
+    }
+    for (bool null_key : {false, true}) {
+        Writer a, b;
+        a.header('T', 3, "t").op(SQLITE_INSERT).integer(7).text("a").null();
+        b.header('T', 3, "t").op(SQLITE_INSERT);
+        if (null_key) b.null().null().null();
+        else b.integer(8).text("b").null();
+        ChangesetMsg p0{seq, a.b, false, {}}, p1{seq, b.b, false, {}};
+        p0.parts = p1.parts = 2;
+        p1.part = 1;
+        out.push_back({null_key ? "parts-null-key" : "parts", {p0, p1}});
+    }
+    return out;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : "corpus";
     int idx = 0;
+    {
+        // The Replica and the Peer client as the harness leaves them, for
+        // the sequence number their next changeset takes.
+        Db a(true), b(false);
+        Master master(a.db);
+        Replica replica(b.db);
+        sync_handshake(master, replica);
+        sqlite3_exec(a.db, "UPDATE t SET a='z' WHERE id=1", nullptr, nullptr, nullptr);
+        for (auto& om : master.flush()) replica.handle_message(om.msg);
+        for (const auto& [name, msgs] : crafted(replica.current_seq() + 1, "z")) {
+            std::vector<std::uint8_t> body;
+            for (const auto& m : msgs) put(body, serialize(Message{m}), false);
+            save(dir, idx, 0, body);
+        }
+        Db pa(true), pb(true);
+        Peer server(pa.db, server_config()), client(pb.db, client_config());
+        std::vector<PeerOutMessage> to_server = client.start(), to_client;
+        for (int round = 0; round < kMaxHandshakeRounds &&
+                            (!to_server.empty() || !to_client.empty());
+             ++round) {
+            std::vector<PeerOutMessage> ns, nc;
+            for (auto& m : to_server) {
+                for (auto& x : server.handle_message(m.msg).messages) nc.push_back(x);
+            }
+            for (auto& m : to_client) {
+                for (auto& x : client.handle_message(m.msg).messages) ns.push_back(x);
+            }
+            to_server = std::move(ns);
+            to_client = std::move(nc);
+        }
+        // The server owns t and has written nothing since the handshake:
+        // its next changeset, to the client's inner Replica, is 1.
+        for (const auto& [name, msgs] : crafted(1, "x")) {
+            std::vector<std::uint8_t> body;
+            for (const auto& m : msgs) {
+                put(body, serialize(PeerMessage{SenderRole::AsMaster, Message{m}}), true);
+            }
+            save(dir, idx, 7, body);
+        }
+    }
     {
         Db a(true), b(false);
         Master master(a.db);

@@ -11,7 +11,9 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cstring>
 #include <random>
 #include <span>
@@ -22,7 +24,9 @@ using namespace sqlpipe;
 
 namespace sqlpipe::detail {
 // Not in the header: the checker every received changeset passes.
-void check_changeset_format(std::span<const std::uint8_t> data, const char* what);
+enum class ChangesetKind { Any, Changeset, InsertPatchset };
+void check_changeset_format(std::span<const std::uint8_t> data, const char* what,
+                            ChangesetKind kind);
 }
 
 namespace {
@@ -118,9 +122,59 @@ bool sqlite_reads(const Bytes& data) {
     return rc == SQLITE_DONE;
 }
 
+// Everything else of SQLite's that reads a received changeset: a
+// changegroup joining it to `other` (as a replica joins a changeset's
+// parts), and an apply to a database holding kSchema and its rows. Under
+// the sanitizers, what the check passes must be safe for each; the result
+// of each is not this test's business.
+//
+// One byte of slack after each copy given to the changegroup: SQLite 3.48
+// itself reads one past a patchset that ends in a delete, whatever wrote it
+// (sessionChangeHash reads a column's type before it asks whether the
+// column is in the key). sqlpipe never gives a changegroup a patchset
+// delete: a diff and a scoped share carry inserts alone (ChangesetKind).
+void sqlite_takes(const Bytes& data, const Bytes& other) {
+    auto padded = [](const Bytes& b) {
+        auto out = std::make_unique<std::uint8_t[]>(b.size() + 1);
+        std::copy(b.begin(), b.end(), out.get());
+        return out;
+    };
+    const auto data_copy = padded(data), other_copy = padded(other);
+    sqlite3_changegroup* g = nullptr;
+    sqlite3changegroup_new(&g);
+    if (sqlite3changegroup_add(g, static_cast<int>(data.size()), data_copy.get()) == SQLITE_OK &&
+        !other.empty()) {
+        sqlite3changegroup_add(g, static_cast<int>(other.size()), other_copy.get());
+    }
+    int n = 0;
+    void* p = nullptr;
+    sqlite3changegroup_output(g, &n, &p);
+    sqlite3_free(p);
+    sqlite3changegroup_delete(g);
+
+    DB d;
+    d.exec(kSchema);
+    d.exec("INSERT INTO t VALUES (1,'one',x'01'),(2,'two',NULL),(3,'',x'');"
+           "INSERT INTO k VALUES ('a',1,1.5),('b',2,-0.0);");
+    for (int action : {SQLITE_CHANGESET_OMIT, SQLITE_CHANGESET_REPLACE}) {
+        d.exec("SAVEPOINT s");
+        sqlite3changeset_apply(
+            d.db, static_cast<int>(data.size()), const_cast<std::uint8_t*>(data.data()),
+            nullptr,
+            [](void* ctx, int conflict, sqlite3_changeset_iter*) -> int {
+                if (conflict == SQLITE_CHANGESET_DATA || conflict == SQLITE_CHANGESET_CONFLICT) {
+                    return *static_cast<int*>(ctx);
+                }
+                return SQLITE_CHANGESET_OMIT;
+            },
+            &action);
+        d.exec("ROLLBACK TO s; RELEASE s");
+    }
+}
+
 bool accepted(const Bytes& data) {
     try {
-        detail::check_changeset_format(data, "test");
+        detail::check_changeset_format(data, "test", detail::ChangesetKind::Any);
         return true;
     } catch (const Error& e) {
         CHECK(e.code() == ErrorCode::ProtocolError);
@@ -181,36 +235,68 @@ TEST_CASE("peer input: every changeset and patchset a session writes passes the 
 }
 
 TEST_CASE("peer input: a cut or changed changeset that passes the check is one SQLite reads") {
-    // Every prefix, and many single-byte changes, of real changesets. What
-    // the check lets through SQLite must read to its end: under the
-    // sanitizers this is also the proof that nothing it passes reads out of
-    // bounds.
+    // Every prefix, many single-byte changes, and changes to its structure
+    // (a table section repeated, under another case or not; a header's kind
+    // or width changed; a key's type changed) of real changesets. What the
+    // check lets through SQLite must read to its end, join to another in a
+    // changegroup, and apply: under the sanitizers this is also the proof
+    // that nothing it passes reads or writes out of bounds.
     std::mt19937 rng(20261224);
     std::size_t passed = 0, refused = 0;
-    for (const auto& w : writes()) {
+    const auto all = writes();
+    auto try_one = [&](const Bytes& data, const Bytes& other) {
+        if (accepted(data)) {
+            ++passed;
+            CHECK(sqlite_reads(data));
+            sqlite_takes(data, other);
+        } else {
+            ++refused;
+        }
+    };
+    for (std::size_t wi = 0; wi < all.size(); ++wi) {
         for (bool patchset : {false, true}) {
-            const auto cs = record(w, patchset);
+            const auto cs = record(all[wi], patchset);
+            const auto other = record(all[(wi + 1) % all.size()], patchset);
             const std::size_t cut_limit = std::min<std::size_t>(cs.size(), 600);
             for (std::size_t cut = 1; cut < cut_limit; ++cut) {
-                Bytes prefix(cs.begin(), cs.begin() + static_cast<std::ptrdiff_t>(cut));
-                if (accepted(prefix)) {
-                    ++passed;
-                    CHECK(sqlite_reads(prefix));
-                } else {
-                    ++refused;
-                }
+                try_one(Bytes(cs.begin(), cs.begin() + static_cast<std::ptrdiff_t>(cut)), other);
             }
             for (int i = 0; i < 400; ++i) {
                 Bytes changed = cs;
                 const auto at = std::uniform_int_distribution<std::size_t>(
                     0, std::min<std::size_t>(changed.size(), 600) - 1)(rng);
                 changed[at] = static_cast<std::uint8_t>(rng());
-                if (accepted(changed)) {
-                    ++passed;
-                    CHECK(sqlite_reads(changed));
-                } else {
-                    ++refused;
-                }
+                try_one(changed, other);
+            }
+            // Structure: the whole repeated, and repeated with its table's
+            // name in capitals; a header's kind flipped; a byte that is a
+            // type 1 to 4 made a NULL; the column count moved by one.
+            Bytes twice = cs;
+            twice.insert(twice.end(), cs.begin(), cs.end());
+            try_one(twice, other);
+            Bytes upper = cs;  // the first table's name; its width fits a byte
+            for (std::size_t j = 2u + cs[1]; j < cs.size() && cs[j]; ++j) {
+                if (cs[j] >= 'a' && cs[j] <= 'z') upper[j] = static_cast<std::uint8_t>(cs[j] - 32);
+            }
+            Bytes twice_upper = cs;
+            twice_upper.insert(twice_upper.end(), upper.begin(), upper.end());
+            try_one(twice_upper, other);
+            Bytes flipped = cs;
+            flipped[0] = flipped[0] == 'T' ? 'P' : 'T';
+            try_one(flipped, other);
+            Bytes mixed = cs;
+            mixed.insert(mixed.end(), flipped.begin(), flipped.end());
+            try_one(mixed, other);
+            for (std::size_t i = 0; i < std::min<std::size_t>(cs.size(), 300); ++i) {
+                if (cs[i] < SQLITE_INTEGER || cs[i] > SQLITE_BLOB) continue;
+                Bytes nulled = cs;
+                nulled[i] = SQLITE_NULL;
+                try_one(nulled, other);
+            }
+            for (int delta : {-1, 1}) {
+                Bytes wider = cs;
+                wider[1] = static_cast<std::uint8_t>(wider[1] + delta);
+                try_one(wider, other);
             }
         }
     }
@@ -224,10 +310,20 @@ TEST_CASE("peer input: the check refuses what SQLite's reader would trip on") {
     auto bytes = [&](const std::string& rest) { return hex((head + rest).c_str()); };
 
     // Sound, for contrast: an insert of (1, NULL, NULL), and an update of
-    // row 1's a to 'z' whose old a is undefined.
+    // row 1's a from 'y' to 'z' (a changeset's update names the old value
+    // of each column it sets, and leaves the new key undefined).
     CHECK(accepted(bytes("1200" "010000000000000001" "05" "05")));
-    CHECK(accepted(bytes("1700" "010000000000000001" "00" "00"
+    CHECK(accepted(bytes("1700" "010000000000000001" "030179" "00"
                          "00" "03017a" "00")));
+    // Not what a writer makes: the old a undefined (SQLite's reader drops
+    // the new one), the key's new value given, nothing changed.
+    CHECK_FALSE(accepted(bytes("1700" "010000000000000001" "00" "00"
+                               "00" "03017a" "00")));
+    CHECK_FALSE(accepted(bytes("1700" "010000000000000001" "030179" "00"
+                               "010000000000000001" "03017a" "00")));
+    CHECK_FALSE(accepted(bytes("1700" "010000000000000001" "00" "00" "00" "00" "00")));
+    CHECK_FALSE(accepted(bytes("1700" "010000000000000001" "030179" "00"
+                               "00" "030179" "00")));
 
     SUBCASE("a table name with no NUL (the endless loop)") {
         CHECK_FALSE(accepted(hex("5403ffffffffffffffffffffffffffffffffffffffffffffffffffffff")));
@@ -450,6 +546,21 @@ TEST_CASE("peer input: a peer that says nothing about ownership refuses the clai
         CHECK(failure->code == ErrorCode::OwnershipRejected);
         CHECK(s.rows("SELECT * FROM accounts ORDER BY id") == "1,alice,;2,bob,;");
     }
+    SUBCASE("a table_filter bounds a claim but does not approve it") {
+        PeerConfig sc;
+        sc.table_filter = std::set<std::string>{"accounts", "notes"};
+        auto failure = run(sc);
+        REQUIRE(failure);
+        CHECK(failure->code == ErrorCode::OwnershipRejected);
+        CHECK(s.rows("SELECT * FROM accounts ORDER BY id") == "1,alice,;2,bob,;");
+        // Approved, and still held to the filter.
+        sc.approve_any_ownership = true;
+        CHECK_FALSE(run(sc));
+        sc.table_filter = std::set<std::string>{"notes"};
+        auto outside = run(sc);
+        REQUIRE(outside);
+        CHECK(outside->code == ErrorCode::OwnershipRejected);
+    }
     SUBCASE("approve_any_ownership: the old behaviour, asked for") {
         PeerConfig sc;
         sc.approve_any_ownership = true;
@@ -463,4 +574,341 @@ TEST_CASE("peer input: a peer that says nothing about ownership refuses the clai
         REQUIRE(failure);
         CHECK(failure->code == ErrorCode::OwnershipRejected);
     }
+}
+
+// ── What SQLite's own writers guarantee, and its readers assume ─────────
+//
+// Mythos review of the first round (2026-12-24): the check held each piece
+// of a changeset to the format alone, while SQLite's apply and changegroup,
+// and sqlpipe's own walkers, carry state from one piece to the next and
+// trust what a session writer always does. Each case below crashed, read
+// out of bounds, or cost far more than its bytes before the check held the
+// writer's invariants too.
+
+namespace {
+
+// A changeset or patchset written by hand, byte by byte.
+struct Writer {
+    Bytes b;
+    Writer& header(char kind, const Bytes& key_flags, const std::string& name) {
+        b.push_back(static_cast<std::uint8_t>(kind));
+        varint(key_flags.size());
+        b.insert(b.end(), key_flags.begin(), key_flags.end());
+        b.insert(b.end(), name.begin(), name.end());
+        b.push_back(0);
+        return *this;
+    }
+    Writer& op(int code) {
+        b.push_back(static_cast<std::uint8_t>(code));
+        b.push_back(0);
+        return *this;
+    }
+    Writer& integer(std::int64_t v) {
+        b.push_back(SQLITE_INTEGER);
+        for (int i = 7; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(v) >> (8 * i)));
+        return *this;
+    }
+    Writer& real_bits(std::uint64_t bits) {
+        b.push_back(SQLITE_FLOAT);
+        for (int i = 7; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(bits >> (8 * i)));
+        return *this;
+    }
+    Writer& text(const std::string& s) {
+        b.push_back(SQLITE_TEXT);
+        varint(s.size());
+        b.insert(b.end(), s.begin(), s.end());
+        return *this;
+    }
+    Writer& null() { b.push_back(SQLITE_NULL); return *this; }
+    Writer& undefined() { b.push_back(0); return *this; }
+    Writer& varint(std::uint64_t v) {
+        std::uint8_t tmp[10];
+        int n = 0;
+        do { tmp[n++] = static_cast<std::uint8_t>(v & 0x7f); v >>= 7; } while (v);
+        for (int i = n - 1; i >= 0; --i) b.push_back(static_cast<std::uint8_t>(tmp[i] | (i ? 0x80 : 0)));
+        return *this;
+    }
+};
+
+Bytes flags(std::size_t ncol, std::size_t key = 0) {
+    Bytes f(ncol, 0);
+    f[key] = 1;
+    return f;
+}
+
+// Values the events of a result hold: what a message made this side build.
+std::size_t values_in(const HandleResult& r) {
+    std::size_t n = 0;
+    for (const auto& ev : r.changes) n += ev.old_values.size() + ev.new_values.size();
+    return n;
+}
+
+// The replica's answer to `msg`: refused with ProtocolError (true), or
+// handled (false).
+bool refused_by(Replica& replica, const Message& msg, HandleResult* out = nullptr) {
+    try {
+        auto r = replica.handle_message(msg);
+        if (out) *out = std::move(r);
+        return false;
+    } catch (const Error& e) {
+        CHECK(e.code() == ErrorCode::ProtocolError);
+        return true;
+    }
+}
+
+ChangesetMsg next_changeset(Link& link, Bytes data, bool scoped = false) {
+    ChangesetMsg cs;
+    cs.seq = link.replica->current_seq() + 1;
+    cs.data = std::move(data);
+    cs.scoped = scoped;
+    // As a transport delivers it: decoded from the wire, sized exactly.
+    return std::get<ChangesetMsg>(deserialize(serialize(Message{cs})));
+}
+
+}  // namespace
+
+TEST_CASE("peer input: a table named in two headers is refused, whatever its case or shape") {
+    // SQLite's apply reads a table's shape when the name changes, ignoring
+    // case. A second header for the same table with more columns wrote past
+    // the update mask it sized for the first (sessionUpdateFind).
+    for (const char* again : {"t", "T"}) {
+        CAPTURE(again);
+        Link link;
+        Writer w;
+        w.header('T', flags(3), "t").op(SQLITE_UPDATE)
+            .integer(1).text("one").undefined()
+            .undefined().text("x").undefined();
+        w.header('T', flags(64), again).op(SQLITE_UPDATE).integer(1);
+        for (int c = 1; c < 64; ++c) w.text("o" + std::to_string(c));
+        w.undefined();
+        for (int c = 1; c < 64; ++c) w.text("n" + std::to_string(c));
+        const auto before = link.r.rows("SELECT * FROM t");
+        CHECK(refused_by(*link.replica, next_changeset(link, w.b)));
+        CHECK(link.r.rows("SELECT * FROM t") == before);
+        // The same twice in a diff: sqlpipe's own walker kept the first
+        // header's key columns by name.
+        Writer d;
+        d.header('P', flags(3), "t").op(SQLITE_INSERT).integer(7).text("a").null();
+        d.header('P', flags(2, 1), again).op(SQLITE_INSERT).text("k").integer(8);
+        CHECK(refused_by(*link.replica, next_changeset(link, d.b, /*scoped=*/true)));
+        CHECK(link.r.rows("SELECT * FROM t") == before);
+    }
+}
+
+TEST_CASE("peer input: changeset and patchset tables are not mixed in one buffer") {
+    // SQLite retries a table's deferred changes in the form of the header it
+    // is reading by then; its writers never mix the two.
+    Writer w;
+    w.header('T', flags(3), "t").op(SQLITE_INSERT).integer(7).text("a").null();
+    w.header('P', flags(3), "u").op(SQLITE_INSERT).integer(8).text("b").null();
+    CHECK_FALSE(accepted(w.b));
+    Writer p;
+    p.header('P', flags(3), "t").op(SQLITE_INSERT).integer(7).text("a").null();
+    p.header('T', flags(3), "u").op(SQLITE_INSERT).integer(8).text("b").null();
+    CHECK_FALSE(accepted(p.b));
+}
+
+TEST_CASE("peer input: a key value is never NULL") {
+    // SQLite does not record a row whose key is NULL, and hashes a key as
+    // a number or a string: a NULL there was read as a length (a wild read
+    // in sqlite3changegroup_add, which joins a changeset's parts).
+    Link link;
+    Writer a, b;
+    a.header('T', flags(3), "t").op(SQLITE_INSERT).integer(7).text("a").null();
+    b.header('T', flags(3), "t").op(SQLITE_INSERT).null().null().null();
+    auto first = next_changeset(link, a.b);
+    auto second = first;
+    second.data = b.b;
+    first.parts = second.parts = 2;
+    second.part = 1;
+    const auto before = link.r.rows("SELECT * FROM t");
+    CHECK_FALSE(refused_by(*link.replica, Message{first}));
+    CHECK(refused_by(*link.replica, Message{std::get<ChangesetMsg>(
+        deserialize(serialize(Message{second})))}));
+    CHECK(link.r.rows("SELECT * FROM t") == before);
+    // In every record that carries the key.
+    const auto head = [](char kind) { Writer w; w.header(kind, flags(3), "t"); return w; };
+    CHECK_FALSE(accepted(head('T').op(SQLITE_DELETE).null().text("a").null().b));
+    CHECK_FALSE(accepted(head('T').op(SQLITE_UPDATE).null().text("a").undefined()
+                              .undefined().text("b").undefined().b));
+    CHECK_FALSE(accepted(head('P').op(SQLITE_DELETE).null().b));
+    CHECK_FALSE(accepted(head('P').op(SQLITE_UPDATE).null().text("b").undefined().b));
+}
+
+TEST_CASE("peer input: a message materialises no more values than it has bytes") {
+    // A header may claim up to 32767 columns, and a patchset's delete
+    // carries its key alone: eleven bytes made the replica build a
+    // 4096-value event for a table SQLite then skipped, and report deletes
+    // that never happened (1,369 bytes compressed cost 328 MB).
+    Link link;
+    Writer w;
+    w.header('P', flags(4096), "t");
+    for (int i = 0; i < 200; ++i) w.op(SQLITE_DELETE).integer(1);
+    const auto before = link.r.rows("SELECT * FROM t");
+    HandleResult r;
+    const bool refused = refused_by(*link.replica, next_changeset(link, w.b, /*scoped=*/true), &r);
+    CHECK(values_in(r) <= w.b.size());
+    CHECK(refused);
+    CHECK(link.r.rows("SELECT * FROM t") == before);
+}
+
+TEST_CASE("peer input: rows of a table whose shape SQLite skips are not reported") {
+    // A header wider than this side's table (a column the sender has and
+    // this side does not yet) is skipped by SQLite's apply. Its rows were
+    // reported all the same, as deletes and inserts that never happened.
+    Link link;
+    Writer w;
+    w.header('T', flags(4), "t").op(SQLITE_DELETE).integer(1).text("one").null().null();
+    const auto before = link.r.rows("SELECT * FROM t");
+    HandleResult r;
+    REQUIRE_FALSE(refused_by(*link.replica, next_changeset(link, w.b), &r));
+    CHECK(r.changes.empty());
+    CHECK(link.r.rows("SELECT * FROM t") == before);
+    // Narrower is SQLite's to take: a column this side has and the sender
+    // does not yet gets its default.
+    Writer n;
+    n.header('T', flags(2), "t").op(SQLITE_INSERT).integer(5).text("five");
+    REQUIRE_FALSE(refused_by(*link.replica, next_changeset(link, n.b), &r));
+    CHECK(r.changes.size() == 1);
+    CHECK(link.r.rows("SELECT * FROM t WHERE id = 5") == "5,five,NULL,;");
+}
+
+TEST_CASE("peer input: what else a session writer always does") {
+    const auto head = [](char kind) { Writer w; w.header(kind, flags(3), "t"); return w; };
+    // Sound, for contrast.
+    CHECK(accepted(head('T').op(SQLITE_INSERT).integer(1).real_bits(0x3ff8000000000000ULL)
+                       .null().b));
+    SUBCASE("a REAL is never NaN: SQLite stores none, and reads one back as NULL") {
+        CHECK_FALSE(accepted(head('T').op(SQLITE_INSERT).integer(1)
+                                 .real_bits(0x7ff8000000000000ULL).null().b));
+        CHECK_FALSE(accepted(head('T').op(SQLITE_INSERT).integer(1)
+                                 .real_bits(0xfff0000000000001ULL).null().b));
+        CHECK(accepted(head('T').op(SQLITE_INSERT).integer(1)
+                           .real_bits(0x7ff0000000000000ULL).null().b));  // infinity
+    }
+    SUBCASE("a length is in its shortest form") {
+        Writer w = head('T');
+        w.op(SQLITE_INSERT).integer(1);
+        w.b.insert(w.b.end(), {SQLITE_TEXT, 0x80, 0x01, 'a'});  // 1, in two bytes
+        w.null();
+        CHECK_FALSE(accepted(w.b));
+        Writer c;
+        c.b = {'T', 0x80, 0x03, 1, 0, 0, 't', 0};
+        c.op(SQLITE_INSERT).integer(1).null().null();
+        CHECK_FALSE(accepted(c.b));
+    }
+    SUBCASE("a header has a change after it") {
+        CHECK_FALSE(accepted(head('T').b));
+        Writer w = head('T');
+        w.header('T', flags(3), "u").op(SQLITE_INSERT).integer(1).null().null();
+        CHECK_FALSE(accepted(w.b));
+    }
+    SUBCASE("key flags are the key's column numbers, 1 to its width") {
+        Writer w;
+        w.header('T', {1, 1, 0}, "k").op(SQLITE_INSERT).integer(1).integer(2).null();
+        CHECK_FALSE(accepted(w.b));
+        Writer x;
+        x.header('T', {2, 0, 0}, "k").op(SQLITE_INSERT).integer(1).null().null();
+        CHECK_FALSE(accepted(x.b));
+        Writer ok;
+        ok.header('T', {2, 1, 0}, "k").op(SQLITE_INSERT).integer(1).integer(2).null();
+        CHECK(accepted(ok.b));
+    }
+    SUBCASE("a diff, and a scoped share, carry inserts in a patchset; a changeset is a changeset") {
+        Link link;
+        Writer del;
+        del.header('P', flags(3), "t").op(SQLITE_DELETE).integer(1);
+        CHECK(refused_by(*link.replica, next_changeset(link, del.b, /*scoped=*/true)));
+        Writer upd;
+        upd.header('P', flags(3), "t").op(SQLITE_UPDATE).integer(1).text("z").undefined();
+        CHECK(refused_by(*link.replica, next_changeset(link, upd.b, /*scoped=*/true)));
+        CHECK(refused_by(*link.replica, next_changeset(link, upd.b)));
+        Writer ins;
+        ins.header('T', flags(3), "t").op(SQLITE_INSERT).integer(7).text("a").null();
+        CHECK(refused_by(*link.replica, next_changeset(link, ins.b, /*scoped=*/true)));
+        CHECK(link.r.rows("SELECT * FROM t") == "1,one,NULL,;");
+        CHECK_FALSE(refused_by(*link.replica, next_changeset(link, ins.b)));
+        CHECK(link.r.rows("SELECT id FROM t") == "1,;7,;");
+    }
+}
+
+TEST_CASE("peer input: an LZ4 changeset says no more than LZ4 can make of its bytes") {
+    // LZ4 makes at most 255 bytes of each one it reads. A length past that
+    // is refused before anything is allocated for it.
+    ChangesetMsg cs;
+    cs.seq = 1;
+    cs.data = Bytes(1000, 0);
+    auto wire = serialize(Message{cs});
+    const Bytes mark{0x01, 0xe8, 0x03, 0x00, 0x00};  // LZ4, 1000 bytes
+    auto at = std::search(wire.begin(), wire.end(), mark.begin(), mark.end());
+    REQUIRE(at != wire.end());
+    const std::uint32_t claimed = 60u << 20;
+    std::memcpy(&*(at + 1), &claimed, 4);
+    try {
+        deserialize(wire);
+        FAIL("accepted");
+    } catch (const Error& e) {
+        CHECK(e.code() == ErrorCode::ProtocolError);
+        CHECK(std::string(e.what()).find("more than LZ4") != std::string::npos);
+    }
+}
+
+TEST_CASE("peer input: a message held behind a prediction is checked as it arrives") {
+    // Held unchecked, a malformed message failed the whole queue when the
+    // prediction ended, and the good messages queued with it were lost.
+    DB m, r;
+    m.exec(kLinkSchema);
+    r.exec(kLinkSchema);
+    m.exec("INSERT INTO t VALUES (1,'one',NULL)");
+    Master master(m.db);
+    ReplicaConfig rc;
+    rc.queue_while_predicting = true;
+    Replica replica(r.db, rc);
+    sync_handshake(master, replica);
+    replica.begin_prediction();
+    ChangesetMsg bad;
+    bad.seq = replica.current_seq() + 1;
+    bad.data = hex("5403010000747474");
+    CHECK_THROWS_AS(replica.handle_message(bad), Error);
+    CHECK(replica.prediction_queue_size() == 0);
+    m.exec("INSERT INTO t VALUES (2,'two',NULL)");
+    for (auto& om : master.flush()) replica.handle_message(om.msg);
+    CHECK(replica.prediction_queue_size() == 1);
+    replica.end_prediction();
+    CHECK(r.rows("SELECT id FROM t") == "1,;2,;");
+}
+
+TEST_CASE("peer input: a prediction queue past its bound is dropped, and the replica converges") {
+    DB m, r;
+    m.exec(kLinkSchema);
+    r.exec(kLinkSchema);
+    Master master(m.db);
+    ReplicaConfig rc;
+    rc.queue_while_predicting = true;
+    Replica replica(r.db, rc);
+    sync_handshake(master, replica);
+    replica.begin_prediction();
+    std::size_t sent = 0;
+    for (int i = 0; i < 5000; ++i) {
+        m.exec("INSERT INTO t VALUES (" + std::to_string(i + 1) + ",'v',NULL)");
+        for (auto& om : master.flush()) {
+            replica.handle_message(om.msg);
+            ++sent;
+        }
+    }
+    CHECK(sent == 5000);
+    CHECK(replica.prediction_queue_size() < 5000);
+    auto out = replica.end_prediction();
+    std::vector<OutMessage> to_master = out.messages;
+    for (int round = 0; round < 50 && !to_master.empty(); ++round) {
+        std::vector<OutMessage> next;
+        for (auto& om : to_master) {
+            for (auto& back : master.handle_message(om.msg)) {
+                auto hr = replica.handle_message(back.msg);
+                next.insert(next.end(), hr.messages.begin(), hr.messages.end());
+            }
+        }
+        to_master = std::move(next);
+    }
+    CHECK(r.rows("SELECT count(*) FROM t") == "5000,;");
 }

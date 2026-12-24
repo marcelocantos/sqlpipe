@@ -423,10 +423,12 @@ client.reset();                          // return to Init for reconnect
   or `[` is a GLOB (matched by case); any other is a table's name, in any
   case SQLite takes for it
 - `approve_ownership` — decides, on the side that accepts the hello, the
-  tables the other side may own. With neither it nor `table_filter`, a claim
-  is refused (`OwnershipRejected`) unless `approve_any_ownership` is true.
-- `approve_any_ownership` — accept any claim when nothing else decides (the
-  behaviour before 0.46.0). Default false.
+  tables the other side may own. Without it a claim is refused
+  (`OwnershipRejected`) unless `approve_any_ownership` is true:
+  `table_filter` bounds a claim and approves nothing.
+- `approve_any_ownership` — accept any claim (within `table_filter`) when
+  `approve_ownership` is not set (the behaviour before 0.46.0). Default
+  false.
 - `on_conflict` — forwarded to internal Replica
 
 `PeerMessage` wraps `Message` with `SenderRole` (`AsMaster`/`AsReplica`) for

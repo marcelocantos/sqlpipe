@@ -605,8 +605,9 @@ struct PeerConfig {
     PeerRole role = PeerRole::Client;
     std::set<std::string> owned_tables;  // glob patterns; e.g. "*" owns all tables
     std::optional<std::set<std::string>> table_filter;
-    // The accepting side decides what the other may own. With neither this
-    // nor table_filter a claim is refused, unless approve_any_ownership.
+    // The accepting side decides what the other may own. Without this a
+    // claim is refused, unless approve_any_ownership; table_filter only
+    // bounds it.
     ApproveOwnershipCallback approve_ownership = nullptr;
     ConflictCallback on_conflict = nullptr;
     ProgressCallback on_progress = nullptr;
@@ -967,7 +968,7 @@ try {
 | `ProtocolError` | Malformed or unexpected message. (A changeset that does not follow a Live replica's sequence is not an error: the replica holds it and converges, as after a master restart, another connection's commit or a schema change) | Disconnect and reconnect |
 | `SchemaMismatch` | Master and replica schemas differ | Install `on_schema_mismatch`, or migrate offline and reconnect |
 | `InvalidState` | Operation not valid in current state | Bug in calling code |
-| `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false, a claim fell outside its `table_filter`, or it has neither (set one, or `approve_any_ownership`) |
+| `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false, a claim fell outside its `table_filter`, or it has no `approve_ownership` (set it, or `approve_any_ownership`; a `table_filter` approves nothing) |
 | `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or its PK is not a single `INTEGER PRIMARY KEY` rowid alias | Use a rowid table with a single `INTEGER PRIMARY KEY` |
 | `ResyncNeeded` | Not a failure. The master's rows changed outside its change capture: another connection committed, a table was dropped and made again, or an earlier master stopped before it flushed | None: the replica converges by itself. Forward its messages as usual |
 | `QueryFailed` | Subscription SQL failed to prepare or evaluate. Not a wire `ErrorMsg` | Fix the SQL or the rows and notify again. An empty notify is not this error |

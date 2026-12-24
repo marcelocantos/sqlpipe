@@ -496,7 +496,9 @@ std::vector<PgOp> decode_pg_ops(const Changeset& data) {
     if (n > static_cast<std::size_t>(end - p) / kMinOpBytes)
         throw Error(ErrorCode::ProtocolError, "pg changeset op count is more than it holds");
     std::vector<PgOp> ops;
-    ops.reserve(n);
+    // What is reserved is held to the bytes too: an op holds more than the
+    // least it takes on the wire.
+    ops.reserve(std::min<std::size_t>(n, static_cast<std::size_t>(end - p) / sizeof(PgOp)));
     for (std::uint32_t i = 0; i < n; ++i) {
         if (p >= end) throw Error(ErrorCode::ProtocolError, "short op");
         PgOp op;
@@ -516,6 +518,7 @@ std::vector<PgOp> decode_pg_ops(const Changeset& data) {
             op.new_row.push_back({pg_get_str(p, end), get_pg_value(p, end)});
         ops.push_back(std::move(op));
     }
+    if (p != end) throw Error(ErrorCode::ProtocolError, "trailing bytes after pg changeset ops");
     return ops;
 }
 

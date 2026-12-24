@@ -720,36 +720,83 @@ OpType sqlite_op_to_optype(int sqlite_op);
 /// Collect all row-level changes from a changeset into a vector.
 std::vector<ChangeEvent> collect_events(const Changeset& data);
 
-/// Throw ProtocolError unless `data` is a well-formed SQLite changeset or
-/// patchset (https://sqlite.org/session/changesetfmt), read to its end with
-/// every length bounded by the buffer. SQLite's session reader trusts its
-/// input: a table name with no terminating NUL loops forever, a record cut
-/// short reads past the buffer, and an update whose old primary key is
-/// undefined dereferences null (SQLite 3.48; the copy of SQLite an embedder
-/// links may be older still). Bytes from the other side of a link pass this
-/// before any sqlite3changeset_* or sqlite3changegroup_* call sees them.
-/// The rules, per change, are the ones SQLite's own writers keep:
-///  - a table header ('T' changeset, 'P' patchset) has 1 to 32767 columns,
-///    at least one of them in the primary key, and a non-empty name that
-///    ends in NUL inside the buffer;
+/// What a received changeset or patchset must be, beyond the format.
+enum class ChangesetKind {
+    Any,             ///< a changeset or a patchset, any operation
+    Changeset,       ///< a changeset: a master's live, unscoped changes
+    InsertPatchset,  ///< a patchset of inserts: a diff, or a scoped share
+};
+
+/// One table's section of a changeset: its header and the changes after it.
+struct ChangesetTable {
+    std::string_view name;      ///< into the changeset's bytes
+    std::size_t ncol = 0;
+    std::size_t flags_at = 0;   ///< where its key flags start
+    std::size_t begin = 0;      ///< its header's first byte
+    std::size_t end = 0;        ///< one past its last change
+};
+
+/// The tables of `data`, or ProtocolError unless it is a changeset or
+/// patchset as SQLite's own writers make one
+/// (https://sqlite.org/session/changesetfmt). SQLite's readers trust their
+/// input, and so do sqlpipe's walkers: they read a piece at a time and
+/// carry what they learnt from one piece to the next. Every invariant a
+/// session or changegroup writer keeps is held here, in one walk bounded
+/// by the bytes, before any sqlite3changeset_* or sqlite3changegroup_*
+/// call sees a received byte:
+///  - the buffer is one form: every table header 'T' (changeset) or every
+///    one 'P' (patchset); `kind` may require one, and inserts only;
+///  - a header has 1 to 32767 columns; key flags that are the key's column
+///    numbers, 1 to its width, at least one; a non-empty name ending in NUL
+///    inside the buffer; and at least one change after it;
+///  - no table has two headers, whatever the case of its name (SQLite's
+///    apply reads a table's shape again only when the name changes, by
+///    sqlite3_strnicmp);
 ///  - a change follows a header, is an INSERT, UPDATE or DELETE, and has an
 ///    indirect flag of 0 or 1;
-///  - every value is complete: a known type, eight bytes for an integer or
-///    real, and a text or blob length that fits what is left;
-///  - an INSERT's values, a DELETE's (in a patchset, its key's) and an
-///    UPDATE's primary key are all defined.
-void check_changeset_format(std::span<const std::uint8_t> data, const char* what);
+///  - a value is complete: a known type, eight bytes for an integer or a
+///    real, a real that is not NaN (SQLite stores none), a text or blob
+///    length in its shortest form that fits what is left;
+///  - a key value, in every record that carries one, is an integer, real,
+///    text or blob: never NULL, never undefined (SQLite hashes and binds
+///    it as one);
+///  - an INSERT's values and a changeset DELETE's are all defined; a
+///    patchset DELETE carries its key alone;
+///  - an UPDATE sets at least one column that is not the key. In a
+///    changeset its old record holds the key and the old value of each
+///    column it sets, its new record the new value of those and nothing
+///    else (the key undefined), and a value it sets differs from the old.
+/// Linear in the bytes: a patchset delete is walked by its key columns
+/// alone, and every other record carries a byte for each column.
+std::vector<ChangesetTable> changeset_tables(std::span<const std::uint8_t> data,
+                                             const char* what,
+                                             ChangesetKind kind = ChangesetKind::Any);
 
-/// Throw ProtocolError if a changeset or patchset is malformed
-/// (check_changeset_format) or names a table outside `allowed`. A sender
-/// may only change the tables this side replicates from it;
-/// sqlite3changeset_apply itself applies to any table it finds. A table of
-/// another shape than this side's (a schema change racing its rows) is not
-/// refused here: SQLite's apply skips it safely, and the session protocol
-/// deals with the schema (test_schema_rows.cpp).
+/// changeset_tables, for its refusal alone.
+void check_changeset_format(std::span<const std::uint8_t> data, const char* what,
+                            ChangesetKind kind = ChangesetKind::Any);
+
+/// Throw ProtocolError if a well-formed changeset or patchset names a
+/// table outside `allowed`. A sender may only change the tables this side
+/// replicates from it; sqlite3changeset_apply itself applies to any table
+/// it finds.
 void require_tables(const Changeset& data,
                     const NameSet& allowed,
                     const char* what);
+
+/// `data` without the tables whose shape sqlite3changeset_apply would
+/// skip here (each is named in `skipped`), or nullopt when it skips none.
+/// SQLite skips a table it lacks, one with more columns than this side's,
+/// and one whose key differs; it applies one with fewer, giving the rest
+/// their default. A schema change racing its rows does that, and the
+/// session protocol brings the rows once the schemas agree
+/// (test_schema_rows.cpp). Left in, the skipped rows were read anyway: as
+/// events no apply made, and by sqlpipe's own walkers, at whatever width
+/// the header claimed. The test is SQLite's own (sessionChangesetApply,
+/// sessionTableInfo), on the connection and in the transaction the apply
+/// runs in.
+std::optional<Changeset> keep_tables_that_fit(sqlite3* db, const Changeset& data,
+                                              std::vector<std::string>& skipped);
 
 /// Build a ChangeEvent from a changeset iterator at its current position.
 ChangeEvent extract_event(sqlite3_changeset_iter* iter);
@@ -807,6 +854,10 @@ void put_string(std::vector<std::uint8_t>& buf, const std::string& s) {
 void put_fingerprint(std::vector<std::uint8_t>& buf, const SchemaVersion& fp) {
     put_bytes(buf, fp.data(), static_cast<std::uint32_t>(fp.size()));
 }
+
+/// The most bytes LZ4's block format makes of one it reads: a match's
+/// length grows by 255 for each byte that extends it.
+constexpr std::uint32_t kLz4MaxRatio = 255;
 
 void put_changeset(std::vector<std::uint8_t>& buf, const Changeset& cs) {
     constexpr std::size_t kCompressionThreshold = 64;
@@ -937,6 +988,13 @@ public:
             if (original_len > kMaxMessageSize) {
                 throw Error(ErrorCode::ProtocolError,
                             "decompressed changeset length exceeds limit");
+            }
+            // Nor more than LZ4 can make of the bytes that follow: at most
+            // kLz4MaxRatio of each one, so a few bytes cannot ask for 64 MiB.
+            if (original_len > std::uint64_t{kLz4MaxRatio} * compressed_len) {
+                throw Error(ErrorCode::ProtocolError,
+                            "decompressed changeset length is more than LZ4 makes of " +
+                            std::to_string(compressed_len) + " bytes");
             }
             Changeset cs(original_len);
             int result = LZ4_decompress_safe(
@@ -4221,7 +4279,8 @@ std::vector<ChangeEvent> collect_events(const Changeset& data) {
     return events;
 }
 
-void check_changeset_format(std::span<const std::uint8_t> data, const char* what) {
+std::vector<ChangesetTable> changeset_tables(std::span<const std::uint8_t> data,
+                                             const char* what, ChangesetKind kind) {
     // SQLite counts a changeset's bytes in an int.
     if (data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw Error(ErrorCode::ProtocolError, std::string(what) + " is too large to read");
@@ -4234,143 +4293,278 @@ void check_changeset_format(std::span<const std::uint8_t> data, const char* what
                     ": " + why);
     };
     // SQLite's varint: seven bits a byte, high bit set to go on, and all
-    // eight bits of a ninth.
+    // eight bits of a ninth. Its writer uses the fewest bytes, so a first
+    // byte of 0x80 (seven zero bits, and more to come) is never its.
     auto varint = [&]() -> std::uint64_t {
+        const std::size_t at = pos;
         std::uint64_t v = 0;
         for (int i = 0; i < 9; ++i) {
             if (pos >= size) refuse("a length runs past the end");
             const std::uint8_t b = data[pos++];
-            if (i == 8) return (v << 8) | b;
+            if (i == 8) {
+                v = (v << 8) | b;
+                break;
+            }
             v = (v << 7) | (b & 0x7f);
-            if (!(b & 0x80)) return v;
+            if (!(b & 0x80)) break;
         }
-        return v;  // not reached
+        if (pos - at > 1 && data[at] == 0x80) refuse("a length is not in its shortest form");
+        return v;
     };
     // SQLite caps a table at 32767 columns (SQLITE_MAX_COLUMN's ceiling).
     constexpr std::uint64_t kMaxColumns = 32767;
     // The value types of the record format; 0 is "undefined".
     constexpr std::uint8_t kUndefined = 0, kInteger = SQLITE_INTEGER, kReal = SQLITE_FLOAT,
                            kText = SQLITE_TEXT, kBlob = SQLITE_BLOB, kNull = SQLITE_NULL;
-    // One value; whether it is defined.
-    auto value = [&]() -> bool {
+    struct Val {
+        std::uint8_t type = kUndefined;
+        std::size_t at = 0, end = 0;  // its bytes, type included
+    };
+    auto value = [&]() -> Val {
         if (pos >= size) refuse("a record ends early");
-        const std::uint8_t type = data[pos++];
-        switch (type) {
-        case kUndefined: return false;
-        case kNull: return true;
+        Val v{data[pos], pos, 0};
+        ++pos;
+        switch (v.type) {
+        case kUndefined:
+        case kNull:
+            break;
         case kInteger:
-        case kReal:
+        case kReal: {
             if (size - pos < 8) refuse("a number runs past the end");
+            std::uint64_t bits = 0;
+            for (int i = 0; i < 8; ++i) bits = (bits << 8) | data[pos + static_cast<std::size_t>(i)];
+            constexpr std::uint64_t kExponent = 0x7ff0000000000000ULL;
+            constexpr std::uint64_t kMantissa = 0x000fffffffffffffULL;
+            if (v.type == kReal && (bits & kExponent) == kExponent && (bits & kMantissa) != 0) {
+                refuse("a real is NaN, which SQLite never stores");
+            }
             pos += 8;
-            return true;
+            break;
+        }
         case kText:
         case kBlob: {
             const auto n = varint();
             if (n > size - pos) refuse("a text or blob runs past the end");
             pos += static_cast<std::size_t>(n);
-            return true;
+            break;
         }
         default:
-            refuse("unknown value type " + std::to_string(type));
+            refuse("unknown value type " + std::to_string(v.type));
         }
-        return false;  // not reached
+        v.end = pos;
+        return v;
     };
 
-    bool in_table = false;
-    bool patchset = false;
-    std::size_t ncol = 0;
-    std::size_t pk_at = 0;  // where the header's primary-key flags start
-    // One record of `ncol` values, or of the key's alone; refused when a
-    // value `must` names is undefined.
-    enum class Must { All, Key, Nothing };
-    auto record = [&](bool key_only, Must must) {
-        for (std::size_t c = 0; c < ncol; ++c) {
-            const bool key = data[pk_at + c] != 0;
-            if (key_only && !key) continue;
-            const bool defined = value();
-            if (!defined && (must == Must::All || (must == Must::Key && key))) {
-                refuse(must == Must::All ? "a value that must be there is undefined"
-                                         : "a primary key value is undefined");
-            }
+    std::vector<ChangesetTable> tables;
+    std::set<std::string> names;      // folded as SQLite compares them
+    std::uint8_t form = 0;            // 'T' or 'P', of every header
+    std::vector<std::size_t> keys;    // the current table's key columns
+    std::vector<Val> old_values;      // a changeset update's old record
+    std::size_t changes = 0;          // under the current header
+    auto end_table = [&](std::size_t at) {
+        if (tables.empty()) return;
+        if (changes == 0) {
+            refuse("table '" + std::string(tables.back().name) + "' has a header and no changes");
         }
+        tables.back().end = at;
     };
     while (pos < size) {
+        const std::size_t at = pos;
         const std::uint8_t op = data[pos++];
         if (op == 'T' || op == 'P') {
-            patchset = op == 'P';
+            end_table(at);
+            if (kind == ChangesetKind::Changeset && op != 'T') {
+                refuse("a patchset table where a changeset belongs");
+            }
+            if (kind == ChangesetKind::InsertPatchset && op != 'P') {
+                refuse("a changeset table where a patchset of inserts belongs");
+            }
+            if (form && op != form) refuse("changeset and patchset tables are mixed");
+            form = op;
             const auto n = varint();
             if (n == 0 || n > kMaxColumns) refuse("table header has " + std::to_string(n) + " columns");
-            ncol = static_cast<std::size_t>(n);
+            const auto ncol = static_cast<std::size_t>(n);
             if (ncol > size - pos) refuse("table header's key flags run past the end");
-            pk_at = pos;
-            if (std::none_of(data.begin() + static_cast<std::ptrdiff_t>(pos),
-                             data.begin() + static_cast<std::ptrdiff_t>(pos + ncol),
-                             [](std::uint8_t f) { return f != 0; })) {
-                refuse("table header has no primary key column");
+            const std::size_t flags_at = pos;
+            keys.clear();
+            for (std::size_t c = 0; c < ncol; ++c) {
+                if (data[flags_at + c] != 0) keys.push_back(c);
+            }
+            if (keys.empty()) refuse("table header has no primary key column");
+            // Each key column's flag is its place in the key (PRAGMA
+            // table_info's pk, kept in a byte).
+            if (keys.size() <= 255) {
+                std::array<bool, 256> seen{};
+                for (auto c : keys) {
+                    const auto f = data[flags_at + c];
+                    if (f > keys.size() || seen[f]) {
+                        refuse("table header's key flags are not its key's column numbers");
+                    }
+                    seen[f] = true;
+                }
             }
             pos += ncol;
             const std::size_t name_at = pos;
             while (pos < size && data[pos] != 0) ++pos;
             if (pos >= size) refuse("table name has no terminating NUL");
             if (pos == name_at) refuse("table name is empty");
+            const std::string_view name(reinterpret_cast<const char*>(data.data() + name_at),
+                                        pos - name_at);
             ++pos;  // the NUL
-            in_table = true;
+            std::string folded(name);
+            for (auto& ch : folded) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (!names.insert(std::move(folded)).second) {
+                refuse("table '" + std::string(name) + "' has a second header");
+            }
+            tables.push_back(ChangesetTable{name, ncol, flags_at, at, 0});
+            old_values.assign(ncol, Val{});
+            changes = 0;
             continue;
         }
-        if (!in_table) refuse("a change comes before any table header");
+        if (tables.empty()) refuse("a change comes before any table header");
         if (op != SQLITE_INSERT && op != SQLITE_UPDATE && op != SQLITE_DELETE) {
             --pos;
             refuse("unknown operation " + std::to_string(op));
         }
+        if (kind == ChangesetKind::InsertPatchset && op != SQLITE_INSERT) {
+            --pos;
+            refuse("an update or delete where only inserts belong");
+        }
         if (pos >= size) refuse("a change has no indirect flag");
         if (data[pos] > 1) refuse("indirect flag is " + std::to_string(data[pos]));
         ++pos;
+        ++changes;
+        const auto& t = tables.back();
+        const bool patchset = form == 'P';
+        auto is_key = [&](std::size_t c) { return data[t.flags_at + c] != 0; };
+        auto key_value = [&] {
+            const auto v = value();
+            if (v.type == kUndefined) refuse("a primary key value is undefined");
+            if (v.type == kNull) refuse("a primary key value is NULL");
+        };
+        // Every value defined; a key's not NULL.
+        auto whole_record = [&] {
+            for (std::size_t c = 0; c < t.ncol; ++c) {
+                if (is_key(c)) {
+                    key_value();
+                } else if (value().type == kUndefined) {
+                    refuse("a value that must be there is undefined");
+                }
+            }
+        };
         if (op == SQLITE_INSERT) {
-            record(false, Must::All);
+            whole_record();
         } else if (op == SQLITE_DELETE) {
-            // A patchset's delete carries its key alone.
-            record(patchset, Must::All);
+            if (patchset) {
+                for (std::size_t k = 0; k < keys.size(); ++k) key_value();
+            } else {
+                whole_record();
+            }
         } else if (patchset) {
-            // One record: the key and the columns the update sets.
-            record(false, Must::Key);
+            // One record: the key, and the columns the update sets.
+            bool sets = false;
+            for (std::size_t c = 0; c < t.ncol; ++c) {
+                if (is_key(c)) key_value();
+                else sets = value().type != kUndefined || sets;
+            }
+            if (!sets) refuse("an update sets nothing");
         } else {
-            record(false, Must::Key);       // old: the key, and what changed
-            record(false, Must::Nothing);   // new: what changed
+            for (std::size_t c = 0; c < t.ncol; ++c) {
+                if (is_key(c)) key_value();
+                else old_values[c] = value();
+            }
+            bool sets = false;
+            for (std::size_t c = 0; c < t.ncol; ++c) {
+                const auto v = value();
+                if (is_key(c)) {
+                    if (v.type != kUndefined) refuse("an update gives its key a new value");
+                    continue;
+                }
+                const auto& old = old_values[c];
+                const bool had = old.type != kUndefined, has = v.type != kUndefined;
+                if (had != has) refuse("an update's old and new records name different columns");
+                if (!has) continue;
+                sets = true;
+                if (std::equal(data.begin() + static_cast<std::ptrdiff_t>(old.at),
+                               data.begin() + static_cast<std::ptrdiff_t>(old.end),
+                               data.begin() + static_cast<std::ptrdiff_t>(v.at),
+                               data.begin() + static_cast<std::ptrdiff_t>(v.end))) {
+                    refuse("an update sets a column to the value it had");
+                }
+            }
+            if (!sets) refuse("an update sets nothing");
         }
     }
+    end_table(size);
+    return tables;
+}
+
+void check_changeset_format(std::span<const std::uint8_t> data, const char* what,
+                            ChangesetKind kind) {
+    (void)changeset_tables(data, what, kind);
 }
 
 void require_tables(const Changeset& data,
                     const NameSet& allowed,
                     const char* what) {
-    if (data.empty()) return;
-    check_changeset_format(data, what);
-    sqlite3_changeset_iter* iter = nullptr;
-    int rc = sqlite3changeset_start(
-        &iter,
-        static_cast<int>(data.size()),
-        const_cast<void*>(static_cast<const void*>(data.data())));
-    if (rc != SQLITE_OK) {
-        throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
-    }
-    std::unique_ptr<sqlite3_changeset_iter, decltype(&sqlite3changeset_finalize)>
-        guard(iter, sqlite3changeset_finalize);
-    const char* last = nullptr;  // rows of one table are contiguous
-    while ((rc = sqlite3changeset_next(iter)) == SQLITE_ROW) {
-        const char* table = nullptr;
-        int ncol = 0, op = 0, indirect = 0;
-        sqlite3changeset_op(iter, &table, &ncol, &op, &indirect);
-        if (table == last) continue;
-        last = table;
-        if (!table || !allowed.contains(std::string_view(table))) {
+    for (const auto& t : changeset_tables(data, what)) {
+        if (!allowed.contains(t.name)) {
             throw Error(ErrorCode::ProtocolError,
                         std::string(what) + " names a table this side does not "
-                        "replicate from the sender: " + (table ? table : ""));
+                        "replicate from the sender: " + std::string(t.name));
         }
     }
-    if (rc != SQLITE_DONE) {
-        throw Error(ErrorCode::ProtocolError, std::string(what) + ": cannot read");
+}
+
+std::optional<Changeset> keep_tables_that_fit(sqlite3* db, const Changeset& data,
+                                              std::vector<std::string>& skipped) {
+    if (data.empty()) return std::nullopt;
+    const auto tables = changeset_tables(data, "changeset");
+    // As sessionChangesetApply decides with sessionTableInfo.
+    auto fits = [&](const ChangesetTable& t) {
+        const std::string name(t.name);
+        // Its stand-in key there is no table of sqlpipe's.
+        if (sqlite3_stricmp(name.c_str(), "sqlite_stat1") == 0) return false;
+        char* sql = sqlite3_mprintf("PRAGMA 'main'.table_info('%q')", name.c_str());
+        if (!sql) throw std::bad_alloc();
+        sqlite3_stmt* raw = nullptr;
+        const int rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
+        sqlite3_free(sql);
+        StmtGuard stmt(raw);
+        if (rc != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError,
+                        "reading the shape of table '" + name + "': " + sqlite3_errmsg(db));
+        }
+        std::vector<std::uint8_t> key;  // each column's place in the key
+        bool keyed = false;
+        while (step_row(stmt.get())) {
+            const int place = sqlite3_column_int(stmt.get(), 5);
+            key.push_back(static_cast<std::uint8_t>(place));
+            keyed = keyed || place != 0;
+        }
+        if (key.empty()) return false;              // no such table
+        if (!keyed) key.insert(key.begin(), 1);    // keyed by its rowid
+        std::size_t least = 0;  // the columns up to its last key column
+        for (std::size_t c = 0; c < key.size(); ++c) {
+            if (key[c]) least = c + 1;
+        }
+        return t.ncol <= key.size() && t.ncol >= least &&
+               std::memcmp(key.data(), data.data() + t.flags_at, t.ncol) == 0;
+    };
+    std::vector<const ChangesetTable*> kept;
+    for (const auto& t : tables) {
+        if (fits(t)) kept.push_back(&t);
+        else skipped.emplace_back(t.name);
     }
+    if (kept.size() == tables.size()) return std::nullopt;
+    Changeset out;
+    for (const auto* t : kept) {
+        out.insert(out.end(), data.begin() + static_cast<std::ptrdiff_t>(t->begin),
+                   data.begin() + static_cast<std::ptrdiff_t>(t->end));
+    }
+    return out;
 }
 
 /// The schema fingerprint of one database under one table filter, worked
@@ -5463,7 +5657,8 @@ enum class PeerChooseOwnershipOutcome : std::uint8_t { ok, none };
 
 /// Decide on the ownership the other side asks for. no_tables: its hello
 /// claims none. outside_filter: it claims a table outside table_filter.
-/// rejected: approve_ownership said no.
+/// rejected: approve_ownership said no, or there is none and
+/// approve_any_ownership is not set (table_filter approves nothing).
 enum class PeerNegotiateOutcome : std::uint8_t { accepted, no_tables, outside_filter, rejected };
 
 /// Create the inner sessions for the accepted ownership, forward the hello
@@ -17366,8 +17561,60 @@ struct Replica::Impl {
     enum class PredictionState : uint8_t { None, Drafting, Committed };
     PredictionState prediction = PredictionState::None;
     /// Inbound messages deferred while prediction is active and
-    /// config.queue_while_predicting is set.
+    /// config.queue_while_predicting is set. Each was checked as it came
+    /// (check_inbound). Bounded: past kMaxPredictionQueue messages or
+    /// kMaxPredictionQueueBytes, the queue is dropped, and so is everything
+    /// after it until the prediction ends, when the replica converges
+    /// (prediction_queue_dropped).
     std::vector<Message> prediction_queue;
+    std::size_t prediction_queue_bytes = 0;
+    bool prediction_queue_dropped = false;
+    static constexpr std::size_t kMaxPredictionQueue = 4096;
+    static constexpr std::size_t kMaxPredictionQueueBytes = std::size_t{256} << 20;
+
+    /// What a held message costs: its rows, and a little for the rest.
+    static std::size_t held_bytes(const Message& msg) {
+        constexpr std::size_t kOverhead = 64;
+        std::size_t n = kOverhead;
+        auto deletes = [&](const std::vector<TableDeletes>& ds) {
+            for (const auto& d : ds) n += d.table.size() + d.rowids.size() * sizeof(std::int64_t);
+        };
+        if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
+            n += cs->data.size();
+            deletes(cs->deletes);
+        } else if (auto* diff = std::get_if<DiffReadyMsg>(&msg)) {
+            n += diff->patchset.size();
+            deletes(diff->deletes);
+        }
+        return n;
+    }
+
+    /// Hold `msg` until the prediction ends, within the bound.
+    void hold_for_prediction(const Message& msg) {
+        if (prediction_queue_dropped) return;
+        const auto bytes = held_bytes(msg);
+        if (prediction_queue.size() >= kMaxPredictionQueue ||
+            prediction_queue_bytes + bytes > kMaxPredictionQueueBytes) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Warn,
+                        "prediction queue: more than {} messages or {} bytes arrived during "
+                        "one prediction; dropped them, and the replica converges when it ends",
+                        kMaxPredictionQueue, kMaxPredictionQueueBytes);
+            prediction_queue.clear();
+            prediction_queue_bytes = 0;
+            prediction_queue_dropped = true;
+            return;
+        }
+        prediction_queue.push_back(msg);
+        prediction_queue_bytes += bytes;
+    }
+
+    /// The queue held during a prediction, emptied.
+    std::vector<Message> take_prediction_queue() {
+        auto queued = std::move(prediction_queue);
+        prediction_queue.clear();
+        prediction_queue_bytes = 0;
+        return queued;
+    }
 
     /// The parts of one changeset gathered so far (ChangesetMsg::parts).
     /// Nothing of them is applied until the last arrives.
@@ -18638,6 +18885,20 @@ struct Replica::Impl {
 
     // ── Effects: the database operations the machine names ──────────
 
+    /// The rows of `data` SQLite's apply will take here (see
+    /// detail::keep_tables_that_fit), or nullopt for all of them. Called in
+    /// the apply's transaction.
+    std::optional<Changeset> keep_tables_that_fit(const Changeset& data) {
+        std::vector<std::string> skipped;
+        auto kept = detail::keep_tables_that_fit(db, data, skipped);
+        for (const auto& t : skipped) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "rows of table '{}' left out: its columns or key here are not the "
+                        "sender's (a schema change on its way, which brings them)", t);
+        }
+        return kept;
+    }
+
     /// Rows and sequence of one live changeset, in one transaction. The
     /// caller has checked the sequence and the tables.
     std::vector<ChangeEvent> apply_changeset_rows(const Changeset& received, Seq new_seq) {
@@ -18660,8 +18921,10 @@ struct Replica::Impl {
                 sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
             }
         } tx_guard{db, &committed};
-        settle_origins(received, nullptr, step);
-        const Changeset& data = step.rows ? *step.rows : received;
+        const auto fitted = keep_tables_that_fit(received);
+        const Changeset& rows = fitted ? *fitted : received;
+        settle_origins(rows, nullptr, step);
+        const Changeset& data = step.rows ? *step.rows : rows;
 
         // Sessions include rows changed by FK actions. Replaying the actions
         // here can change a later entry's old values before it is checked.
@@ -18905,8 +19168,10 @@ struct Replica::Impl {
         }
 
         detail::exec(db, "BEGIN");
-        settle_origins(m.patchset, &m, step);
-        const Changeset& patchset = step.rows ? *step.rows : m.patchset;
+        const auto fitted = keep_tables_that_fit(m.patchset);
+        const Changeset& rows = fitted ? *fitted : m.patchset;
+        settle_origins(rows, &m, step);
+        const Changeset& patchset = step.rows ? *step.rows : rows;
 
         report(DiffPhase::ApplyingPatchset, {},
                0, static_cast<std::int64_t>(m.deletes.size()) + 1);
@@ -19792,24 +20057,35 @@ struct Replica::Impl {
 
     /// Refuse rows from the master that are not well formed, before
     /// anything reads them: SQLite's session reader assumes well-formed
-    /// input. Postgres rows are in sqlpipe's own format, which its bounded
-    /// decoder checks as it reads.
+    /// input, as SQLite's writers make it (detail::changeset_tables). A
+    /// master sends its live changes as a changeset, and a diff or a
+    /// scoped share as a patchset of inserts. Postgres rows are in
+    /// sqlpipe's own format, which its bounded decoder checks as it reads.
+    /// Called once for each message, as it arrives (Replica::handle_message
+    /// and handle_messages).
     void check_inbound(const Message& msg) const {
         if (pg) return;
+        using Kind = detail::ChangesetKind;
         if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
-            detail::check_changeset_format(cs->data, "changeset");
+            detail::check_changeset_format(cs->data, "changeset",
+                                           cs->scoped ? Kind::InsertPatchset : Kind::Changeset);
         } else if (auto* diff = std::get_if<DiffReadyMsg>(&msg)) {
-            detail::check_changeset_format(diff->patchset, "diff patchset");
+            detail::check_changeset_format(diff->patchset, "diff patchset", Kind::InsertPatchset);
         }
     }
 
-    /// One message from the master.
+    /// One message from the master, checked (check_inbound).
     HandleResult visit_master_message(const Message& msg) {
-        check_inbound(msg);
         if (auto* cs = std::get_if<ChangesetMsg>(&msg); cs && cs->parts > 1) {
             bool broken = false;
             auto whole = gather_part(*cs, broken);
-            if (whole) return visit_master_message(Message{std::move(*whole)});
+            if (whole) {
+                // SQLite's changegroup joined checked parts; what it made
+                // is held to the same rules.
+                Message joined{std::move(*whole)};
+                check_inbound(joined);
+                return visit_master_message(joined);
+            }
             if (broken && state == Replica::State::Live) {
                 rows_moved();
                 return dispatch(machine::ReplicaEvent::call_converge, {}, nullptr);
@@ -19895,10 +20171,12 @@ HandleResult Replica::handle_message(const Message& msg) {
     // Its transaction is not joined by another thread's statement, nor
     // rolled back with one (detail::ConnectionLock).
     detail::ConnectionLock lock(impl_->db);
+    // Refused as it arrives, before it is held or read.
+    impl_->check_inbound(msg);
     // Optional: hold inbound truth while a prediction sandbox is open.
     if (impl_->config.queue_while_predicting &&
         impl_->prediction != Impl::PredictionState::None) {
-        impl_->prediction_queue.push_back(msg);
+        impl_->hold_for_prediction(msg);
         SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
                     "prediction queue: deferred inbound message (depth={})",
                     impl_->prediction_queue.size());
@@ -19943,10 +20221,12 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
     }
 #endif
 #endif
+    // A malformed message refuses the batch before any of it is held or
+    // applied.
+    for (const auto& msg : msgs) impl_->check_inbound(msg);
     if (impl_->config.queue_while_predicting &&
         impl_->prediction != Impl::PredictionState::None) {
-        impl_->prediction_queue.insert(impl_->prediction_queue.end(),
-                                       msgs.begin(), msgs.end());
+        for (const auto& msg : msgs) impl_->hold_for_prediction(msg);
         SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
                     "prediction queue: deferred {} inbound messages (depth={})",
                     msgs.size(), impl_->prediction_queue.size());
@@ -19959,8 +20239,6 @@ HandleResult Replica::handle_messages(std::span<const Message> msgs) {
         impl_->prediction = Impl::PredictionState::None;
     }
     impl_->refuse_open_transaction("handle_messages");
-    // A malformed message refuses the batch before any of it is applied.
-    for (const auto& msg : msgs) impl_->check_inbound(msg);
     HandleResult combined;
 
     for (const auto& msg : msgs) {
@@ -20034,33 +20312,41 @@ HandleResult Replica::end_prediction() {
 #ifndef EMSCRIPTEN
     if (impl_->pg) {
         impl_->pg->rollback_prediction();
-        impl_->prediction = PS::None;
-        if (impl_->prediction_queue.empty()) return {};
-        auto queued = std::move(impl_->prediction_queue);
-        impl_->prediction_queue.clear();
-        return handle_messages(queued);
+    } else
+#endif
+#endif
+    {
+        detail::exec(impl_->db, "ROLLBACK TO _sqlpipe_prediction");
+        detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
     }
-#endif
-#endif
-    detail::exec(impl_->db, "ROLLBACK TO _sqlpipe_prediction");
-    detail::exec(impl_->db, "RELEASE _sqlpipe_prediction");
     impl_->prediction = PS::None;
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Debug,
                 "prediction ended (queue depth={})",
                 impl_->prediction_queue.size());
 
+    if (std::exchange(impl_->prediction_queue_dropped, false)) {
+        // What arrived was more than the queue holds, and was dropped:
+        // the rows come by a round instead.
+        impl_->take_prediction_queue();
+        return HandleResult{converge(), {}};
+    }
     if (impl_->prediction_queue.empty()) {
         return {};
     }
-    auto queued = std::move(impl_->prediction_queue);
-    impl_->prediction_queue.clear();
-    return handle_messages(queued);
+    return handle_messages(impl_->take_prediction_queue());
 }
 
 void Replica::rollback_prediction() {
     // Discard overlay; still drain any deferred truth so the replica
     // does not stay frozen. Callers that need the drain's HandleResult
-    // should use end_prediction() instead.
+    // should use end_prediction() instead. After a dropped queue there is
+    // no round to start here, as nothing would send its first message: the
+    // replica stays Live, and the master's next changeset shows it the gap.
+    detail::ConnectionLock lock(impl_->db);
+    if (impl_->prediction != Impl::PredictionState::None &&
+        std::exchange(impl_->prediction_queue_dropped, false)) {
+        impl_->take_prediction_queue();
+    }
     (void)end_prediction();
 }
 
@@ -20083,7 +20369,8 @@ void Replica::reset() {
             impl_->pg->rollback_prediction();
             impl_->prediction = Impl::PredictionState::None;
         }
-        impl_->prediction_queue.clear();
+        impl_->take_prediction_queue();
+        impl_->prediction_queue_dropped = false;
         impl_->pg->rescan();
         impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
         return;
@@ -20097,7 +20384,8 @@ void Replica::reset() {
         impl_->prediction = Impl::PredictionState::None;
     }
     // Drop deferred messages — reconnect/diff will resync truth.
-    impl_->prediction_queue.clear();
+    impl_->take_prediction_queue();
+    impl_->prediction_queue_dropped = false;
     impl_->rows_moved();
     impl_->dispatch(machine::ReplicaEvent::call_reset, {}, nullptr);
     SQLPIPE_LOG(impl_->config.on_log, LogLevel::Info, "replica reset to Init at seq={}", impl_->vars.seq);
@@ -20461,15 +20749,17 @@ struct Peer::Impl {
                     }
                 }
             }
+            // The filter bounds a claim; only these approve one.
             if (self.config.approve_ownership) {
                 if (!self.config.approve_ownership(hello.owned_tables)) return O::rejected;
-            } else if (!self.config.table_filter && !self.config.approve_any_ownership) {
+            } else if (!self.config.approve_any_ownership) {
                 // Fail closed: nothing says what the other side may own.
                 SQLPIPE_LOG(self.config.on_log, LogLevel::Error,
                             "peer: refused the other side's claim to {} table(s): this peer "
-                            "has neither PeerConfig::approve_ownership nor table_filter; set "
-                            "one, or approve_any_ownership to give whoever connects every "
-                            "table it names", hello.owned_tables.size());
+                            "has no PeerConfig::approve_ownership; set it, or "
+                            "approve_any_ownership to give whoever connects every table it "
+                            "names (within table_filter, when that is set)",
+                            hello.owned_tables.size());
                 return O::rejected;
             }
             // Theirs is what they claimed; ours is the rest.

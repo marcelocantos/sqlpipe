@@ -5,6 +5,10 @@ package sqlpipe
 
 import "github.com/pierrec/lz4/v4"
 
+// lz4MaxRatio is the most bytes LZ4's block format makes of one it reads:
+// a match's length grows by 255 for each byte that extends it.
+const lz4MaxRatio = 255
+
 // The shipped C++ encoder and Go use the same vendored LZ4 implementation.
 // Independent LZ4 encoders can produce different valid blocks.
 func putChangeset(buf []byte, cs Changeset) []byte {
@@ -62,6 +66,12 @@ func (r *reader) readChangeset() (Changeset, error) {
 				"decompressed changeset length exceeds limit")
 		}
 		compressedLen := payloadLen - 4
+		// Nor more than LZ4 makes of the bytes that follow: at most
+		// lz4MaxRatio of each, so a few bytes cannot ask for 64 MiB.
+		if uint64(origLen) > lz4MaxRatio*uint64(compressedLen) {
+			return nil, errorf(ErrProtocol,
+				"decompressed changeset length is more than LZ4 makes of %d bytes", compressedLen)
+		}
 		compressed, err := r.readBytes(compressedLen)
 		if err != nil {
 			return nil, err

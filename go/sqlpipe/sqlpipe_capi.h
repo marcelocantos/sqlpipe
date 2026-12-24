@@ -187,9 +187,9 @@ typedef struct {
     // 0 refuses a schema mismatch (the default), 1 adopts the other
     // side's schema for the tables it owns (PeerConfig::schema_policy).
     uint8_t                      schema_policy;
-    // Non-zero: with neither approve_ownership nor table_filter, accept
-    // any claim the other side makes (PeerConfig::approve_any_ownership).
-    // 0, the default, refuses it.
+    // Non-zero: without approve_ownership, accept any claim the other side
+    // makes within table_filter (PeerConfig::approve_any_ownership). 0,
+    // the default, refuses it: a table filter approves nothing.
     uint8_t                      approve_any_ownership;
 } sqlpipe_peer_config;
 

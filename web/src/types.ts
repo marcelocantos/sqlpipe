@@ -217,14 +217,14 @@ export interface PeerConfig {
   tableFilter?: string[];
   /**
    * Decides the tables the other side may own, on the peer that accepts its
-   * hello. With neither this nor `tableFilter`, a claim is refused unless
-   * `approveAnyOwnership` is set.
+   * hello. Without it a claim is refused unless `approveAnyOwnership` is
+   * set: `tableFilter` bounds a claim and approves nothing.
    */
   approveOwnership?: ApproveOwnershipCallback;
   /**
-   * Accept any claim when neither `approveOwnership` nor `tableFilter` is
-   * set: whoever connects may become master of every table it names. The
-   * behaviour before 0.46.0. Default false.
+   * Accept any claim when `approveOwnership` is not set: whoever connects
+   * may become master of every table it names (within `tableFilter`, when
+   * that is set). The behaviour before 0.46.0. Default false.
    */
   approveAnyOwnership?: boolean;
   onConflict?: ConflictCallback;

@@ -260,6 +260,10 @@ TEST_CASE("chunked diff: a partial diff outside a row-hash round is ignored") {
     Master old_master(old.db);
     old.exec("INSERT INTO small VALUES (1, 'old')");
     auto cs = std::get<ChangesetMsg>(old_master.flush().at(0).msg).data;
+    // A diff carries a patchset of inserts: an insert is written the same
+    // in both forms, so the changeset's header is all that changes.
+    REQUIRE(cs.at(0) == 'T');
+    cs[0] = 'P';
     DiffReadyMsg late{master.current_seq(), cs, {}, true};
     auto hr = replica.handle_message(Message{late});
     CHECK(hr.messages.empty());

@@ -73,7 +73,8 @@ effects:
     desc: >-
       Decide on the ownership the other side asks for. no_tables: its hello
       claims none. outside_filter: it claims a table outside table_filter.
-      rejected: approve_ownership said no.
+      rejected: approve_ownership said no, or there is none and
+      approve_any_ownership is not set (table_filter approves nothing).
   open_and_forward_hello:
     outcomes: [ok, diff_sent, failed, threw, threw_fatal, not_opened]
     desc: >-
