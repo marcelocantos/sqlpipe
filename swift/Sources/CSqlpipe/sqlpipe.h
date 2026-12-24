@@ -219,6 +219,10 @@ using Seq = std::int64_t;
 /// compare unequal, which fails the compatibility gate cleanly).
 using SchemaVersion = std::vector<std::uint8_t>;
 
+/// The longest schema fingerprint: an algorithm byte and a SHA-256. A peer's
+/// is refused past this when decoded.
+inline constexpr std::size_t kMaxSchemaFingerprintBytes = 1 + 32;
+
 /// Algorithm ids for the leading byte of a SchemaVersion fingerprint.
 enum class SchemaFingerprintAlgo : std::uint8_t {
     SqliftSha256   = 0x01,  ///< sqlift structural hash, SHA-256 digest (32 bytes).

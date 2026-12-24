@@ -27,6 +27,9 @@ namespace sqlpipe::detail {
 enum class ChangesetKind { Any, Changeset, InsertPatchset };
 void check_changeset_format(std::span<const std::uint8_t> data, const char* what,
                             ChangesetKind kind);
+// Not in the header: what a held message costs, the one charge for every
+// kind a peer can send.
+std::size_t held_bytes(const Message& msg);
 }
 
 namespace {
@@ -938,6 +941,100 @@ TEST_CASE("peer input: a flood of large Error messages drops the prediction queu
     CHECK(peak < 1000);
 }
 
+// A Hello's schema fingerprint is peer bytes like any other: 1,000 Hellos of
+// 1 MiB were all held, 1 GiB past a 256 MiB bound, because only the owned
+// tables were charged.
+TEST_CASE("peer input: a flood of Hellos with large fingerprints drops the prediction queue") {
+    DB m, r;
+    m.exec(kLinkSchema);
+    r.exec(kLinkSchema);
+    Master master(m.db);
+    ReplicaConfig rc;
+    rc.queue_while_predicting = true;
+    Replica replica(r.db, rc);
+    sync_handshake(master, replica);
+    replica.begin_prediction();
+    HelloMsg flood;
+    flood.protocol_version = kProtocolVersion;
+    flood.schema_version.assign(1 << 20, 0x5a);
+    std::size_t peak = 0;
+    for (int i = 0; i < 1000; ++i) {
+        replica.handle_message(flood);
+        peak = std::max(peak, replica.prediction_queue_size());
+    }
+    CHECK(replica.prediction_queue_size() == 0);
+    CHECK(peak < 1000);
+}
+
+TEST_CASE("peer input: a schema fingerprint longer than a fingerprint is refused on decode") {
+    HelloMsg hello;
+    hello.protocol_version = kProtocolVersion;
+    hello.schema_version.assign(kMaxSchemaFingerprintBytes, 1);
+    CHECK_NOTHROW(deserialize(serialize(hello)));
+    hello.schema_version.assign(kMaxSchemaFingerprintBytes + 1, 1);
+    CHECK_THROWS_AS(deserialize(serialize(hello)), Error);
+    ErrorMsg err{ErrorCode::SchemaMismatch, "x", SchemaVersion(1 << 20, 1)};
+    CHECK_THROWS_AS(deserialize(serialize(err)), Error);
+}
+
+// The charge is complete when it is at least what the message weighs on the
+// wire: a variable-length field it leaves out makes the held cost smaller
+// than the serialized size. Every field below carries 100 KiB (a scope blob
+// 100 KiB too), so a field added to a message and not charged fails here
+// once it is filled in below. Add it to the message here in the same change.
+TEST_CASE("peer input: a held message is charged at least its serialized size") {
+    const std::string big(100 * 1024, 'x');
+    const Bytes blob(100 * 1024, 7);
+    std::vector<Message> msgs;
+
+    HelloMsg hello;
+    hello.protocol_version = kProtocolVersion;
+    hello.schema_version.assign(blob.size(), 1);
+    hello.owned_tables = {big, big + "y"};
+    msgs.push_back(hello);
+
+    ChangesetMsg cs;
+    cs.seq = 1;
+    cs.data = blob;
+    cs.deletes = {TableDeletes{big, std::vector<std::int64_t>(10000, 3)}};
+    msgs.push_back(cs);
+
+    msgs.push_back(AckMsg{1});
+
+    msgs.push_back(ErrorMsg{ErrorCode::SchemaMismatch, big, SchemaVersion(blob.size(), 2), big});
+
+    BucketHashesMsg bh;
+    bh.schema_version.assign(blob.size(), 1);
+    bh.buckets = {BucketHashEntry{big, 0, 1, 2, 3}, BucketHashEntry{big, 0, 1, 2, 3}};
+    Scope scope;
+    scope.where(big, {ScopeTerm{big, ScopeOp::In, {Value{blob}, Value{big}}}},
+                {ScopeFollow{big, big}});
+    bh.scope = scope;
+    msgs.push_back(bh);
+
+    NeedBucketsMsg nb;
+    nb.ranges = {NeedBucketRange{big, 0, 1}, NeedBucketRange{big, 0, 1}};
+    msgs.push_back(nb);
+
+    RowHashesMsg rh;
+    rh.entries = {RowHashesEntry{big, 0, 1, {RowHashRun{0, 10000, std::vector<std::uint64_t>(10000, 9)}}}};
+    msgs.push_back(rh);
+
+    DiffReadyMsg diff;
+    diff.seq = 1;
+    diff.patchset = blob;
+    diff.deletes = {TableDeletes{big, std::vector<std::int64_t>(10000, 3)}};
+    msgs.push_back(diff);
+
+    // One message of every kind: a new alternative of Message fails to build
+    // here until it is listed.
+    REQUIRE(msgs.size() == std::variant_size_v<Message>);
+    for (const auto& msg : msgs) {
+        CAPTURE(msg.index());
+        CHECK(sqlpipe::detail::held_bytes(msg) >= serialize(msg).size());
+    }
+}
+
 // A QueryWatch's caller hands it changeset bytes: they are checked as the
 // ones a peer sends are. The eight bytes that hung SQLite's session reader
 // are refused, and nothing is evaluated.
@@ -965,7 +1062,6 @@ TEST_CASE("peer input: changesets held before Live are bounded by bytes") {
     Replica replica(r.db, rc);
     // Hello sent, no answer yet: not Live.
     auto hello = replica.hello();
-    (void)hello;
     Bytes big = record("INSERT INTO t VALUES (100,'x',zeroblob(40000000))", false);
     for (Seq seq = 5; seq < 13; ++seq) {  // 8 x 40 MB = 320 MB > 256 MiB
         ChangesetMsg cs;
@@ -976,4 +1072,22 @@ TEST_CASE("peer input: changesets held before Live are bounded by bytes") {
     bool shed = false;
     for (const auto& l : logs) shed |= l.find("shedding the highest") != std::string::npos;
     CHECK(shed);
+    // The bound sheds; it does not break the link. The handshake finishes
+    // and the replica holds what the master holds.
+    m.exec("INSERT INTO t VALUES (1,'one',NULL)");
+    auto pending = master.handle_message(hello.msg);
+    for (int round = 0; round < 50 && !pending.empty(); ++round) {
+        std::vector<OutMessage> to_master;
+        for (const auto& out : pending) {
+            auto hr = replica.handle_message(out.msg);
+            to_master.insert(to_master.end(), hr.messages.begin(), hr.messages.end());
+        }
+        pending.clear();
+        for (const auto& out : to_master) {
+            auto resp = master.handle_message(out.msg);
+            pending.insert(pending.end(), resp.begin(), resp.end());
+        }
+    }
+    CHECK(replica.state() == Replica::State::Live);
+    CHECK(r.rows("SELECT id FROM t ORDER BY id") == m.rows("SELECT id FROM t ORDER BY id"));
 }
