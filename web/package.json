@@ -1,6 +1,6 @@
 {
   "name": "@marcelocantos/sqlpipe",
-  "version": "0.45.0",
+  "version": "0.46.0",
   "description": "Streaming SQLite replication for the browser",
   "publishConfig": {
     "access": "public"

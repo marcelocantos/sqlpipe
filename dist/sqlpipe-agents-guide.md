@@ -623,7 +623,7 @@ follow: it holds the changeset, starts a round (the `BucketHashesMsg` is in
 ### Go wrapper (`go/sqlpipe`)
 
 ```
-go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.45.0
+go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.46.0
 ```
 
 Self-contained CGo module (vendored SQLite with session/preupdate + FTS5).
