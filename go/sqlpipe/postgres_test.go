@@ -103,3 +103,94 @@ func TestPostgresBindingLive(t *testing.T) {
 		t.Fatalf("replicated changes = %#v", hr.Changes)
 	}
 }
+
+// NewPeerPG forwards ApproveAnyOwnership, as NewPeer does: a claim a peer
+// has no ApproveOwnership for is refused unless the flag is set. Before, the
+// Postgres constructor dropped the flag and the same claim was refused.
+func TestPostgresPeerForwardsApproveAnyOwnership(t *testing.T) {
+	if os.Getenv("SQLPIPE_TEST_POSTGRES") != "1" {
+		t.Skip("run make gate for the disposable live Postgres server")
+	}
+	admin, err := OpenPostgres("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	setup, err := NewMasterPG(admin, MasterConfig{TableFilter: &TableFilter{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { setup.Close() })
+
+	newConn := func(role string) *PGConn {
+		name := fmt.Sprintf("sqlpipe_go_peer_%s_%d", role, time.Now().UnixNano())
+		if err := setup.Exec("CREATE DATABASE " + name); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := setup.Exec("DROP DATABASE " + name + " WITH (FORCE)"); err != nil {
+				t.Error(err)
+			}
+		})
+		conn, err := OpenPostgres("dbname=" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(conn.Close)
+		bootstrap, err := NewMasterPG(conn, MasterConfig{TableFilter: &TableFilter{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bootstrap.Close()
+		if err := bootstrap.Exec("CREATE TABLE items (id BIGINT PRIMARY KEY, value TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	// claims runs a handshake in which a client claims "items" and returns
+	// whether the server ended up with it as the client's table.
+	claims := func(t *testing.T, approveAny bool) (accepted bool, serverErr error) {
+		client, err := NewPeerPG(newConn("client"), PeerConfig{OwnedTables: map[string]bool{"items": true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := NewPeerPG(newConn("server"), PeerConfig{ApproveAnyOwnership: approveAny})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		out, err := client.Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		toServer, toClient := out, []PeerOutMessage(nil)
+		for i := 0; i < 50 && (len(toServer) > 0 || len(toClient) > 0); i++ {
+			var nextServer, nextClient []PeerOutMessage
+			for _, m := range toServer {
+				hr, err := server.HandleMessage(m.Msg)
+				if err != nil {
+					return server.RemoteTables()["items"], err
+				}
+				nextClient = append(nextClient, hr.Messages...)
+			}
+			for _, m := range toClient {
+				hr, err := client.HandleMessage(m.Msg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				nextServer = append(nextServer, hr.Messages...)
+			}
+			toServer, toClient = nextServer, nextClient
+		}
+		return server.RemoteTables()["items"], nil
+	}
+
+	if ok, err := claims(t, true); err != nil || !ok {
+		t.Fatalf("ApproveAnyOwnership: accepted=%v err=%v, want the claim accepted", ok, err)
+	}
+	if ok, _ := claims(t, false); ok {
+		t.Fatal("without ApproveAnyOwnership or ApproveOwnership the claim was accepted")
+	}
+}
