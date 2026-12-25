@@ -5,6 +5,8 @@ package sqlpipe
 
 import (
 	"bytes"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -858,6 +860,74 @@ func TestTransaction(t *testing.T) {
 	qr, _ = db.Query("SELECT count(*) FROM t")
 	if qr.Rows[0][0] != int64(2) {
 		t.Errorf("expected 2 rows after rollback, got %v", qr.Rows[0][0])
+	}
+}
+
+// A commit another connection's read holds up leaves nothing behind: its
+// rows are not read back, and the next transaction begins and commits.
+func TestTransactionIsRolledBackWhenItsCommitFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "commit.db")
+	db, err := OpenDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Exec("CREATE TABLE t (id TEXT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	ids := func() []string {
+		t.Helper()
+		var out []string
+		for row := range db.Rows("SELECT id FROM t ORDER BY id") {
+			if err := row.Err(); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, row.Text(0))
+		}
+		return out
+	}
+	insert := func(tx *Tx, id string) error { return tx.Exec("INSERT INTO t (id) VALUES (?)", id) }
+	explicit := func(id string) error {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if err := insert(tx, id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	for name, write := range map[string]func(string) error{
+		"Tx":     func(id string) error { return db.Tx(func(tx *Tx) error { return insert(tx, id) }) },
+		"Commit": explicit,
+	} {
+		if err := reader.Exec("BEGIN"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reader.Query("SELECT count(*) FROM t"); err != nil {
+			t.Fatal(err)
+		}
+		before := len(ids())
+		if err := write("lost"); err == nil || !strings.Contains(err.Error(), "locked") {
+			t.Fatalf("%s: a commit beside a reader: %v", name, err)
+		}
+		if got := ids(); len(got) != before {
+			t.Errorf("%s: a write that failed is read back: %v", name, got)
+		}
+		if err := reader.Exec("COMMIT"); err != nil {
+			t.Fatal(err)
+		}
+		if err := write("kept by " + name); err != nil {
+			t.Fatalf("%s: the next transaction: %v", name, err)
+		}
+	}
+	if got := ids(); len(got) != 2 || strings.Contains(strings.Join(got, ","), "lost") {
+		t.Fatalf("%v", got)
 	}
 }
 

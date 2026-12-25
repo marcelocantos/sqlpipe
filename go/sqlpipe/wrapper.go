@@ -480,7 +480,8 @@ func (d *Database) Begin() (*Tx, error) {
 }
 
 // Tx runs fn inside a transaction. If fn returns nil, the transaction
-// is committed. If fn returns an error (or panics), it is rolled back.
+// is committed. If fn returns an error (or panics), or the commit fails
+// (Commit), it is rolled back. No transaction is open when Tx returns.
 func (d *Database) Tx(fn func(tx *Tx) error) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -561,13 +562,23 @@ func (tx *Tx) Rows(sql string, args ...any) iter.Seq[*Row] {
 	return tx.db.Rows(sql, args...)
 }
 
-// Commit commits the transaction.
+// Commit commits the transaction. If it cannot (another connection is
+// reading, the disk is full, a deferred constraint does not hold), the
+// transaction is rolled back and the error returned. SQLite itself would
+// keep the transaction open: this connection would read back what it was
+// told had failed, and no later transaction could begin.
 func (tx *Tx) Commit() error {
 	if tx.done {
 		return &Error{Code: ErrInvalidState, Msg: "transaction already ended"}
 	}
 	tx.done = true
-	return tx.db.Exec("COMMIT")
+	err := tx.db.Exec("COMMIT")
+	if err != nil {
+		// SQLite ends the transaction itself on some errors. There is then
+		// nothing to roll back, and that failing says nothing.
+		_ = tx.db.Exec("ROLLBACK")
+	}
+	return err
 }
 
 // Rollback rolls back the transaction.
