@@ -2,9 +2,10 @@
 
 > Design principles: [principles.md](../principles.md), principles 1, 2 and 4: a large value is a fact like any other ("the current build for Android is these bytes"), its pieces are rows keyed by what they are, and a replica holds the value when it holds every piece, not when a transfer has finished.
 
-Status: design and measurements, 2026-12-23. One small library change
-(`MasterConfig.DiffChunkBytes` in Go) is on this branch; the rest
-is a proposal.
+Status: design and measurements, 2026-12-23. The blob store ("Design" below)
+is implemented (🎯T164, 2026-12-26) in C++, C, Go, Swift and TypeScript; the
+API reference is the blob section of `dist/sqlpipe.h`. The Jevons section is
+a proposal.
 
 ## The question
 
@@ -128,6 +129,12 @@ CREATE TABLE sqlpipe_blob_chunk (
 );
 ```
 
+As built, the ids are not handed out in order: a blob's is the first 43 bits
+of its hash followed by 20 zero bits, and a chunk's is its blob's plus `idx`.
+The same value is then always the same rows. With ids in order, a replica
+that slept through a collection and the same values put again was sent all of
+them again.
+
 The application's own field holds `sha256`, so "the current Android build
 is X" stays one field in one row. The application's row and the blob tables
 may sit on different channels; nothing depends on the order they arrive in.
@@ -138,7 +145,12 @@ may sit on different channels; nothing depends on the order they arrive in.
 transactions of a bounded size (1 MiB), never holding the whole value. If
 `sha256` is already present it writes nothing, so a value is stored and sent
 once however often it is published. The `sqlpipe_blob` row is written
-last. The application then writes the hash into its own field.
+first, not last as first proposed: a chunk's foreign key then holds in every
+commit, and a replica knows from the first batch how much is coming. The hash
+is not known until the reader ends, so past 1 MiB the bytes wait in a SQLite
+temporary database. Rows already there are compared with the bytes and
+corrected, so a put that returns has stored the value, whatever was there,
+and whatever was collected meanwhile. The application then writes the hash into its own field.
 
 ### Replication
 
@@ -151,6 +163,11 @@ last. The application then writes the hash into its own field.
 - **Bounded rounds.** That channel's master uses `DiffChunkBytes` of
   about 1 MiB (on this branch for Go). With 64 KiB chunks a round is then
   about 1 MiB however large the value.
+- **Buckets of a round's size.** 16 rows, not the default 1024: a bucket is
+  read again for each round that writes in it, and 1024 chunks are the whole
+  of a 64 MB value. Catching up on 64 MB after a cut at 20 MB went from
+  14.6 s to 5.3 s (Go, under the race detector). `blob_master_config()` and
+  `blob_replica_config()` set this, the round and no changeset queue.
 - **Resume is convergence.** A dropped link costs at most the round in
   flight. The replica keeps the chunks it has; the next round finds the
   rest by hash. Nothing records a transfer.
@@ -166,7 +183,8 @@ last. The application then writes the hash into its own field.
 
 `BlobState(sha256)` reports `absent`, `partial (have, of)` or
 `complete` from the rows alone. `OpenBlob(sha256)` streams the chunks in
-`idx` order and fails unless they hash to `sha256`. A value is ready when
+`idx` order and fails, before it gives the last one, unless they hash to
+`sha256`. A value is ready when
 `BlobState` says complete and `OpenBlob` verifies it. That is a question
 asked of state, not an event, so it holds after a restart, a reconnect or
 an upgrade.
@@ -335,9 +353,9 @@ Proposed:
 
 1. sqlpipe: items 1–3 of "What sqlpipe should change", in C++ with
    tests (the wedge first). About 1 day.
-2. sqlpipe: `PutBlob` / `BlobState` / `OpenBlob` / `GarbageCollect` in
-   C++ with Go and Swift bindings and a test that runs the blobbench cases
-   (64 MB, cut, throttled, scope opt-out) as assertions. About 2 days.
+2. Done: `PutBlob` / `BlobState` / `OpenBlob` / `GarbageCollect`
+   (`tests/test_blob_store.cpp`, and the blobbench cases as assertions in
+   `go/sqlpipe/transport/ws/blob_e2e_test.go`).
 3. Jevons: `published_build`, the builds pipe, publication through
    `PutBlob`, and the pad's `BuildSource`, behind a setting, then a Fold
    run that installs a build delivered this way. About 2 days, after the

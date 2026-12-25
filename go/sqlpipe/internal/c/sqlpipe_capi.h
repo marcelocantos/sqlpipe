@@ -32,6 +32,7 @@ typedef struct sqlpipe_replica sqlpipe_replica;
 typedef struct sqlpipe_peer    sqlpipe_peer;
 typedef struct sqlpipe_query_watch sqlpipe_query_watch;
 typedef struct sqlpipe_master_view sqlpipe_master_view;
+typedef struct sqlpipe_blob_reader sqlpipe_blob_reader;
 
 // ── Byte buffer ─────────────────────────────────────────────────
 
@@ -397,6 +398,62 @@ sqlpipe_error sqlpipe_db_query(sqlite3* db, const char* sql, sqlpipe_buf* out);
 
 // Execute SQL statement(s) without returning results.
 sqlpipe_error sqlpipe_db_exec(sqlite3* db, const char* sql);
+
+// ── Content-addressed blob store ────────────────────────────────
+
+typedef enum {
+    SQLPIPE_BLOB_ABSENT   = 0,
+    SQLPIPE_BLOB_PARTIAL  = 1,
+    SQLPIPE_BLOB_COMPLETE = 2,
+} sqlpipe_blob_status;
+
+typedef struct {
+    uint8_t status;        // sqlpipe_blob_status
+    int64_t size;
+    int64_t chunks_have;
+    int64_t chunks_total;
+    int64_t bytes_have;
+} sqlpipe_blob_info;
+
+// Streaming read callback for sqlpipe_put_blob_stream. Fill up to max_len
+// bytes into dst and set *out_n (0 = EOF). Return 0 on success, non-zero on
+// error (optional NUL-terminated message in err_buf).
+typedef int (*sqlpipe_blob_read_fn)(
+    void* ctx, uint8_t* dst, size_t max_len, size_t* out_n,
+    char* err_buf, size_t err_buf_len);
+
+// CREATE TABLE statements for sqlpipe_blob and sqlpipe_blob_chunk.
+sqlpipe_error sqlpipe_blob_tables_sql(sqlpipe_buf* out);
+
+// Store a blob from a byte buffer; returns lowercase 64-hex SHA-256 in out_sha256.
+sqlpipe_error sqlpipe_put_blob(
+    sqlite3* db, const uint8_t* data, size_t len, sqlpipe_buf* out_sha256);
+
+// Store a blob from a streaming read callback; returns SHA-256 in out_sha256.
+sqlpipe_error sqlpipe_put_blob_stream(
+    sqlite3* db, sqlpipe_blob_read_fn read_fn, void* read_ctx,
+    sqlpipe_buf* out_sha256);
+
+// Query blob completeness from sqlpipe_blob and sqlpipe_blob_chunk.
+sqlpipe_error sqlpipe_blob_state(
+    sqlite3* db, const char* sha256, sqlpipe_blob_info* out);
+
+// Open a complete blob for verified streaming reads.
+sqlpipe_error sqlpipe_open_blob(
+    sqlite3* db, const char* sha256, sqlpipe_blob_reader** out);
+
+// Read up to max_len verified bytes into dst; sets *out_n = 0 at verified EOF.
+sqlpipe_error sqlpipe_blob_reader_read(
+    sqlpipe_blob_reader* r, uint8_t* dst, size_t max_len, size_t* out_n);
+
+int64_t sqlpipe_blob_reader_size(sqlpipe_blob_reader* r);
+sqlpipe_error sqlpipe_blob_reader_sha256(sqlpipe_blob_reader* r, sqlpipe_buf* out);
+void sqlpipe_blob_reader_close(sqlpipe_blob_reader* r);
+void sqlpipe_blob_reader_free(sqlpipe_blob_reader* r);
+
+// Delete every blob whose sha256 is not in keep[0..keep_count-1].
+sqlpipe_error sqlpipe_garbage_collect(
+    sqlite3* db, const char* const* keep, size_t keep_count, uint64_t* out_deleted);
 
 #ifdef __cplusplus
 }

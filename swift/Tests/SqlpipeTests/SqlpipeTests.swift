@@ -660,4 +660,200 @@ final class SqlpipeTests: XCTestCase {
             XCTAssertThrowsError(try watch.setTime(Date(timeIntervalSince1970: -9_214_560_000.0004)))
         }
     }
+
+
+    /// Shared scenario test for the content-addressed blob store
+    /// (go/sqlpipe/testdata/blob-store.json), plus Swift streaming and
+    /// SyncPeer / TruthReplica lifetime checks.
+    func testBlobStoreScenarioAndLifetimes() throws {
+        struct PayloadSpec: Decodable {
+            let kind: String
+            let text: String?
+            let len: Int?
+            let mul: UInt64?
+            let add: UInt64?
+        }
+        struct Step: Decodable {
+            let `do`: String
+            let payload: String?
+            let sha: String?
+            let status: String?
+            let size: Int64?
+            let chunks_have: Int64?
+            let chunks_total: Int64?
+            let bytes_have: Int64?
+            let step: Int?
+            let sql: String?
+            let keep: [String]?
+            let deleted: UInt64?
+            let first_bytes: Int?
+            let error_contains: String?
+        }
+        struct Scenario: Decodable {
+            let payloads: [String: PayloadSpec]
+            let steps: [Step]
+        }
+
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let file = root.appendingPathComponent("go/sqlpipe/testdata/blob-store.json")
+        let scenario = try JSONDecoder().decode(Scenario.self, from: Data(contentsOf: file))
+        XCTAssertFalse(scenario.steps.isEmpty)
+
+        var payloads: [String: Data] = [:]
+        for (name, spec) in scenario.payloads {
+            if spec.kind == "text" {
+                payloads[name] = Data((spec.text ?? "").utf8)
+            } else {
+                let len = spec.len ?? 0
+                let mul = spec.mul ?? 1
+                let add = spec.add ?? 0
+                var bytes = [UInt8](repeating: 0, count: len)
+                for i in 0..<len {
+                    bytes[i] = UInt8((UInt64(i) &* mul &+ add) & 0xff)
+                }
+                payloads[name] = Data(bytes)
+            }
+        }
+
+        func statusName(_ s: BlobStatus) -> String {
+            switch s {
+            case .absent: return "absent"
+            case .partial: return "partial"
+            case .complete: return "complete"
+            }
+        }
+
+        let ddl = try blobTablesSQL()
+        let peer = try SyncPeer(dbPath: ":memory:", ownedTables: ["sqlpipe_blob", "sqlpipe_blob_chunk"])
+        defer { peer.close() }
+
+        for (i, step) in scenario.steps.enumerated() {
+            let at = "step \(i): \(step.do)"
+            switch step.do {
+            case "init":
+                try peer.execute(ddl)
+                try peer.execute("PRAGMA foreign_keys = ON")
+            case "state":
+                let info = try peer.blobState(step.sha!)
+                XCTAssertEqual(statusName(info.status), step.status, at)
+                XCTAssertEqual(info.size, step.size, at)
+                XCTAssertEqual(info.chunksHave, step.chunks_have, at)
+                XCTAssertEqual(info.chunksTotal, step.chunks_total, at)
+                XCTAssertEqual(info.bytesHave, step.bytes_have, at)
+            case "open_refused":
+                XCTAssertThrowsError(try peer.openBlob(step.sha!), at) { error in
+                    XCTAssertTrue("\(error.localizedDescription)".contains(step.error_contains!), "\(at): \(error)")
+                }
+            case "put":
+                let sha = try peer.putBlob(payloads[step.payload!]!)
+                XCTAssertEqual(sha, step.sha, at)
+            case "put_stream":
+                let data = payloads[step.payload!]!
+                let chunkStep = step.step!
+                var pos = 0
+                let sha = try peer.putBlob { maxLen in
+                    if pos >= data.count { return Data() }
+                    let n = min(maxLen, chunkStep, data.count - pos)
+                    let slice = data.subdata(in: pos..<(pos + n))
+                    pos += n
+                    return slice
+                }
+                XCTAssertEqual(sha, step.sha, at)
+            case "read_verify":
+                let want = payloads[step.payload!]!
+                let reader = try peer.openBlob(step.sha!)
+                XCTAssertEqual(reader.size, Int64(want.count), at)
+                XCTAssertEqual(reader.sha256, step.sha, at)
+                var got = Data()
+                while true {
+                    let chunk = try reader.read(maxLength: step.step!)
+                    if chunk.isEmpty { break }
+                    got.append(chunk)
+                }
+                XCTAssertEqual(got, want, at)
+                reader.close()
+                reader.close()
+            case "exec":
+                try peer.execute(step.sql!)
+            case "read_fails":
+                let reader = try peer.openBlob(step.sha!)
+                defer { reader.close() }
+                var caught: Error?
+                do {
+                    while !(try reader.read(maxLength: step.step!)).isEmpty {}
+                } catch {
+                    caught = error
+                }
+                XCTAssertNotNil(caught, at)
+                XCTAssertTrue("\(caught?.localizedDescription ?? "")".contains(step.error_contains!), "\(at): \(String(describing: caught))")
+            case "open_read_delete_read_fails":
+                let reader = try peer.openBlob(step.sha!)
+                defer { reader.close() }
+                let first = try reader.read(maxLength: step.first_bytes!)
+                XCTAssertEqual(first.count, step.first_bytes!, at)
+                try peer.execute(step.sql!)
+                XCTAssertThrowsError(try reader.readAll(), at) { error in
+                    XCTAssertTrue("\(error.localizedDescription)".contains(step.error_contains!), "\(at): \(error)")
+                }
+            case "gc":
+                let deleted = try peer.garbageCollect(keeping: step.keep!)
+                XCTAssertEqual(deleted, step.deleted, at)
+            case "close_stream_mid_read":
+                let reader = try peer.openBlob(step.sha!)
+                let first = try reader.read(maxLength: step.first_bytes!)
+                XCTAssertEqual(first.count, step.first_bytes!, at)
+                reader.close()
+                reader.close()
+                XCTAssertThrowsError(try reader.read(maxLength: 64), at)
+            case "close_db_before_read":
+                var reader: BlobReader!
+                do {
+                    let temp = try SyncPeer(dbPath: ":memory:", ownedTables: ["sqlpipe_blob", "sqlpipe_blob_chunk"])
+                    try temp.execute(ddl)
+                    let sha = try temp.putBlob(payloads[step.payload!]!)
+                    XCTAssertEqual(sha, step.sha, at)
+                    reader = try temp.openBlob(sha)
+                    temp.close()
+                }
+                XCTAssertThrowsError(try reader.read(maxLength: 64), at) { error in
+                    XCTAssertTrue("\(error.localizedDescription)".contains(step.error_contains!), "\(at): \(error)")
+                }
+                reader.close()
+            case "close_db_mid_read":
+                var reader: BlobReader!
+                do {
+                    let temp = try TruthReplica(dbPath: ":memory:", queueWhilePredicting: false)
+                    try temp.execute(ddl)
+                    let sha = try temp.putBlob(payloads[step.payload!]!)
+                    XCTAssertEqual(sha, step.sha, at)
+                    reader = try temp.openBlob(sha)
+                    let first = try reader.read(maxLength: step.first_bytes!)
+                    XCTAssertEqual(first.count, step.first_bytes!, at)
+                    temp.close()
+                }
+                XCTAssertThrowsError(try reader.read(maxLength: 4096), at) { error in
+                    XCTAssertTrue("\(error.localizedDescription)".contains(step.error_contains!), "\(at): \(error)")
+                }
+                reader.close()
+            default:
+                XCTFail("unhandled scenario step: \(at)")
+            }
+        }
+
+        // Stream outliving implicit deinit of SyncPeer (without explicit close()).
+        var leakedReader: BlobReader!
+        do {
+            let ephemeral = try SyncPeer(dbPath: ":memory:", ownedTables: ["sqlpipe_blob", "sqlpipe_blob_chunk"])
+            try ephemeral.execute(ddl)
+            let sha = try ephemeral.putBlob(payloads["multi"]!)
+            leakedReader = try ephemeral.openBlob(sha)
+            _ = try leakedReader.read(maxLength: 2048)
+            // ephemeral deallocates here and calls sqlite3_close.
+        }
+        XCTAssertThrowsError(try leakedReader.read(maxLength: 2048)) { error in
+            XCTAssertTrue("\(error.localizedDescription)".contains("closed"), "\(error)")
+        }
+        leakedReader.close()
+    }
 }

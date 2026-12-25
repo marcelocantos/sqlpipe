@@ -1,0 +1,87 @@
+{
+  "note": "Shared content-addressed blob store scenario run by every binding (C++, C API, Go, Swift, TypeScript/Wasm). Payloads are generated deterministically from their descriptors; SHA-256 values are exact NIST lowercase hex digests.",
+  "payloads": {
+    "empty": { "kind": "text", "text": "" },
+    "small": { "kind": "text", "text": "hello sqlpipe blob store\n" },
+    "multi": { "kind": "pattern", "len": 150000, "mul": 31, "add": 17 },
+    "alt":   { "kind": "pattern", "len": 70000,  "mul": 73, "add": 9 }
+  },
+  "steps": [
+    { "do": "init" },
+
+    { "do": "state", "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+      "status": "absent", "size": 0, "chunks_have": 0, "chunks_total": 0, "bytes_have": 0 },
+    { "do": "open_refused", "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+      "error_contains": "not found" },
+
+    { "do": "put", "payload": "empty", "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+    { "do": "state", "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": "complete", "size": 0, "chunks_have": 0, "chunks_total": 0, "bytes_have": 0 },
+    { "do": "read_verify", "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "payload": "empty", "step": 64 },
+
+    { "do": "put", "payload": "small", "sha": "3cc1fac74cd3f7bd6e06cbe8182317ed18ac13008a6c6a93c7f75d03f88c11f6" },
+    { "do": "state", "sha": "3cc1fac74cd3f7bd6e06cbe8182317ed18ac13008a6c6a93c7f75d03f88c11f6",
+      "status": "complete", "size": 25, "chunks_have": 1, "chunks_total": 1, "bytes_have": 25 },
+    { "do": "read_verify", "sha": "3cc1fac74cd3f7bd6e06cbe8182317ed18ac13008a6c6a93c7f75d03f88c11f6", "payload": "small", "step": 7 },
+
+    { "do": "put_stream", "payload": "multi", "step": 10000, "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a" },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "complete", "size": 150000, "chunks_have": 3, "chunks_total": 3, "bytes_have": 150000 },
+    { "do": "read_verify", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a", "payload": "multi", "step": 10000 },
+
+    { "do": "put", "payload": "multi", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a" },
+
+    { "do": "exec", "sql": "DELETE FROM sqlpipe_blob_chunk WHERE idx = 1 AND blob = (SELECT id FROM sqlpipe_blob WHERE sha256 = '6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a')" },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "partial", "size": 150000, "chunks_have": 2, "chunks_total": 3, "bytes_have": 84464 },
+    { "do": "open_refused", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "error_contains": "incomplete" },
+
+    { "do": "put_stream", "payload": "multi", "step": 4096, "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a" },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "complete", "size": 150000, "chunks_have": 3, "chunks_total": 3, "bytes_have": 150000 },
+    { "do": "read_verify", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a", "payload": "multi", "step": 65536 },
+
+    { "do": "exec", "sql": "UPDATE sqlpipe_blob_chunk SET data = zeroblob(length(data)) WHERE idx = 2 AND blob = (SELECT id FROM sqlpipe_blob WHERE sha256 = '6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a')" },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "complete", "size": 150000, "chunks_have": 3, "chunks_total": 3, "bytes_have": 150000 },
+    { "do": "read_fails", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a", "step": 65536, "error_contains": "hash mismatch" },
+    { "do": "put", "payload": "multi", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a" },
+    { "do": "read_verify", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a", "payload": "multi", "step": 65536 },
+
+    { "do": "exec", "sql": "UPDATE sqlpipe_blob_chunk SET data = X'0102' WHERE idx = 0 AND blob = (SELECT id FROM sqlpipe_blob WHERE sha256 = '6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a')" },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "partial", "size": 150000, "chunks_have": 3, "chunks_total": 3, "bytes_have": 84466 },
+    { "do": "open_refused", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "error_contains": "incomplete" },
+
+    { "do": "put", "payload": "alt", "sha": "5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38" },
+    { "do": "gc", "keep": ["5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38"], "deleted": 3 },
+    { "do": "state", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "status": "absent", "size": 0, "chunks_have": 0, "chunks_total": 0, "bytes_have": 0 },
+    { "do": "state", "sha": "3cc1fac74cd3f7bd6e06cbe8182317ed18ac13008a6c6a93c7f75d03f88c11f6",
+      "status": "absent", "size": 0, "chunks_have": 0, "chunks_total": 0, "bytes_have": 0 },
+    { "do": "state", "sha": "5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38",
+      "status": "complete", "size": 70000, "chunks_have": 2, "chunks_total": 2, "bytes_have": 70000 },
+    { "do": "read_verify", "sha": "5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38", "payload": "alt", "step": 16384 },
+
+    { "do": "open_read_delete_read_fails",
+      "sha": "5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38",
+      "first_bytes": 100,
+      "sql": "DELETE FROM sqlpipe_blob_chunk WHERE idx = 1 AND blob = (SELECT id FROM sqlpipe_blob WHERE sha256 = '5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38')",
+      "error_contains": "missing mid-read" },
+
+    { "do": "gc", "keep": [], "deleted": 1 },
+    { "do": "state", "sha": "5fd3ac01fcae4266d3d3daf948420c8547a57ab9d017dcfb3a72e0a3b2ccce38",
+      "status": "absent", "size": 0, "chunks_have": 0, "chunks_total": 0, "bytes_have": 0 },
+
+    { "do": "put", "payload": "multi", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a" },
+    { "do": "close_stream_mid_read", "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "first_bytes": 1024, "error_contains": "closed" },
+    { "do": "close_db_before_read", "payload": "small",
+      "sha": "3cc1fac74cd3f7bd6e06cbe8182317ed18ac13008a6c6a93c7f75d03f88c11f6", "error_contains": "closed" },
+    { "do": "close_db_mid_read", "payload": "multi",
+      "sha": "6737c280b0a58bca2b6fa672bbbf05029041783e75785e4494982265905a2f2a",
+      "first_bytes": 4096, "error_contains": "closed" }
+  ]
+}

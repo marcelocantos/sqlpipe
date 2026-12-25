@@ -11,6 +11,7 @@ package sqlpipe
 import "C"
 
 import (
+	"io"
 	"runtime/cgo"
 	"unsafe"
 )
@@ -82,4 +83,51 @@ func goApproveOwnershipTrampoline(handle C.uintptr_t, tables **C.char, count C.s
 		return 1
 	}
 	return 0
+}
+
+type goBlobStreamState struct {
+	r   io.Reader
+	eof bool
+	err error // what r failed with, for PutBlob to return as it was
+}
+
+//export goBlobReadTrampoline
+func goBlobReadTrampoline(handle C.uintptr_t, dst *C.uint8_t, maxLen C.size_t, outN *C.size_t, errBuf *C.char, errBufLen C.size_t) C.int {
+	st := cgo.Handle(handle).Value().(*goBlobStreamState)
+	if st.eof {
+		*outN = 0
+		return 0
+	}
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(dst)), int(maxLen))
+	for {
+		n, err := st.r.Read(buf)
+		if n > 0 {
+			if err == io.EOF {
+				st.eof = true
+			}
+			*outN = C.size_t(n)
+			return 0
+		}
+		if err == io.EOF {
+			st.eof = true
+			*outN = 0
+			return 0
+		}
+		if err != nil {
+			st.err = err
+			*outN = 0
+			if errBuf != nil && errBufLen > 0 {
+				msg := err.Error()
+				limit := int(errBufLen) - 1
+				if len(msg) > limit {
+					msg = msg[:limit]
+				}
+				out := unsafe.Slice((*byte)(unsafe.Pointer(errBuf)), int(errBufLen))
+				copy(out, msg)
+				out[len(msg)] = 0
+			}
+			return 1
+		}
+		// io.Reader returned (0, nil): try again per io.Reader convention.
+	}
 }

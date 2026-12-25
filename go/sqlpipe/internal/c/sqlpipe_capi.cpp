@@ -41,6 +41,11 @@ struct sqlpipe_master_view {
         : impl(master, std::move(cfg)) {}
 };
 
+struct sqlpipe_blob_reader {
+    sqlpipe::BlobStream impl;
+    explicit sqlpipe_blob_reader(sqlpipe::BlobStream s) : impl(std::move(s)) {}
+};
+
 // One native dependency/hash engine, independent of replication connections.
 struct sqlpipe_query_watch {
     sqlite3* db;
@@ -912,6 +917,133 @@ sqlpipe_error sqlpipe_db_exec(sqlite3* db, const char* sql) {
             sqlite3_free(err);
             throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, msg);
         }
+    });
+}
+
+// ── Content-addressed blob store ────────────────────────────────
+
+sqlpipe_error sqlpipe_blob_tables_sql(sqlpipe_buf* out) {
+    return guard([&] {
+        if (!out) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out is null");
+        std::string sql = sqlpipe::blob_tables_sql();
+        *out = to_buf(Buf(sql.begin(), sql.end()));
+    });
+}
+
+sqlpipe_error sqlpipe_put_blob(
+    sqlite3* db, const uint8_t* data, size_t len, sqlpipe_buf* out_sha256) {
+    return guard([&] {
+        if (!out_sha256) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out_sha256 is null");
+        }
+        if (len > 0 && !data) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "data is null");
+        }
+        std::string sha = sqlpipe::put_blob(
+            db, std::span<const uint8_t>(data, len));
+        *out_sha256 = to_buf(Buf(sha.begin(), sha.end()));
+    });
+}
+
+sqlpipe_error sqlpipe_put_blob_stream(
+    sqlite3* db, sqlpipe_blob_read_fn read_fn, void* read_ctx,
+    sqlpipe_buf* out_sha256) {
+    return guard([&] {
+        if (!out_sha256) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out_sha256 is null");
+        }
+        if (!read_fn) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "read_fn is null");
+        }
+        std::string sha = sqlpipe::put_blob(db,
+            [&](std::span<uint8_t> dst) -> std::size_t {
+                size_t got = 0;
+                char err_buf[512];
+                err_buf[0] = '\0';
+                int rc = read_fn(read_ctx, dst.data(), dst.size(), &got,
+                                 err_buf, sizeof(err_buf));
+                if (rc != 0) {
+                    throw sqlpipe::Error(
+                        sqlpipe::ErrorCode::InvalidState,
+                        err_buf[0] ? std::string(err_buf) : "blob read callback failed");
+                }
+                return got;
+            });
+        *out_sha256 = to_buf(Buf(sha.begin(), sha.end()));
+    });
+}
+
+sqlpipe_error sqlpipe_blob_state(
+    sqlite3* db, const char* sha256, sqlpipe_blob_info* out) {
+    return guard([&] {
+        if (!out) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out is null");
+        if (!sha256) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "sha256 is null");
+        auto info = sqlpipe::blob_state(db, sha256);
+        out->status = static_cast<uint8_t>(info.status);
+        out->size = info.size;
+        out->chunks_have = info.chunks_have;
+        out->chunks_total = info.chunks_total;
+        out->bytes_have = info.bytes_have;
+    });
+}
+
+sqlpipe_error sqlpipe_open_blob(
+    sqlite3* db, const char* sha256, sqlpipe_blob_reader** out) {
+    if (out) *out = nullptr;
+    return guard([&] {
+        if (!out) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out is null");
+        if (!sha256) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "sha256 is null");
+        *out = new sqlpipe_blob_reader(sqlpipe::open_blob(db, sha256));
+    });
+}
+
+sqlpipe_error sqlpipe_blob_reader_read(
+    sqlpipe_blob_reader* r, uint8_t* dst, size_t max_len, size_t* out_n) {
+    return guard([&] {
+        if (!out_n) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out_n is null");
+        *out_n = 0;
+        if (!r) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "blob reader is closed");
+        if (max_len > 0 && !dst) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "dst is null");
+        }
+        *out_n = r->impl.read(std::span<uint8_t>(dst, max_len));
+    });
+}
+
+int64_t sqlpipe_blob_reader_size(sqlpipe_blob_reader* r) {
+    if (!r) return 0;
+    return SQLPIPE_NOTHROW(r->impl.size());
+}
+
+sqlpipe_error sqlpipe_blob_reader_sha256(sqlpipe_blob_reader* r, sqlpipe_buf* out) {
+    return guard([&] {
+        if (!out) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "out is null");
+        if (!r) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "blob reader is closed");
+        const auto& s = r->impl.sha256();
+        *out = to_buf(Buf(s.begin(), s.end()));
+    });
+}
+
+void sqlpipe_blob_reader_close(sqlpipe_blob_reader* r) {
+    if (r) { SQLPIPE_NOTHROW(r->impl.close()); }
+}
+
+void sqlpipe_blob_reader_free(sqlpipe_blob_reader* r) {
+    delete r;
+}
+
+sqlpipe_error sqlpipe_garbage_collect(
+    sqlite3* db, const char* const* keep, size_t keep_count, uint64_t* out_deleted) {
+    return guard([&] {
+        std::set<std::string> keep_set;
+        for (size_t i = 0; i < keep_count; ++i) {
+            if (!keep || !keep[i]) {
+                throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "null entry in keep");
+            }
+            keep_set.emplace(keep[i]);
+        }
+        auto n = sqlpipe::garbage_collect(db, keep_set);
+        if (out_deleted) *out_deleted = static_cast<uint64_t>(n);
     });
 }
 

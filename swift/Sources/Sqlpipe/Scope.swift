@@ -277,8 +277,13 @@ public final class Master: @unchecked Sendable {
     }
 
     deinit {
-        if let master { sqlpipe_master_free(master) }
-        if let db { sqlite3_close(db) }
+        close()
+    }
+
+    /// Close the master and its SQLite database. Idempotent.
+    public func close() {
+        if let master { sqlpipe_master_free(master); self.master = nil }
+        if let db { sqlite3_close(db); self.db = nil }
     }
 
     /// Raw sqlite3* for advanced use.

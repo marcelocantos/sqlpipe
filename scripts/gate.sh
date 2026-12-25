@@ -157,6 +157,7 @@ if need wasm emcc node; then
         ./node_modules/.bin/tsc
         node test-ffi.mjs
         node test-time.mjs
+        node test-blob.mjs
         node dist/test/smoke.test.js
     )
     ./scripts/check-npm-package.sh

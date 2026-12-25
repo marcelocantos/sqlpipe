@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <charconv>
 #include <chrono>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -18471,6 +18473,67 @@ std::string Database::migration(const std::string& from_ddl,
     return result;
 }
 
+// Runs a blob write, then fires the subscriptions if it changed anything. It
+// commits as it goes, so a write that throws may have changed rows too; and
+// an on_flush between its commits may use this Database, which would empty
+// dirty_tables, so the tables are named here.
+template <typename Write>
+auto Database::blob_write(Write&& write) {
+    impl_->watch.impl_->transition(Impl::Event::write);
+    if (impl_->engine != Engine::Sqlite) {
+        throw Error(ErrorCode::InvalidState,
+                    "blob store is only supported on the SQLite engine");
+    }
+    impl_->dirty_tables.clear();
+    auto before = sqlite3_total_changes64(impl_->db);
+    auto tell = [&] {
+        impl_->dirty_tables.clear();
+        if (sqlite3_total_changes64(impl_->db) == before || impl_->callbacks.empty()) return;
+        impl_->notify({"sqlpipe_blob", "sqlpipe_blob_chunk"});
+    };
+    try {
+        auto result = write();
+        tell();
+        return result;
+    } catch (...) {
+        auto failure = std::current_exception();
+        try {
+            tell();
+        } catch (...) {
+            // The write's own failure is the one the caller gets.
+        }
+        std::rethrow_exception(failure);
+    }
+}
+
+std::string Database::put_blob(std::span<const std::uint8_t> data) {
+    return blob_write([&] { return sqlpipe::put_blob(impl_->db, data); });
+}
+
+std::string Database::put_blob(const BlobReadCallback& reader) {
+    return blob_write([&] { return sqlpipe::put_blob(impl_->db, reader); });
+}
+
+BlobInfo Database::blob_state(std::string_view sha256) const {
+    if (impl_->engine != Engine::Sqlite) {
+        throw Error(ErrorCode::InvalidState,
+                    "blob store is only supported on the SQLite engine");
+    }
+    return sqlpipe::blob_state(impl_->db, sha256);
+}
+
+BlobStream Database::open_blob(std::string_view sha256) const {
+    if (impl_->engine != Engine::Sqlite) {
+        throw Error(ErrorCode::InvalidState,
+                    "blob store is only supported on the SQLite engine");
+    }
+    return sqlpipe::open_blob(impl_->db, sha256);
+}
+
+std::size_t Database::garbage_collect(const std::set<std::string>& keep) {
+    return blob_write([&] { return sqlpipe::garbage_collect(impl_->db, keep); });
+}
+
 } // namespace sqlpipe
 
 // ── replica.cpp ─────────────────────────────────────────────────
@@ -22388,6 +22451,1006 @@ void sync_handshake(Master& master, Relay& relay) {
     // ErrorMsg and then ran out of messages did not finish. Auto-migration
     // through this overload is untested.
     if (failure) throw Error(failure->code, failure->detail);
+}
+
+// ── Content-addressed blob store (docs/design/large-values.md) ──
+
+namespace detail {
+
+// Streaming FIPS 180-4 SHA-256 hasher with zero allocations during update().
+class Sha256 {
+public:
+    Sha256() noexcept = default;
+
+    void update(const std::uint8_t* data, std::size_t len) noexcept {
+        if (!data || len == 0) return;
+        total_len_ += len;
+        std::size_t offset = 0;
+        if (block_len_ > 0) {
+            std::size_t take = std::min(len, std::size_t{64} - block_len_);
+            std::memcpy(block_.data() + block_len_, data, take);
+            block_len_ += take;
+            offset += take;
+            if (block_len_ == 64) {
+                compress(block_.data());
+                block_len_ = 0;
+            }
+        }
+        while (len - offset >= 64) {
+            compress(data + offset);
+            offset += 64;
+        }
+        if (offset < len) {
+            block_len_ = len - offset;
+            std::memcpy(block_.data(), data + offset, block_len_);
+        }
+    }
+
+    std::string finish() {
+        std::array<std::uint8_t, 64> pad{};
+        std::memcpy(pad.data(), block_.data(), block_len_);
+        pad[block_len_] = 0x80;
+        if (block_len_ >= 56) {
+            compress(pad.data());
+            pad.fill(0);
+        }
+        std::uint64_t bit_len = total_len_ * 8;
+        for (int i = 0; i < 8; ++i) {
+            pad[56 + i] = static_cast<std::uint8_t>(bit_len >> ((7 - i) * 8));
+        }
+        compress(pad.data());
+
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (std::size_t i = 0; i < 8; ++i) {
+            std::uint32_t v = state_[i];
+            for (int j = 7; j >= 0; --j) {
+                out[i * 8 + static_cast<std::size_t>(j)] = kHex[v & 0x0f];
+                v >>= 4;
+            }
+        }
+        return out;
+    }
+
+private:
+    static constexpr std::uint32_t rotr(std::uint32_t x, int n) noexcept {
+        return (x >> n) | (x << (32 - n));
+    }
+
+    void compress(const std::uint8_t* p) noexcept {
+        static constexpr std::array<std::uint32_t, 64> kK = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        std::array<std::uint32_t, 64> w{};
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<std::uint32_t>(p[i * 4]) << 24) |
+                   (static_cast<std::uint32_t>(p[i * 4 + 1]) << 16) |
+                   (static_cast<std::uint32_t>(p[i * 4 + 2]) << 8) |
+                   static_cast<std::uint32_t>(p[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        std::uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
+        std::uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+        for (int i = 0; i < 64; ++i) {
+            std::uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            std::uint32_t ch = (e & f) ^ (~e & g);
+            std::uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+            std::uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            std::uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+        state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+    }
+
+    std::array<std::uint32_t, 8> state_ = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    std::array<std::uint8_t, 64> block_{};
+    std::size_t block_len_ = 0;
+    std::uint64_t total_len_ = 0;
+};
+
+// What a BlobStream or BlobWriter holds instead of a bare sqlite3*: whether
+// the connection is still open. It is the connection's own client data, so
+// SQLite itself ends it, from inside sqlite3_close and with the connection's
+// mutex held. LiveConnection is the only way from here to the handle.
+struct BlobConnLife {
+    std::mutex mutex;
+    sqlite3* db;  // null once the connection has closed
+    explicit BlobConnLife(sqlite3* raw) noexcept : db(raw) {}
+};
+using BlobConnLifePtr = std::shared_ptr<BlobConnLife>;
+constexpr const char* kBlobLifeData = "sqlpipe.blob_life";
+
+void drop_blob_life(void* p) noexcept {
+    auto* holder = static_cast<BlobConnLifePtr*>(p);
+    {
+        std::lock_guard lock((*holder)->mutex);
+        (*holder)->db = nullptr;
+    }
+    delete holder;
+}
+
+// The open connection behind a BlobConnLife, with its mutex held for as long
+// as this lives: it cannot be closed meanwhile, by any thread. Throws
+// InvalidState when it has closed already.
+//
+// sqlite3_close takes the connection's mutex and then the life's
+// (drop_blob_life). Waiting here for the connection's while holding the
+// life's would be the other order and could deadlock, so it is only tried,
+// and the life's is let go between tries. The one that must be held first is
+// the life's: it is what says the connection's mutex still exists.
+class LiveConnection {
+public:
+    LiveConnection(const BlobConnLifePtr& life, const char* what) {
+        for (;;) {
+            {
+                std::lock_guard lock(life->mutex);
+                if (!life->db) {
+                    throw Error(ErrorCode::InvalidState,
+                                std::string(what) + ": database connection is closed");
+                }
+                mutex_ = sqlite3_db_mutex(life->db);
+                if (sqlite3_mutex_try(mutex_) == SQLITE_OK) {
+                    db_ = life->db;
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    ~LiveConnection() { sqlite3_mutex_leave(mutex_); }
+    LiveConnection(const LiveConnection&) = delete;
+    LiveConnection& operator=(const LiveConnection&) = delete;
+
+    sqlite3* get() const noexcept { return db_; }
+
+private:
+    sqlite3* db_ = nullptr;
+    sqlite3_mutex* mutex_ = nullptr;
+};
+
+// Caller holds ConnectionLock(db).
+BlobConnLifePtr blob_life_of(sqlite3* db) {
+    if (auto* p = static_cast<BlobConnLifePtr*>(
+            sqlite3_get_clientdata(db, kBlobLifeData))) {
+        return *p;
+    }
+    auto made = std::make_shared<BlobConnLife>(db);
+    auto* holder = new BlobConnLifePtr(made);
+    // On failure SQLite has already invoked drop_blob_life(holder).
+    if (sqlite3_set_clientdata(db, kBlobLifeData, holder, &drop_blob_life) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError,
+                    "out of memory attaching blob lifetime to the connection");
+    }
+    return made;
+}
+
+constexpr std::int64_t kBlobTxnChunks =
+    static_cast<std::int64_t>(kBlobTxnBytes / kBlobChunkSize);
+
+void bind_or_throw(sqlite3* db, int rc) {
+    if (rc != SQLITE_OK) throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+}
+
+void bind_text(sqlite3* db, sqlite3_stmt* stmt, int at, std::string_view text) {
+    bind_or_throw(db, sqlite3_bind_text64(stmt, at, text.empty() ? "" : text.data(),
+                                          text.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
+}
+
+void refuse_in_transaction(sqlite3* db, const char* what) {
+    if (sqlite3_get_autocommit(db) == 0) {
+        throw Error(ErrorCode::InvalidState,
+                    std::string(what) + " cannot run inside an open transaction");
+    }
+}
+
+// Lowercase hex, 64 digits: the only spelling the store writes.
+bool is_blob_sha256(std::string_view s) {
+    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == s.npos;
+}
+
+// A blob's id is the first 43 bits of its hash, then 20 zero bits; its
+// chunk idx has the id plus idx. A value therefore always has the same rows
+// (docs/principles.md: rows keyed by what they are): putting it again after
+// a collection makes the rows a sleeping replica still holds, an id is not
+// handed on to another value, and a blob's chunks lie together in rowid
+// order, the order a diff goes in. Two values that share the 43 bits are
+// told apart by taking the next free id.
+constexpr int kBlobIdxBits = 20;
+constexpr std::int64_t kBlobMaxChunks = std::int64_t{1} << kBlobIdxBits;  // 64 GiB
+
+std::int64_t free_blob_id(sqlite3* db, const std::string& sha256) {
+    std::int64_t top = static_cast<std::int64_t>(
+        std::stoull(sha256.substr(0, 11), nullptr, 16) >> 1);
+    auto taken = prepare(db, "SELECT 1 FROM sqlpipe_blob WHERE id = ?1");
+    for (;;) {
+        std::int64_t id = top << kBlobIdxBits;
+        sqlite3_reset(taken.get());
+        bind_or_throw(db, sqlite3_bind_int64(taken.get(), 1, id));
+        if (!step_row(taken.get())) return id;
+        top = (top + 1) & ((std::int64_t{1} << 43) - 1);
+    }
+}
+
+// Judged from the rows, in one statement and so one snapshot. The caller
+// holds the connection's mutex.
+BlobInfo blob_state_locked(sqlite3* db, std::string_view sha256,
+                           std::int64_t* out_id = nullptr) {
+    auto stmt = prepare(db,
+        "SELECT b.id, b.size, b.chunks,"
+        "  count(c.id) FILTER (WHERE c.idx >= 0 AND c.idx < b.chunks),"
+        "  coalesce(sum(length(c.data))"
+        "    FILTER (WHERE c.idx >= 0 AND c.idx < b.chunks), 0),"
+        "  count(c.id) FILTER (WHERE c.idx < 0 OR c.idx >= b.chunks"
+        "                      OR typeof(c.data) != 'blob')"
+        " FROM sqlpipe_blob b LEFT JOIN sqlpipe_blob_chunk c ON c.blob = b.id"
+        " WHERE b.sha256 = ?1 GROUP BY b.id");
+    bind_text(db, stmt.get(), 1, sha256);
+    BlobInfo info;
+    if (out_id) *out_id = 0;
+    if (!step_row(stmt.get())) return info;
+    if (out_id) *out_id = sqlite3_column_int64(stmt.get(), 0);
+    info.size = sqlite3_column_int64(stmt.get(), 1);
+    info.chunks_total = sqlite3_column_int64(stmt.get(), 2);
+    info.chunks_have = sqlite3_column_int64(stmt.get(), 3);
+    info.bytes_have = sqlite3_column_int64(stmt.get(), 4);
+    bool stray = sqlite3_column_int64(stmt.get(), 5) != 0;
+    bool whole = info.size >= 0 && info.chunks_total >= 0 && !stray &&
+                 info.chunks_have == info.chunks_total && info.bytes_have == info.size;
+    info.status = whole ? BlobStatus::Complete : BlobStatus::Partial;
+    return info;
+}
+
+struct BlobTxnGuard {
+    sqlite3* db;
+    bool active = true;
+    explicit BlobTxnGuard(sqlite3* d) : db(d) {
+        exec(db, "BEGIN IMMEDIATE");
+    }
+    void commit() {
+        exec(db, "COMMIT");
+        active = false;
+    }
+    ~BlobTxnGuard() {
+        if (active) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+    }
+    BlobTxnGuard(const BlobTxnGuard&) = delete;
+    BlobTxnGuard& operator=(const BlobTxnGuard&) = delete;
+};
+
+// What put_blob means to store. The hash has been taken from the bytes that
+// chunk() gives, so where a stored row disagrees with it the row is wrong.
+struct BlobSource {
+    std::string sha256;
+    std::int64_t size = 0;
+    std::int64_t chunks = 0;
+    std::function<std::span<const std::uint8_t>(std::int64_t idx)> chunk;
+};
+
+void bind_chunk(sqlite3* db, sqlite3_stmt* stmt, std::int64_t blob, std::int64_t idx,
+                std::span<const std::uint8_t> data) {
+    sqlite3_reset(stmt);
+    bind_or_throw(db, sqlite3_bind_int64(stmt, 1, blob));
+    bind_or_throw(db, sqlite3_bind_int64(stmt, 2, idx));
+    // The bytes outlive the step: the caller asks for the next after it.
+    bind_or_throw(db, sqlite3_bind_blob64(stmt, 3, data.data(), data.size(), SQLITE_STATIC));
+}
+
+// Whether rows [from, to) of src, or its sqlpipe_blob row, are not as src
+// has them. Reads only, so putting what is already there takes no write
+// lock and commits nothing.
+bool blob_batch_differs(sqlite3* db, const BlobSource& src, std::int64_t from,
+                        std::int64_t to) {
+    auto head = prepare(db,
+        "SELECT id, size = ?2 AND chunks = ?3 AND NOT EXISTS ("
+        "  SELECT 1 FROM sqlpipe_blob_chunk c"
+        "  WHERE c.blob = b.id AND (c.idx < 0 OR c.idx >= ?3))"
+        " FROM sqlpipe_blob b WHERE sha256 = ?1");
+    bind_text(db, head.get(), 1, src.sha256);
+    bind_or_throw(db, sqlite3_bind_int64(head.get(), 2, src.size));
+    bind_or_throw(db, sqlite3_bind_int64(head.get(), 3, src.chunks));
+    if (!step_row(head.get()) || !sqlite3_column_int(head.get(), 1)) return true;
+    std::int64_t id = sqlite3_column_int64(head.get(), 0);
+    auto same = prepare(db,
+        "SELECT data IS ?3 FROM sqlpipe_blob_chunk WHERE blob = ?1 AND idx = ?2");
+    for (auto idx = from; idx < to; ++idx) {
+        bind_chunk(db, same.get(), id, idx, src.chunk(idx));
+        if (!step_row(same.get()) || !sqlite3_column_int(same.get(), 0)) return true;
+    }
+    return false;
+}
+
+// Makes them as src has them, in one transaction. The sqlpipe_blob row is
+// looked up again each time: whoever collected it since the last batch took
+// the chunks with it, and its id is no longer ours to write under.
+void write_blob_batch(sqlite3* db, const BlobSource& src, std::int64_t from,
+                      std::int64_t to) {
+    BlobTxnGuard txn(db);
+    std::int64_t id = 0;
+    bool found = false;
+    {
+        auto find = prepare(db, "SELECT id FROM sqlpipe_blob WHERE sha256 = ?1");
+        bind_text(db, find.get(), 1, src.sha256);
+        found = step_row(find.get());
+        if (found) id = sqlite3_column_int64(find.get(), 0);
+    }
+    if (!found) id = free_blob_id(db, src.sha256);
+    // First, so that a chunk's foreign key holds in every commit, and so
+    // that a replica knows how much is coming from its first batch.
+    auto head = prepare(db,
+        "INSERT INTO sqlpipe_blob (id, sha256, size, chunks) VALUES (?1, ?2, ?3, ?4)"
+        " ON CONFLICT (sha256) DO UPDATE SET size = excluded.size, chunks = excluded.chunks"
+        " WHERE size != excluded.size OR chunks != excluded.chunks");
+    bind_or_throw(db, sqlite3_bind_int64(head.get(), 1, id));
+    bind_text(db, head.get(), 2, src.sha256);
+    bind_or_throw(db, sqlite3_bind_int64(head.get(), 3, src.size));
+    bind_or_throw(db, sqlite3_bind_int64(head.get(), 4, src.chunks));
+    step_done(db, head.get());
+    auto stray = prepare(db,
+        "DELETE FROM sqlpipe_blob_chunk WHERE blob = ?1 AND (idx < 0 OR idx >= ?2)");
+    bind_or_throw(db, sqlite3_bind_int64(stray.get(), 1, id));
+    bind_or_throw(db, sqlite3_bind_int64(stray.get(), 2, src.chunks));
+    step_done(db, stray.get());
+    auto put = prepare(db,
+        "INSERT INTO sqlpipe_blob_chunk (id, blob, idx, data) VALUES (?1 + ?2, ?1, ?2, ?3)"
+        " ON CONFLICT (blob, idx) DO UPDATE SET data = excluded.data"
+        " WHERE sqlpipe_blob_chunk.data IS NOT excluded.data");
+    for (auto idx = from; idx < to; ++idx) {
+        bind_chunk(db, put.get(), id, idx, src.chunk(idx));
+        step_done(db, put.get());
+    }
+    txn.commit();
+}
+
+// Stores src whole, in transactions of about kBlobTxnBytes, and returns only
+// once it is. The connection is free between transactions, so another
+// thread, another connection or an on_flush may collect garbage there and
+// take the first batches away: then it goes round again.
+void store_blob(const BlobConnLifePtr& life, const BlobSource& src) {
+    constexpr int kPasses = 5;
+    std::exception_ptr undelivered;
+    for (int pass = 0; pass < kPasses; ++pass) {
+        std::int64_t next = 0;
+        do {
+            std::int64_t end = std::min(src.chunks, next + kBlobTxnChunks);
+            sqlite3* committed = nullptr;
+            {
+                LiveConnection live(life, "put_blob");
+                refuse_in_transaction(live.get(), "put_blob");
+                if (blob_batch_differs(live.get(), src, next, end)) {
+                    write_blob_batch(live.get(), src, next, end);
+                    committed = live.get();
+                }
+            }
+            // A Master that cannot deliver is no reason to stop storing: the
+            // rows are committed and go with the next flush or converge. Its
+            // failure is the caller's to know, once the value is whole.
+            try {
+                deliver_commits(committed, /*rethrow=*/true);
+            } catch (...) {
+                if (!undelivered) undelivered = std::current_exception();
+            }
+            next = end;
+        } while (next < src.chunks);
+
+        LiveConnection live(life, "put_blob");
+        auto info = blob_state_locked(live.get(), src.sha256);
+        if (info.status == BlobStatus::Complete && info.size == src.size) {
+            if (undelivered) std::rethrow_exception(undelivered);
+            return;
+        }
+    }
+    throw Error(ErrorCode::InvalidState,
+                "put_blob: " + src.sha256 + " was deleted each time it was stored");
+}
+
+} // namespace detail
+
+std::string blob_tables_sql() {
+    return
+        "CREATE TABLE IF NOT EXISTS sqlpipe_blob (\n"
+        "    id     INTEGER PRIMARY KEY,\n"
+        "    sha256 TEXT NOT NULL UNIQUE,\n"
+        "    size   INTEGER NOT NULL,\n"
+        "    chunks INTEGER NOT NULL\n"
+        ");\n"
+        "CREATE TABLE IF NOT EXISTS sqlpipe_blob_chunk (\n"
+        "    id   INTEGER PRIMARY KEY,\n"
+        "    blob INTEGER NOT NULL REFERENCES sqlpipe_blob(id),\n"
+        "    idx  INTEGER NOT NULL,\n"
+        "    data BLOB NOT NULL,\n"
+        "    UNIQUE (blob, idx)\n"
+        ");\n";
+}
+
+namespace {
+
+constexpr std::int64_t kBlobBucketSize = static_cast<std::int64_t>(kBlobTxnBytes / kBlobChunkSize);
+
+template <typename Config>
+Config blob_channel() {
+    Config config;
+    config.seq_key = "sqlpipe_blob";
+    config.table_filter = std::set<std::string>{"sqlpipe_blob", "sqlpipe_blob_chunk"};
+    config.bucket_size = kBlobBucketSize;
+    return config;
+}
+
+} // namespace
+
+MasterConfig blob_master_config() {
+    auto config = blob_channel<MasterConfig>();
+    config.diff_chunk_bytes = kBlobTxnBytes;
+    config.changeset_queue_size = 0;
+    return config;
+}
+
+ReplicaConfig blob_replica_config() { return blob_channel<ReplicaConfig>(); }
+
+// ── BlobWriter ──────────────────────────────────────────────────
+
+struct BlobWriter::Impl {
+    detail::BlobConnLifePtr life;
+    detail::Sha256 sha256;
+    std::vector<std::uint8_t> pending;
+    std::vector<std::vector<std::uint8_t>> mem_chunks;
+    sqlite3* tmpdb = nullptr;
+    sqlite3_stmt* tmp_insert = nullptr;
+    std::int64_t total_size = 0;
+    std::int64_t total_chunks = 0;
+    // Writing: takes bytes. Failed: a write threw part way, so what is
+    // staged is not what was hashed, and storing it would file wrong bytes
+    // under a right hash. Sealed: hashed, not yet stored (finish() may be
+    // called again if storing failed). Done: stored.
+    enum class State { Writing, Failed, Sealed, Done } state = State::Writing;
+    std::string digest;
+
+    explicit Impl(detail::BlobConnLifePtr l) : life(std::move(l)) {
+        pending.reserve(kBlobChunkSize);
+    }
+
+    ~Impl() { close_tmp(); }
+
+    static constexpr auto kMaxSize = static_cast<std::int64_t>(
+        detail::kBlobMaxChunks * static_cast<std::int64_t>(kBlobChunkSize));
+
+    void close_tmp() noexcept {
+        if (tmp_insert) {
+            sqlite3_finalize(tmp_insert);
+            tmp_insert = nullptr;
+        }
+        if (tmpdb) {
+            sqlite3_close(tmpdb);
+            tmpdb = nullptr;
+        }
+    }
+
+    void spill_to_tmp() {
+        if (tmpdb) return;
+        // Empty filename opens an anonymous SQLite temp DB using SQLite's
+        // configured VFS/temp dir (works on macOS, Linux, Android, iOS, Wasm)
+        // with bounded ~1 MiB page cache and zero effect on the user's db.
+        int rc = sqlite3_open("", &tmpdb);
+        if (rc != SQLITE_OK || !tmpdb) {
+            std::string msg = tmpdb ? sqlite3_errmsg(tmpdb) : "out of memory";
+            close_tmp();
+            throw Error(ErrorCode::SqliteError, "blob staging db open: " + msg);
+        }
+        detail::exec(tmpdb,
+            "PRAGMA journal_mode = OFF;"
+            "PRAGMA synchronous = OFF;"
+            "PRAGMA cache_size = -1024;"
+            "CREATE TABLE s (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);");
+        detail::exec(tmpdb, "BEGIN");
+        if (sqlite3_prepare_v2(tmpdb, "INSERT INTO s (idx, data) VALUES (?1, ?2)",
+                               -1, &tmp_insert, nullptr) != SQLITE_OK) {
+            std::string msg = sqlite3_errmsg(tmpdb);
+            close_tmp();
+            throw Error(ErrorCode::SqliteError, msg);
+        }
+        for (std::size_t i = 0; i < mem_chunks.size(); ++i) {
+            insert_tmp_chunk(static_cast<std::int64_t>(i), mem_chunks[i]);
+        }
+        mem_chunks.clear();
+        mem_chunks.shrink_to_fit();
+    }
+
+    void insert_tmp_chunk(std::int64_t idx, const std::vector<std::uint8_t>& chunk) {
+        sqlite3_reset(tmp_insert);
+        sqlite3_clear_bindings(tmp_insert);
+        const void* ptr = chunk.empty()
+            ? static_cast<const void*>("")
+            : static_cast<const void*>(chunk.data());
+        if (sqlite3_bind_int64(tmp_insert, 1, idx) != SQLITE_OK ||
+            sqlite3_bind_blob(tmp_insert, 2, ptr, static_cast<int>(chunk.size()),
+                              SQLITE_TRANSIENT) != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, sqlite3_errmsg(tmpdb));
+        }
+        detail::step_done(tmpdb, tmp_insert);
+    }
+
+    void store_chunk(std::vector<std::uint8_t>&& chunk) {
+        if (!tmpdb && static_cast<std::int64_t>(mem_chunks.size()) < detail::kBlobTxnChunks) {
+            mem_chunks.push_back(std::move(chunk));
+        } else {
+            spill_to_tmp();
+            insert_tmp_chunk(total_chunks, chunk);
+        }
+        ++total_chunks;
+    }
+
+    void append(std::span<const std::uint8_t> data) {
+        if (state == State::Failed) throw_failed();
+        if (state != State::Writing) {
+            throw Error(ErrorCode::InvalidState, "blob writer already finished");
+        }
+        if (data.empty()) return;
+        if (data.size() > static_cast<std::size_t>(kMaxSize - total_size)) {
+            throw Error(ErrorCode::InvalidState, "blob is larger than 64 GiB");
+        }
+        state = State::Failed;  // until every byte is staged
+        sha256.update(data.data(), data.size());
+        total_size += static_cast<std::int64_t>(data.size());
+        std::size_t off = 0;
+        while (off < data.size()) {
+            std::size_t room = kBlobChunkSize - pending.size();
+            std::size_t take = std::min(room, data.size() - off);
+            pending.insert(pending.end(), data.data() + off, data.data() + off + take);
+            off += take;
+            if (pending.size() == kBlobChunkSize) {
+                std::vector<std::uint8_t> chunk;
+                chunk.swap(pending);
+                pending.reserve(kBlobChunkSize);
+                store_chunk(std::move(chunk));
+            }
+        }
+        state = State::Writing;
+    }
+
+    [[noreturn]] static void throw_failed() {
+        throw Error(ErrorCode::InvalidState,
+                    "blob writer: an earlier write failed, start again");
+    }
+
+    std::string finish() {
+        if (state == State::Failed) throw_failed();
+        if (state == State::Done) {
+            throw Error(ErrorCode::InvalidState, "blob writer already finished");
+        }
+        if (state == State::Writing) seal();
+        detail::BlobSource src{digest, total_size, total_chunks, {}};
+        if (tmpdb) {
+            auto read = detail::prepare(tmpdb, "SELECT data FROM s WHERE idx = ?1");
+            // Each span is good until the next call: read is stepped again.
+            src.chunk = [&](std::int64_t idx) -> std::span<const std::uint8_t> {
+                sqlite3_reset(read.get());
+                detail::bind_or_throw(tmpdb, sqlite3_bind_int64(read.get(), 1, idx));
+                if (!detail::step_row(read.get())) {
+                    throw Error(ErrorCode::SqliteError,
+                                "blob staging chunk missing: idx " + std::to_string(idx));
+                }
+                const auto* p = static_cast<const std::uint8_t*>(
+                    sqlite3_column_blob(read.get(), 0));
+                return {p, static_cast<std::size_t>(sqlite3_column_bytes(read.get(), 0))};
+            };
+            detail::store_blob(life, src);
+        } else {
+            src.chunk = [&](std::int64_t idx) -> std::span<const std::uint8_t> {
+                return mem_chunks[static_cast<std::size_t>(idx)];
+            };
+            detail::store_blob(life, src);
+        }
+        state = State::Done;
+        close_tmp();
+        mem_chunks.clear();
+        return digest;
+    }
+
+    void seal() {
+        state = State::Failed;  // until the last of it is staged
+        if (!pending.empty()) store_chunk(std::exchange(pending, {}));
+        if (tmp_insert) {
+            sqlite3_finalize(tmp_insert);
+            tmp_insert = nullptr;
+        }
+        if (tmpdb) detail::exec(tmpdb, "COMMIT");
+        digest = sha256.finish();
+        state = State::Sealed;
+    }
+};
+
+BlobWriter::BlobWriter(sqlite3* db) {
+    if (!db) throw Error(ErrorCode::InvalidState, "blob writer: null database handle");
+    detail::ConnectionLock lock(db);
+    impl_ = std::make_unique<Impl>(detail::blob_life_of(db));
+}
+BlobWriter::~BlobWriter() = default;
+BlobWriter::BlobWriter(BlobWriter&&) noexcept = default;
+BlobWriter& BlobWriter::operator=(BlobWriter&&) noexcept = default;
+
+void BlobWriter::write(std::span<const std::uint8_t> data) {
+    if (!impl_) throw Error(ErrorCode::InvalidState, "blob writer is moved-from");
+    impl_->append(data);
+}
+
+std::string BlobWriter::finish() {
+    if (!impl_) throw Error(ErrorCode::InvalidState, "blob writer is moved-from");
+    return impl_->finish();
+}
+
+std::string put_blob(sqlite3* db, std::span<const std::uint8_t> data) {
+    if (!db) throw Error(ErrorCode::InvalidState, "put_blob: null database handle");
+    detail::BlobConnLifePtr life;
+    {
+        detail::ConnectionLock lock(db);
+        detail::refuse_in_transaction(db, "put_blob");
+        life = detail::blob_life_of(db);
+    }
+    detail::Sha256 hasher;
+    hasher.update(data.data(), data.size());
+    detail::BlobSource src;
+    src.sha256 = hasher.finish();
+    src.size = static_cast<std::int64_t>(data.size());
+    src.chunks = static_cast<std::int64_t>((data.size() + kBlobChunkSize - 1) / kBlobChunkSize);
+    if (src.chunks > detail::kBlobMaxChunks) {
+        throw Error(ErrorCode::InvalidState, "blob is larger than 64 GiB");
+    }
+    src.chunk = [&](std::int64_t idx) {
+        std::size_t off = static_cast<std::size_t>(idx) * kBlobChunkSize;
+        return data.subspan(off, std::min(kBlobChunkSize, data.size() - off));
+    };
+    detail::store_blob(life, src);
+    return src.sha256;
+}
+
+std::string put_blob(sqlite3* db, const BlobReadCallback& reader) {
+    if (!db) throw Error(ErrorCode::InvalidState, "put_blob: null database handle");
+    if (!reader) throw Error(ErrorCode::InvalidState, "put_blob: null reader callback");
+    {
+        detail::ConnectionLock lock(db);
+        detail::refuse_in_transaction(db, "put_blob");
+    }
+    BlobWriter writer(db);
+    std::vector<std::uint8_t> buf(kBlobChunkSize);
+    for (;;) {
+        std::size_t n = reader(buf);
+        if (n == 0) break;
+        if (n > buf.size()) {
+            throw Error(ErrorCode::InvalidState,
+                        "put_blob reader returned more bytes than buffer size");
+        }
+        writer.write(std::span<const std::uint8_t>(buf.data(), n));
+    }
+    return writer.finish();
+}
+
+BlobInfo blob_state(sqlite3* db, std::string_view sha256) {
+    if (!db) throw Error(ErrorCode::InvalidState, "blob_state: null database handle");
+    detail::ConnectionLock lock(db);
+    return detail::blob_state_locked(db, sha256);
+}
+
+// ── BlobStream ──────────────────────────────────────────────────
+
+struct BlobStream::Impl {
+    detail::BlobConnLifePtr life;
+    std::string sha256;
+    std::int64_t blob_id = 0;
+    std::int64_t declared_size = 0;
+    std::int64_t total_chunks = 0;
+    std::int64_t next_idx = 0;
+    std::int64_t bytes_fetched = 0;
+    detail::Sha256 hasher;
+    std::vector<std::uint8_t> chunk_buf;
+    std::size_t chunk_pos = 0;
+    bool hash_verified = false;
+    bool eof = false;
+    bool closed = false;
+    std::optional<std::pair<ErrorCode, std::string>> sticky_error;
+
+    [[noreturn]] void fail(ErrorCode code, std::string msg) {
+        chunk_buf.clear();
+        chunk_pos = 0;
+        sticky_error = {code, msg};
+        throw Error(code, std::move(msg));
+    }
+
+    std::size_t read(std::span<std::uint8_t> dst) {
+        if (closed) {
+            throw Error(ErrorCode::InvalidState, "blob stream is closed");
+        }
+        if (sticky_error) {
+            throw Error(sticky_error->first, sticky_error->second);
+        }
+        if (eof) return 0;
+
+        // On every read before EOF, buffered bytes or not, so that a
+        // database closed mid-read always shows at the next read.
+        {
+            std::lock_guard lock(life->mutex);
+            if (!life->db) {
+                fail(ErrorCode::InvalidState, "blob stream: database connection is closed");
+            }
+        }
+        if (dst.empty()) return 0;
+
+        if (chunk_pos == chunk_buf.size()) {
+            if (next_idx >= total_chunks) {
+                if (!hash_verified) {
+                    if (bytes_fetched != declared_size) {
+                        fail(ErrorCode::ProtocolError,
+                             "blob size mismatch for " + sha256 + ": expected " +
+                             std::to_string(declared_size) + ", got " +
+                             std::to_string(bytes_fetched));
+                    }
+                    std::string digest = hasher.finish();
+                    if (digest != sha256) {
+                        fail(ErrorCode::ProtocolError,
+                             "blob hash mismatch: expected " + sha256 + ", got " + digest);
+                    }
+                    hash_verified = true;
+                }
+                eof = true;
+                return 0;
+            }
+
+            {
+                detail::LiveConnection live(life, "blob stream");
+                sqlite3* raw = live.get();
+                auto stmt = detail::prepare(raw,
+                    "SELECT data FROM sqlpipe_blob_chunk WHERE blob = ?1 AND idx = ?2");
+                if (sqlite3_bind_int64(stmt.get(), 1, blob_id) != SQLITE_OK ||
+                    sqlite3_bind_int64(stmt.get(), 2, next_idx) != SQLITE_OK) {
+                    fail(ErrorCode::SqliteError, sqlite3_errmsg(raw));
+                }
+                if (!detail::step_row(stmt.get())) {
+                    fail(ErrorCode::ProtocolError,
+                         "blob chunk missing mid-read: " + sha256 + " idx " +
+                         std::to_string(next_idx));
+                }
+                if (sqlite3_column_type(stmt.get(), 0) != SQLITE_BLOB) {
+                    fail(ErrorCode::ProtocolError,
+                         "blob chunk has non-BLOB type: " + sha256 + " idx " +
+                         std::to_string(next_idx));
+                }
+                int len = sqlite3_column_bytes(stmt.get(), 0);
+                const auto* p = static_cast<const std::uint8_t*>(
+                    sqlite3_column_blob(stmt.get(), 0));
+                chunk_buf.resize(static_cast<std::size_t>(len));
+                if (len > 0 && p) {
+                    std::memcpy(chunk_buf.data(), p, static_cast<std::size_t>(len));
+                }
+                chunk_pos = 0;
+            }
+
+            hasher.update(chunk_buf.data(), chunk_buf.size());
+            bytes_fetched += static_cast<std::int64_t>(chunk_buf.size());
+            ++next_idx;
+
+            if (bytes_fetched > declared_size) {
+                fail(ErrorCode::ProtocolError,
+                     "blob size exceeded declared size for " + sha256);
+            }
+            if (next_idx == total_chunks) {
+                // Verify before returning the final chunk's bytes so callers
+                // reading exact declared size (e.g. io.ReadFull) never accept
+                // corrupt bytes.
+                if (bytes_fetched != declared_size) {
+                    fail(ErrorCode::ProtocolError,
+                         "blob size mismatch for " + sha256 + ": expected " +
+                         std::to_string(declared_size) + ", got " +
+                         std::to_string(bytes_fetched));
+                }
+                std::string digest = hasher.finish();
+                if (digest != sha256) {
+                    fail(ErrorCode::ProtocolError,
+                         "blob hash mismatch: expected " + sha256 + ", got " + digest);
+                }
+                hash_verified = true;
+                if (chunk_buf.empty()) {
+                    eof = true;
+                    return 0;
+                }
+            }
+        }
+
+        std::size_t avail = chunk_buf.size() - chunk_pos;
+        std::size_t n = std::min(dst.size(), avail);
+        std::memcpy(dst.data(), chunk_buf.data() + chunk_pos, n);
+        chunk_pos += n;
+        if (chunk_pos == chunk_buf.size() && next_idx == total_chunks && hash_verified) {
+            chunk_buf.clear();
+            chunk_pos = 0;
+            eof = true;
+        }
+        return n;
+    }
+
+    void close() noexcept {
+        closed = true;
+        chunk_buf.clear();
+        chunk_pos = 0;
+        life.reset();
+    }
+};
+
+BlobStream::BlobStream(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+BlobStream::~BlobStream() = default;
+BlobStream::BlobStream(BlobStream&&) noexcept = default;
+BlobStream& BlobStream::operator=(BlobStream&&) noexcept = default;
+
+std::size_t BlobStream::read(std::span<std::uint8_t> dst) {
+    if (!impl_) throw Error(ErrorCode::InvalidState, "blob stream is closed");
+    return impl_->read(dst);
+}
+
+std::vector<std::uint8_t> BlobStream::read_all() {
+    if (!impl_) throw Error(ErrorCode::InvalidState, "blob stream is closed");
+    std::vector<std::uint8_t> out;
+    if (impl_->declared_size > 0 && impl_->declared_size <= 256 * 1024 * 1024) {
+        out.reserve(static_cast<std::size_t>(impl_->declared_size));
+    }
+    std::vector<std::uint8_t> buf(kBlobChunkSize);
+    for (;;) {
+        std::size_t n = read(buf);
+        if (n == 0) break;
+        out.insert(out.end(), buf.data(), buf.data() + n);
+    }
+    return out;
+}
+
+void BlobStream::close() noexcept {
+    if (impl_) impl_->close();
+}
+
+const std::string& BlobStream::sha256() const noexcept {
+    static const std::string kEmpty;
+    return impl_ ? impl_->sha256 : kEmpty;
+}
+
+std::int64_t BlobStream::size() const noexcept {
+    return impl_ ? impl_->declared_size : 0;
+}
+
+bool BlobStream::is_open() const noexcept {
+    return impl_ && !impl_->closed;
+}
+
+BlobStream open_blob(sqlite3* db, std::string_view sha256) {
+    if (!db) throw Error(ErrorCode::InvalidState, "open_blob: null database handle");
+    detail::ConnectionLock lock(db);
+    std::int64_t blob_id = 0;
+    BlobInfo info = detail::blob_state_locked(db, sha256, &blob_id);
+    if (info.status == BlobStatus::Absent) {
+        throw Error(ErrorCode::InvalidState, "blob not found: " + std::string(sha256));
+    }
+    if (info.status != BlobStatus::Complete) {
+        throw Error(ErrorCode::InvalidState,
+                    "blob is incomplete: " + std::string(sha256) + " (" +
+                    std::to_string(info.chunks_have) + " of " +
+                    std::to_string(info.chunks_total) + " chunks)");
+    }
+    auto impl = std::make_unique<BlobStream::Impl>();
+    impl->life = detail::blob_life_of(db);
+    impl->sha256 = std::string(sha256);
+    impl->blob_id = blob_id;
+    impl->declared_size = info.size;
+    impl->total_chunks = info.chunks_total;
+    return BlobStream(std::move(impl));
+}
+
+std::size_t garbage_collect(sqlite3* db, const std::set<std::string>& keep) {
+    if (!db) throw Error(ErrorCode::InvalidState, "garbage_collect: null database handle");
+    // A hash spelled wrong would keep nothing and delete the value it means.
+    for (const auto& sha : keep) {
+        if (!detail::is_blob_sha256(sha)) {
+            throw Error(ErrorCode::InvalidState,
+                        "garbage_collect: not a lowercase 64-digit SHA-256 in keep: '" +
+                        sha + "'");
+        }
+    }
+    std::vector<std::int64_t> drop_ids;
+    {
+        detail::ConnectionLock lock(db);
+        detail::refuse_in_transaction(db, "garbage_collect");
+        auto stmt = detail::prepare(db, "SELECT id, sha256 FROM sqlpipe_blob");
+        while (detail::step_row(stmt.get())) {
+            std::int64_t id = sqlite3_column_int64(stmt.get(), 0);
+            const auto* text = sqlite3_column_text(stmt.get(), 1);
+            int len = sqlite3_column_bytes(stmt.get(), 1);
+            std::string sha = text ? std::string(reinterpret_cast<const char*>(text),
+                                                 static_cast<std::size_t>(len))
+                                   : std::string{};
+            if (!keep.contains(sha)) drop_ids.push_back(id);
+        }
+    }
+
+    std::size_t deleted = 0;
+    for (std::int64_t id : drop_ids) {
+        for (;;) {
+            bool done = false;
+            {
+                detail::ConnectionLock lock(db);
+                detail::refuse_in_transaction(db, "garbage_collect");
+                detail::BlobTxnGuard txn(db);
+                auto del_chunks = detail::prepare(db,
+                    "DELETE FROM sqlpipe_blob_chunk WHERE id IN ("
+                    "  SELECT id FROM sqlpipe_blob_chunk WHERE blob = ?1 LIMIT ?2"
+                    ")");
+                if (sqlite3_bind_int64(del_chunks.get(), 1, id) != SQLITE_OK ||
+                    sqlite3_bind_int64(del_chunks.get(), 2, detail::kBlobTxnChunks) != SQLITE_OK) {
+                    throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+                }
+                detail::step_done(db, del_chunks.get());
+                int removed = sqlite3_changes(db);
+                if (removed < detail::kBlobTxnChunks) {
+                    auto del_blob = detail::prepare(db,
+                        "DELETE FROM sqlpipe_blob WHERE id = ?1");
+                    if (sqlite3_bind_int64(del_blob.get(), 1, id) != SQLITE_OK) {
+                        throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+                    }
+                    detail::step_done(db, del_blob.get());
+                    if (sqlite3_changes(db) > 0) ++deleted;
+                    done = true;
+                }
+                txn.commit();
+            }
+            detail::deliver_commits(db, true);
+            if (done) break;
+        }
+    }
+
+    // Clean up any orphaned chunks (e.g. from manual deletes with FKs off).
+    for (;;) {
+        int removed = 0;
+        {
+            detail::ConnectionLock lock(db);
+            detail::refuse_in_transaction(db, "garbage_collect");
+            detail::BlobTxnGuard txn(db);
+            auto del_orphans = detail::prepare(db,
+                "DELETE FROM sqlpipe_blob_chunk WHERE id IN ("
+                "  SELECT id FROM sqlpipe_blob_chunk"
+                "  WHERE blob NOT IN (SELECT id FROM sqlpipe_blob)"
+                "  LIMIT ?1"
+                ")");
+            if (sqlite3_bind_int64(del_orphans.get(), 1, detail::kBlobTxnChunks) != SQLITE_OK) {
+                throw Error(ErrorCode::SqliteError, sqlite3_errmsg(db));
+            }
+            detail::step_done(db, del_orphans.get());
+            removed = sqlite3_changes(db);
+            txn.commit();
+        }
+        if (removed > 0) detail::deliver_commits(db, true);
+        if (removed < detail::kBlobTxnChunks) break;
+    }
+
+    return deleted;
 }
 
 } // namespace sqlpipe

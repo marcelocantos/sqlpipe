@@ -176,6 +176,44 @@ On open, `Database` migrates the file to match it:
 first that fails; statements before it stay applied unless the caller
 wrapped them in a transaction.
 
+### Content-addressed blob store
+
+Large values (images, bundles, APKs) live as 64 KiB chunk rows in
+`sqlpipe_blob` and `sqlpipe_blob_chunk` (`blob_tables_sql()`), replicated on
+a channel of their own (`blob_master_config()`, `blob_replica_config()`) and
+their own transport lane, so catch-up never stalls small rows. Application
+tables hold only the lowercase 64-hex `sha256`. Nothing records a transfer:
+progress is asked of the rows, and a cut link or a restart resumes by
+converging.
+
+```cpp
+Database db(path, app_ddl + blob_tables_sql());
+Master blobs(db.handle(), blob_master_config());   // the pad: Replica(..., blob_replica_config())
+std::string sha = db.put_blob(reader);      // whole when it returns; ~1 MiB commits
+BlobInfo st = db.blob_state(sha);           // Absent, Partial (bytes_have of size), Complete
+if (st.status == BlobStatus::Complete) {
+    BlobStream s = db.open_blob(sha);       // a chunk at a time, checks the SHA-256
+    auto bytes = s.read_all();              // or loop s.read(buf)
+}
+db.garbage_collect({sha});                  // deletes every value not named
+```
+
+- `Complete` counts rows; `open_blob` checks the bytes, before it gives the
+  last chunk. Throw away what a failed read gave.
+- Put a value again to repair it where it is published; converge a replica
+  to repair its copy. A put corrects only rows that are wrong, and writes
+  nothing when none is.
+- `BlobStream` and `BlobWriter` may outlive the connection: they then throw
+  `ErrorCode::InvalidState`. They hold no statement on it, so they never make
+  `sqlite3_close` return `SQLITE_BUSY`.
+- `put_blob` and `garbage_collect` refuse inside an open transaction. Call
+  them where the values are published, never on a replica.
+- A table is written by one side. Values that travel both ways (images up,
+  builds down) need a database for each direction.
+- For a live progress bar, subscribe to
+  `SELECT count(*) FROM sqlpipe_blob_chunk` or ask `blob_state` when the
+  replica reports changes.
+
 ### Master (sending side)
 
 ```cpp

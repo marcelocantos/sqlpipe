@@ -21,9 +21,14 @@ public final class TruthReplica: @unchecked Sendable {
     ///   - protocolVersion: The protocol version to offer; 0 is the newest
     ///     this build speaks. Pass 7 to converge against a master older
     ///     than v0.38.0.
+    ///   - bucketSize: Rows per bucket of a diff; 0 is the default (1024).
+    ///     Pass 16 for a database of blobs (`blobTablesSQL`), whose rows
+    ///     are 64 KiB: a bucket is read again for each round that writes in
+    ///     it.
     public init(dbPath: String, queueWhilePredicting: Bool = true,
                 schemaPolicy: SchemaPolicy = .refuse,
-                protocolVersion: UInt32 = 0) throws {
+                protocolVersion: UInt32 = 0,
+                bucketSize: Int64 = 0) throws {
         // FULLMUTEX: the class is Sendable, so its calls may come from any
         // thread, and sqlpipe holds the connection's mutex for each call so
         // that a write on one thread is never lost to a flush on another.
@@ -52,6 +57,7 @@ public final class TruthReplica: @unchecked Sendable {
         cfg.queue_while_predicting = queueWhilePredicting ? 1 : 0
         cfg.schema_policy = schemaPolicy.rawValue
         cfg.protocol_version = protocolVersion
+        cfg.bucket_size = bucketSize
         var rep: OpaquePointer?
         let err = sqlpipe_replica_new(db, cfg, &rep)
         if err.code != 0 {
@@ -63,8 +69,13 @@ public final class TruthReplica: @unchecked Sendable {
     }
 
     deinit {
-        if let replica { sqlpipe_replica_free(replica) }
-        if let db { sqlite3_close(db) }
+        close()
+    }
+
+    /// Close the replica and its SQLite database. Idempotent.
+    public func close() {
+        if let replica { sqlpipe_replica_free(replica); self.replica = nil }
+        if let db { sqlite3_close(db); self.db = nil }
     }
 
     /// Raw sqlite3* for advanced use (schema migrate, etc.).

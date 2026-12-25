@@ -43,6 +43,7 @@ extern uint8_t goConflictTrampoline(uintptr_t, uint8_t, const uint8_t*, size_t);
 extern int goApproveOwnershipTrampoline(uintptr_t, const char**, size_t);
 extern void goLogTrampoline(uintptr_t, uint8_t, const char*);
 extern void goFlushTrampoline(uintptr_t, const uint8_t*, size_t);
+extern int goBlobReadTrampoline(uintptr_t, uint8_t*, size_t, size_t*, char*, size_t);
 
 // C trampolines load a cgo.Handle from a malloc'd uintptr_t.
 // The void* is that allocation. A cgo.Handle is a small integer, and
@@ -65,6 +66,9 @@ void cLogTrampoline(void* ctx, uint8_t level, const char* message) {
 }
 void cFlushTrampoline(void* ctx, const uint8_t* data, size_t len) {
 	goFlushTrampoline(*(uintptr_t*)ctx, data, len);
+}
+int cBlobReadTrampoline(void* ctx, uint8_t* dst, size_t max_len, size_t* out_n, char* err_buf, size_t err_buf_len) {
+	return goBlobReadTrampoline(*(uintptr_t*)ctx, dst, max_len, out_n, err_buf, err_buf_len);
 }
 */
 import "C"

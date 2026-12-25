@@ -599,6 +599,168 @@ void set_time(sqlite3* db, std::int64_t unix_ms);
 /// The time sqlpipe_now() would round down on this connection.
 std::chrono::system_clock::time_point clock_now(sqlite3* db);
 
+// ── Content-addressed blob store (docs/design/large-values.md) ──
+//
+// Principles 1, 2 and 4 (docs/principles.md): a large value is a fact keyed
+// by its SHA-256; its bytes are chunk rows that replicate like any other
+// rows, and a replica holds the value when it holds every chunk. Nothing
+// here is a transfer: progress is a question asked of the rows
+// (blob_state), a cut link or a restart is resumed by converging, and the
+// answer is the same after either. An application's own table says what a
+// value is for, by holding the hash.
+//
+// Channels. Give the two tables their own Master and Replica, made from
+// blob_master_config() and blob_replica_config(), and their own transport
+// lane, so that a large value never holds up small rows. A table is written
+// by one side: values that travel both ways (images up, builds down) need a
+// database for each direction. A replica takes only some values by scope:
+// `sqlpipe_blob` by `sha256`, and `sqlpipe_blob_chunk` following it through
+// `blob`. Put and collect on the side that publishes, never on a replica.
+//
+// Lifetimes. The caller owns the connection, and it must be open when it is
+// passed to a function here. BlobStream and BlobWriter may outlive it: each
+// learns of the close from SQLite and then throws InvalidState. The close
+// may come from another thread while a read runs. Neither keeps a statement
+// on the connection between calls, so neither makes sqlite3_close return
+// SQLITE_BUSY. A BlobStream or BlobWriter is itself used from one thread at
+// a time. put_blob and garbage_collect commit several times, so they refuse
+// inside an open transaction; reader callbacks and Masters' on_flush run
+// without the connection's mutex and may use the connection. A commit,
+// update or authorizer hook may not, as SQLite says.
+
+/// Size of a chunk, sqlpipe_blob_chunk.data, but for a value's last (64 KiB).
+inline constexpr std::size_t kBlobChunkSize = 64 * 1024;
+
+/// About how much one transaction of put_blob or garbage_collect covers
+/// (1 MiB), and how much of a stream is held in memory before it is staged
+/// in a temporary file.
+inline constexpr std::size_t kBlobTxnBytes = 1024 * 1024;
+
+/// The CREATE TABLE statements (IF NOT EXISTS) of sqlpipe's blob tables
+/// (`sqlpipe_blob` and `sqlpipe_blob_chunk`), for the schema both sides
+/// share. Row ids are worked out from the hash, so a value has the same
+/// rows whenever it is put; write them only through this API.
+std::string blob_tables_sql();
+
+/// Completeness of a blob in a database, judged from the rows alone.
+enum class BlobStatus : std::uint8_t {
+    Absent   = 0,  ///< No sqlpipe_blob row for this sha256.
+    Partial  = 1,  ///< sqlpipe_blob row exists, but chunks are missing or inconsistent.
+    Complete = 2,  ///< Every chunk 0..chunks-1 is present with total length == size.
+};
+
+/// Completeness and progress of a blob in a database (see blob_state).
+struct BlobInfo {
+    BlobStatus   status       = BlobStatus::Absent;
+    std::int64_t size         = 0;  ///< Declared total byte size (0 when Absent).
+    std::int64_t chunks_have  = 0;  ///< Valid chunk rows currently present.
+    std::int64_t chunks_total = 0;  ///< Declared chunk count (0 when Absent).
+    std::int64_t bytes_have   = 0;  ///< Total bytes currently present across valid chunks.
+};
+
+/// Reader callback for streaming put_blob: fill up to `dst.size()` bytes and
+/// return the number of bytes read, or 0 at EOF. Throwing aborts put_blob
+/// without writing any rows to the database.
+using BlobReadCallback = std::function<std::size_t(std::span<std::uint8_t> dst)>;
+
+/// Streaming push writer for storing a blob without holding it in memory.
+/// The rows are written on finish(), once the hash is known; until then what
+/// passes kBlobTxnBytes is staged in an anonymous SQLite temporary database,
+/// deleted with the writer. SQLite must be able to make temporary files
+/// (sqlite3_temp_directory, SQLITE_TMPDIR, TMPDIR); where it cannot, write()
+/// throws, and put_blob from memory still works. A write() that throws ends
+/// the writer: every later call refuses.
+class BlobWriter {
+public:
+    explicit BlobWriter(sqlite3* db);
+    ~BlobWriter();
+
+    BlobWriter(BlobWriter&&) noexcept;
+    BlobWriter& operator=(BlobWriter&&) noexcept;
+    BlobWriter(const BlobWriter&) = delete;
+    BlobWriter& operator=(const BlobWriter&) = delete;
+
+    /// Append bytes to the blob stream and update its SHA-256.
+    void write(std::span<const std::uint8_t> data);
+
+    /// Store what was written, as put_blob does, and return its lowercase
+    /// 64-hex SHA-256. When it throws (an open transaction, a database busy
+    /// with another writer) nothing staged is lost: call it again.
+    std::string finish();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Streaming verified reader for a stored blob, returned by open_blob().
+///
+/// Gives the bytes in order, a chunk held at a time, and checks the SHA-256
+/// before it gives the last chunk's: a caller that has read size() bytes has
+/// the value. Bytes given before a failure are to be thrown away. A read
+/// fails with ErrorCode::ProtocolError when a chunk is missing or the value
+/// is not its hash's, and with InvalidState once the connection has closed;
+/// a stream that failed keeps failing. To repair a value found wrong, put it
+/// again where it is published, or converge the replica that holds it.
+class BlobStream {
+public:
+    ~BlobStream();
+    BlobStream(BlobStream&&) noexcept;
+    BlobStream& operator=(BlobStream&&) noexcept;
+    BlobStream(const BlobStream&) = delete;
+    BlobStream& operator=(const BlobStream&) = delete;
+
+    /// Read up to dst.size() verified bytes (at most one chunk per call).
+    /// Returns 0 at verified EOF. Throws Error on closed stream, closed
+    /// connection, missing chunk, size mismatch, or SHA-256 mismatch.
+    std::size_t read(std::span<std::uint8_t> dst);
+
+    /// Read the entire remaining blob into memory and verify its SHA-256.
+    std::vector<std::uint8_t> read_all();
+
+    /// Close the stream. Idempotent and safe after database close.
+    void close() noexcept;
+
+    const std::string& sha256() const noexcept;
+    std::int64_t size() const noexcept;
+    bool is_open() const noexcept;
+
+private:
+    friend BlobStream open_blob(sqlite3* db, std::string_view sha256);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    explicit BlobStream(std::unique_ptr<Impl> impl) noexcept;
+};
+
+/// Store a value and return its lowercase 64-hex SHA-256. When it returns
+/// the value is whole and right: rows already there are compared with it,
+/// kept where they match (a value stored already writes nothing, one half
+/// stored is completed) and corrected where they do not. Commits every
+/// kBlobTxnBytes or so, and auto-flushing Masters deliver each commit; a
+/// failure of an on_flush is thrown once the value is stored. Values up to
+/// 64 GiB. Refuses inside an open transaction.
+std::string put_blob(sqlite3* db, std::span<const std::uint8_t> data);
+
+/// Store a blob from a streaming reader callback without holding the whole
+/// value in memory. Returns its lowercase 64-hex SHA-256.
+std::string put_blob(sqlite3* db, const BlobReadCallback& reader);
+
+/// Query the completeness of `sha256` from the rows alone (does not hash the
+/// chunk payloads; use open_blob() to verify bytes before use).
+BlobInfo blob_state(sqlite3* db, std::string_view sha256);
+
+/// Open a complete blob for verified streaming reads. Throws
+/// ErrorCode::InvalidState if the blob is Absent or Partial.
+BlobStream open_blob(sqlite3* db, std::string_view sha256);
+
+/// Delete every blob whose sha256 is not in `keep`, in bounded batches,
+/// chunks before their blob so foreign keys hold; returns how many. Deletes
+/// replicate. An empty `keep` deletes them all. Refuses inside an open
+/// transaction, and refuses an entry that is not 64 lowercase hex digits,
+/// which would keep nothing. A value put but not yet named by a row of the
+/// application's is garbage like any other: name it in `keep`.
+std::size_t garbage_collect(sqlite3* db, const std::set<std::string>& keep);
+
 } // namespace sqlpipe
 
 // ── database.h ──────────────────────────────────────────────────
@@ -761,7 +923,16 @@ public:
     static std::string migration(const std::string& from_ddl,
                                  const std::string& to_ddl);
 
+    /// Content-addressed blob store on this database (SQLite engine only).
+    /// put_blob() and garbage_collect() fire subscriptions when rows change.
+    std::string put_blob(std::span<const std::uint8_t> data);
+    std::string put_blob(const BlobReadCallback& reader);
+    BlobInfo blob_state(std::string_view sha256) const;
+    BlobStream open_blob(std::string_view sha256) const;
+    std::size_t garbage_collect(const std::set<std::string>& keep);
+
 private:
+    template <typename Write> auto blob_write(Write&& write);
     friend class Subscription;
     friend const char* database_notify_state(const Database&) noexcept;
     struct Impl;
@@ -2035,6 +2206,16 @@ struct ReplicaConfig {
     /// This database's part in `schema`.
     SchemaRole schema_role;
 };
+
+/// The channel of the blob store's tables (see blob_tables_sql), and nothing
+/// else: seq_key "sqlpipe_blob", the two tables, and what suits 64 KiB rows.
+/// Rounds of about 1 MiB; buckets of 16 rows, the same amount, since a
+/// bucket is hashed again for each round that writes in it, and the default
+/// of 1024 would read a 64 MB value once a round; no changeset queue, which
+/// would keep 64 MB of chunks in memory to replay what a diff finds by hash.
+/// Add callbacks, or a filter of other tables, to what they return.
+MasterConfig blob_master_config();
+ReplicaConfig blob_replica_config();
 
 /// Protocol progress visible without reading `_sqlpipe_meta`.
 /// `Live` means the handshake finished, not that the replica has every

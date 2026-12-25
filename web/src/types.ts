@@ -259,3 +259,21 @@ export interface PeerHandleResult {
   messages: WireMessage[];
   changes: ChangeEvent[];
 }
+
+// ── Content-addressed blob store ────────────────────────────────
+
+/** Completeness of a blob in a database, judged from the rows alone. */
+export enum BlobStatus {
+  Absent = 0,
+  Partial = 1,
+  Complete = 2,
+}
+
+/** Completeness and transfer progress of a stored blob. */
+export interface BlobInfo {
+  status: BlobStatus;
+  size: number;
+  chunksHave: number;
+  chunksTotal: number;
+  bytesHave: number;
+}

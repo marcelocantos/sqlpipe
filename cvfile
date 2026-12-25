@@ -74,7 +74,7 @@ fuzz_flags = -malloc_limit_mb=128 -timeout=10
     rm -rf build/ .cv/
 
 # ── Binaries ─────────────────────────────────────────────────────────
-build/sqlpipe_tests: $test_objs build/libsqlpipe.a
+build/sqlpipe_tests: $test_objs build/sqlpipe_capi.o build/libsqlpipe.a
     $cxx $cxxflags -o $target $inputs $pq_libs
 
 build/loopback: build/examples/loopback.o build/libsqlpipe.a
@@ -180,8 +180,11 @@ san_dp_objs = $[patsubst %,build/san/deepparser/%.o,$dp_srcs]
 !test-sanitize: build/san/sqlpipe_tests
     python3 scripts/test-sanitize.py ./$input
 
-build/san/sqlpipe_tests: $san_test_objs build/san/sqlpipe.o build/san/sqlite3.o build/san/lz4.o $san_dp_objs
+build/san/sqlpipe_tests: $san_test_objs build/san/sqlpipe_capi.o build/san/sqlpipe.o build/san/sqlite3.o build/san/lz4.o $san_dp_objs
     $cxx $cxxflags $san_flags -o $target $inputs $pq_libs
+
+build/san/sqlpipe_capi.o: go/sqlpipe/sqlpipe_capi.cpp go/sqlpipe/sqlpipe_capi.h dist/sqlpipe.h dist/sqlpipe_ffi.h
+    $cxx $cxxflags $san_flags $incflags -Igo/sqlpipe $pq_cflags $pq_def -c $input -o $target
 
 build/san/sqlite3.o: $vendor/src/sqlite3.c
     $cc $cflags $san_flags -c $input -o $target
@@ -207,6 +210,9 @@ build/lz4.o: $vendor/src/lz4.c
 
 build/sqlpipe.o: dist/sqlpipe.cpp dist/sqlpipe_pg.cpp dist/sqlpipe.h
     $cxx $cxxflags $incflags $pq_cflags $pq_def -c $input -o $target
+
+build/sqlpipe_capi.o: go/sqlpipe/sqlpipe_capi.cpp go/sqlpipe/sqlpipe_capi.h dist/sqlpipe.h dist/sqlpipe_ffi.h
+    $cxx $cxxflags $incflags -Igo/sqlpipe $pq_cflags $pq_def -c $input -o $target
 
 build/tests/{name}.o: tests/{name}.cpp dist/sqlpipe.h dist/sqlpipe_ffi.h
     $cxx $cxxflags $incflags $pq_cflags $pq_def -c $input -o $target

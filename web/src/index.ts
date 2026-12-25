@@ -4,12 +4,12 @@
 export * from './types.js';
 
 import type {
-  ApproveOwnershipCallback, ConflictCallback, HandleResult,
+  ApproveOwnershipCallback, BlobInfo, ConflictCallback, HandleResult,
   LogCallback, MasterConfig, WireMessage, PeerConfig, PeerHandleResult,
   MasterViewConfig, ProgressCallback, QueryFailure, QueryResult, ReplicaConfig, SchemaMismatchCallback, Scope,
 } from './types.js';
 import { scopeFromJSON, scopeToJSON } from './scope.js';
-import { ConflictAction, PeerState, ReplicaState, SqldeepBackend } from './types.js';
+import { BlobStatus, ConflictAction, PeerState, ReplicaState, SqldeepBackend } from './types.js';
 import { decodeHandleResult, decodeMessages, decodePeerHandleResult, decodeQueryResult, decodeQueryFailures, decodeChangeEvent, Reader } from './decode.js';
 import { type WasmModule, SqlpipeError, readBuf, checkError, withStack } from './wasm.js';
 
@@ -92,6 +92,91 @@ function unregisterAll(M: WasmModule, fns: RegisteredFn[]): void {
   fns.length = 0;
 }
 
+// ── BlobReader ──────────────────────────────────────────────────
+
+/**
+ * Streaming verified reader for a stored blob, returned by Database.openBlob().
+ *
+ * Reads chunks in idx order (up to 64 KiB at a time) and verifies the running
+ * SHA-256 before delivering the final chunk's bytes. Safe across database
+ * close: if the database closes before EOF, subsequent read() calls throw
+ * SqlpipeError and close() remains a safe no-op.
+ */
+export class BlobReader implements Iterable<Uint8Array> {
+  private M: WasmModule;
+  private ptr: number;
+  private errPtr: number;
+  private bufPtr: number;
+  readonly sha256: string;
+  readonly size: number;
+
+  /** @internal */
+  constructor(M: WasmModule, ptr: number, sha256: string) {
+    this.M = M;
+    this.ptr = ptr;
+    this.sha256 = sha256;
+    this.errPtr = M._malloc(8);
+    this.bufPtr = M._malloc(8);
+    this.size = Number(M._sqlpipe_blob_reader_size(ptr));
+  }
+
+  /**
+   * Read up to maxBytes verified bytes (at most one 64 KiB chunk per call).
+   * Returns null at verified EOF. Throws SqlpipeError on closed reader,
+   * closed database, missing chunk, size mismatch, or SHA-256 mismatch.
+   */
+  read(maxBytes = 65536): Uint8Array | null {
+    if (this.ptr === 0) throw new SqlpipeError(4, 'blob reader is closed');
+    if (maxBytes < 0) throw new SqlpipeError(4, 'negative maxBytes');
+    this.M._sqlpipe_blob_reader_read(this.ptr, maxBytes >>> 0, this.bufPtr, this.errPtr);
+    checkError(this.M, this.errPtr);
+    const chunk = readBuf(this.M, this.bufPtr);
+    if (chunk.length === 0 && maxBytes > 0) return null;
+    return chunk;
+  }
+
+  /** Read all remaining verified bytes into a single Uint8Array. */
+  readAll(): Uint8Array {
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = this.read(65536);
+      if (chunk === null) break;
+      parts.push(chunk);
+      total += chunk.length;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  [Symbol.iterator](): Iterator<Uint8Array> {
+    return {
+      next: (): IteratorResult<Uint8Array> => {
+        const chunk = this.read(65536);
+        return chunk === null
+          ? { value: undefined, done: true }
+          : { value: chunk, done: false };
+      },
+    };
+  }
+
+  /** Close and release native resources. Idempotent and safe after db.close(). */
+  close(): void {
+    if (this.ptr !== 0) {
+      this.M._sqlpipe_blob_reader_close(this.ptr);
+      this.M._sqlpipe_blob_reader_free(this.ptr);
+      this.ptr = 0;
+      this.M._free(this.errPtr);
+      this.M._free(this.bufPtr);
+    }
+  }
+}
+
 // ── Database ────────────────────────────────────────────────────
 
 /** A SQLite database handle managed by the Wasm module. */
@@ -99,12 +184,17 @@ export class Database {
   /** @internal */ readonly _M: WasmModule;
   /** @internal */ readonly _ptr: number;
   /** @internal */ readonly _transpile: (sql: string) => string;
+  private _closed = false;
 
   /** @internal */
   constructor(M: WasmModule, ptr: number, transpile: (sql: string) => string) {
     this._M = M;
     this._ptr = ptr;
     this._transpile = transpile;
+  }
+
+  private _ensureOpen(): void {
+    if (this._closed) throw new SqlpipeError(4, 'database is closed');
   }
 
   /** Execute SQL (no result). Auto-transpiles sqldeep syntax. Throws on error. */
@@ -211,8 +301,163 @@ export class Database {
     this.deserialize(buf);
   }
 
+  /**
+   * Store a blob in sqlpipe_blob / sqlpipe_blob_chunk in bounded ~1 MiB
+   * transactions and return its lowercase 64-hex SHA-256. Accepts a single
+   * Uint8Array or any synchronous iterable of Uint8Array chunks.
+   */
+  putBlob(data: Uint8Array | Iterable<Uint8Array>): string {
+    this._ensureOpen();
+    const errPtr = this._M._malloc(8);
+    const bufPtr = this._M._malloc(8);
+    try {
+      if (data instanceof Uint8Array) {
+        const ptr = data.length > 0 ? this._M._malloc(data.length) : 0;
+        try {
+          if (ptr) this._M.HEAPU8.set(data, ptr);
+          this._M._sqlpipe_put_blob(this._ptr, ptr, data.length, bufPtr, errPtr);
+          checkError(this._M, errPtr);
+          return new TextDecoder().decode(readBuf(this._M, bufPtr));
+        } finally {
+          if (ptr) this._M._free(ptr);
+        }
+      }
+      const outPtr = this._M._malloc(4);
+      let writerPtr = 0;
+      try {
+        this._M._sqlpipe_blob_writer_new(this._ptr, outPtr, errPtr);
+        checkError(this._M, errPtr);
+        writerPtr = this._M.getValue(outPtr, 'i32');
+        for (const chunk of data) {
+          if (chunk.length === 0) continue;
+          const p = this._M._malloc(chunk.length);
+          try {
+            this._M.HEAPU8.set(chunk, p);
+            this._M._sqlpipe_blob_writer_write(writerPtr, p, chunk.length, errPtr);
+            checkError(this._M, errPtr);
+          } finally {
+            this._M._free(p);
+          }
+        }
+        this._M._sqlpipe_blob_writer_finish(writerPtr, bufPtr, errPtr);
+        checkError(this._M, errPtr);
+        return new TextDecoder().decode(readBuf(this._M, bufPtr));
+      } finally {
+        if (writerPtr) this._M._sqlpipe_blob_writer_free(writerPtr);
+        this._M._free(outPtr);
+      }
+    } finally {
+      this._M._free(errPtr);
+      this._M._free(bufPtr);
+    }
+  }
+
+  /**
+   * Stream bytes from an async iterable (e.g. Web ReadableStream or Node
+   * stream) into sqlpipe_blob / sqlpipe_blob_chunk and return SHA-256.
+   */
+  async putBlobStream(stream: AsyncIterable<Uint8Array>): Promise<string> {
+    this._ensureOpen();
+    const errPtr = this._M._malloc(8);
+    const bufPtr = this._M._malloc(8);
+    const outPtr = this._M._malloc(4);
+    let writerPtr = 0;
+    try {
+      this._M._sqlpipe_blob_writer_new(this._ptr, outPtr, errPtr);
+      checkError(this._M, errPtr);
+      writerPtr = this._M.getValue(outPtr, 'i32');
+      for await (const chunk of stream) {
+        if (chunk.length === 0) continue;
+        const p = this._M._malloc(chunk.length);
+        try {
+          this._M.HEAPU8.set(chunk, p);
+          this._M._sqlpipe_blob_writer_write(writerPtr, p, chunk.length, errPtr);
+          checkError(this._M, errPtr);
+        } finally {
+          this._M._free(p);
+        }
+      }
+      this._M._sqlpipe_blob_writer_finish(writerPtr, bufPtr, errPtr);
+      checkError(this._M, errPtr);
+      return new TextDecoder().decode(readBuf(this._M, bufPtr));
+    } finally {
+      if (writerPtr) this._M._sqlpipe_blob_writer_free(writerPtr);
+      this._M._free(outPtr);
+      this._M._free(errPtr);
+      this._M._free(bufPtr);
+    }
+  }
+
+  /** Query completeness of sha256 from sqlpipe_blob / sqlpipe_blob_chunk alone. */
+  blobState(sha256: string): BlobInfo {
+    this._ensureOpen();
+    const errPtr = this._M._malloc(8);
+    const bufPtr = this._M._malloc(8);
+    try {
+      withStack(this._M, () => {
+        this._M._sqlpipe_blob_state(
+          this._ptr, this._M.stringToUTF8OnStack(sha256), bufPtr, errPtr);
+      });
+      checkError(this._M, errPtr);
+      const r = new Reader(readBuf(this._M, bufPtr));
+      return {
+        status: r.u8() as BlobStatus,
+        size: Number(r.i64()),
+        chunksHave: Number(r.i64()),
+        chunksTotal: Number(r.i64()),
+        bytesHave: Number(r.i64()),
+      };
+    } finally {
+      this._M._free(errPtr);
+      this._M._free(bufPtr);
+    }
+  }
+
+  /** Open a complete blob for verified streaming reads. */
+  openBlob(sha256: string): BlobReader {
+    this._ensureOpen();
+    const errPtr = this._M._malloc(8);
+    const outPtr = this._M._malloc(4);
+    try {
+      withStack(this._M, () => {
+        this._M._sqlpipe_open_blob(
+          this._ptr, this._M.stringToUTF8OnStack(sha256), outPtr, errPtr);
+      });
+      checkError(this._M, errPtr);
+      return new BlobReader(this._M, this._M.getValue(outPtr, 'i32'), sha256);
+    } finally {
+      this._M._free(errPtr);
+      this._M._free(outPtr);
+    }
+  }
+
+  /** Delete every blob whose sha256 is not in keep. Returns blobs deleted. */
+  garbageCollect(keep: string[]): number {
+    this._ensureOpen();
+    const errPtr = this._M._malloc(8);
+    const bufPtr = this._M._malloc(8);
+    try {
+      withStack(this._M, () => {
+        const [arrPtr, count] = keep.length > 0 ? allocStringArray(this._M, keep) : [0, 0];
+        try {
+          this._M._sqlpipe_garbage_collect(this._ptr, arrPtr, count, bufPtr, errPtr);
+        } finally {
+          if (arrPtr) this._M._free(arrPtr);
+        }
+      });
+      checkError(this._M, errPtr);
+      return Number(new Reader(readBuf(this._M, bufPtr)).u64());
+    } finally {
+      this._M._free(errPtr);
+      this._M._free(bufPtr);
+    }
+  }
+
   close(): void {
-    this._M._sqlpipe_db_close(this._ptr);
+    if (!this._closed) {
+      this._closed = true;
+      this._M._sqlpipe_db_close(this._ptr);
+    }
   }
 }
 
@@ -803,6 +1048,21 @@ export class Sqlpipe {
   /** One replica's view of `master`, for scoped replication. */
   createMasterView(master: Master, config?: MasterViewConfig): MasterView {
     return new MasterView(this._M, master, config);
+  }
+
+  /**
+   * The CREATE TABLE statements (IF NOT EXISTS) of sqlpipe's blob tables
+   * (`sqlpipe_blob` and `sqlpipe_blob_chunk`).
+   */
+  blobTablesSQL(): string {
+    const bufPtr = this._M._malloc(8);
+    try {
+      this._M._sqlpipe_blob_tables_sql(bufPtr, this.errPtr);
+      checkError(this._M, this.errPtr);
+      return new TextDecoder().decode(readBuf(this._M, bufPtr));
+    } finally {
+      this._M._free(bufPtr);
+    }
   }
 
   /**
