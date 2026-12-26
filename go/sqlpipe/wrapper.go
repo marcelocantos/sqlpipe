@@ -1265,6 +1265,7 @@ func NewMaster(db *Database, config MasterConfig) (*Master, error) {
 	cfg.bucket_size = C.int64_t(config.BucketSize)
 	cfg.changeset_queue_size = C.uint64_t(config.ChangesetQueueSize)
 	cfg.diff_chunk_bytes = C.uint64_t(config.DiffChunkBytes)
+	cfg.max_flush_bytes = C.uint64_t(config.MaxFlushBytes)
 
 	if config.OnProgress != nil {
 		h := m.handles.add(config.OnProgress)

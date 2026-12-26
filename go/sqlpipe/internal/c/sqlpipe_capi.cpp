@@ -242,6 +242,7 @@ sqlpipe::MasterConfig to_master_config(sqlpipe_master_config cfg) {
         mc.changeset_queue_size = cfg.changeset_queue_size;
     if (cfg.diff_chunk_bytes > 0)
         mc.diff_chunk_bytes = static_cast<std::size_t>(cfg.diff_chunk_bytes);
+    mc.max_flush_bytes = static_cast<std::size_t>(cfg.max_flush_bytes);
     take_origin(cfg.origin, mc);
     return mc;
 }

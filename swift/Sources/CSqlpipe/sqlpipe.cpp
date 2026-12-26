@@ -10308,7 +10308,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// parts take n sequence numbers, the first n - 1 empty changesets and
     /// the parts under the last, so share_for_version can give a session
     /// that takes no parts each part under its own number instead. More
-    /// parts or bytes than a replica gathers go by diff, at every version.
+    /// parts or bytes than a replica gathers, or more bytes than
+    /// max_flush_bytes, go by diff, at every version.
     /// A change too large for any message is left out and `dropped` set;
     /// an insert that large is counted (rows_too_large), since no diff can
     /// carry that row either.
@@ -10329,6 +10330,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                             table, bytes, kMaxChangesetBytes);
             }
         };
+        if (config.max_flush_bytes > 0 && cs.size() > config.max_flush_bytes) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Info,
+                        "a flush of {} bytes is more than max_flush_bytes ({}): replicas "
+                        "converge for it", cs.size(), config.max_flush_bytes);
+            dropped = true;
+            return;
+        }
         std::vector<Changeset> parts;
         try {
             parts = pg ? pg->split(cs, kMaxChangesetBytes, too_big)
@@ -22921,6 +22929,8 @@ MasterConfig blob_master_config() {
     auto config = blob_channel<MasterConfig>();
     config.diff_chunk_bytes = kBlobTxnBytes;
     config.changeset_queue_size = 0;
+    // One commit of a put goes as it is; several flushed together, by diff.
+    config.max_flush_bytes = 2 * kBlobTxnBytes;
     return config;
 }
 

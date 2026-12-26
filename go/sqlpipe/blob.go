@@ -70,7 +70,9 @@ func BlobTablesSQL() (string, error) {
 // a channel of its own, rounds of about 1 MiB, buckets of the same amount
 // (the default 1024 rows would be 64 MB, read again for each round that
 // writes in it) and next to no changeset queue, which would keep chunks in
-// memory to replay what a diff finds by hash. Give it its own transport
+// memory to replay what a diff finds by hash. A Flush of more than two
+// rounds goes by diff too, so a value put whole and then flushed arrives in
+// rounds: its progress shows, and a cut keeps what came. Give it its own transport
 // lane, so that a large value never holds up small rows.
 func BlobMasterConfig() MasterConfig {
 	return MasterConfig{
@@ -78,6 +80,7 @@ func BlobMasterConfig() MasterConfig {
 		TableFilter:        blobTables(),
 		BucketSize:         blobBucketSize,
 		DiffChunkBytes:     blobRoundBytes,
+		MaxFlushBytes:      2 * blobRoundBytes,
 		ChangesetQueueSize: 1, // 0 is the default, 64
 	}
 }

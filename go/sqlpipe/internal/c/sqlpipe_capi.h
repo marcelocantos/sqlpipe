@@ -136,6 +136,9 @@ typedef struct {
     // Largest patchset, in uncompressed bytes, built for one diff round
     // (MasterConfig::diff_chunk_bytes). 0 = default (16 MiB).
     uint64_t                    diff_chunk_bytes;
+    // The most one flush sends as a changeset; what is beyond it goes by
+    // diff (MasterConfig::max_flush_bytes). 0 = no such limit.
+    uint64_t                    max_flush_bytes;
 } sqlpipe_master_config;
 
 typedef struct {

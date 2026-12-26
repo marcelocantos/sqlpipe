@@ -1920,6 +1920,16 @@ struct MasterConfig {
     /// Not with a table_filter. SQLite engine only. At the end, so
     /// positional initialisation of the fields before it is as it was.
     std::string schema;
+
+    /// The most one flush sends as a changeset, in bytes. What a flush
+    /// finds beyond it goes by diff: the replicas are asked to converge, and
+    /// get the rows in rounds of diff_chunk_bytes. A replica applies a
+    /// changeset whole, so one of many megabytes keeps its connection to
+    /// itself, shows nothing until the end and starts again after a cut;
+    /// rounds do none of that, but a reader may see part of a commit
+    /// between two. 0: no limit but what a replica gathers
+    /// (kMaxGatheredChangesetBytes).
+    std::size_t max_flush_bytes = 0;
 };
 
 // Principle 3, convergence is the delivery (docs/principles.md): a changeset is how state converges, not a message for the application to confirm.

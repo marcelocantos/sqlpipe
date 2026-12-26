@@ -172,6 +172,13 @@ application then writes the hash into its own field.
   of a 64 MB value. Catching up on 64 MB after a cut at 20 MB went from
   14.6 s to 5.3 s (Go, under the race detector). `blob_master_config()` and
   `blob_replica_config()` set this, the round and no changeset queue.
+- **A large flush goes in rounds too.** An application that puts 64 MB and
+  then flushes once would send one changeset of 64 MB. The replica applies a
+  changeset whole: it held all of it in memory, showed no progress, kept its
+  connection from the small rows meanwhile, and a cut lost the lot. Past
+  `max_flush_bytes` (2 MiB on this channel, off elsewhere) the master leaves
+  the changeset out and asks the replicas to converge, as it did already for
+  a commit larger than a replica gathers.
 - **A slow round is left to arrive.** The Go clients converged again at a
   fixed interval while not Live (2 s in `transport/ws`, 50 ms in
   `transport.Link`), and the master then dropped the round it was sending: a

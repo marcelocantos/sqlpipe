@@ -258,6 +258,12 @@ type MasterConfig struct {
 	// round passes it only when it holds one row larger than it, and never
 	// passes MaxChangesetBytes.
 	DiffChunkBytes uint64
+	// MaxFlushBytes is the most one Flush sends as a changeset. What is
+	// beyond it goes by diff, in rounds of DiffChunkBytes: a replica applies
+	// a changeset whole, so one of many megabytes keeps its connection to
+	// itself, shows nothing until the end and starts again after a cut. A
+	// reader may see part of a commit between two rounds. 0 = no such limit.
+	MaxFlushBytes uint64
 }
 
 // SchemaPolicy is what a replica does when its master's schema differs

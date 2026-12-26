@@ -1196,3 +1196,68 @@ TEST_CASE("blob store: another thread writes on the connection all through a put
     CHECK(furthest([&] { put_blob(db.db, data); }) < total / 4);
     CHECK(furthest([&] { garbage_collect(db.db, {}); }) < total / 4);
 }
+
+// A value put whole and then flushed once is one large changeset, which a
+// replica applies whole: nothing to see until the end, and nothing kept of it
+// after a cut. The blob channel sends it in rounds instead.
+TEST_CASE("blob store: a large put flushed at once reaches a live replica in rounds") {
+    auto payload = pattern_bytes(8 * 1024 * 1024, 7);
+    for (bool in_rounds : {false, true}) {
+        CAPTURE(in_rounds);
+        RawDB m, r;
+        for (auto* db : {&m, &r}) db->exec(blob_tables_sql());
+        auto cfg = blob_master_config();
+        if (!in_rounds) cfg.max_flush_bytes = 0;  // what the limit is for
+        Master master(m.db, cfg);
+        Replica replica(r.db, blob_replica_config());
+
+        std::size_t largest = 0;        // message to the replica
+        std::set<std::int64_t> seen;    // chunk counts it could report
+        std::string sha;
+        auto run = [&](std::vector<OutMessage> to_replica) {
+            while (!to_replica.empty()) {
+                std::vector<OutMessage> back;
+                for (const auto& out : to_replica) {
+                    auto raw = serialize(out.msg);
+                    largest = std::max(largest, raw.size());
+                    for (const auto& reply : replica.handle_message(deserialize(raw)).messages) {
+                        REQUIRE_FALSE(std::holds_alternative<ErrorMsg>(reply.msg));
+                        for (auto& answer : master.handle_message(reply.msg)) {
+                            back.push_back(std::move(answer));
+                        }
+                    }
+                    if (!sha.empty()) seen.insert(blob_state(r.db, sha).chunks_have);
+                }
+                to_replica = std::move(back);
+            }
+        };
+        std::vector<OutMessage> first;
+        for (const auto& hello : replica.converge()) {
+            for (auto& answer : master.handle_message(hello.msg)) first.push_back(std::move(answer));
+        }
+        run(std::move(first));
+        REQUIRE(replica.state() == Replica::State::Live);
+
+        sha = put_blob(m.db, payload);
+        run(master.flush());
+        CHECK(replica.state() == Replica::State::Live);
+        CHECK(blob_state(r.db, sha).status == BlobStatus::Complete);
+        CHECK(open_blob(r.db, sha).read_all() == payload);
+        if (in_rounds) {
+            CHECK(largest < 2 * 1024 * 1024);
+            CHECK(seen.size() > 6);
+        } else {
+            CHECK(largest > 7 * 1024 * 1024);
+            CHECK(seen.size() <= 2);
+        }
+
+        // A small value still goes as the changeset it is.
+        auto small = pattern_bytes(100'000, 8);
+        auto small_sha = put_blob(m.db, small);
+        auto flushed = master.flush();
+        REQUIRE(flushed.size() == 1);
+        CHECK(std::holds_alternative<ChangesetMsg>(flushed[0].msg));
+        run(std::move(flushed));
+        CHECK(open_blob(r.db, small_sha).read_all() == small);
+    }
+}

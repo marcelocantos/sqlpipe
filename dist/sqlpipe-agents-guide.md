@@ -198,6 +198,10 @@ if (st.status == BlobStatus::Complete) {
 db.garbage_collect({sha});                  // deletes every value not named
 ```
 
+- A flush of more than 2 MiB on this channel is sent by diff, in 1 MiB
+  rounds (`MasterConfig::max_flush_bytes`), so a value put whole and then
+  flushed shows progress, resumes after a cut and leaves the replica's
+  connection free between rounds. Set the same on a hand-made config.
 - `Complete` counts rows; `open_blob` checks the bytes, before it gives the
   last chunk. Throw away what a failed read gave.
 - Put a value again to repair it where it is published; converge a replica
