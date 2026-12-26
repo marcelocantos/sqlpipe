@@ -23011,7 +23011,8 @@ struct BlobWriter::Impl {
             throw Error(ErrorCode::InvalidState, "blob writer already finished");
         }
         if (data.empty()) return;
-        if (data.size() > static_cast<std::size_t>(kMaxSize - total_size)) {
+        // In 64 bits: size_t has 32 on wasm, where the limit would be 0.
+        if (std::uint64_t{data.size()} > static_cast<std::uint64_t>(kMaxSize - total_size)) {
             throw Error(ErrorCode::InvalidState, "blob is larger than 64 GiB");
         }
         state = State::Failed;  // until every byte is staged
