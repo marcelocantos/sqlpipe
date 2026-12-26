@@ -23036,6 +23036,7 @@ struct BlobWriter::Impl {
         if (data.empty()) return;
         // In 64 bits: size_t has 32 on wasm, where the limit would be 0.
         if (std::uint64_t{data.size()} > static_cast<std::uint64_t>(kMaxSize - total_size)) {
+            state = State::Failed;  // finish() would store what came before
             throw Error(ErrorCode::InvalidState, "blob is larger than 64 GiB");
         }
         state = State::Failed;  // until every byte is staged
@@ -23277,6 +23278,12 @@ struct BlobStream::Impl {
             bytes_fetched += static_cast<std::int64_t>(chunk_buf.size());
             ++next_idx;
 
+            // Returned as it is, no bytes would read as the verified end.
+            if (chunk_buf.empty() && next_idx < total_chunks) {
+                fail(ErrorCode::ProtocolError,
+                     "blob chunk is empty: " + sha256 + " idx " +
+                     std::to_string(next_idx - 1));
+            }
             if (bytes_fetched > declared_size) {
                 fail(ErrorCode::ProtocolError,
                      "blob size exceeded declared size for " + sha256);

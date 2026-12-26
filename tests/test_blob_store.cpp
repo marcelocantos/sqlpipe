@@ -1087,28 +1087,68 @@ TEST_CASE("blob store: a finish that another connection blocked can be called ag
 
 TEST_CASE("blob store: a connection closed by another thread mid-read ends the read with an error") {
     auto data = pattern_bytes(3'000'000, 11);
+    const std::size_t chunks = (data.size() + kBlobChunkSize - 1) / kBlobChunkSize;
     for (int round = 0; round < 20; ++round) {
         auto db = std::make_unique<RawDB>();
         db->exec(blob_tables_sql());
         auto sha = put_blob(db->db, data);
         std::atomic<bool> started{false};
+        std::atomic<bool> closed{false};
         std::atomic<bool> refused{false};
         std::thread reader([&, stream = open_blob(db->db, sha)]() mutable {
             std::vector<std::uint8_t> buf(kBlobChunkSize);
             started = true;
             try {
-                while (stream.read(buf) > 0) {}
+                // The close races with these reads, and the last chunk is
+                // not asked for until it is done: the stream cannot win.
+                for (std::size_t i = 1; i < chunks; ++i) (void)stream.read(buf);
+                while (!closed) std::this_thread::yield();
+                (void)stream.read(buf);
             } catch (const Error& e) {
                 refused = e.code() == ErrorCode::InvalidState;
-                return;
             }
-            refused = true;  // finished first: fine
         });
         while (!started) std::this_thread::yield();
         // SQLITE_BUSY is right while a chunk's statement runs: ask again.
         while (db->close() != SQLITE_OK) std::this_thread::yield();
+        closed = true;
         reader.join();
         CHECK(refused);
+    }
+}
+
+TEST_CASE("blob store: an empty chunk before the last is an error, not an early end") {
+    RawDB db;
+    db.exec(blob_tables_sql());
+    auto data = pattern_bytes(70'000, 5);
+    auto sha = put_blob(db.db, data);
+    // Every byte is there and hashes right, with nothing between them.
+    db.exec("UPDATE sqlpipe_blob SET chunks = 3");
+    db.exec("UPDATE sqlpipe_blob_chunk SET idx = 2 WHERE idx = 1");
+    db.exec("INSERT INTO sqlpipe_blob_chunk (blob, idx, data)"
+            " SELECT id, 1, zeroblob(0) FROM sqlpipe_blob");
+    REQUIRE(blob_state(db.db, sha).status == BlobStatus::Complete);
+
+    auto stream = open_blob(db.db, sha);
+    std::vector<std::uint8_t> buf(kBlobChunkSize);
+    CHECK(stream.read(buf) == kBlobChunkSize);
+    CHECK_THROWS_AS((void)stream.read(buf), Error);
+    CHECK_THROWS_AS((void)stream.read(buf), Error);  // and it stays failed
+    CHECK_THROWS_AS((void)open_blob(db.db, sha).read_all(), Error);
+}
+
+TEST_CASE("blob store: a write refused as too large ends the writer") {
+    if constexpr (sizeof(std::size_t) > 4) {
+        RawDB db;
+        db.exec(blob_tables_sql());
+        BlobWriter w(db.db);
+        const std::uint8_t abc[3] = {'a', 'b', 'c'};
+        w.write(abc);
+        // The size alone is refused: no byte of this span is looked at.
+        const std::size_t too_big = std::size_t{1} << 36;
+        CHECK_THROWS_AS(w.write(std::span<const std::uint8_t>(abc, too_big)), Error);
+        CHECK_THROWS_AS(w.finish(), Error);  // not the prefix, as if whole
+        CHECK_THROWS_AS(w.write(abc), Error);
     }
 }
 
