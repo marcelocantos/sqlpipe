@@ -446,8 +446,11 @@ existing caller has to change (since v0.38.0):
 - npm: the package has an `exports` map with one entry, so deep imports no
   longer resolve.
 - Go: `ChangesetMsg`, `BucketHashesMsg`, `DiffReadyMsg`, `ErrorMsg`,
-  `NeedBucketsMsg`, `RowHashesMsg`, `ReplicaConfig` and `PeerConfig` gained
-  fields, so unkeyed struct literals of them no longer compile.
+  `NeedBucketsMsg`, `RowHashesMsg`, `MasterConfig`, `ReplicaConfig` and
+  `PeerConfig` gained fields, so unkeyed struct literals of them no longer
+  compile.
+- C: `sqlpipe_master_config` gained `max_flush_bytes`, last. It is passed by
+  value: recompile, and zero-initialise it.
 - Wasm: `sqlpipe_replica_new` and `sqlpipe_peer_new` in the shim gained
   parameters.
 
@@ -455,15 +458,15 @@ Eligible: 2027-04-21.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.48.0. Items annotated with stability assessments.
+Snapshot as of v0.49.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.48.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.49.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
-| `SQLPIPE_VERSION_MINOR` | `48` | **Stable** |
+| `SQLPIPE_VERSION_MINOR` | `49` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
 | `SQLDEEP_VERSION` | `"0.23.0"` | **Stable** (bundled) |
 | `SQLIFT_VERSION` | `"0.21.0"` | **Stable** (bundled) |
@@ -487,6 +490,7 @@ Snapshot as of v0.48.0. Items annotated with stability assessments.
 | `SinkCallback` | `std::function<void(const OutMessage&)>` | **Fluid** (took `Message` v0.17.0–v0.23.0; restored `OutMessage` in v0.24.0) |
 | `SubscriptionCallback` | `std::function<void(const QueryResult&)>` | **Fluid** (new in v0.19.0) |
 | `ChangesCallback` | `std::function<void(const std::set<std::string>& tables)>` | **Fluid** (new) |
+| `BlobReadCallback` | `std::function<std::size_t(std::span<std::uint8_t> dst)>` | **Fluid** (new) |
 
 ### Enums
 
@@ -506,6 +510,7 @@ Snapshot as of v0.48.0. Items annotated with stability assessments.
 | `SchemaFingerprintAlgo` | `SqliftSha256=0x01, SqliftSha256LiteralNames=0x03` | **Fluid** (`0x03` is new: the first byte of a fingerprint whose schema has a table releases through v0.39.0 hid) |
 | `Replica::State` | `Init, Handshake, DiffBuckets, DiffRows, Live, Error` | **Stable** |
 | `Peer::State` | `Init, Negotiating, Diffing, Live, Error` | **Stable** |
+| `BlobStatus` | `Absent=0, Partial=1, Complete=2` | **Fluid** (new) |
 
 ### Structs (data types)
 
@@ -519,6 +524,7 @@ Snapshot as of v0.48.0. Items annotated with stability assessments.
 | `HashStats` | `rows_hashed, full_scans` | **Fluid** (new) |
 | `Scope`, `TableScope`, `ScopeClause`, `ScopeTerm`, `ScopeFollow`, `ScopeOp` | Scoped replication (docs/scoped-replication.md) | **Fluid** (new) |
 | `MasterViewConfig` | `limit, fixed` | **Fluid** (new) |
+| `BlobInfo` | `status, size, chunks_have, chunks_total, bytes_have` | **Fluid** (new) |
 | `HandleResult` | `messages: vector<OutMessage>, changes` | **Fluid** (carried `vector<Message>` v0.17.0–v0.23.0; `subscriptions` removed) |
 | `PeerHandleResult` | `messages: vector<PeerOutMessage>, changes` | **Fluid** (carried `vector<PeerMessage>` v0.17.0–v0.23.0; `subscriptions` removed) |
 | `PeerMessage` | `sender_role, payload` | **Stable** |
@@ -572,6 +578,7 @@ Snapshot as of v0.48.0. Items annotated with stability assessments.
 | `kMessageOverheadBytes` | `1024 * 1024` (1 MiB) | **Fluid** (new) |
 | `kMaxChangesetBytes` | `kMaxMessageSize - kMessageOverheadBytes` (63 MiB) | **Fluid** (new: the largest changeset or patchset in one message; a row larger than this as an insert is never sent) |
 | `kMaxArrayCount` | `10'000'000` (10 M) | **Stable** |
+| `kBlobChunkSize`, `kBlobTxnBytes` | `64 * 1024`, `1024 * 1024` | **Fluid** (new) |
 
 ### Error class
 
@@ -746,6 +753,11 @@ class Database {
     void tick();                                                                  // new
     std::size_t subscription_count() const;
     sqlite3* handle() const;
+    std::string put_blob(std::span<const std::uint8_t> data);                     // new
+    std::string put_blob(const BlobReadCallback& reader);                         // new
+    BlobInfo blob_state(std::string_view sha256) const;                           // new
+    BlobStream open_blob(std::string_view sha256) const;                          // new
+    std::size_t garbage_collect(const std::set<std::string>& keep);               // new
     static std::string migration(const std::string& from_ddl, const std::string& to_ddl);
 };
 ```
@@ -868,9 +880,9 @@ not a second stability contract:
 
 | Surface | vs C++ HEAD |
 |---|---|
-| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`) is new and **Fluid**. |
-| Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`; both take a `SchemaPolicy`, and `TruthReplica` a protocol version. The owner gate runs `swift test`, including independent logs and live replication. |
-| Wasm/TS (`web/`) | `Replica.converge()` is present. **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. |
+| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`) is new and **Fluid**. The blob store is present, with `BlobMasterConfig` and `BlobReplicaConfig`. |
+| Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`; both take a `SchemaPolicy`, and `TruthReplica` a protocol version. The owner gate runs `swift test`, including independent logs and live replication. The blob store is present; `Master` takes no configuration, so it has no `max_flush_bytes`, and `TruthReplica` takes a `bucketSize`. |
+| Wasm/TS (`web/`) | `Replica.converge()` is present. **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. The blob store is present; `MasterConfig` has no `max_flush_bytes` or `diff_chunk_bytes`. |
 | Relay | C++ only; no C ABI. |
 
 `scripts/bundle-deps.sh` copies `dist/sqlpipe.{h,cpp}` into Go and Swift.

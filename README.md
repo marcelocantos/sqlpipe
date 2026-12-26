@@ -85,6 +85,12 @@ The full statement, with the reasons and a worked example, is in
   changesets)
 - **Efficient diff sync** on reconnect — bucketed row hashes identify what
   differs, then only the delta is transferred
+- **Blob store** — `put_blob`, `blob_state`, `open_blob` and
+  `garbage_collect` keep large values as 64 KiB chunk rows keyed by
+  SHA-256, on a channel of their own, so that a transfer resumes after a
+  cut and does not hold up small rows. In C++, Go, Swift and TypeScript;
+  only C++ and Go have the ready-made channel settings. See the
+  [agents guide](dist/sqlpipe-agents-guide.md#content-addressed-blob-store)
 - **Changeset queue** — master retains recent changesets
   (`changeset_queue_size`, default 64) for fast reconnect replay without
   full diff sync
