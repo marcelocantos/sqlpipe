@@ -55,6 +55,13 @@ struct sqlpipe_query_watch {
 
 struct sqlpipe_blob_writer {
     sqlpipe::BlobWriter impl;
+    bool refused = false;  // a write was turned away before it reached impl
+    void check_live() const {
+        if (refused) {
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState,
+                                 "blob writer: an earlier write failed, start again");
+        }
+    }
     explicit sqlpipe_blob_writer(sqlite3* db) : impl(db) {}
 };
 
@@ -904,7 +911,9 @@ int sqlpipe_blob_writer_write(
     sqlpipe_blob_writer* w, const uint8_t* data, size_t len, sqlpipe_error* err) {
     return guard(err, [&] {
         if (!w) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "blob writer is closed");
+        w->check_live();
         if (len > 0 && !data) {
+            w->refused = true;  // finish() would store what came before
             throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "data is null");
         }
         w->impl.write(std::span<const uint8_t>(data, len));
@@ -916,6 +925,7 @@ int sqlpipe_blob_writer_finish(
     sqlpipe_blob_writer* w, sqlpipe_buf* out_sha256, sqlpipe_error* err) {
     return guard(err, [&] {
         if (!w) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "blob writer is closed");
+        w->check_live();
         std::string sha = w->impl.finish();
         *out_sha256 = to_buf(Buf(sha.begin(), sha.end()));
     });

@@ -1078,10 +1078,25 @@ TEST_CASE("blob store: a finish that another connection blocked can be called ag
     w.write(data);
     other.exec("BEGIN IMMEDIATE");
     CHECK_THROWS_AS(w.finish(), Error);
-    CHECK_THROWS_AS(w.write(data), Error);  // sealed: its hash is taken
     other.exec("ROLLBACK");
     auto sha = w.finish();
     CHECK(open_blob(db.db, sha).read_all() == data);
+    CHECK_THROWS_AS(w.finish(), Error);
+}
+
+TEST_CASE("blob store: a write refused after a failed finish ends the writer") {
+    TempDir dir;
+    RawDB db(dir.file("a.db"));
+    db.exec(blob_tables_sql());
+    RawDB other(dir.file("a.db"));
+    auto data = pattern_bytes(1000, 10);
+    BlobWriter w(db.db);
+    w.write(data);
+    other.exec("BEGIN IMMEDIATE");
+    CHECK_THROWS_AS(w.finish(), Error);
+    CHECK_THROWS_AS(w.write(data), Error);  // sealed: its hash is taken
+    other.exec("ROLLBACK");
+    // The caller meant to store more than was sealed.
     CHECK_THROWS_AS(w.finish(), Error);
 }
 

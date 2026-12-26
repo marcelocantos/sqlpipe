@@ -23031,6 +23031,9 @@ struct BlobWriter::Impl {
     void append(std::span<const std::uint8_t> data) {
         if (state == State::Failed) throw_failed();
         if (state != State::Writing) {
+            // Sealed: finish() failed and could be called again, but the
+            // caller has more to say than what was sealed.
+            if (state == State::Sealed) state = State::Failed;
             throw Error(ErrorCode::InvalidState, "blob writer already finished");
         }
         if (data.empty()) return;

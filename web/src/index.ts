@@ -94,6 +94,26 @@ function unregisterAll(M: WasmModule, fns: RegisteredFn[]): void {
 
 // ── BlobReader ──────────────────────────────────────────────────
 
+function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+}
+
+/**
+ * The bytes of one piece of a blob, without copying them. Anything else is
+ * refused: HEAPU8.set would take a string as zeros or digits, and an
+ * ArrayBuffer as nothing, and the hash of that would be handed back.
+ */
+function blobBytes(value: unknown): Uint8Array {
+  // Constructing the view also refuses a detached buffer, which would
+  // otherwise read as empty.
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (isArrayBuffer(value)) return new Uint8Array(value);
+  const got = value === null ? 'null' : typeof value;
+  throw new TypeError(`blob data must be bytes (Uint8Array or ArrayBuffer), not ${got}`);
+}
+
 /**
  * Streaming verified reader for a stored blob, returned by Database.openBlob().
  *
@@ -304,10 +324,16 @@ export class Database {
   /**
    * Store a blob in sqlpipe_blob / sqlpipe_blob_chunk in bounded ~1 MiB
    * transactions and return its lowercase 64-hex SHA-256. Accepts a single
-   * Uint8Array or any synchronous iterable of Uint8Array chunks.
+   * Uint8Array or any synchronous iterable of Uint8Array chunks. An
+   * ArrayBuffer or another view of one is stored as its bytes; anything else,
+   * a string included, is a TypeError and nothing is stored.
    */
   putBlob(data: Uint8Array | Iterable<Uint8Array>): string {
     this._ensureOpen();
+    // A string is iterable, and "" would be stored as the empty value.
+    if (typeof data === 'string' || ArrayBuffer.isView(data) || isArrayBuffer(data)) {
+      data = blobBytes(data);
+    }
     const errPtr = this._M._malloc(8);
     const bufPtr = this._M._malloc(8);
     try {
@@ -328,7 +354,8 @@ export class Database {
         this._M._sqlpipe_blob_writer_new(this._ptr, outPtr, errPtr);
         checkError(this._M, errPtr);
         writerPtr = this._M.getValue(outPtr, 'i32');
-        for (const chunk of data) {
+        for (const item of data) {
+          const chunk = blobBytes(item);
           if (chunk.length === 0) continue;
           const p = this._M._malloc(chunk.length);
           try {
@@ -354,10 +381,12 @@ export class Database {
 
   /**
    * Stream bytes from an async iterable (e.g. Web ReadableStream or Node
-   * stream) into sqlpipe_blob / sqlpipe_blob_chunk and return SHA-256.
+   * stream) into sqlpipe_blob / sqlpipe_blob_chunk and return SHA-256. Chunks
+   * are bytes, as for putBlob: leave a Node stream without setEncoding.
    */
   async putBlobStream(stream: AsyncIterable<Uint8Array>): Promise<string> {
     this._ensureOpen();
+    if (typeof stream === 'string') blobBytes(stream);  // throws
     const errPtr = this._M._malloc(8);
     const bufPtr = this._M._malloc(8);
     const outPtr = this._M._malloc(4);
@@ -366,7 +395,8 @@ export class Database {
       this._M._sqlpipe_blob_writer_new(this._ptr, outPtr, errPtr);
       checkError(this._M, errPtr);
       writerPtr = this._M.getValue(outPtr, 'i32');
-      for await (const chunk of stream) {
+      for await (const item of stream) {
+        const chunk = blobBytes(item);
         if (chunk.length === 0) continue;
         const p = this._M._malloc(chunk.length);
         try {
