@@ -27,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"sync"
@@ -36,6 +37,7 @@ import (
 	"github.com/coder/websocket"
 
 	sqlpipe "github.com/marcelocantos/sqlpipe/go/sqlpipe"
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe/internal/reprobe"
 )
 
 const (
@@ -43,8 +45,8 @@ const (
 	DefaultMinBackoff = 100 * time.Millisecond
 	// DefaultMaxBackoff is the longest wait between redials.
 	DefaultMaxBackoff = 30 * time.Second
-	// DefaultReConvergeInterval is how often a Client starts another
-	// round while its replica has not reached Live.
+	// DefaultReConvergeInterval is how long a Client waits, when a round
+	// gets no further, before it first starts another.
 	DefaultReConvergeInterval = 2 * time.Second
 
 	// frameBytes is the most of a message one WebSocket frame carries. A
@@ -69,6 +71,9 @@ var stallTimeout = 10 * time.Second
 // RecvDatagram never yields one.
 type Conn struct {
 	c *websocket.Conn
+	// Bytes received so far of the message Recv is reading; 0 between
+	// messages.
+	partial atomic.Int64
 }
 
 // NewConn wraps an established WebSocket and raises its read limit to
@@ -121,7 +126,12 @@ func (c *Conn) Send(ctx context.Context, data []byte) error {
 // Recv reads the next binary message, skipping text messages.
 func (c *Conn) Recv(ctx context.Context) ([]byte, error) {
 	for {
-		typ, data, err := c.c.Read(ctx)
+		typ, r, err := c.c.Reader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(countingReader{r, &c.partial})
+		c.partial.Store(0)
 		if err != nil {
 			return nil, err
 		}
@@ -129,6 +139,17 @@ func (c *Conn) Recv(ctx context.Context) ([]byte, error) {
 			return data, nil
 		}
 	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (r countingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n.Add(int64(n))
+	return n, err
 }
 
 // SendDatagram writes one message on the ordered connection.
@@ -373,8 +394,10 @@ type Client struct {
 	// DefaultMinBackoff and DefaultMaxBackoff.
 	MinBackoff, MaxBackoff time.Duration
 
-	// ReConvergeInterval is how often another round is started while the
-	// replica is connected but not Live. Zero means
+	// ReConvergeInterval is how long the replica, connected but not Live,
+	// waits for a round to get further before another is started. A message
+	// part way in counts, so a slow link is left to deliver it, and the wait
+	// doubles with each new round, up to 30 s. Zero means
 	// DefaultReConvergeInterval.
 	ReConvergeInterval time.Duration
 
@@ -505,25 +528,33 @@ func (c *Client) session(parent context.Context) (reachedLive bool, err error) {
 	if interval <= 0 {
 		interval = DefaultReConvergeInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := reprobe.New(interval)
+	defer timer.Stop()
+	var partial int64 // conn.partial when the timer last fired
 
 	for {
 		select {
 		case <-ctx.Done():
 			return reachedLive, ctx.Err()
-		case <-ticker.C:
+		case <-timer.C():
+			was := partial
+			if partial = conn.partial.Load(); partial > 0 && partial != was {
+				timer.Heard() // a message is still coming in
+				continue
+			}
 			var live bool
 			c.locked(func() error {
 				live = c.Replica.State() == sqlpipe.ReplicaLive
 				return nil
 			})
 			if live {
+				timer.Settled() // and look again: Live can be lost
 				continue
 			}
 			if err := converge(); err != nil {
 				return reachedLive, err
 			}
+			timer.Probed()
 		case f := <-frames:
 			if f.err != nil {
 				return reachedLive, f.err
@@ -542,6 +573,9 @@ func (c *Client) session(parent context.Context) (reachedLive bool, err error) {
 				return reachedLive, err
 			}
 			reachedLive = reachedLive || live
+			if !live && (len(hr.Messages) > 0 || len(hr.Changes) > 0) {
+				timer.Heard()
+			}
 			if err := sendAll(ctx, conn, hr.Messages); err != nil {
 				return reachedLive, err
 			}

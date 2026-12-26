@@ -27,10 +27,12 @@ import (
 	"time"
 
 	sqlpipe "github.com/marcelocantos/sqlpipe/go/sqlpipe"
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe/internal/reprobe"
 )
 
-// DefaultReConvergeInterval is how often RunReplica re-issues Converge
-// while the replica is not yet Live. Zero on Link means use this default.
+// DefaultReConvergeInterval is how long RunReplica waits, when a round gets no
+// further, before it first re-issues Converge. Zero on Link means use this
+// default.
 const DefaultReConvergeInterval = 50 * time.Millisecond
 
 // Transport is the interface for a dual-channel connection.
@@ -84,8 +86,10 @@ type Link struct {
 	// best-effort messages.
 	OnPeerUpdate func(sqlpipe.PeerState) error
 
-	// ReConvergeInterval controls how often the replica re-probes while
-	// not Live. Zero means DefaultReConvergeInterval.
+	// ReConvergeInterval is how long the replica, while not Live, waits for
+	// a round to get further before it probes again. The wait doubles with
+	// each probe, up to 30 s, so a round slower than it is still finished.
+	// Zero means DefaultReConvergeInterval.
 	ReConvergeInterval time.Duration
 }
 
@@ -288,25 +292,23 @@ func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler Repli
 	defer func() { cancel(); join() }()
 
 	// Re-converge while not Live so lost BestEffort probes recover.
-	ticker := time.NewTicker(l.reConvergeInterval())
-	defer ticker.Stop()
-	probing := ticker.C
+	timer := reprobe.New(l.reConvergeInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-probing:
+		case <-timer.C():
 			lock.Lock()
 			live := r.State() == sqlpipe.ReplicaLive
 			lock.Unlock()
 			if live {
-				ticker.Stop()
-				probing = nil
-				continue
+				continue // and the timer stays spent
 			}
 			if err := converge(); err != nil {
 				return err
 			}
+			timer.Probed()
 		case event := <-incoming:
 			if event.err != nil {
 				return event.err
@@ -320,7 +322,11 @@ func (l *Link) RunReplica(ctx context.Context, r *sqlpipe.Replica, handler Repli
 			}
 			lock.Lock()
 			hr, err := r.HandleMessage(msg)
+			live := r.State() == sqlpipe.ReplicaLive
 			lock.Unlock()
+			if !live && (len(hr.Messages) > 0 || len(hr.Changes) > 0) {
+				timer.Heard()
+			}
 			if err != nil {
 				if event.bestEffort {
 					continue

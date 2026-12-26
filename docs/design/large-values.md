@@ -168,6 +168,13 @@ and whatever was collected meanwhile. The application then writes the hash into 
   of a 64 MB value. Catching up on 64 MB after a cut at 20 MB went from
   14.6 s to 5.3 s (Go, under the race detector). `blob_master_config()` and
   `blob_replica_config()` set this, the round and no changeset queue.
+- **A slow round is left to arrive.** The Go clients converged again at a
+  fixed interval while not Live (2 s in `transport/ws`, 50 ms in
+  `transport.Link`), and the master then dropped the round it was sending: a
+  1 MiB round slower than 2 s, about 500 KB/s, never arrived. The wait now
+  starts over as a round progresses and doubles with each new one
+  (`go/sqlpipe/internal/reprobe`). A transport of the application's own
+  needs the same rule.
 - **Resume is convergence.** A dropped link costs at most the round in
   flight. The replica keeps the chunks it has; the next round finds the
   rest by hash. Nothing records a transfer.

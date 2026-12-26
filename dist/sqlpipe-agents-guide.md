@@ -210,6 +210,10 @@ db.garbage_collect({sha});                  // deletes every value not named
   them where the values are published, never on a replica.
 - A table is written by one side. Values that travel both ways (images up,
   builds down) need a database for each direction.
+- Do not call `converge()` on a timer while a round is arriving: each call
+  makes the master drop the round it is sending. Go's `ws.Client` and
+  `transport.Link` wait for progress and back off; do the same in a
+  transport of your own.
 - For a live progress bar, subscribe to
   `SELECT count(*) FROM sqlpipe_blob_chunk` or ask `blob_state` when the
   replica reports changes.

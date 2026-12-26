@@ -557,6 +557,9 @@ func TestBlobBench64MBCutAndRestartResume(t *testing.T) {
 		w.client(&Client{
 			URL: "ws://" + proxy.ln.Addr().String() + "/", Replica: rBlob, Lock: &mu,
 			MinBackoff: 50 * time.Millisecond, MaxBackoff: 200 * time.Millisecond,
+			// What is measured is what resuming sends, not the rounds a loaded
+			// machine is slow enough to have started again.
+			ReConvergeInterval: time.Minute,
 		})
 
 		waitBlobComplete(t, rDB, &mu, sha, 60*time.Second)
