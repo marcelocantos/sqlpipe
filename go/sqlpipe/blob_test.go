@@ -312,6 +312,39 @@ func (f *failingReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// onceFailingReader reports errSimulated together with its last bytes, once,
+// and io.EOF after that, as the io.Reader contract allows.
+type onceFailingReader struct{ calls int }
+
+func (f *onceFailingReader) Read(p []byte) (int, error) {
+	f.calls++
+	if f.calls == 1 {
+		return copy(p, "only a prefix"), errSimulated
+	}
+	return 0, io.EOF
+}
+
+func TestBlobPutReaderErrorWithBytesIsNotOvertakenByEOF(t *testing.T) {
+	db := openMemory(t)
+	ddl, err := BlobTablesSQL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, ddl)
+
+	r := &onceFailingReader{}
+	sha, err := db.PutBlob(r)
+	if !errors.Is(err, errSimulated) {
+		t.Errorf("PutBlob = %q, %v; want errSimulated wrapped", sha, err)
+	}
+	if r.calls != 1 {
+		t.Errorf("Read called %d times, want 1: nothing is read after an error", r.calls)
+	}
+	if n := count(t, db, "SELECT count(*) FROM sqlpipe_blob"); n != 0 {
+		t.Errorf("sqlpipe_blob has %d rows after a failed PutBlob, want 0", n)
+	}
+}
+
 func TestBlobPutReaderErrorAndReadFullVerification(t *testing.T) {
 	db := openMemory(t)
 	ddl, err := BlobTablesSQL()

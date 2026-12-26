@@ -101,19 +101,10 @@ func goBlobReadTrampoline(handle C.uintptr_t, dst *C.uint8_t, maxLen C.size_t, o
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(dst)), int(maxLen))
 	for {
 		n, err := st.r.Read(buf)
-		if n > 0 {
-			if err == io.EOF {
-				st.eof = true
-			}
-			*outN = C.size_t(n)
-			return 0
-		}
-		if err == io.EOF {
-			st.eof = true
-			*outN = 0
-			return 0
-		}
-		if err != nil {
+		// An error first, whatever n is: the bytes beside it are of a value
+		// that will not be stored, and the next Read may say io.EOF, which
+		// would file the prefix as the whole.
+		if err != nil && err != io.EOF {
 			st.err = err
 			*outN = 0
 			if errBuf != nil && errBufLen > 0 {
@@ -127,6 +118,13 @@ func goBlobReadTrampoline(handle C.uintptr_t, dst *C.uint8_t, maxLen C.size_t, o
 				out[len(msg)] = 0
 			}
 			return 1
+		}
+		if err == io.EOF {
+			st.eof = true
+		}
+		if n > 0 || err == io.EOF {
+			*outN = C.size_t(n)
+			return 0
 		}
 		// io.Reader returned (0, nil): try again per io.Reader convention.
 	}
