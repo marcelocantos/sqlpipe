@@ -150,7 +150,11 @@ commit, and a replica knows from the first batch how much is coming. The hash
 is not known until the reader ends, so past 1 MiB the bytes wait in a SQLite
 temporary database. Rows already there are compared with the bytes and
 corrected, so a put that returns has stored the value, whatever was there,
-and whatever was collected meanwhile. The application then writes the hash into its own field.
+and whatever was collected meanwhile. Between two transactions the put rests
+for a millisecond with the connection free: a mutex is not fair, and without
+the rest another thread's one-row write on the same connection waited up to
+2.3 s of a 2.7 s put of 64 MB. `GarbageCollect` does the same. The
+application then writes the hash into its own field.
 
 ### Replication
 

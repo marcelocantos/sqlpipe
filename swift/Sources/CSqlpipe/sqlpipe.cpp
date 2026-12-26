@@ -22649,6 +22649,18 @@ BlobConnLifePtr blob_life_of(sqlite3* db) {
     return made;
 }
 
+// Called between two batches, with the connection let go. A mutex is not
+// fair: a thread asleep on it needs a moment to wake, and a loop that takes
+// it straight back wins every time, so a one-row write waited out most of a
+// 64 MiB put. This is that moment, some 64 ms of such a put in all. Without
+// threads (wasm) nobody can be waiting.
+void let_others_in() {
+    if (sqlite3_threadsafe() == 0) return;
+#ifndef __EMSCRIPTEN__
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+}
+
 constexpr std::int64_t kBlobTxnChunks =
     static_cast<std::int64_t>(kBlobTxnBytes / kBlobChunkSize);
 
@@ -22857,6 +22869,7 @@ void store_blob(const BlobConnLifePtr& life, const BlobSource& src) {
                 if (!undelivered) undelivered = std::current_exception();
             }
             next = end;
+            if (next < src.chunks) let_others_in();
         } while (next < src.chunks);
 
         LiveConnection live(life, "put_blob");
@@ -23423,6 +23436,7 @@ std::size_t garbage_collect(sqlite3* db, const std::set<std::string>& keep) {
                 txn.commit();
             }
             detail::deliver_commits(db, true);
+            detail::let_others_in();
             if (done) break;
         }
     }
@@ -23449,6 +23463,7 @@ std::size_t garbage_collect(sqlite3* db, const std::set<std::string>& keep) {
         }
         if (removed > 0) detail::deliver_commits(db, true);
         if (removed < detail::kBlobTxnChunks) break;
+        detail::let_others_in();
     }
 
     return deleted;

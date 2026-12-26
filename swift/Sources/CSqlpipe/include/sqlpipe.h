@@ -737,8 +737,9 @@ private:
 /// kept where they match (a value stored already writes nothing, one half
 /// stored is completed) and corrected where they do not. Commits every
 /// kBlobTxnBytes or so, and auto-flushing Masters deliver each commit; a
-/// failure of an on_flush is thrown once the value is stored. Values up to
-/// 64 GiB. Refuses inside an open transaction.
+/// failure of an on_flush is thrown once the value is stored. Between
+/// commits the connection is free, and other threads' writes on it go in.
+/// Values up to 64 GiB. Refuses inside an open transaction.
 std::string put_blob(sqlite3* db, std::span<const std::uint8_t> data);
 
 /// Store a blob from a streaming reader callback without holding the whole

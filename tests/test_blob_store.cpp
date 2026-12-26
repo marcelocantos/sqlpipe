@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1135,4 +1136,63 @@ TEST_CASE("blob store: a value is stored and read in bounded memory") {
     while (auto n = stream.read(buf)) got += n;
     CHECK(got == kSize);
     CHECK(sqlite3_memory_highwater(1) - base < 8 * 1024 * 1024);
+}
+
+// put_blob and garbage_collect let go of the connection between batches, but
+// a mutex is not fair: taken back at once, it never reaches the thread asleep
+// on it, and one small insert waited out most of a 64 MiB put. What is
+// counted is rows, not time, so a loaded machine changes nothing: how far the
+// blob moved between two of the writer's inserts.
+TEST_CASE("blob store: another thread writes on the connection all through a put and a collection") {
+    TempDir dir;
+    RawDB db(dir.file("m.db"));
+    db.exec("PRAGMA journal_mode=WAL");
+    db.exec(blob_tables_sql());
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, chunks INTEGER NOT NULL)");
+    std::vector<std::uint8_t> data(64 * 1024 * 1024);
+    std::uint32_t x = 1;
+    for (auto& b : data) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        b = static_cast<std::uint8_t>(x);
+    }
+    const int total = static_cast<int>(data.size() / kBlobChunkSize);
+
+    // The most chunks that came or went while the writer waited.
+    auto furthest = [&](auto&& work) {
+        db.exec("DELETE FROM notes");
+        auto note = [&] {
+            db.exec("INSERT INTO notes (chunks) SELECT count(*) FROM sqlpipe_blob_chunk");
+        };
+        note();
+        std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::thread writer([&] {
+            while (!stop) {
+                if (sqlite3_exec(db.db,
+                                 "INSERT INTO notes (chunks) SELECT count(*) FROM sqlpipe_blob_chunk",
+                                 nullptr, nullptr, nullptr) != SQLITE_OK) {
+                    failed = true;
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        work();
+        stop = true;
+        writer.join();
+        CHECK_FALSE(failed);
+        note();
+        sqlite3_stmt* stmt = nullptr;
+        REQUIRE(sqlite3_prepare_v2(db.db,
+            "SELECT max(abs(chunks - before)) FROM"
+            " (SELECT chunks, lag(chunks) OVER (ORDER BY id) AS before FROM notes)",
+            -1, &stmt, nullptr) == SQLITE_OK);
+        REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+        int most = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+        return most;
+    };
+
+    CHECK(furthest([&] { put_blob(db.db, data); }) < total / 4);
+    CHECK(furthest([&] { garbage_collect(db.db, {}); }) < total / 4);
 }

@@ -314,8 +314,12 @@ func TestBlobBench64MBSeparateChannel(t *testing.T) {
 	defer rApp.Close()
 
 	var rMu sync.Mutex
-	var maxNoteGap atomic.Int64
-	var lastNote atomic.Int64
+	// How much of the blob went by between two small rows: a row held behind
+	// it lets the whole of it past. Bytes, not seconds, which a slow disk or a
+	// loaded machine stretches (the put's own hold on the connection is
+	// tests/test_blob_store.cpp's to check).
+	var maxBlobBetween atomic.Int64
+	var lastDown atomic.Int64
 	var noteCount atomic.Int64
 
 	w := startWorkers()
@@ -331,16 +335,9 @@ func TestBlobBench64MBSeparateChannel(t *testing.T) {
 		Handler: func(res sqlpipe.HandleResult) error {
 			for _, ch := range res.Changes {
 				if ch.Table == "notes" && ch.Op == sqlpipe.OpInsert {
-					now := time.Now().UnixNano()
-					if prev := lastNote.Swap(now); prev > 0 {
-						gap := now - prev
-						for {
-							cur := maxNoteGap.Load()
-							if gap <= cur || maxNoteGap.CompareAndSwap(cur, gap) {
-								break
-							}
-						}
-					}
+					// Only this handler writes the two.
+					down := blobProxy.down.Load()
+					maxBlobBetween.Store(max(maxBlobBetween.Load(), down-lastDown.Swap(down)))
 					noteCount.Add(1)
 				}
 			}
@@ -378,11 +375,9 @@ func TestBlobBench64MBSeparateChannel(t *testing.T) {
 	if noteCount.Load() < 3 {
 		t.Fatal("baseline notes never arrived")
 	}
-	maxNoteGap.Store(0)
 
 	// Stream a 64 MiB incompressible blob via PutBlob, then flush on blob channel.
 	const blobSize = 64 << 20
-	t0 := time.Now()
 	sha, err := mDB.PutBlob(newDetStream(blobSize, 0x164))
 	if err != nil {
 		t.Fatalf("PutBlob(64 MiB): %v", err)
@@ -398,7 +393,6 @@ func TestBlobBench64MBSeparateChannel(t *testing.T) {
 	}
 
 	waitBlobComplete(t, rDB, &rMu, sha, 60*time.Second)
-	elapsed := time.Since(t0)
 	close(stopNotes)
 	<-notesDone
 
@@ -406,8 +400,9 @@ func TestBlobBench64MBSeparateChannel(t *testing.T) {
 	verifyStream(t, rDB, sha, blobSize)
 	rMu.Unlock()
 
-	if gap := time.Duration(maxNoteGap.Load()); gap > stallLimit(elapsed) {
-		t.Fatalf("small rows stalled during 64 MiB blob transfer: max gap = %v", gap)
+	most := max(maxBlobBetween.Load(), blobProxy.down.Load()-lastDown.Load())
+	if most > blobSize/2 {
+		t.Fatalf("small rows stalled behind the blob: %d of its %d bytes went by between two of them", most, blobSize)
 	}
 
 	// Idempotent re-PutBlob writes nothing and sends nothing.
