@@ -226,7 +226,8 @@ RULES = [
             "dist/sqlpipe.cpp": ["collect_expr_columns", "resolve_column",
                                  "extract_join_equalities", "extract_using_equalities",
                                  "extract_natural_equalities", "build_from",
-                                 "extract_implicit_equijoins", "AccountedShape"],
+                                 "extract_implicit_equijoins", "AccountedShape",
+                                 "ClockScan"],
         },
         remedy="read a query's table and column names where they are turned into the "
                "catalogue's spelling (catalogue_table, catalogue_column, resolve_table), "
@@ -682,6 +683,9 @@ void collect_expr_columns(const LpNode* expr, const AliasMap& aliases) {
 class AccountedShape {
 public:
     bool star(const LpNode* node) { return names_.contains(node->u.star.table); }
+};
+class ClockScan {
+    static bool merged(const LpNode* node) { return node->u.join.using_columns.count > 0; }
 };
 inline bool hidden_before_literal_names(const std::string& name) {
     return sqlite3_strlike("sqlite_%", name.c_str(), 0) == 0;

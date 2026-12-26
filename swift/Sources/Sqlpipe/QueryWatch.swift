@@ -17,10 +17,11 @@ import CSqlpipe
 /// keys, as replication requires.
 public final class QueryWatch: @unchecked Sendable {
     private var watch: OpaquePointer?
+    private var database: OpaquePointer?
     /// Keeps the database open for the life of the watch.
     private let owner: AnyObject?
 
-    /// Failures reported by the last `notify()`. Other subscriptions may
+    /// Failures reported by the last `notify()` or `tick()`. Other subscriptions may
     /// have delivered results in the same notification.
     public private(set) var failures: [QueryFailure] = []
 
@@ -51,6 +52,7 @@ public final class QueryWatch: @unchecked Sendable {
         var ptr: OpaquePointer?
         try check(sqlpipe_query_watch_new(db, &ptr), SqlpipeError.openFailed)
         watch = ptr
+        database = db
     }
 
     deinit {
@@ -87,6 +89,27 @@ public final class QueryWatch: @unchecked Sendable {
         guard let watch else { throw SqlpipeError.closed }
         var buf = sqlpipe_buf()
         try check(sqlpipe_query_watch_notify(watch, &buf), SqlpipeError.execFailed)
+        return try handedOver(buf)
+    }
+
+    /// The subscriptions whose answer the clock has run out and whose result
+    /// changed, and no other: call it at the time `nextTimeBoundary()`
+    /// gives. Unlike `notify()` it looks for no writes, leaves them for the
+    /// next `notify()`, and does not run the queries that run at every
+    /// `notify()`. Called early it evaluates nothing, and an open
+    /// transaction defers it as it does `notify()`.
+    ///
+    /// Serialize it with every other use of the watch and its database: a
+    /// timer's callback on another queue does not call it directly.
+    public func tick() throws -> [QueryResult] {
+        guard let watch else { throw SqlpipeError.closed }
+        var buf = sqlpipe_buf()
+        try check(sqlpipe_query_watch_tick(watch, &buf), SqlpipeError.execFailed)
+        return try handedOver(buf)
+    }
+
+    /// Reads and frees what a notify or a tick gave.
+    private func handedOver(_ buf: sqlpipe_buf) throws -> [QueryResult] {
         guard let data = buf.data, buf.len > 0 else { return [] }
         defer { sqlpipe_free_buf(buf) }
         let bytes = UnsafeBufferPointer(start: data, count: buf.len)
@@ -106,5 +129,51 @@ public final class QueryWatch: @unchecked Sendable {
         }
         failures = found
         return results
+    }
+
+    /// When the first subscription that reads the time falls due, or nil
+    /// when none depends on the time.
+    ///
+    /// A subscribed query reads the time with `sqlpipe_now('<step>')`, for
+    /// example `sqlpipe_now('15 minutes')`: the current time rounded down to
+    /// that step, as `datetime('now')` writes it. Such a subscription is
+    /// evaluated again when the clock leaves the step its answer was given
+    /// in, and at no other time because of the clock. A query that reads
+    /// SQLite's own clock (`datetime('now')`, `unixepoch()`,
+    /// `CURRENT_TIMESTAMP`) is refused by `subscribe`, and so is one that
+    /// gives a date function a time other than a literal, `sqlpipe_now()`
+    /// or a column of a stored table.
+    ///
+    /// Keep one timer for the date returned and call `tick()` when it
+    /// fires; read this again after every `subscribe`, `notify` and `tick`.
+    /// A date already past means a subscription is due now.
+    public func nextTimeBoundary() throws -> Date? {
+        guard let watch else { throw SqlpipeError.closed }
+        var has: Int32 = 0
+        var unixMs: Int64 = 0
+        try check(sqlpipe_query_watch_next_time(watch, &has, &unixMs), SqlpipeError.execFailed)
+        return has == 0 ? nil : Date(timeIntervalSince1970: Double(unixMs) / 1000)
+    }
+
+    /// Have `sqlpipe_now()` on this watch's database read `date`, to the
+    /// millisecond, and stay there: for a test that moves the time by hand.
+    /// A date outside the years 1678 to 2261 is refused. The clock is the
+    /// database's, so every watch on it reads the same.
+    public func setTime(_ date: Date) throws {
+        guard let database else { throw SqlpipeError.closed }
+        // Part of a millisecond is dropped, as every binding drops it. A Date
+        // counts seconds in a Double, good to about a microsecond, and may
+        // give back 0.999 of the millisecond it was made from: a hundredth
+        // of one is added first. What Int64 cannot hold is out of range too,
+        // and is refused with the rest.
+        let ms = (date.timeIntervalSince1970 * 1000 + 0.01).rounded(.down)
+        let unixMs = Int64(exactly: ms) ?? .max
+        try check(sqlpipe_set_time(database, unixMs), SqlpipeError.execFailed)
+    }
+
+    /// Undo `setTime`: the system's clock again.
+    public func clearTime() throws {
+        guard let database else { throw SqlpipeError.closed }
+        try check(sqlpipe_clear_time(database), SqlpipeError.execFailed)
     }
 }

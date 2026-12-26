@@ -172,6 +172,7 @@ sqlift_db* sqlift_db_wrap(sqlite3* handle);
 
 // ── sqlpipe ────────────────────────────────────────────────────
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -494,6 +495,110 @@ QueryResult query(sqlite3* db, const std::string& sql,
 /// Callback for subscription results.
 using SubscriptionCallback = std::function<void(const QueryResult&)>;
 
+// ── Time in a subscribed query ──────────────────────────────────────
+//
+// A subscription is evaluated again when a table it reads changes. Time
+// passing changes no table, so a query that asks SQLite for the time
+// (datetime('now'), unixepoch(), CURRENT_TIMESTAMP) would give an answer
+// that goes stale with nothing to say so. Such a query is refused when it
+// is subscribed (ErrorCode::QueryFailed), by the rule below, and the error
+// names what to write instead:
+//
+//     sqlpipe_now('15 minutes')
+//
+// It returns the current time rounded down to a multiple of the step, as
+// text in the form datetime('now') gives ('2026-12-25 10:15:00', UTC), so
+// it goes wherever SQLite takes a time: unixepoch(sqlpipe_now('1 minute')),
+// datetime(sqlpipe_now('1 day'), '-7 days'). The step is a whole number of
+// seconds, minutes, hours or days, written as SQLite writes a duration
+// ('30 seconds', '1 hour'); the smallest is '1 second'. Steps are counted
+// from 1970-01-01 00:00:00 UTC, so '15 minutes' turns over at :00, :15,
+// :30 and :45 and '1 day' at midnight UTC, on every device alike. For a
+// local day, let SQLite convert a step that every time zone's offset is a
+// multiple of: date(sqlpipe_now('15 minutes'), 'localtime').
+//
+// A subscription whose query called it is evaluated again when the clock
+// leaves the step the answer was given in, and at no other time because of
+// the clock; its subscriber is told only if the answer changed. sqlpipe
+// starts no thread and no timer: the application asks when the next step
+// ends (next_time_boundary) and calls tick then. One timer serves every
+// subscription on the connection, whatever their steps. Any notify also
+// evaluates what has fallen due, and every query one notify or tick
+// evaluates sees one reading of the clock.
+//
+// The rule. A date function (date, time, datetime, julianday, unixepoch,
+// strftime, timediff) in a subscribed query, or in a view it reads, takes
+// its time from one of these, and the query is refused if it takes it from
+// anything else, or has none:
+//
+//   - a literal or a bound value other than SQLite's words for the time now
+//     ('now', 'subsec', 'subsecond');
+//   - sqlpipe_now('<step>');
+//   - a column of a stored table, named directly: datetime(due).
+//
+// So a column of a view, a subquery, a CTE or a table-valued function, and
+// any expression (due || '', coalesce(due, ...), due / 1000, a subquery,
+// another date function), are refused, because what they come to can be the
+// word 'now' with nothing in the text to show it. Call the date function
+// where the table's column is read, inside the view or the subquery; put a
+// calculation in the modifiers (datetime(due, '+1 day')), outside the call
+// (unixepoch(due) * 1000), or in a generated column. A column may itself
+// hold 'now': a query with a date function on one is evaluated at every
+// notify, as any query is whose functions may read more than its tables.
+//
+// Threads. A QueryWatch and a Database are called from one thread at a
+// time. So the timer's callback does not call tick from the timer's own
+// thread while another may be in notify, exec, subscribe or
+// next_time_boundary of the same watch or Database: hand it to the thread
+// that makes those calls, or hold the lock they are made under. Statements
+// of other threads on the same connection, ones that call sqlpipe_now()
+// included, and set_clock from any thread are safe beside a notify or a
+// tick where the connection has a mutex (SQLite's default serialized mode;
+// not SQLITE_OPEN_NOMUTEX): they run wholly before it or wholly after.
+//
+// The clock works for the years 1678 to 2261, which every form a time takes
+// here can hold (nanoseconds since 1970 in 64 bits is the narrowest). A
+// clock outside them, or in a step that is not wholly inside them, makes
+// sqlpipe_now() an error. The subscription that called it fails with that
+// message, and is evaluated again when the clock is back.
+//
+// The function is registered on a connection by its Database, by a
+// QueryWatch made on it, and by set_clock, set_time and clock_now. Not on
+// the Postgres engine.
+
+/// The SQL function a subscribed query reads the time through.
+inline constexpr const char* kNowFunction = "sqlpipe_now";
+
+/// The current time. Tests give one that they move by hand.
+using WallClock = std::function<std::chrono::system_clock::time_point()>;
+
+/// Have sqlpipe_now() on this connection read `clock`; an empty one is the
+/// system's, which is what a connection starts with. Registers the function
+/// if the connection does not have it yet. The clock may be changed at any
+/// time, and from any thread on a connection that has a mutex: the next
+/// notify evaluates whatever the new reading makes due. The clock is called
+/// on the thread that needs the time. A notify, a tick, next_time_boundary
+/// and clock_now call it before they take that mutex; a statement of the
+/// application's own that calls sqlpipe_now() has SQLite call it with the
+/// mutex held, and then it must not wait for another thread that uses the
+/// connection. It may set another clock, which the next reading uses. It
+/// may not ask this connection for the time, as a notify does (InvalidState).
+/// Throws InvalidState when `db` is null, as set_time and clock_now do.
+void set_clock(sqlite3* db, WallClock clock);
+
+/// The times a clock may give, in milliseconds since 1970-01-01 UTC: from
+/// kFirstTimeMs (1678-01-01) up to, not including, kEndTimeMs (2262-01-01).
+inline constexpr std::int64_t kFirstTimeMs = -9'214'560'000'000;
+inline constexpr std::int64_t kEndTimeMs = 9'214'646'400'000;
+
+/// Have sqlpipe_now() on this connection read `unix_ms` and stay there: the
+/// clock a test moves by hand, as the bindings give it. Throws InvalidState
+/// for a time out of range, and leaves the clock as it was.
+void set_time(sqlite3* db, std::int64_t unix_ms);
+
+/// The time sqlpipe_now() would round down on this connection.
+std::chrono::system_clock::time_point clock_now(sqlite3* db);
+
 } // namespace sqlpipe
 
 // ── database.h ──────────────────────────────────────────────────
@@ -606,6 +711,20 @@ public:
     /// Evaluate all subscriptions.
     /// Convenience overload when you don't know which tables changed.
     void notify();
+
+    /// When the answer of some subscription that called sqlpipe_now() runs
+    /// out, or nullopt when none depends on the time. Read it after
+    /// subscribing and after anything that fires subscriptions, keep one
+    /// timer for it, and call tick() when it arrives. A time already past
+    /// means a subscription is due now. Not to be called while another
+    /// thread is in this Database.
+    std::optional<std::chrono::system_clock::time_point> next_time_boundary() const;
+
+    /// Fire the subscriptions whose answer the clock has run out, and no
+    /// other. Safe to call early or late: it reads the clock itself, and
+    /// called early it evaluates nothing. Call it where exec and notify are
+    /// called, not from a timer's own thread beside them.
+    void tick();
 
     /// A Replica, or a Peer, on this database whose applied changes fire
     /// this Database's subscriptions, with no call to notify(). The
@@ -748,6 +867,23 @@ public:
 
     /// Active registrations. Does not grow with producer writes.
     std::size_t subscription_count() const;
+
+    /// When the answer of some subscription that called sqlpipe_now() runs
+    /// out, or nullopt when none depends on the time ("Time in a subscribed
+    /// query", above). Call tick when it arrives. A subscription has no
+    /// boundary until its first evaluation, so read this after each notify
+    /// and tick. A time already past means a subscription is due now. Not
+    /// to be called while another thread is in this watch.
+    std::optional<std::chrono::system_clock::time_point> next_time_boundary() const;
+
+    /// Evaluate the subscriptions whose answer the clock has run out, and
+    /// no other: nothing is taken to have been written. Returns and fails
+    /// as notify does. Safe to call early or late: it reads the clock
+    /// itself, and called early it evaluates nothing. A notify does the
+    /// same for what is due, beside what it is called for. Call it where
+    /// notify and subscribe are called, not from a timer's own thread
+    /// beside them: a watch serves one thread at a time.
+    std::vector<QueryResult> tick();
 
 private:
     friend class Database;

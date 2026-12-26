@@ -156,6 +156,7 @@ if need wasm emcc node; then
         npm audit --audit-level=high
         ./node_modules/.bin/tsc
         node test-ffi.mjs
+        node test-time.mjs
         node dist/test/smoke.test.js
     )
     ./scripts/check-npm-package.sh

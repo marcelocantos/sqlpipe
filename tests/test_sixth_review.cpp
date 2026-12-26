@@ -911,9 +911,14 @@ TEST_CASE("sixth review: a query that may read the clock depends on more than it
     CHECK(scope_of_query(d.db, "SELECT id FROM t WHERE id = 1 AND length(at) > 0").tables.size() == 1);
 
     // And by delivery (the reviewer's reproduction): the clock moves, a
-    // notify names another table, and the subscriber is told.
+    // notify names another table, and the subscriber is told. A query
+    // that names the clock is refused since (🎯T166,
+    // tests/test_granular_time.cpp): nothing ran it when only the time
+    // moved. One whose time is data is not, and a row may say 'now'.
     QueryWatch watch(d.db);
-    const std::string sql = "SELECT strftime('%f', 'now') FROM t";
+    CHECK_THROWS_AS(watch.subscribe("SELECT strftime('%f', 'now') FROM t"), Error);
+    d.exec("UPDATE t SET at = 'now'");
+    const std::string sql = "SELECT strftime('%f', at) FROM t";
     watch.subscribe(sql);
     Told told;
     told.take(watch.notify({"t"}));
@@ -1426,7 +1431,7 @@ TEST_CASE("sixth review: a notify that fails loses nothing, at every step SQLite
         CHECK(statement == "SELECT 1");
     }
     for (const char* statement : {"PRAGMA database_list",
-                                  "PRAGMA \"main\".schema_version", "PRAGMA main.table_list",
+                                  "PRAGMA \"main\".schema_version", "PRAGMA \"main\".table_list",
                                   "SELECT v FROM t WHERE id = 1", "SELECT * FROM t",
                                   "SELECT fault(v) FROM u", "SELECT v FROM other.x"}) {
         CAPTURE(statement);

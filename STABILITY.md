@@ -28,9 +28,41 @@ API surface complexity:
 
 The clock starts from the last breaking change to the interaction surface.
 
-Current surface: over 100 items → 4 months. Last breaking change: the
-removal of per-channel subscriptions in v0.42.0
-(2026-12-21). What an existing caller has to change (since v0.38.0):
+Current surface: over 100 items → 4 months. Last breaking change: a
+subscribed query may not read SQLite's clock, in the release after v0.46.0
+(2026-12-26), which starts the settling period again. The one before it was
+the removal of per-channel subscriptions in v0.42.0 (2026-12-21). What an
+existing caller has to change (since v0.38.0):
+
+- **A subscribed query that reads SQLite's clock is refused.**
+  `QueryWatch::subscribe`, `Database::subscribe` and every binding's
+  subscribe throw `QueryFailed` for a query that calls a date function with
+  no time or with `'now'`, `'subsec'` or `'subsecond'` for its time, or uses
+  `CURRENT_TIMESTAMP`, `CURRENT_DATE` or `CURRENT_TIME`, in its own text, in
+  a view it reads, or through a bound value. A view changed later to read
+  the clock makes the next notify throw the same error. Before, such a query
+  was accepted, evaluated at every notify, and stale between them. One-shot
+  queries are not affected, nor is the Postgres engine.
+
+  The rule is about what is certain, so it also refuses queries that never
+  meant the clock. The time of `date`, `time`, `datetime`, `julianday`,
+  `unixepoch`, `strftime` and `timediff` must be a literal or a bound value
+  (not a word for now), `sqlpipe_now()`, or a column of a stored table, named
+  directly. A column of a view, a virtual table, a table-valued function, a
+  subquery or a CTE, and any expression, is refused, because it can come to
+  `'now'` with nothing in the text to show it.
+
+  | Was | Write |
+  |---|---|
+  | `datetime('now')`, `CURRENT_TIMESTAMP` | `sqlpipe_now('1 minute')`, with the coarsest step that serves |
+  | `unixepoch()`, `unixepoch('now')` | `unixepoch(sqlpipe_now('1 minute'))` |
+  | `date('now', '-7 days')` | `date(sqlpipe_now('1 day'), '-7 days')` |
+  | `date('now', 'localtime')` | `date(sqlpipe_now('15 minutes'), 'localtime')` |
+  | `datetime(at)` on a column of a view, subquery or CTE | `datetime(at)` inside it, on the table's column |
+  | `datetime(max(due))`, `datetime(coalesce(due, …))` | `max(datetime(due))`, `coalesce(datetime(due), …)` |
+  | `date(datetime(due, '+1 day'))` | `date(due, '+1 day')` |
+  | `datetime(due_ms / 1000, 'unixepoch')` | a generated column `due_s AS (due_ms / 1000)`, then `datetime(due_s, 'unixepoch')` |
+  | a poll that calls `notify` so that time-based queries run | one timer at `next_time_boundary()`, which calls `tick()` (Go `NextTimeBoundary`, `Tick`; Swift and TypeScript `nextTimeBoundary`, `tick`) |
 
 - **Per-channel subscriptions are removed.** There is one way to
   subscribe: on the database, through `Database::subscribe` or a
@@ -220,14 +252,19 @@ removal of per-channel subscriptions in v0.42.0
   function may run SQL of its own, and `changes()`, `random()`,
   `last_insert_rowid()` and the current time answer by something other
   than the rows. The date and time functions (`date`, `time`,
-  `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`,
-  `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`) are of this
-  kind whatever their arguments: SQLite calls them deterministic, and
-  whether one reads the clock (`'now'`, or no time given) can be in a
-  column or a bound value. sqldeep's own functions (`sqldeep_json*`, `xml_*`,
+  `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`) are of
+  this kind when the time they are given is a column, since a row may
+  hold the text `'now'`. In a subscription a call whose time is fixed (a
+  literal, a bound value, `sqlpipe_now()`) is a function of its arguments
+  and leaves the query known by its tables, and one whose time is neither
+  fixed nor a column of a stored table is refused (above).
+  `scope_of_query` does not look at
+  the times: any of these functions, or `CURRENT_TIMESTAMP` and the like,
+  gives it every replicated table. sqldeep's own functions (`sqldeep_json*`, `xml_*`,
   `jsonml_agg`, `jsx_agg`) count as pure, by name: those names are
   sqlpipe's, and an application that registers a function under one of
-  them must keep it pure. Such a subscription is evaluated at every notify, and
+  them must keep it pure. A subscription whose query is not known by its
+  tables is evaluated at every notify (not at a tick), and
   `scope_of_query` gives every replicated table, whole. A subscription
   that called such a function used to keep an answer the function had
   since changed, and its scope left out the rows the function read.
@@ -668,10 +705,16 @@ class QueryWatch {
                                     const Changeset& changeset_data);
     bool empty() const noexcept;
     std::size_t subscription_count() const;
+    std::optional<std::chrono::system_clock::time_point>
+        next_time_boundary() const;                                               // new
+    std::vector<QueryResult> tick();                                              // new
 };
 ```
 
-**Stability**: **Stable**
+**Stability**: **Stable**; `next_time_boundary` and `tick` are **Fluid** (new).
+
+Subscribing a query that reads SQLite's clock throws `QueryFailed` naming
+`sqlpipe_now`: see the migration list at the top.
 
 ### Database class
 
@@ -697,6 +740,9 @@ class Database {
     Peer peer(PeerConfig config);                                                 // new
     void notify(const std::set<std::string>& affected_tables);
     void notify();
+    std::optional<std::chrono::system_clock::time_point>
+        next_time_boundary() const;                                               // new
+    void tick();                                                                  // new
     std::size_t subscription_count() const;
     sqlite3* handle() const;
     static std::string migration(const std::string& from_ddl, const std::string& to_ddl);
@@ -735,7 +781,21 @@ class Subscription {
 | `QueryResult query(sqlite3* db, const std::string& sql)` | **Stable** |
 | `QueryResult query(sqlite3* db, const std::string& sql, const std::vector<Value>& params)` | **Fluid** (new) |
 | `constexpr bool protocol_supported(std::uint32_t v)` | **Fluid** (new) |
+| SQL function `sqlpipe_now('<step>')` (`kNowFunction`): the time floored to a UTC step of whole seconds, minutes, hours or days, as `datetime('now')` writes it; registered by `Database`, `QueryWatch(sqlite3*)` and `set_clock` | **Fluid** (new; SQLite only) |
+| `using WallClock`, `void set_clock(sqlite3*, WallClock)`, `void set_time(sqlite3*, std::int64_t unix_ms)`, `std::chrono::system_clock::time_point clock_now(sqlite3*)`, `kFirstTimeMs`, `kEndTimeMs` (the years 1678 to 2261) | **Fluid** (new; see "Time in the bindings") |
 | `std::string generate_migration(const std::string&, const std::string&)` | **Fluid** (new in v0.19.0) |
+
+### Time in the bindings
+
+Every binding has the same four calls, and runs one shared scenario over them
+(`go/sqlpipe/testdata/granular-time.json`). All are **Fluid** (new).
+
+| C++ | C | Go | Swift | TypeScript |
+|---|---|---|---|---|
+| `QueryWatch::next_time_boundary()` | `sqlpipe_query_watch_next_time` | `QueryWatch.NextTimeBoundary` | `QueryWatch.nextTimeBoundary()` | `QueryWatch.nextTimeBoundary()` |
+| `QueryWatch::tick()` | `sqlpipe_query_watch_tick` | `QueryWatch.Tick` | `QueryWatch.tick()` | `QueryWatch.tick()` |
+| `set_time(db, unix_ms)` | `sqlpipe_set_time` | `Database.SetTime` | `QueryWatch.setTime(_:)` | `Database.setTime(time)` |
+| `set_clock(db, {})` | `sqlpipe_clear_time` | `Database.ClearTime` | `QueryWatch.clearTime()` | `Database.clearTime()` |
 
 ### Bundled C APIs (sqldeep, sqlift)
 

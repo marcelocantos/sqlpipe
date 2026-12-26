@@ -8,6 +8,7 @@
 #include "../dist/sqlpipe.h"
 #include "../dist/sqlpipe_ffi.h"
 
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -41,9 +42,15 @@ struct sqlpipe_master_view {
         : impl(master, std::move(cfg)) {}
 };
 
+struct sqlpipe_buf;
+
 struct sqlpipe_query_watch {
     sqlpipe::QueryWatch impl;
     sqlpipe_query_watch(sqlite3* db) : impl(db) {}
+
+    // What a notify or a tick gives JavaScript: `results`, and the failures
+    // of the same evaluation.
+    sqlpipe_buf hand_over(const std::vector<sqlpipe::QueryResult>& results);
 };
 
 // ── Byte buffer ─────────────────────────────────────────────────
@@ -285,6 +292,14 @@ sqlpipe::PeerConfig to_peer_config(
 } // anonymous namespace
 
 // ── Exported C API ──────────────────────────────────────────────
+
+sqlpipe_buf sqlpipe_query_watch::hand_over(const std::vector<sqlpipe::QueryResult>& results) {
+    Buf b;
+    put_u32(b, static_cast<uint32_t>(results.size()));
+    for (const auto& qr : results) encode_query_result(b, qr);
+    encode_query_failures(b, impl.failures());
+    return to_buf(std::move(b));
+}
 
 extern "C" {
 
@@ -762,12 +777,60 @@ int sqlpipe_query_watch_notify(
         std::set<std::string> ts;
         for (size_t i = 0; i < table_count; ++i)
             ts.insert(tables[i]);
-        auto results = w->impl.notify(ts);
-        Buf b;
-        put_u32(b, static_cast<uint32_t>(results.size()));
-        for (auto& qr : results) encode_query_result(b, qr);
-        encode_query_failures(b, w->impl.failures());
-        *out = to_buf(std::move(b));
+        *out = w->hand_over(w->impl.notify(ts));
+    });
+}
+
+// Evaluate the subscriptions whose answer the clock has run out, and no
+// other. Out is as notify's.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_query_watch_tick(sqlpipe_query_watch* w, sqlpipe_buf* out, sqlpipe_error* err) {
+    return guard(err, [&] {
+        *out = w->hand_over(w->impl.tick());
+    });
+}
+
+// When the first subscription falls due because of the clock (sqlpipe.h,
+// "Time in a subscribed query"). *out_has is 0 when no subscription depends
+// on the time. Milliseconds since 1970-01-01 UTC as a double: the form
+// JavaScript keeps a time in, and exact for every time a step can end at.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_query_watch_next_time(
+    sqlpipe_query_watch* w, int* out_has, double* out_unix_ms, sqlpipe_error* err) {
+    *out_has = 0;
+    *out_unix_ms = 0;
+    return guard(err, [&] {
+        if (auto at = w->impl.next_time_boundary()) {
+            *out_has = 1;
+            *out_unix_ms = static_cast<double>(
+                std::chrono::floor<std::chrono::milliseconds>(*at).time_since_epoch().count());
+        }
+    });
+}
+
+// Have sqlpipe_now() on this connection read `unix_ms` and stay there, for a
+// test that moves the time by hand; sqlpipe_clear_time gives it the system's
+// clock back. A time out of range, NaN included, is refused.
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_set_time(sqlite3* db, double unix_ms, sqlpipe_error* err) {
+    return guard(err, [&] {
+        // Refused here as set_time refuses it, because a double that int64_t
+        // cannot hold may not be cast to ask it. NaN is in no range.
+        if (!(unix_ms >= sqlpipe::kFirstTimeMs && unix_ms < sqlpipe::kEndTimeMs)) {
+            char given[32];
+            std::snprintf(given, sizeof given, "%.16g", unix_ms);
+            throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState,
+                                 std::string("set_time: ") + given +
+                                 " ms since 1970 is outside the years 1678 to 2261");
+        }
+        sqlpipe::set_time(db, static_cast<std::int64_t>(std::floor(unix_ms)));
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+int sqlpipe_clear_time(sqlite3* db, sqlpipe_error* err) {
+    return guard(err, [&] {
+        sqlpipe::set_clock(db, {});
     });
 }
 

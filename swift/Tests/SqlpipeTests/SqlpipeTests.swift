@@ -578,4 +578,86 @@ final class SqlpipeTests: XCTestCase {
         }
         XCTAssertEqual(replica.query("SELECT a FROM t")?.count, 2)
     }
+
+    /// The scenario every binding runs for time in a subscribed query, on a
+    /// clock moved by hand (go/sqlpipe/testdata/granular-time.json).
+    func testGranularTimeScenario() throws {
+        struct Step: Decodable {
+            let `do`: String
+            let sql: String?
+            let `as`: String?
+            let ms: Int64?
+            let rows: [[String]]?
+            let told: [String: [[String]]]?
+        }
+        struct Scenario: Decodable { let steps: [Step] }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let file = root.appendingPathComponent("go/sqlpipe/testdata/granular-time.json")
+        let steps = try JSONDecoder().decode(Scenario.self, from: Data(contentsOf: file)).steps
+        XCTAssertFalse(steps.isEmpty)
+
+        func text(_ rows: [[SQLValue]]) -> [[String]] {
+            rows.map { $0.map { value in
+                switch value {
+                case .integer(let n): return String(n)
+                case .text(let s): return s
+                default: return "\(value)"
+                }
+            } }
+        }
+        func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        do {
+            let watch = try QueryWatch(db: db!)
+            var names: [UInt64: String] = [:]
+            func told(_ results: [QueryResult]) -> [String: [[String]]] {
+                Dictionary(uniqueKeysWithValues: results.map { (names[$0.id] ?? "?", text($0.rows)) })
+            }
+            for (i, step) in steps.enumerated() {
+                let at = "step \(i): \(step)"
+                switch step.do {
+                case "exec":
+                    XCTAssertEqual(sqlite3_exec(db, step.sql, nil, nil, nil), SQLITE_OK, at)
+                case "set":
+                    try watch.setTime(date(step.ms!))
+                case "set refused":
+                    XCTAssertThrowsError(try watch.setTime(date(step.ms!)), at) { error in
+                        XCTAssertTrue("\(error)".contains("1678 to 2261"), "\(error)")
+                    }
+                case "clear":
+                    try watch.clearTime()
+                case "refused":
+                    XCTAssertThrowsError(try watch.subscribe(step.sql!), at) { error in
+                        XCTAssertTrue("\(error)".contains("sqlpipe_now"), "\(error)")
+                    }
+                case "subscribe":
+                    let result = try watch.subscribe(step.sql!)
+                    names[result.id] = step.as
+                    XCTAssertEqual(text(result.rows), step.rows, at)
+                case "notify":
+                    XCTAssertEqual(told(try watch.notify()), step.told, at)
+                case "tick":
+                    XCTAssertEqual(told(try watch.tick()), step.told, at)
+                case "next":
+                    XCTAssertEqual(try watch.nextTimeBoundary(), step.ms.map(date), at)
+                case "next past":
+                    XCTAssertLessThanOrEqual(try XCTUnwrap(try watch.nextTimeBoundary()), Date(), at)
+                default:
+                    XCTFail("no way to do \(at)")
+                }
+            }
+            // What a Date can be and a time cannot.
+            for seconds in [Double.nan, .infinity, -.infinity, 1e300] {
+                XCTAssertThrowsError(try watch.setTime(Date(timeIntervalSince1970: seconds)))
+            }
+            // Part of a millisecond is dropped, as in every binding: at the
+            // last one the range has, and before the first.
+            XCTAssertNoThrow(try watch.setTime(Date(timeIntervalSince1970: 9_214_646_399.9996)))
+            XCTAssertThrowsError(try watch.setTime(Date(timeIntervalSince1970: -9_214_560_000.0004)))
+        }
+    }
 }

@@ -190,7 +190,9 @@ const std::vector<std::string> kLiterals = {
     "1.50", "'100'", "'2'", "'B'",
 };
 
-std::string quoted(const std::string& name) {
+// Not `quoted`: with <iomanip> in scope (libstdc++ brings it in through
+// <chrono>) a call on a std::string finds std::quoted first.
+std::string quote_name(const std::string& name) {
     std::string out = "\"";
     for (char c : name) {
         if (c == '"') out += '"';
@@ -208,7 +210,7 @@ std::string respell(Dice& dice, const std::string& name) {
             else if (c >= 'A' && c <= 'Z' && dice.chance(50)) c = static_cast<char>(c + 32);
         }
     }
-    return quoted(out);
+    return quote_name(out);
 }
 
 struct Column {
@@ -226,12 +228,12 @@ struct Table {
     std::size_t key_at = 0;
 
     std::string create() const {
-        std::string sql = "CREATE TABLE " + quoted(name) + " (";
+        std::string sql = "CREATE TABLE " + quote_name(name) + " (";
         for (std::size_t i = 0; i <= columns.size(); ++i) {
             if (i == key_at) sql += std::string(i ? ", " : "") + "id INTEGER PRIMARY KEY";
             if (i == columns.size()) break;
             const auto& c = columns[i];
-            sql += std::string(i || key_at == 0 ? ", " : "") + quoted(c.name) + " " +
+            sql += std::string(i || key_at == 0 ? ", " : "") + quote_name(c.name) + " " +
                    c.declared + " " + c.generated;
         }
         return sql + ")";
@@ -255,8 +257,8 @@ Table make_table(Dice& dice, const std::string& name) {
         t.columns.push_back({names[i], dice.of(kTypes) + " " + dice.of(kCollations), ""});
     }
     if (dice.chance(35)) {
-        const auto a = quoted(t.columns[0].name);
-        const auto b = quoted(t.columns[1].name);
+        const auto a = quote_name(t.columns[0].name);
+        const auto b = quote_name(t.columns[1].name);
         const std::vector<std::string> exprs = {
             "upper(" + a + ")", a + " || " + b, "length(" + a + ")", b + " + 1",
         };
@@ -303,8 +305,8 @@ World make_world(Dice& dice) {
     w.tables.push_back(Table{"One", {}, {}, 0});
     const Table& under = w.tables[dice.below(2)];
     w.view = "Seen Rows";
-    w.view_sql = "CREATE VIEW " + quoted(w.view) + " AS SELECT x.id AS id, x." +
-                 quoted(dice.of(under.columns).name) + " AS item FROM " + quoted(under.name) +
+    w.view_sql = "CREATE VIEW " + quote_name(w.view) + " AS SELECT x.id AS id, x." +
+                 quote_name(dice.of(under.columns).name) + " AS item FROM " + quote_name(under.name) +
                  " x WHERE " + make_conditions(dice, "x", under);
     return w;
 }
@@ -322,11 +324,11 @@ std::string make_ddl(Dice& dice, World& w) {
             if (c.name == added.name) added.name += "_" + n;
         }
         t.columns.push_back(added);
-        return "ALTER TABLE " + quoted(t.name) + " ADD COLUMN " + quoted(added.name) + " " +
+        return "ALTER TABLE " + quote_name(t.name) + " ADD COLUMN " + quote_name(added.name) + " " +
                added.declared;
     }
-    return "CREATE INDEX " + quoted("ix" + n) + " ON " + quoted(t.name) + " (" +
-           quoted(dice.of(t.stored())->name) + ")";
+    return "CREATE INDEX " + quote_name("ix" + n) + " ON " + quote_name(t.name) + " (" +
+           quote_name(dice.of(t.stored())->name) + ")";
 }
 
 // One write that changes something: a new row, a changed row or a
@@ -339,7 +341,7 @@ std::string make_write(Dice& dice, World& w) {
         t.ids.insert(id);
         std::string cols = "id", vals = std::to_string(id);
         for (const auto* c : stored) {
-            cols += ", " + quoted(c->name);
+            cols += ", " + quote_name(c->name);
             vals += ", " + dice.of(kValues);
         }
         return "INSERT INTO " + respell(dice, t.name) + " (" + cols + ") VALUES (" + vals + ")";
@@ -352,7 +354,7 @@ std::string make_write(Dice& dice, World& w) {
     std::size_t changes = 1 + dice.below(2);
     for (std::size_t i = 0; i < changes; ++i) {
         if (!sets.empty()) sets += ", ";
-        sets += quoted(stored[(dice.below(stored.size()) + i) % stored.size()]->name) + " = " +
+        sets += quote_name(stored[(dice.below(stored.size()) + i) % stored.size()]->name) + " = " +
                 dice.of(kValues);
     }
     return "UPDATE " + respell(dice, t.name) + " SET " + sets +
@@ -550,7 +552,7 @@ std::string make_query(Dice& dice, const World& w,
 // A temporary index that has a table's name (on a table of its own).
 std::string shadow_of(const Table& t) {
     return "CREATE TEMP TABLE \"aux of shadow\"(id INTEGER PRIMARY KEY, h INTEGER);"
-           "CREATE INDEX temp." + quoted(t.name) + " ON \"aux of shadow\"(h)";
+           "CREATE INDEX temp." + quote_name(t.name) + " ON \"aux of shadow\"(h)";
 }
 
 int seeds() {
@@ -664,7 +666,7 @@ TEST_CASE("semantics: a subscription is told whenever SQLite's answer changes") 
         }
         // And every tracked table arrived whole, whatever it is called.
         for (const auto& t : w.tables) {
-            auto all = "SELECT * FROM " + quoted(t.name);
+            auto all = "SELECT * FROM " + quote_name(t.name);
             CAPTURE(seed);
             CAPTURE(t.name);
             CHECK(bag(query(rdb.db, all).rows) == bag(query(mdb.db, all).rows));

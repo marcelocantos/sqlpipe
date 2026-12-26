@@ -61,6 +61,32 @@ struct sqlpipe_query_watch {
         if (session) sqlite3session_delete(session);
         session = next;
     }
+
+    // What a notify evaluated and nobody was handed. Subscribing hands back
+    // one answer, and the notify that makes it may evaluate other
+    // subscriptions too: one the clock has made due, one that runs at every
+    // notify. Dropped, their subscribers would never hear of an answer the
+    // watch already takes as told. They go out with the next notify, behind
+    // anything newer it has for the same subscription.
+    std::vector<sqlpipe::QueryResult> carried;
+    std::vector<sqlpipe::QueryFailure> carried_failures;
+
+    void forget(sqlpipe::SubscriptionId id) {
+        std::erase_if(carried, [id](const auto& r) { return r.id == id; });
+        std::erase_if(carried_failures, [id](const auto& f) { return f.id == id; });
+    }
+    void carry(sqlpipe::QueryResult result) {
+        forget(result.id);
+        carried.push_back(std::move(result));
+    }
+    void carry(sqlpipe::QueryFailure failure) {
+        forget(failure.id);
+        carried_failures.push_back(std::move(failure));
+    }
+
+    // What a notify or a tick gives its caller: `results`, the failures of
+    // the same evaluation, and what was carried.
+    sqlpipe_buf hand_over(const std::vector<sqlpipe::QueryResult>& results);
 };
 
 // ── Encoding helpers ────────────────────────────────────────────
@@ -358,6 +384,27 @@ void free_string_array(char** arr, size_t count) noexcept {
 } // anonymous namespace
 
 // ── Free functions ──────────────────────────────────────────────
+
+sqlpipe_buf sqlpipe_query_watch::hand_over(const std::vector<sqlpipe::QueryResult>& results) {
+    // What subscribe left to hand over goes first, unless this evaluation
+    // has a newer word on the same subscription.
+    std::vector<sqlpipe::QueryFailure> failures(watch.failures().begin(), watch.failures().end());
+    std::set<sqlpipe::SubscriptionId> fresh;
+    for (const auto& result : results) fresh.insert(result.id);
+    for (const auto& failure : failures) fresh.insert(failure.id);
+    std::erase_if(carried, [&](const auto& r) { return fresh.contains(r.id); });
+    std::erase_if(carried_failures, [&](const auto& f) { return fresh.contains(f.id); });
+    failures.insert(failures.begin(), carried_failures.begin(), carried_failures.end());
+    Buf b;
+    put_u32(b, static_cast<uint32_t>(carried.size() + results.size()));
+    for (const auto& result : carried) encode_query_result(b, result);
+    for (const auto& result : results) encode_query_result(b, result);
+    encode_query_failures(b, failures);
+    const auto out = to_buf(std::move(b));
+    carried.clear();
+    carried_failures.clear();
+    return out;
+}
 
 extern "C" {
 
@@ -724,6 +771,7 @@ void sqlpipe_peer_remote_tables(
 sqlpipe_error sqlpipe_query_watch_new(sqlite3* db, sqlpipe_query_watch** out) {
     return guard([&] {
         *out = nullptr;
+        if (!db) throw sqlpipe::Error(sqlpipe::ErrorCode::InvalidState, "database closed");
         *out = new sqlpipe_query_watch(db);
     });
 }
@@ -739,19 +787,28 @@ sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* 
         // notifying existing subscriptions during incomplete replication.
         try {
             auto results = w->watch.notify({});
-            for (const auto& result : results) {
-                if (result.id == id) {
-                    Buf b;
-                    encode_query_result(b, result);
-                    *out = to_buf(std::move(b));
-                    return;
-                }
+            const sqlpipe::QueryResult* mine = nullptr;
+            for (auto& result : results) {
+                if (result.id == id) mine = &result;
+                else w->carry(std::move(result));
             }
+            std::string failed;
+            bool mine_failed = false;
             for (const auto& failure : w->watch.failures()) {
                 if (failure.id == id) {
-                    throw sqlpipe::Error(sqlpipe::ErrorCode::QueryFailed, failure.message);
+                    failed = failure.message;
+                    mine_failed = true;
+                } else {
+                    w->carry(failure);
                 }
             }
+            if (mine) {
+                Buf b;
+                encode_query_result(b, *mine);
+                *out = to_buf(std::move(b));
+                return;
+            }
+            if (mine_failed) throw sqlpipe::Error(sqlpipe::ErrorCode::QueryFailed, failed);
             throw sqlpipe::Error(sqlpipe::ErrorCode::SqliteError, "missing initial query result");
         } catch (...) { w->watch.unsubscribe(id); throw; }
     });
@@ -760,6 +817,34 @@ sqlpipe_error sqlpipe_query_watch_subscribe(sqlpipe_query_watch* w, const char* 
 sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* w, uint64_t id) {
     return guard([&] {
         w->watch.unsubscribe(id);
+        w->forget(id);
+    });
+}
+
+sqlpipe_error sqlpipe_query_watch_next_time(sqlpipe_query_watch* w, int* out_has,
+                                            int64_t* out_unix_ms) {
+    return guard([&] {
+        *out_has = 0;
+        *out_unix_ms = 0;
+        // What subscribe evaluated and has yet to hand over is due now.
+        const auto next = !w->carried.empty() || !w->carried_failures.empty()
+            ? std::optional(sqlpipe::clock_now(w->db))
+            : w->watch.next_time_boundary();
+        if (!next) return;
+        *out_has = 1;
+        *out_unix_ms = std::chrono::floor<std::chrono::milliseconds>(*next).time_since_epoch().count();
+    });
+}
+
+sqlpipe_error sqlpipe_set_time(sqlite3* db, int64_t unix_ms) {
+    return guard([&] {
+        sqlpipe::set_time(db, unix_ms);
+    });
+}
+
+sqlpipe_error sqlpipe_clear_time(sqlite3* db) {
+    return guard([&] {
+        sqlpipe::set_clock(db, {});
     });
 }
 
@@ -794,11 +879,17 @@ sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* w, sqlpipe_buf* ou
         // suppress unchanged projections.
         auto results = w->watch.notify(tables);
         w->reset();
-        Buf b;
-        put_u32(b, static_cast<uint32_t>(results.size()));
-        for (const auto& result : results) encode_query_result(b, result);
-        encode_query_failures(b, w->watch.failures());
-        *out = to_buf(std::move(b));
+        *out = w->hand_over(results);
+    });
+}
+
+sqlpipe_error sqlpipe_query_watch_tick(sqlpipe_query_watch* w, sqlpipe_buf* out) {
+    return guard([&] {
+        // As in notify: nothing is told of a transaction that may roll back.
+        if (!sqlite3_get_autocommit(w->db)) { *out = {nullptr, 0}; return; }
+        // The session is left as it is: what was written is still the next
+        // notify's to find.
+        *out = w->hand_over(w->watch.tick());
     });
 }
 

@@ -364,6 +364,32 @@ sqlpipe_error sqlpipe_query_watch_unsubscribe(sqlpipe_query_watch* watch, uint64
 // written: call it when that result's changes are not empty.
 sqlpipe_error sqlpipe_query_watch_notify(sqlpipe_query_watch* watch, sqlpipe_buf* out);
 
+// Time in a subscribed query (sqlpipe.h, "Time in a subscribed query"): a
+// query reads the time with sqlpipe_now('<step>'), and is due when the
+// clock leaves the step its answer was given in. *out_has is 0 when no
+// subscription depends on the time. Otherwise *out_unix_ms is when the
+// first of them falls due, in milliseconds since 1970-01-01 UTC, and a
+// time already past means now: call sqlpipe_query_watch_tick then, and read
+// this again after every subscribe, notify and tick. One timer serves every
+// subscription of the watch. The calls on one watch are made from one
+// thread at a time: a timer's callback hands over to that thread, or takes
+// the lock those calls are made under.
+sqlpipe_error sqlpipe_query_watch_next_time(sqlpipe_query_watch* watch, int* out_has,
+                                            int64_t* out_unix_ms);
+// Evaluate the subscriptions whose answer the clock has run out, and no
+// other: unlike sqlpipe_query_watch_notify it looks for no writes, leaves
+// them for the next notify, and does not run the queries that run at every
+// notify. Out is as notify's. Called early it evaluates nothing, and in an
+// open transaction it defers, as notify does.
+sqlpipe_error sqlpipe_query_watch_tick(sqlpipe_query_watch* watch, sqlpipe_buf* out);
+// Have sqlpipe_now() on this connection read `unix_ms` and stay there, for
+// a test that moves the time by hand; sqlpipe_clear_time gives the
+// connection the system's clock back. Either registers sqlpipe_now() on a
+// connection that has no watch yet. A time outside the years 1678 to 2261
+// is refused, and the clock left as it was.
+sqlpipe_error sqlpipe_set_time(sqlite3* db, int64_t unix_ms);
+sqlpipe_error sqlpipe_clear_time(sqlite3* db);
+
 // ── Database utilities ──────────────────────────────────────────
 
 // Execute a one-shot query. Returns encoded QueryResult in out.

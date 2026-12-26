@@ -138,6 +138,30 @@ export class Database {
     }
   }
 
+  /**
+   * Have `sqlpipe_now()` on this database read `time` (a Date, or
+   * milliseconds since 1970) and stay there, for a test that moves the time
+   * by hand. A time outside the years 1678 to 2261 is refused.
+   */
+  setTime(time: Date | number): void {
+    this.time(err => this._M._sqlpipe_set_time(this._ptr, Number(time), err));
+  }
+
+  /** Undo `setTime`: the system's clock again. */
+  clearTime(): void {
+    this.time(err => this._M._sqlpipe_clear_time(this._ptr, err));
+  }
+
+  private time(call: (errPtr: number) => void): void {
+    const errPtr = this._M._malloc(8);
+    try {
+      call(errPtr);
+      checkError(this._M, errPtr);
+    } finally {
+      this._M._free(errPtr);
+    }
+  }
+
   /** Serialize the database to a byte array. */
   serialize(): Uint8Array {
     const dataPtr = this._M._malloc(4);
@@ -608,7 +632,7 @@ export class Peer {
 export class QueryWatch {
   private lastFailures: QueryFailure[] = [];
 
-  /** Query errors from the last published notification. */
+  /** Query errors from the last published notify or tick. */
   get failures(): readonly QueryFailure[] { return this.lastFailures; }
 
   private M: WasmModule;
@@ -669,17 +693,59 @@ export class QueryWatch {
     try {
       this.M._sqlpipe_query_watch_notify(
         this.ptr, arrPtr, count, this.bufPtr, this.errPtr);
-      checkError(this.M, this.errPtr);
-      const raw = readBuf(this.M, this.bufPtr);
-      if (raw.length === 0) return [];
-      const r = new Reader(raw);
-      const n = r.u32();
-      const results: QueryResult[] = [];
-      for (let i = 0; i < n; i++) results.push(decodeQueryResult(r));
-      this.lastFailures = decodeQueryFailures(r);
-      return results;
+      return this.handedOver();
     } finally {
       this.M._free(arrPtr);
+    }
+  }
+
+  /**
+   * Evaluate the subscriptions whose answer the clock has run out, and no
+   * other: call it at the time `nextTimeBoundary()` gives. Unlike
+   * `notify([])` it does not run the queries that run at every notify.
+   * Called early it evaluates nothing.
+   */
+  tick(): QueryResult[] {
+    this.M._sqlpipe_query_watch_tick(this.ptr, this.bufPtr, this.errPtr);
+    return this.handedOver();
+  }
+
+  /** Reads and frees what a notify or a tick gave, or throws its error. */
+  private handedOver(): QueryResult[] {
+    checkError(this.M, this.errPtr);
+    const raw = readBuf(this.M, this.bufPtr);
+    if (raw.length === 0) return [];
+    const r = new Reader(raw);
+    const n = r.u32();
+    const results: QueryResult[] = [];
+    for (let i = 0; i < n; i++) results.push(decodeQueryResult(r));
+    this.lastFailures = decodeQueryFailures(r);
+    return results;
+  }
+
+  /**
+   * When the first subscription falls due because of the clock. A subscribed
+   * query reads the time with `sqlpipe_now('<step>')` and is evaluated again
+   * when the clock leaves the step its answer was given in. SQLite's own
+   * clock is refused at subscribe. A date function's time must be a fixed
+   * value, a call to `sqlpipe_now`, or a direct reference to a stored table
+   * column. Null when no subscription depends on the
+   * time; a time already past means now. Arm one timer for it, call
+   * `tick()` when it fires, and read this again after every subscribe,
+   * notify and tick. (`setTimeout` fires at once for a delay past 24.8
+   * days: cap the delay and tick early, which evaluates nothing.)
+   */
+  nextTimeBoundary(): Date | null {
+    const hasPtr = this.M._malloc(4);
+    const msPtr = this.M._malloc(8);
+    try {
+      this.M._sqlpipe_query_watch_next_time(this.ptr, hasPtr, msPtr, this.errPtr);
+      checkError(this.M, this.errPtr);
+      if (this.M.getValue(hasPtr, 'i32') === 0) return null;
+      return new Date(this.M.getValue(msPtr, 'double'));
+    } finally {
+      this.M._free(hasPtr);
+      this.M._free(msPtr);
     }
   }
 

@@ -1,0 +1,57 @@
+{
+  "about": "Time in a subscribed query, one scenario for every binding (tests/test_granular_time.cpp, granular_time_test.go, SqlpipeTests.swift, web/test-time.mjs). Times are milliseconds since 1970 UTC and values are written as text. 'told' is all that a notify or tick may report. A binding that has no way to do a step cannot pass.",
+  "steps": [
+    {"do": "exec", "sql": "CREATE TABLE task(id INTEGER PRIMARY KEY, due TEXT)"},
+    {"do": "exec", "sql": "INSERT INTO task VALUES (1, '2026-12-25 10:23:00'), (2, '2026-12-25 10:30:00')"},
+    {"do": "set", "ms": 1798194153500},
+    {"do": "next", "ms": null},
+
+    {"do": "refused", "sql": "SELECT id FROM task WHERE due <= datetime('now')"},
+    {"do": "refused", "sql": "SELECT unixepoch('subsec')"},
+    {"do": "refused", "sql": "SELECT CURRENT_TIMESTAMP"},
+    {"do": "refused", "sql": "SELECT datetime('2026-01-01'), \"datetime\"('now')"},
+    {"do": "refused", "sql": "WITH c AS (SELECT 'now' AS x) SELECT datetime(x) FROM c"},
+    {"do": "set refused", "ms": -9214560000001},
+    {"do": "set refused", "ms": 9214646400000},
+    {"do": "set refused", "ms": 253402300800000},
+
+    {"do": "subscribe", "as": "due", "sql": "SELECT id FROM task WHERE due <= sqlpipe_now('1 minute') ORDER BY id", "rows": []},
+    {"do": "subscribe", "as": "quarter", "sql": "SELECT sqlpipe_now('15 minutes')", "rows": [["2026-12-25 10:15:00"]]},
+    {"do": "subscribe", "as": "every notify", "sql": "SELECT datetime(due) FROM task ORDER BY id", "rows": [["2026-12-25 10:23:00"], ["2026-12-25 10:30:00"]]},
+    {"do": "next", "ms": 1798194180000},
+
+    {"do": "set", "ms": 1798194179999},
+    {"do": "tick", "told": {}},
+    {"do": "notify", "tables": [], "told": {}},
+    {"do": "next", "ms": 1798194180000},
+
+    {"do": "set", "ms": 1798194180000},
+    {"do": "tick", "told": {"due": [["1"]]}},
+    {"do": "tick", "told": {}},
+    {"do": "next", "ms": 1798194240000},
+
+    {"do": "exec", "sql": "INSERT INTO task VALUES (3, '2026-12-25 09:00:00')"},
+    {"do": "tick", "told": {}},
+    {"do": "notify", "tables": ["task"], "told": {"due": [["1"], ["3"]], "every notify": [["2026-12-25 10:23:00"], ["2026-12-25 10:30:00"], ["2026-12-25 09:00:00"]]}},
+
+    {"do": "set", "ms": 1798194600000},
+    {"do": "tick", "told": {"due": [["1"], ["2"], ["3"]], "quarter": [["2026-12-25 10:30:00"]]}},
+    {"do": "next", "ms": 1798194660000},
+
+    {"do": "set", "ms": 1798190520000},
+    {"do": "next", "ms": 1798190520000},
+    {"do": "tick", "told": {"due": [["3"]], "quarter": [["2026-12-25 09:15:00"]]}},
+    {"do": "next", "ms": 1798190580000},
+
+    {"do": "set", "ms": -90000},
+    {"do": "notify", "tables": [], "told": {"due": [], "quarter": [["1969-12-31 23:45:00"]]}},
+    {"do": "next", "ms": -60000},
+    {"do": "set", "ms": -60000},
+    {"do": "next", "ms": -60000},
+    {"do": "tick", "told": {}},
+    {"do": "next", "ms": 0},
+
+    {"do": "clear"},
+    {"do": "next past"}
+  ]
+}

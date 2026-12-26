@@ -84,6 +84,34 @@ const changed = watch.notify(['items']);
 assert(changed.length === 2, `expected 2 changed subscriptions, got ${changed.length}`);
 console.log('QueryWatch notified after replication');
 
+// Time: a query reads it through sqlpipe_now('<step>'), and the watch says
+// when the clock next makes one due. SQLite's own clock is refused, with an
+// error that names the function to use.
+assert(watch.nextTimeBoundary() === null, 'nothing depends on the time yet');
+const daily = watch.subscribe("SELECT sqlpipe_now('1 day')");
+const beforeDaily = Date.now();
+const today = watch.notify([]).find(r => r.id === daily);
+const afterDaily = Date.now();
+assert(today !== undefined, 'time subscription: no initial result');
+assert(/^\d{4}-\d\d-\d\d 00:00:00$/.test(String(today.rows[0][0])),
+  `sqlpipe_now('1 day') gave ${today.rows[0][0]}`);
+const DAY_MS = 24 * 60 * 60 * 1000;
+const boundary = watch.nextTimeBoundary();
+assert(boundary !== null, 'a time subscription has a next boundary');
+assert(boundary.getTime() % DAY_MS === 0, `boundary ${boundary.toISOString()} is not a UTC midnight`);
+assert(boundary.getTime() > beforeDaily && boundary.getTime() <= afterDaily + DAY_MS,
+  `boundary ${boundary.toISOString()} is not the end of today`);
+let refusedClock = '';
+try {
+  watch.subscribe("SELECT datetime('now')");
+} catch (e) {
+  refusedClock = (e as Error).message;
+}
+assert(refusedClock.includes('sqlpipe_now'), `built-in clock not refused by name: "${refusedClock}"`);
+watch.unsubscribe(daily);
+assert(watch.nextTimeBoundary() === null, 'the boundary goes with its subscription');
+console.log(`QueryWatch time: next boundary ${boundary.toISOString()}`);
+
 watch.unsubscribe(subId1);
 watch.unsubscribe(subId2);
 assert(watch.empty, 'watch should be empty after unsubscribe');

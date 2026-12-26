@@ -709,7 +709,7 @@ with literals (`=`, `<`, `IN (...)`, `BETWEEN`, `IS NULL`, joined by
 re-evaluated on every change to a table it reads; an index on the
 compared column keeps that cheap. A healthy query that calls an
 application's function, one like `random()`, or a date or time function
-is evaluated at every notification. A schema change rebuilds subscriptions
+on a time held in a row is evaluated at every notification. A schema change rebuilds subscriptions
 and delivers their results again. A query the new schema cannot run
 throws `QueryFailed`. A batch-wide failure publishes no results and owes every
 subscription an evaluation at the next notify. The watch closes its own
@@ -717,6 +717,96 @@ read statements even while the caller's progress handler keeps cancelling.
 Clear the fault and call `notify({})` to retry. SQLite itself can roll back
 a caller's transaction on errors such as `SQLITE_NOMEM`. Check autocommit
 if notification fails inside one.
+
+### Time in a subscribed query
+
+A subscription is evaluated again when a table it reads changes. Time
+passing changes no table, so a subscribed query reads the time through
+`sqlpipe_now('<step>')`, which returns the current time rounded down to a
+multiple of the step and records that the query depends on the time at
+that step:
+
+```cpp
+QueryWatch watch(db);
+watch.subscribe(
+    "SELECT id FROM hold WHERE until > unixepoch(sqlpipe_now('1 minute')) * 1000");
+watch.notify({});
+
+// One timer for every subscription on the connection, whatever their steps.
+if (auto at = watch.next_time_boundary()) {
+    // arm the application's timer for *at; when it fires:
+    for (const auto& r : watch.tick()) { /* r.rows changed */ }
+    // then ask next_time_boundary() again
+}
+```
+
+- **The value** is text in the form `datetime('now')` gives
+  (`'2026-12-25 10:15:00'`, UTC), so it goes wherever SQLite takes a time:
+  `unixepoch(sqlpipe_now('1 minute'))`,
+  `datetime(sqlpipe_now('1 day'), '-7 days')`.
+- **The step** is a whole number of `seconds`, `minutes`, `hours` or `days`,
+  as SQLite writes a duration (`'30 seconds'`, `'1 hour'`). The smallest is
+  `'1 second'`. Months and years are refused: they are not fixed lengths.
+  A bad step is an SQL error, never `NULL`.
+- **Boundaries are UTC**, counted from 1970-01-01 00:00:00: `'15 minutes'`
+  turns over at :00, :15, :30 and :45, and `'1 day'` at midnight UTC, at the
+  same instant on every device. For a local day, convert a step that every
+  time zone's offset is a multiple of:
+  `date(sqlpipe_now('15 minutes'), 'localtime')`. The query runs every 15
+  minutes and its subscriber is told once a day, because an unchanged
+  answer is not delivered.
+- **When it runs.** A subscription whose last evaluation called the function
+  is evaluated again when the clock leaves the step that answer was given
+  in, and at no other time because of the clock. `next_time_boundary()`
+  gives the first such moment across the watch (a time already past means
+  now, and `nullopt` means nothing depends on the time). `tick()` evaluates
+  only what the clock made due; any `notify` does that too. sqlpipe starts
+  no thread and no timer. `Database` has the same two calls, and its `tick()`
+  runs the callbacks.
+- **The built-in clock is refused.** Subscribing a query that reads the
+  clock through SQLite (`datetime('now')`, `unixepoch('subsec')`,
+  `unixepoch()`, `julianday()`, `strftime('%s')`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`,
+  directly or through a view) throws `QueryFailed` with a message that names
+  `sqlpipe_now`. Nothing would evaluate such a query again when time
+  passes.
+- **What a date function may be given.** In a subscribed query, and in a view
+  it reads, `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`
+  and `timediff` take their time from one of these, and the query is refused
+  with `QueryFailed` for any other:
+  - a literal or a bound value that is not a word for the time now
+    (`date('2026-01-01', '+1 day')`);
+  - `sqlpipe_now('<step>')` (`datetime(sqlpipe_now('1 hour'), '-1 day')`);
+  - a column of a stored table, named directly (`datetime(due)`). A row may
+    hold the text `'now'`, so such a query is evaluated at every notify.
+
+  Anything else could come to `'now'` unseen: a column of a view, a subquery,
+  a CTE or `json_each`, and any expression (`due || ''`, `coalesce(due, …)`,
+  `due_ms / 1000`, a subquery, another date function). Write it another way:
+
+  | Refused | Write |
+  |---|---|
+  | `SELECT datetime(at) FROM a_view` (or a subquery, a CTE) | call `datetime(at)` inside it, on the table's column |
+  | `datetime(max(due))`, `datetime(coalesce(due, '2000-01-01'))` | `max(datetime(due))`, `coalesce(datetime(due), '2000-01-01 00:00:00')` |
+  | `date(datetime(due, '+1 day'))` | `date(due, '+1 day')` |
+  | `datetime(due_ms / 1000, 'unixepoch')` | a generated column: `due_s AS (due_ms / 1000)`, then `datetime(due_s, 'unixepoch')` |
+
+  Queries run once (`query`, `sqlite3_exec`) are not held to this.
+- **One thread.** The timer's callback calls `tick()` where the application
+  calls `notify`, `exec` and `subscribe`: on that thread, or under the lock
+  those calls are made under. A `QueryWatch` or `Database` serves one thread
+  at a time, and a timer thread that calls it beside another is a race
+  ([Thread safety](#thread-safety)).
+- **The range** of the clock is the years 1678 to 2261, which every form a
+  time takes can hold. Outside it `sqlpipe_now()` is an SQL error, and the
+  subscription is evaluated again when the clock is back.
+- **Tests** give the connection a clock they move by hand:
+  `sqlpipe::set_clock(db, clock)` or `set_time(db, unix_ms)` in C++,
+  `sqlpipe_set_time(db, unix_ms)` in C, `Database.SetTime` in Go,
+  `QueryWatch.setTime(_:)` in Swift, `Database.setTime` in TypeScript.
+
+Go has `QueryWatch.NextTimeBoundary()` and `Tick()`; Swift and TypeScript
+have `nextTimeBoundary()` and `tick()`. The Postgres engine does not have the function, and does not refuse
+Postgres's own clock.
 
 ### Prediction API
 
@@ -843,7 +933,9 @@ and `QueryWatch` APIs on file-backed databases.
    the writer's sequence. `observed_remote_seq()` is `nullopt` until a Hello,
    DiffReady, or applied changeset reports the other side (unknown, not zero).
    A live socket with a lagging sequence is not healthy catch-up. sqlpipe does
-   not poll a provider and does not invalidate queries because time passed.
+   not poll a provider. A query is evaluated because time passed only where it
+   asked for that with `sqlpipe_now('<step>')`, and only when the application
+   calls `tick()` (or `notify`) at the boundary.
 3. **A subscription is the latest query result, not an event broker.**
    Delivery may omit intermediate results. Consumers that need every
    occurrence store immutable records in a table they own and replicate that
@@ -1031,9 +1123,18 @@ wiring is the caller's responsibility.
 
 ## Thread safety
 
-`Master`, `Replica`, `Peer`, `Relay`, and `Database` are **not thread-safe**.
-Each instance must be accessed from a single thread at a time. The `sqlite3*`
-handle must not be used concurrently during sqlpipe operations.
+`Master`, `Replica`, `Peer`, `Relay`, `Database` and `QueryWatch` are **not
+thread-safe**. Each instance must be accessed from a single thread at a time.
+That includes the time calls: a timer that fires on its own thread must not
+call `tick()` while another thread may be in `notify`, `exec`, `subscribe` or
+`next_time_boundary` of the same instance. Post it to the thread that makes
+those calls, or hold the lock they are made under.
+
+The `sqlite3*` handle must not be used concurrently during sqlpipe operations,
+unless the connection has a mutex (SQLite's default serialized mode, not
+`SQLITE_OPEN_NOMUTEX`). Then another thread's statements, and `set_clock`,
+run wholly before or wholly after each call into sqlpipe: a one-shot
+`SELECT sqlpipe_now(...)` on another thread has no effect on a subscription.
 
 ## Message size limits
 

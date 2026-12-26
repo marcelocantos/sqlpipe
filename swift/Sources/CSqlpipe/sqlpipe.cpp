@@ -21,6 +21,7 @@
 #include <lz4.h>
 #include <nlohmann/json.hpp>
 #include <charconv>
+#include <chrono>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -446,7 +447,8 @@ struct TableColumn {
 /// table_info leaves generated columns out, and a check made over it does
 /// not see them (Gemini review, 2026-12-14: a generated column named
 /// rowid passed the check for columns that hide the rowid).
-std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table);
+std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table,
+                                       const std::string& database = "main");
 
 /// One column pair of a foreign key of a table. `parent` and `to` are
 /// spelled as the REFERENCES clause spelled them, which need not be the
@@ -1791,7 +1793,8 @@ std::string quote_ident(const std::string& name) {
     return out;
 }
 
-/// The catalogue of the main database, read by PRAGMA statement.
+/// The catalogue of a database, main unless another is named, read by
+/// PRAGMA statement.
 ///
 /// SQLite also offers each pragma as a table (pragma_table_list,
 /// pragma_table_xinfo(...)), and that name is a name like any other: an
@@ -1800,8 +1803,9 @@ std::string quote_ident(const std::string& name) {
 /// ordinary and a derived scope lost them all (Astra review, 2026-12-15).
 /// A PRAGMA statement cannot be taken for anything else, and `main.` says
 /// whose catalogue. scripts/check-code.py refuses the table form here.
-StmtGuard catalogue(sqlite3* db, const char* pragma, const std::string* of = nullptr) {
-    std::string sql = std::string("PRAGMA main.") + pragma;
+StmtGuard catalogue(sqlite3* db, const char* pragma, const std::string* of = nullptr,
+                    const std::string& database = "main") {
+    std::string sql = "PRAGMA " + quote_ident(database) + "." + pragma;
     if (of) sql += "(" + quote_ident(*of) + ")";
     return prepare(db, sql.c_str());
 }
@@ -1843,12 +1847,13 @@ bool is_without_rowid(sqlite3* db, const std::string& table) {
     return rc != SQLITE_OK;
 }
 
-std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table) {
+std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table,
+                                       const std::string& database) {
     // hidden: 0 for an ordinary column, 2 and 3 for a generated one
     // (virtual and stored), 1 for a hidden column of a virtual table.
     // cid, name, type, notnull, dflt_value, pk, hidden, in cid order.
     constexpr int kName = 1, kType = 2, kDefault = 4, kPk = 5, kHidden = 6;
-    auto stmt = catalogue(db, "table_xinfo", &table);
+    auto stmt = catalogue(db, "table_xinfo", &table, database);
     std::vector<TableColumn> columns;
     int carried = 0;
     while (step_row(stmt.get())) {
@@ -13379,7 +13384,11 @@ QueryReads query_reads(sqlite3* db, const std::string& sql) {
 /// application registers under one of them is taken for sqldeep's
 /// (STABILITY.md). A name sqldeep adds and this list lacks is taken for
 /// an application's, which is the wide answer.
-bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
+///
+/// `times_fixed`: the query's text shows that SQLite's date and time
+/// functions are given no time that could be the clock (builtin_clock).
+/// They are then what SQLite marks them, functions of their arguments.
+bool functions_are_pure(sqlite3* db, const QueryReads& reads, bool times_fixed = false) {
     static const NameSet kSqldeep = {
         "xml_element", "xml_attrs", "xml_agg",
         "xml_element_jsonml", "xml_attrs_jsonml", "jsonml_agg",
@@ -13389,7 +13398,8 @@ bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
     };
     // SQLite marks these deterministic, and they are for a time given to
     // them. Given 'now', or no time at all, they read the clock, and which
-    // it is may be in a column or a bound value. So: not pure.
+    // it is may be in a column or a bound value. So: not pure, unless the
+    // caller has read the text and found every time fixed there.
     static const NameSet kClock = {
         "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff",
         "current_date", "current_time", "current_timestamp",
@@ -13397,7 +13407,10 @@ bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
     NameSet wanted;
     for (const auto& name : reads.functions) {
         if (kSqldeep.contains(name)) continue;
-        if (kClock.contains(name)) return false;
+        // sqlpipe's own (see "Time at a stated granularity"): it reads no
+        // table, and what it reads of the clock the subscription notes.
+        if (same_name(name, kNowFunction)) continue;
+        if (kClock.contains(name) && !times_fixed) return false;
         wanted.insert(name);
     }
     if (wanted.empty()) return true;
@@ -13418,6 +13431,940 @@ bool functions_are_pure(sqlite3* db, const QueryReads& reads) {
         }
     }
     return described.size() == wanted.size();
+}
+
+// ── Time at a stated granularity (🎯T166) ───────────────────────
+//
+// Time passing changes no table, so nothing a subscription is known by
+// says when a query that reads the clock has gone stale. sqlpipe_now(step)
+// is the one way a subscribed query may read it. Its answer is the time
+// rounded down to a multiple of the step, and each call notes, for the
+// evaluation it runs in, the readings of the clock that would give the
+// same answer. The subscription is due when the clock leaves them, and
+// not before: a query at '1 minute' is not evaluated more than once a
+// minute because of the clock. Reading the clock through SQLite's own
+// functions is refused when the query is subscribed (builtin_clock),
+// since no call of theirs could be noted.
+//
+// What is fixed here and easy to move: the smallest step (kMinTimeStepMs),
+// the units a step is written in (kTimeUnits), and that steps are counted
+// from the Unix epoch in UTC (step_start).
+
+/// The smallest step, '1 second': the resolution of the text SQLite
+/// writes a time as. Anything finer is an animation, not a fact to query.
+inline constexpr std::int64_t kMinTimeStepMs = 1000;
+/// The largest, a century of days: far past any use, and well inside
+/// what the arithmetic below can add to a time.
+inline constexpr std::int64_t kMaxTimeStepMs = 36500LL * 86'400'000;
+
+// The range itself, kFirstTimeMs to kEndTimeMs, is in sqlpipe.h, where the
+// C and Wasm entry points can see it too. A time crosses four forms here:
+// milliseconds, a system_clock::time_point, SQLite's text, and whatever a
+// binding's language keeps a time in. Every time that is given out, the
+// start and the end of a step alike, is inside the range, so no conversion
+// between them needs a check of its own. The narrowest form is a
+// time_point of nanoseconds (libstdc++), which these hold it to:
+static_assert(kFirstTimeMs > std::numeric_limits<std::int64_t>::min() / 1'000'000);
+static_assert(kEndTimeMs < std::numeric_limits<std::int64_t>::max() / 1'000'000);
+static_assert(kFirstTimeMs == std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::sys_days{std::chrono::year{1678} / 1 / 1}.time_since_epoch()).count());
+static_assert(kEndTimeMs == std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::sys_days{std::chrono::year{2262} / 1 / 1}.time_since_epoch()).count());
+#define SQLPIPE_TIME_RANGE "the years 1678 to 2261"
+
+/// A time in the range as the clock's own type.
+inline std::chrono::system_clock::time_point time_point_of(std::int64_t ms) {
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::milliseconds(ms)));
+}
+
+/// The units a step is written in, as SQLite's date modifiers write a
+/// duration ('15 minutes'). Months and years are left out: they are not
+/// a fixed length, so "a multiple of the step" would not mean one thing.
+struct TimeUnit {
+    std::string_view name;
+    std::int64_t ms;
+};
+inline constexpr TimeUnit kTimeUnits[] = {
+    {"second", 1000},      {"seconds", 1000},
+    {"minute", 60'000},    {"minutes", 60'000},
+    {"hour", 3'600'000},   {"hours", 3'600'000},
+    {"day", 86'400'000},   {"days", 86'400'000},
+};
+
+inline constexpr const char* kTimeStepError =
+    "sqlpipe_now: the step must be a whole number of seconds, minutes, hours "
+    "or days, as in sqlpipe_now('15 minutes'); the smallest is '1 second'";
+
+/// A step in milliseconds, or nullopt if `text` is not one.
+std::optional<std::int64_t> parse_time_step(std::string_view text) {
+    auto skip_spaces = [&] {
+        std::size_t n = 0;
+        while (n < text.size() && text[n] == ' ') ++n;
+        text.remove_prefix(n);
+        return n;
+    };
+    skip_spaces();
+    // Twelve digits of days still fit; anything longer is out of range.
+    constexpr std::size_t kMaxDigits = 12;
+    std::int64_t count = 0;
+    std::size_t digits = 0;
+    while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9') {
+        if (digits == kMaxDigits) return std::nullopt;
+        count = count * 10 + (text[digits] - '0');
+        ++digits;
+    }
+    text.remove_prefix(digits);
+    if (digits == 0 || skip_spaces() == 0) return std::nullopt;
+    while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+    for (const auto& unit : kTimeUnits) {
+        if (!same_name(text, unit.name)) continue;
+        if (count > kMaxTimeStepMs / unit.ms) return std::nullopt;
+        const std::int64_t step = count * unit.ms;
+        if (step < kMinTimeStepMs) return std::nullopt;
+        return step;
+    }
+    return std::nullopt;
+}
+
+/// The start of the step `now` is in. Steps are counted from 1970-01-01
+/// 00:00:00 UTC, so every device agrees where one ends whatever its time
+/// zone, and no step is an hour short or long when the clocks change.
+inline std::int64_t step_start(std::int64_t now, std::int64_t step) {
+    const std::int64_t into = ((now % step) + step) % step;
+    return now - into;
+}
+
+/// A time as datetime() writes one: 'YYYY-MM-DD HH:MM:SS', in UTC.
+std::string time_text(std::int64_t ms) {
+    using namespace std::chrono;
+    const auto at = sys_time<milliseconds>(milliseconds(ms));
+    const auto day = floor<days>(at);
+    const year_month_day date{day};
+    const hh_mm_ss clock{floor<seconds>(at - day)};
+    char text[32];
+    std::snprintf(text, sizeof text, "%04d-%02u-%02u %02d:%02d:%02d",
+                  static_cast<int>(date.year()), static_cast<unsigned>(date.month()),
+                  static_cast<unsigned>(date.day()), static_cast<int>(clock.hours().count()),
+                  static_cast<int>(clock.minutes().count()),
+                  static_cast<int>(clock.seconds().count()));
+    return text;
+}
+
+/// The readings of the clock, in milliseconds since 1970 UTC, for which
+/// every sqlpipe_now() call of one evaluation answers as it did: from the
+/// start of the latest step a call was in to the end of the earliest. An
+/// evaluation that called none is good for any reading.
+struct TimeWindow {
+    std::int64_t from = std::numeric_limits<std::int64_t>::min();
+    std::int64_t until = std::numeric_limits<std::int64_t>::max();
+
+    bool bounded() const { return *this != TimeWindow{}; }
+    bool holds(std::int64_t now) const { return from <= now && now < until; }
+    void narrow(std::int64_t start, std::int64_t end) {
+        from = std::max(from, start);
+        until = std::min(until, end);
+    }
+    bool operator==(const TimeWindow&) const = default;
+};
+
+/// One reading of a clock: as the clock gave it, which may be out of the
+/// range, and in milliseconds.
+struct ClockReading {
+    std::chrono::system_clock::time_point at;
+    std::int64_t ms;
+};
+
+/// A connection's time: the clock sqlpipe_now() reads there, the one
+/// reading a notify holds its queries to, and where a call notes what it
+/// answered. It is the connection's (sqlite3_set_clientdata), not a
+/// watch's: a Database's own watch and a QueryWatch made on its handle
+/// call one function.
+///
+/// Every member is read and written with the connection's mutex held
+/// (ConnectionLock; SQLite holds it for now_function), and a notify holds
+/// it from the pin to the last row. So a statement of another thread that
+/// calls sqlpipe_now() runs before the notify or after it, and never notes
+/// its step in the window of a subscription.
+///
+/// The clock is the application's code. It may set another clock on this
+/// connection while it is being read, so a reader holds the one it calls;
+/// and it may wait for a lock of the application's, so sqlpipe calls it
+/// with the mutex free (current_time). Only for a statement of the
+/// application's own is it called with the mutex held: SQLite holds it.
+struct ConnectionTime {
+    std::shared_ptr<const WallClock> clock;  ///< Null: the system's.
+    std::optional<ClockReading> pinned;      ///< The reading of the notify under way.
+    TimeWindow* recording = nullptr;         ///< The evaluation under way, if any.
+};
+
+/// The clocks this thread is in a call of, the innermost first.
+struct ClockCall {
+    const WallClock* clock;
+    const ClockCall* outer;
+};
+thread_local const ClockCall* clock_calls = nullptr;
+
+/// Read a clock. By value: the caller's hold on it lasts the call. A clock
+/// that asks its connection for the time (a notify does) would be called
+/// again, and again: it gets an error, and so does whoever called it.
+ClockReading read_clock(std::shared_ptr<const WallClock> clock) {
+    for (const auto* call = clock_calls; clock && call; call = call->outer) {
+        if (call->clock == clock.get()) {
+            throw Error(ErrorCode::InvalidState,
+                        "the clock of a connection (set_clock) asked for the time it gives");
+        }
+    }
+    const ClockCall call{clock.get(), clock_calls};
+    struct Entered {
+        explicit Entered(const ClockCall& call) { clock_calls = &call; }
+        ~Entered() { clock_calls = clock_calls->outer; }
+    } entered(call);
+    const auto now = clock ? (*clock)() : std::chrono::system_clock::now();
+    return {now, std::chrono::floor<std::chrono::milliseconds>(now).time_since_epoch().count()};
+}
+
+/// The time on a connection, for a caller that does not hold its mutex:
+/// the reading pinned there, if this thread is inside a notify, or else the
+/// clock's.
+ClockReading current_time(sqlite3* db, const ConnectionTime& time) {
+    std::shared_ptr<const WallClock> clock;
+    {
+        ConnectionLock lock(db);
+        if (time.pinned) return *time.pinned;
+        clock = time.clock;
+    }
+    return read_clock(std::move(clock));
+}
+
+/// One reading of the clock for as long as this lives: every query a
+/// notify evaluates sees the same time, and what is due is decided by
+/// that reading too. One made inside another keeps the outer reading.
+class PinnedTime {
+public:
+    PinnedTime(ConnectionTime& time, const ClockReading& now) : time_(time), outer_(time.pinned) {
+        if (!outer_) time.pinned = now;
+    }
+    ~PinnedTime() { time_.pinned = outer_; }
+    PinnedTime(const PinnedTime&) = delete;
+    PinnedTime& operator=(const PinnedTime&) = delete;
+
+private:
+    ConnectionTime& time_;
+    std::optional<ClockReading> outer_;
+};
+
+/// The sqlpipe_now() calls made while this lives narrow `into`.
+class RecordedTime {
+public:
+    RecordedTime(ConnectionTime* time, TimeWindow& into)
+        : time_(time), outer_(time ? time->recording : nullptr) {
+        if (time) time->recording = &into;
+    }
+    ~RecordedTime() {
+        if (time_) time_->recording = outer_;
+    }
+    RecordedTime(const RecordedTime&) = delete;
+    RecordedTime& operator=(const RecordedTime&) = delete;
+
+private:
+    ConnectionTime* time_;
+    TimeWindow* outer_;
+};
+
+using TimePtr = std::shared_ptr<ConnectionTime>;
+constexpr const char* kTimeData = "sqlpipe.time";
+void drop_time(void* held) { delete static_cast<TimePtr*>(held); }
+
+/// sqlpipe_now(step). An error, never NULL, for a step it cannot read or
+/// a clock out of range: NULL would make every comparison quietly false.
+void now_function(sqlite3_context* ctx, int, sqlite3_value** argv) noexcept {
+    try {
+        ConnectionTime& time = **static_cast<TimePtr*>(sqlite3_user_data(ctx));
+        std::optional<std::int64_t> step;
+        if (sqlite3_value_type(argv[0]) == SQLITE_TEXT) {
+            const auto* text = reinterpret_cast<const char*>(sqlite3_value_text(argv[0]));
+            if (text) {
+                step = parse_time_step(
+                    {text, static_cast<std::size_t>(sqlite3_value_bytes(argv[0]))});
+            }
+        }
+        if (!step) {
+            sqlite3_result_error(ctx, kTimeStepError, -1);
+            return;
+        }
+        auto good_from = [&](std::int64_t from, std::int64_t until) {
+            if (time.recording) time.recording->narrow(from, until);
+        };
+        // The answer for a clock out of range is an error, and it is good
+        // for as long as the clock stays there: noted like any other, it
+        // has the subscription evaluated again when the clock is back.
+        const std::int64_t now = (time.pinned ? *time.pinned : read_clock(time.clock)).ms;
+        if (now < kFirstTimeMs || now >= kEndTimeMs) {
+            constexpr auto kLimits = TimeWindow{};
+            if (now < kFirstTimeMs) good_from(kLimits.from, kFirstTimeMs);
+            else good_from(kEndTimeMs, kLimits.until);
+            sqlite3_result_error(ctx, "sqlpipe_now: the clock is outside " SQLPIPE_TIME_RANGE, -1);
+            return;
+        }
+        const std::int64_t start = step_start(now, *step);
+        const std::int64_t end = start + *step;
+        good_from(start, end);
+        if (start < kFirstTimeMs || end > kEndTimeMs) {
+            sqlite3_result_error(ctx, "sqlpipe_now: the step the clock is in is not wholly inside "
+                                 SQLPIPE_TIME_RANGE "; a shorter step is", -1);
+            return;
+        }
+        const auto text = time_text(start);
+        sqlite3_result_text(ctx, text.data(), static_cast<int>(text.size()), SQLITE_TRANSIENT);
+    } catch (const std::exception& e) {
+        sqlite3_result_error(ctx, (std::string("sqlpipe_now: ") + e.what()).c_str(), -1);
+    } catch (...) {
+        sqlite3_result_error(ctx, "sqlpipe_now: the clock failed", -1);
+    }
+}
+
+/// The connection's time, made with sqlpipe_now() registered on first use.
+/// The connection holds it and so does the function, each for itself, so
+/// neither is left pointing at what the other let go.
+///
+/// Every call that has to do with a connection's time comes through here,
+/// so this is where one with no connection is refused: a binding whose
+/// database is closed has a null handle, and SQLite would dereference it.
+TimePtr connection_time(sqlite3* db) {
+    if (!db) {
+        throw Error(ErrorCode::InvalidState,
+                    "the time of a connection: there is no database; it is closed or was never opened");
+    }
+    ConnectionLock lock(db);
+    if (auto* held = static_cast<TimePtr*>(sqlite3_get_clientdata(db, kTimeData))) return *held;
+    auto made = std::make_shared<ConnectionTime>();
+    // Harmless in a view or a trigger whoever wrote the schema, and not
+    // deterministic: SQLite then refuses it in an index, a generated
+    // column and a CHECK, where a time that moves has no place.
+    // On failure SQLite has already called drop_time on what it was given.
+    if (sqlite3_create_function_v2(db, kNowFunction, 1, SQLITE_UTF8 | SQLITE_INNOCUOUS,
+                                   new TimePtr(made), now_function, nullptr, nullptr,
+                                   drop_time) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError,
+                    std::string("registering ") + kNowFunction + ": " + sqlite3_errmsg(db));
+    }
+    if (sqlite3_set_clientdata(db, kTimeData, new TimePtr(made), drop_time) != SQLITE_OK) {
+        throw Error(ErrorCode::SqliteError,
+                    "out of memory attaching the time to the connection");
+    }
+    return made;
+}
+
+// ── SQLite's own clock, refused in a subscription ───────────────
+//
+// SQLite reads the clock in two ways: the keywords CURRENT_DATE,
+// CURRENT_TIME and CURRENT_TIMESTAMP, and a date function given no time at
+// all (date(), strftime('%s')) or one of a few words for it ('now',
+// 'subsec'). The second is decided by the value of an argument.
+//
+// One rule says which times a subscribed query may give a date function.
+// A time is accepted when it is
+//
+//   - fixed: a literal or a bound value, which is not one of the words, or
+//     a call of sqlpipe_now(); or
+//   - a column of a stored table, named directly.
+//
+// Every other time is refused, whatever it would come to. A word for now
+// can be written in a subquery, a CTE, a VALUES or a view and read through
+// a column of it, and it can be worked out ('n' || 'ow', char(), unhex(),
+// ->>), in more ways than a list of them would hold (reviews of 2026-12-25
+// and 2026-12-26: each list had left some out). What cannot be shown not to
+// be the clock is therefore not let through, and the query says it another
+// way: the date function goes where the column is read, inside the view or
+// the subquery, or the value is kept in a column.
+//
+// With times that are all fixed a call is a function of its arguments. A
+// column may hold the text 'now' in some row, so a query with one is not
+// refused but is evaluated at every notify, as before.
+//
+// Whose column a name is is worked out from the text as SQLite works it
+// out (ClockScan::stored_column). Where that cannot be done with
+// certainty, the time is refused.
+//
+// The lists below are SQLite's (date.c). tests/test_granular_time.cpp
+// reads the words and the functions out of the vendored source and holds
+// these to them, so one that SQLite adds fails there.
+//
+// The authorizer says which of these functions the query reaches, a
+// view's included, and the text of each view it reads is read as the
+// query's is. A function the authorizer names and no text shows is
+// refused, and so is every one of them when a text cannot be parsed: what
+// cannot be read cannot be shown not to read the clock.
+
+/// SQLite's date functions, and where each takes its time or times.
+struct ClockFunction {
+    std::string_view name;
+    int first;  ///< The argument that is the (first) time.
+    int count;  ///< How many times it takes.
+};
+inline constexpr ClockFunction kClockFunctions[] = {
+    {"date", 0, 1},      {"time", 0, 1},      {"datetime", 0, 1}, {"julianday", 0, 1},
+    {"unixepoch", 0, 1}, {"strftime", 1, 1},  {"timediff", 0, 2},
+};
+inline constexpr std::string_view kClockKeywords[] = {
+    "current_date", "current_time", "current_timestamp",
+};
+/// The times that mean the time now, in any case. The last two also ask
+/// for milliseconds; after a time, as a modifier, they ask for those alone.
+inline constexpr std::string_view kNowWords[] = {"now", "subsec", "subsecond"};
+
+/// The word for the time now that SQLite would read `text` as, or empty.
+/// SQLite reads a time up to its first zero byte.
+inline std::string_view now_word(std::string_view text) {
+    text = text.substr(0, text.find('\0'));
+    for (auto word : kNowWords) {
+        if (same_name(text, word)) return word;
+    }
+    return {};
+}
+/// The same of a value: a blob given for a time is read as text.
+inline std::string_view now_word(const Value& value) {
+    if (const auto* text = std::get_if<std::string>(&value)) return now_word(std::string_view(*text));
+    if (const auto* blob = std::get_if<std::vector<std::uint8_t>>(&value); blob && !blob->empty()) {
+        return now_word(std::string_view(reinterpret_cast<const char*>(blob->data()), blob->size()));
+    }
+    return {};
+}
+
+inline const ClockFunction* clock_function(std::string_view name) {
+    for (const auto& f : kClockFunctions) {
+        if (same_name(name, f.name)) return &f;
+    }
+    return nullptr;
+}
+inline bool clock_keyword(std::string_view name) {
+    return std::any_of(std::begin(kClockKeywords), std::end(kClockKeywords),
+                       [&](std::string_view keyword) { return same_name(name, keyword); });
+}
+
+/// What a query makes of SQLite's own clock.
+struct BuiltinClock {
+    /// Why the query may not be subscribed; empty when it may.
+    std::string refused;
+    /// Whether every time its date functions are given is fixed by the
+    /// text, so that they answer from their arguments alone.
+    bool times_fixed = true;
+};
+
+/// For a call whose time is neither fixed nor a stored column.
+std::string time_refusal(const std::string& call) {
+    return "a subscribed query may not read the clock, and nothing shows that the time in " +
+           call + " cannot be the word 'now'. A date function in a subscribed query takes its "
+           "time from a literal, a bound value, " + kNowFunction + "('<step>') as in " +
+           kNowFunction + "('1 minute'), or a column of a stored table, named directly. "
+           "For a column of a view, a subquery or a CTE, call the date function inside it, "
+           "on the table's own column; keep a time that is worked out in a column";
+}
+
+std::string clock_refusal(const std::string& through) {
+    return "a subscribed query may not read the clock through " + through +
+           ": nothing evaluates it again when time passes. Read the time with " +
+           kNowFunction + "('<step>'), as in " + kNowFunction +
+           "('1 minute'): it gives the time rounded down to that step, and the "
+           "query is evaluated again at each step";
+}
+
+/// The parameters of a statement: which each `?`, `?3` or `:name` in its
+/// text is. SQLite numbers them as it reads them, left to right.
+class ParameterPlaces {
+public:
+    ParameterPlaces() = default;
+    /// `ast` is `sql` parsed. The numbering here is held to SQLite's own
+    /// count and names; if they differ, no place is known.
+    ParameterPlaces(sqlite3* db, const std::string& sql, LpNode* ast) {
+        struct Found { LpVisitor v; std::map<unsigned, std::string_view> at; std::exception_ptr failure; };
+        Found found{};
+        found.v.user_data = &found;
+        found.v.enter = [](LpVisitor* v, LpNode* node) -> int {
+            if (node->kind != LP_EXPR_VARIABLE) return 0;
+            auto& into = *static_cast<Found*>(v->user_data);
+            try {
+                into.at.emplace(node->pos.offset, node->u.variable.name ? node->u.variable.name : "?");
+            } catch (...) {
+                into.failure = std::current_exception();
+                return 2;
+            }
+            return 0;
+        };
+        lp_ast_walk(ast, &found.v);
+        if (found.failure) std::rethrow_exception(found.failure);
+
+        std::map<std::string_view, int> named;
+        int last = 0;
+        for (const auto& [offset, name] : found.at) {
+            int number = 0;
+            if (name == "?") {
+                number = ++last;
+            } else if (name.front() == '?') {
+                std::from_chars(name.data() + 1, name.data() + name.size(), number);
+                last = std::max(last, number);
+            } else {
+                const auto [it, added] = named.try_emplace(name, last + 1);
+                if (added) ++last;
+                number = it->second;
+            }
+            number_at_[offset] = number;
+        }
+        auto stmt = prepare(db, sql.c_str());
+        bool agrees = last == sqlite3_bind_parameter_count(stmt.get());
+        for (const auto& [offset, name] : found.at) {
+            const char* theirs = sqlite3_bind_parameter_name(stmt.get(), number_at_[offset]);
+            agrees = agrees && (name == "?" || (theirs && name == theirs));
+        }
+        if (!agrees) number_at_.clear();
+    }
+
+    /// The number of the parameter at `offset`, from 1, or nullopt.
+    std::optional<std::size_t> number(unsigned offset) const {
+        const auto it = number_at_.find(offset);
+        if (it == number_at_.end() || it->second < 1) return std::nullopt;
+        return static_cast<std::size_t>(it->second);
+    }
+
+private:
+    std::map<unsigned, int> number_at_;
+};
+
+/// The databases of a connection by name: main, temp if it is open, and the
+/// attached ones in order.
+std::vector<std::string> databases_of(sqlite3* db) {
+    std::vector<std::string> names;
+    auto list = prepare(db, "PRAGMA database_list");
+    while (step_row(list.get())) {
+        const auto* name = sqlite3_column_text(list.get(), 1);
+        if (name) names.emplace_back(reinterpret_cast<const char*>(name));
+    }
+    return names;
+}
+
+/// A name as SQLite has it, from how it is written. The parser takes the
+/// quotes off a column's name and a table's, and leaves them on a
+/// function's, a CTE's and every alias: "datetime"(...), WITH `t` AS, AS 'x'.
+/// Those are compared through here and no other way.
+std::string bare_name(std::string_view written) {
+    if (written.size() < 2) return std::string(written);
+    const char open = written.front();
+    if (open != '"' && open != '`' && open != '[' && open != '\'') return std::string(written);
+    std::string name;
+    const auto inside = written.substr(1, written.size() - 2);
+    for (std::size_t i = 0; i < inside.size(); ++i) {
+        name += inside[i];
+        if (open != '[' && inside[i] == open) ++i;  // written twice for once
+    }
+    return name;
+}
+
+/// What the texts of a query and its views show of the date functions.
+class ClockScan {
+public:
+    NameSet called;          ///< The date functions the texts call.
+    bool times_fixed = true;
+    bool unparsed = false;   ///< A text that shows nothing.
+    std::string refused;     ///< Why the first call refused was, if any was.
+
+    explicit ClockScan(sqlite3* db) : db_(db), databases_(databases_of(db)) {
+        std::stable_partition(databases_.begin(), databases_.end(),
+                              [](const auto& name) { return same_name(name, "temp"); });
+    }
+
+    /// Read one statement: the query with what is bound to it, or the
+    /// CREATE VIEW of a view it reads, which is in `database`.
+    void read(const std::string& sql, const std::vector<Value>& params = {},
+              const std::string& database = {}) {
+        struct ArenaDeleter { void operator()(arena_t* a) const { arena_destroy(a); } };
+        std::unique_ptr<arena_t, ArenaDeleter> arena(arena_create(4096));
+        if (!arena) throw std::bad_alloc();
+        const char* err = nullptr;
+        LpNode* ast = lp_parse(sql.c_str(), arena.get(), &err);
+        if (!ast) {
+            unparsed = true;
+            return;
+        }
+        struct Found {
+            LpVisitor v;
+            std::vector<LpNode*> calls;
+            NameSet ctes;
+            std::exception_ptr failure;
+        } found{};
+        found.v.user_data = &found;
+        found.v.enter = [](LpVisitor* v, LpNode* node) -> int {
+            auto& into = *static_cast<Found*>(v->user_data);
+            // The walk is C: nothing thrown may cross it.
+            try {
+                if (node->kind == LP_EXPR_FUNCTION) into.calls.push_back(node);
+                if (node->kind == LP_CTE && node->u.cte.name) into.ctes.insert(bare_name(node->u.cte.name));
+            } catch (...) {
+                into.failure = std::current_exception();
+                return 2;
+            }
+            return 0;
+        };
+        lp_ast_walk(ast, &found.v);
+        if (found.failure) std::rethrow_exception(found.failure);
+
+        arena_ = arena.get();
+        params_ = &params;
+        database_ = database;
+        ctes_ = std::move(found.ctes);
+        places_ = {};
+        if (std::any_of(params.begin(), params.end(),
+                        [](const Value& value) { return !now_word(value).empty(); })) {
+            places_ = ParameterPlaces(db_, sql, ast);
+        }
+        for (LpNode* node : found.calls) call(node);
+    }
+
+private:
+    sqlite3* db_;
+    std::vector<std::string> databases_;  ///< In SQLite's lookup order.
+    arena_t* arena_ = nullptr;  ///< Of the statement being read, as are these:
+    const std::vector<Value>* params_ = nullptr;
+    std::string database_;      ///< Where its view is; empty for the query.
+    NameSet ctes_;              ///< The names its CTEs have.
+    ParameterPlaces places_;
+    /// The columns of the stored tables looked up, by database and name;
+    /// nullopt for what is not one (a view, a virtual table).
+    std::map<std::pair<std::string, std::string>, std::optional<NameSet>> looked_up_;
+
+    void refuse(std::string why) {
+        if (refused.empty()) refused = std::move(why);
+    }
+
+    void call(LpNode* node) {
+        const auto& fn = node->u.function;
+        if (!fn.name) return;
+        const std::string name = bare_name(fn.name);
+        if (fn.is_ctime_kw) return refuse(clock_refusal(name));
+        const ClockFunction* known = clock_function(name);
+        if (!known) return;
+        called.insert(name);
+        // `date(*)` is `date()`.
+        const bool star = fn.args.count == 1 && fn.args.items[0] &&
+                          fn.args.items[0]->kind == LP_EXPR_STAR;
+        if (star || fn.args.count <= known->first) {
+            return refuse(clock_refusal(name + "()"));  // no time given is the time now
+        }
+        for (int i = known->first; i < known->first + known->count && i < fn.args.count; ++i) {
+            const LpNode* time = fn.args.items[i];
+            if (time && is_fixed(time)) {
+                const auto word = word_of(time);
+                if (!word.empty()) refuse(clock_refusal(name + "('" + std::string(word) + "')"));
+            } else if (time && time->kind == LP_EXPR_COLUMN_REF && stored_column(time)) {
+                times_fixed = false;
+            } else {
+                const char* text = lp_ast_to_sql(node, arena_);
+                refuse(time_refusal(text ? text : name + "()"));
+            }
+        }
+    }
+
+    /// Whether an expression is a literal, a parameter (bound for the
+    /// subscription's life) or a call of sqlpipe_now(). TRUE and FALSE are
+    /// not here: SQLite takes them for a column that has the name.
+    static bool is_fixed(const LpNode* time) {
+        switch (time->kind) {
+        case LP_EXPR_LITERAL_STRING:
+        case LP_EXPR_LITERAL_BLOB:
+        case LP_EXPR_LITERAL_INT:
+        case LP_EXPR_LITERAL_FLOAT:
+        case LP_EXPR_LITERAL_NULL:
+        case LP_EXPR_VARIABLE:
+            return true;
+        case LP_EXPR_UNARY_OP: {
+            // A number with its sign.
+            const auto& unary = time->u.unary;
+            return (unary.op == LP_UOP_MINUS || unary.op == LP_UOP_PLUS) && unary.operand &&
+                   (unary.operand->kind == LP_EXPR_LITERAL_INT ||
+                    unary.operand->kind == LP_EXPR_LITERAL_FLOAT);
+        }
+        case LP_EXPR_FUNCTION:
+            return time->u.function.name &&
+                   same_name(bare_name(time->u.function.name), kNowFunction);
+        default:
+            return false;
+        }
+    }
+
+    /// The word for the time now that a fixed time is, or empty.
+    std::string_view word_of(const LpNode* time) const {
+        switch (time->kind) {
+        case LP_EXPR_LITERAL_STRING:
+            return time->u.literal.value ? now_word(std::string_view(time->u.literal.value))
+                                         : std::string_view{};
+        case LP_EXPR_LITERAL_BLOB:
+            return blob_word(time->u.literal.value ? time->u.literal.value : "");
+        case LP_EXPR_VARIABLE: {
+            if (const auto number = places_.number(time->pos.offset)) {
+                return *number <= params_->size() ? now_word((*params_)[*number - 1])
+                                                  : std::string_view{};
+            }
+            // Which it is is not known (or no value is a word at all).
+            for (const auto& value : *params_) {
+                if (const auto word = now_word(value); !word.empty()) return word;
+            }
+            return {};
+        }
+        default:
+            return {};
+        }
+    }
+
+    /// The word x'6e6f77' is.
+    static std::string_view blob_word(std::string_view text) noexcept {
+        auto digit = [](char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return 0;
+        };
+        char bytes[16];  // longer than every word
+        std::size_t n = 0;
+        const auto open = text.find('\'');
+        if (open == std::string_view::npos) return {};
+        for (auto i = open + 1; i + 1 < text.size() && text[i] != '\''; i += 2) {
+            if (n == sizeof bytes) break;
+            bytes[n++] = static_cast<char>(digit(text[i]) * 16 + digit(text[i + 1]));
+        }
+        return now_word(std::string_view(bytes, n));
+    }
+
+    /// What a FROM clause offers names from.
+    struct Sources {
+        /// `table` is null for what is not a table by its text: a subquery,
+        /// a call of a table-valued function. `name` is empty where there is
+        /// none to call it by.
+        struct Source { std::string name; const LpNode* table; };
+        std::vector<Source> all;
+        /// Whether a name in it is one source's alone. USING and NATURAL
+        /// make one column of two, and a join in parentheses is a query of
+        /// its own.
+        bool plain = true;
+        bool known = true;  ///< Whether every part of it was understood.
+    };
+
+    struct ResolvedTable {
+        std::string_view database;  ///< Empty if the source could not be resolved.
+        const NameSet* columns = nullptr;  ///< Only a stored table has these.
+    };
+
+    static void add_sources(const LpNode* from, Sources& into) {
+        if (!from) return;
+        switch (from->kind) {
+        case LP_FROM_TABLE: {
+            const auto& t = from->u.from_table;
+            into.all.push_back({t.alias ? bare_name(t.alias) : t.name ? t.name : "",
+                                t.func_args.count ? nullptr : from});
+            return;
+        }
+        case LP_FROM_SUBQUERY: {
+            const auto& sub = from->u.from_subquery;
+            into.all.push_back({sub.alias ? bare_name(sub.alias) : "", nullptr});
+            if (!is_query(sub.select)) {
+                // A join in parentheses, whose tables keep their names.
+                into.plain = false;
+                add_sources(sub.select, into);
+            }
+            return;
+        }
+        case LP_JOIN_CLAUSE: {
+            const auto& join = from->u.join;
+            if (join.using_columns.count || (join.join_type & LP_JOIN_NATURAL) ||
+                (join.right && join.right->kind == LP_JOIN_CLAUSE)) {
+                into.plain = false;
+            }
+            add_sources(join.left, into);
+            add_sources(join.right, into);
+            return;
+        }
+        default:
+            into.known = false;
+        }
+    }
+
+    static bool is_query(const LpNode* node) {
+        return node && (node->kind == LP_STMT_SELECT || node->kind == LP_COMPOUND_SELECT ||
+                        node->kind == LP_VALUES_ROW);
+    }
+
+    static bool has_alias(const LpNode* select, std::string_view name) {
+        const auto& results = select->u.select.result_columns;
+        for (int i = 0; i < results.count; ++i) {
+            const LpNode* rc = results.items[i];
+            if (rc && rc->kind == LP_RESULT_COLUMN && rc->u.result_column.alias &&
+                same_name(bare_name(rc->u.result_column.alias), name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether a name is certain to be a column of a stored table. SQLite
+    /// looks for it in the FROM of the query it is written in, then among
+    /// the names that query gives its results, then in the same way in each
+    /// query around that one. A query in a FROM does not see what is beside
+    /// it there. A CTE is put where it is used, so what is around it is not
+    /// known from where it is written.
+    bool stored_column(const LpNode* ref) {
+        const auto& name = ref->u.column_ref;
+        if (!name.column) return false;
+        const auto database = name.schema ? database_name(name.schema) : std::string_view{};
+        bool beside = false;  // on the way out of a FROM's own query
+        for (const LpNode *child = ref, *at = ref->parent; at; child = at, at = at->parent) {
+            switch (at->kind) {
+            case LP_CTE:
+                return false;
+            case LP_FROM_SUBQUERY:
+                if (!is_query(child)) return false;
+                beside = true;
+                continue;
+            case LP_JOIN_CLAUSE:
+                // Out of a join in parentheses, by its ON.
+                if (child->kind == LP_JOIN_CLAUSE && child == at->u.join.right) return false;
+                continue;
+            case LP_STMT_SELECT:
+                break;
+            default:
+                continue;
+            }
+            if (std::exchange(beside, false)) continue;
+
+            Sources sources;
+            add_sources(at->u.select.from, sources);
+            if (!sources.known) return false;
+            bool stored = false, other = false;
+            for (const auto& source : sources.all) {
+                if (name.table && !same_name(source.name, name.table)) continue;
+                const auto table = source.table ? resolve_table(source.table) : ResolvedTable{};
+                // SQLite checks the database before the exposed name, even
+                // when that name is an alias. Keep looking outward if this
+                // scope has only same-named tables from other databases.
+                if (!database.empty() && !table.database.empty() &&
+                    !same_name(table.database, database)) continue;
+                if (!table.columns) other = true;
+                else if (table.columns->contains(name.column)) stored = true;
+            }
+            // Where a table has the column and so has something beside it,
+            // SQLite says the name is ambiguous, unless a join merged them.
+            if (stored) return !other || sources.plain;
+            if (other) return false;
+            if (!name.table && has_alias(at, name.column)) return false;
+        }
+        return false;
+    }
+
+    std::string_view database_name(std::string_view name) const {
+        for (const auto& database : databases_) {
+            if (same_name(database, name)) return database;
+        }
+        // SQLite still accepts "main" as a fallback for a renamed main DB.
+        return same_name(name, "main") ? sqlite3_db_name(db_, 0) : name;
+    }
+
+    /// The object a FROM names, with columns only for a stored table. Found
+    /// as SQLite finds it: the temporary database first, then main, then the
+    /// attached ones in order. A persistent view reads its own database.
+    ResolvedTable resolve_table(const LpNode* from) {
+        const auto& t = from->u.from_table;
+        if (!t.name) return {};
+        std::vector<std::string> places;
+        if (t.schema) {
+            places.emplace_back(database_name(t.schema));
+        } else if (ctes_.contains(t.name)) {
+            return {};
+        } else if (!database_.empty() && !same_name(database_, "temp")) {
+            places = {database_};
+        } else {
+            places = databases_;
+        }
+        for (const auto& place : places) {
+            const auto [it, added] = looked_up_.try_emplace({place, t.name});
+            if (added) {
+                // schema, name, type, ncol, wr, strict.
+                const std::string table = t.name;
+                std::string type;
+                auto listed = catalogue(db_, "table_list", &table, place);
+                while (step_row(listed.get())) {
+                    if (const auto* text = sqlite3_column_text(listed.get(), 2)) {
+                        type = reinterpret_cast<const char*>(text);
+                    }
+                }
+                if (type.empty()) {
+                    looked_up_.erase(it);
+                    continue;  // not in this database
+                }
+                if (type == "table" || type == "shadow") {
+                    it->second.emplace();
+                    for (const auto& column : table_columns(db_, table, place)) {
+                        it->second->insert(column.name);
+                    }
+                }
+            }
+            return {it->first.first, it->second ? &*it->second : nullptr};
+        }
+        return {};
+    }
+};
+
+/// The CREATE VIEW text of each view the query reads, and the database it
+/// is in, of all the connection has (the authorizer names a view it reads
+/// through as it names a table).
+struct ViewText {
+    std::string database;
+    std::string sql;
+};
+std::vector<ViewText> views_read(sqlite3* db, const QueryReads& reads) {
+    const NameSet read(reads.tables.begin(), reads.tables.end());
+    std::vector<ViewText> texts;
+    for (const auto& database : databases_of(db)) {
+        auto views = prepare(db, ("SELECT name, sql FROM " + quote_ident(database) +
+                                  ".sqlite_master WHERE type = 'view'").c_str());
+        while (step_row(views.get())) {
+            const auto* name = sqlite3_column_text(views.get(), 0);
+            const auto* sql = sqlite3_column_text(views.get(), 1);
+            if (name && sql && read.contains(reinterpret_cast<const char*>(name))) {
+                texts.push_back({database, reinterpret_cast<const char*>(sql)});
+            }
+        }
+    }
+    return texts;
+}
+
+BuiltinClock builtin_clock(sqlite3* db, const std::string& sql, const QueryReads& reads,
+                           const std::vector<Value>& params) {
+    BuiltinClock result;
+    const bool reached = std::any_of(
+        reads.functions.begin(), reads.functions.end(),
+        [](const std::string& name) { return clock_keyword(name) || clock_function(name); });
+    if (!reached) return result;
+
+    ClockScan scan(db);
+    scan.read(sql, params);
+    for (const auto& view : views_read(db, reads)) scan.read(view.sql, {}, view.database);
+
+    result.refused = scan.refused;
+    if (result.refused.empty()) {
+        for (const auto& name : reads.functions) {
+            if (clock_keyword(name)) {
+                result.refused = clock_refusal(name);
+            } else if (clock_function(name) && (scan.unparsed || !scan.called.contains(name))) {
+                result.refused = clock_refusal(
+                    name + "(), called where its arguments cannot be read (a name in [brackets] "
+                    "is one cause: write it in double quotes)");
+            } else {
+                continue;
+            }
+            break;
+        }
+    }
+    result.times_fixed = scan.times_fixed;
+    return result;
 }
 
 // ── The queries narrowing is applied to ─────────────────────────
@@ -14840,6 +15787,10 @@ struct QueryWatch::Impl {
 #endif
 #endif
     detail::SchemaMap schema;
+    // The connection's time (sqlpipe_now); none on the Postgres engine.
+    // It is the connection's state, not this watch's: a notify sets and
+    // clears a reading and a recorder there, and leaves it as it found it.
+    detail::TimePtr time;
 
     struct Subscription {
         SubscriptionId               id;
@@ -14871,6 +15822,11 @@ struct QueryWatch::Impl {
         // database with nothing to show for it, so such a query is
         // analysed and prepared again at every notify.
         bool                         elsewhere = false;
+        // The readings of the clock its last evaluation's sqlpipe_now()
+        // calls stand for; none if it made no such call. It is due when
+        // the clock is outside them, on either side: a clock set back
+        // has left the step as surely as one that ran on.
+        std::optional<detail::TimeWindow> time;
     };
 
     /// A query analysed and prepared against the schema as it is now.
@@ -15118,7 +16074,7 @@ struct QueryWatch::Impl {
                      const std::vector<Value>& params,
                      const std::vector<std::string>& key_names) const {
         Analysed a;
-        a.tables = analyze_query(schema, sql, a.ra, a.predicates, a.columns_read,
+        a.tables = analyze_query(schema, sql, params, a.ra, a.predicates, a.columns_read,
                                  a.elsewhere, a.unbounded);
         if (!params.empty() ||
             !detail::comparisons_are_necessary(sql, a.ra.get())) {
@@ -15192,6 +16148,10 @@ struct QueryWatch::Impl {
         std::vector<Told> told;
         std::vector<QueryResult> results;
         std::vector<QueryFailure> failures;
+        /// What each subscription evaluated asked of the clock, whether
+        /// or not its answer changed, and for one that failed, what it
+        /// asked before it did.
+        std::vector<std::pair<SubscriptionId, detail::TimeWindow>> windows;
     };
 
     /// Analyse and prepare every subscription again, all or none, into
@@ -15283,6 +16243,7 @@ struct QueryWatch::Impl {
     /// Returns table dependencies and extracts predicates.
     std::set<std::string> analyze_query(const detail::SchemaMap& schema,
                                         const std::string& sql,
+                                        const std::vector<Value>& params,
                                         detail::RAPtr& ra_out,
                                         std::vector<detail::ResolvedPredicate>& preds_out,
                                         detail::NameMap<detail::NameSet>& columns_out,
@@ -15305,11 +16266,15 @@ struct QueryWatch::Impl {
         if (reads.rc != SQLITE_OK) {
             throw Error(ErrorCode::QueryFailed, "subscription query: " + reads.error);
         }
+        // SQLite's own clock is refused here, where the query is
+        // subscribed, and again if a schema change puts it in a view.
+        const auto clock = detail::builtin_clock(db, sql, reads, params);
+        if (!clock.refused.empty()) throw Error(ErrorCode::QueryFailed, clock.refused);
         tables.insert(reads.tables.begin(), reads.tables.end());
         elsewhere_out = reads.other_database ||
             std::any_of(reads.unplaced.begin(), reads.unplaced.end(),
                         [&](const auto& table) { return schema.shadowed.contains(table); });
-        if (!detail::functions_are_pure(db, reads)) {
+        if (!detail::functions_are_pure(db, reads, clock.times_fixed)) {
             // Evaluate on every notification while healthy. Retain the
             // known dependencies to tell when a failed query is invalidated.
             unbounded = true;
@@ -15431,7 +16396,9 @@ struct QueryWatch::Impl {
         return {std::move(result), h};
     }
 
-    enum class Invalidation { Tables, All, Registration };
+    /// What a notify is for. Time: the clock alone (tick), so only what
+    /// the clock made due is evaluated, with what is already owed.
+    enum class Invalidation { Tables, All, Registration, Time };
 
     /// A notify, whole or not at all: see "A notify happens whole or not
     /// at all" above.
@@ -15440,11 +16407,23 @@ struct QueryWatch::Impl {
             const Changeset* changeset = nullptr,
             Invalidation invalidation = Invalidation::Tables,
             std::vector<SubscriptionNotificationFailure>* notifications = nullptr) {
+        // One reading of the clock for the whole notify: what is due and
+        // what every query sees of the time are of one moment. It is taken
+        // before the connection is held (ConnectionTime), and a clock that
+        // fails has failed the notify before it began.
+        std::optional<detail::ClockReading> reading;
+        if (time) reading = detail::current_time(db, *time);
+        // The whole of it is one step to any other thread on the
+        // connection: no statement of theirs runs between two rows and
+        // notes a time of its own as this one's (ConnectionTime).
+        detail::ConnectionLock lock(db);
         const bool versioned = db && !sqlite_is_not_the_engine() && !subscriptions.empty();
         const bool acquire = versioned && sqlite3_get_autocommit(db) != 0;
         const auto start = transition(Event::evaluate, {.acquire = acquire});
         Staged staged;
         ReadSnapshot snapshot;
+        std::optional<detail::PinnedTime> now;
+        if (reading) now.emplace(*time, *reading);
         try {
             // At most one diagnostic per subscription per reading. Reserve
             // before evaluation so callback exceptions can be recorded
@@ -15508,7 +16487,10 @@ struct QueryWatch::Impl {
                 }
             }
             const auto owed = owed_now(affected, staged.reanalysed ? nullptr : changeset,
-                                       invalidation, staged.schema_changed, staged.reanalysed);
+                                       invalidation, staged.schema_changed, staged.reanalysed,
+                                       time && time->pinned
+                                           ? std::optional(time->pinned->ms)
+                                           : std::nullopt);
             for (auto id : owed) {
                 auto it = subscriptions.find(id);
                 if (it == subscriptions.end()) continue;
@@ -15518,7 +16500,9 @@ struct QueryWatch::Impl {
 
                 QueryResult result;
                 std::uint64_t hash;
+                detail::TimeWindow window;
                 try {
+                    detail::RecordedTime recorded(time.get(), window);
                     auto evaluated = evaluate_query(
                         sub, fresh ? fresh->stmt.get() : sub.stmt.get(),
                         fresh ? fresh->columns : sub.columns);
@@ -15532,8 +16516,10 @@ struct QueryWatch::Impl {
                     if (step.cmd_count == 0 ||
                         step.cmds.front().kind != Command::record_query_failure) throw;
                     staged.failures.push_back({id, e.what(), std::current_exception()});
+                    staged.windows.emplace_back(id, window);
                     continue;
                 }
+                staged.windows.emplace_back(id, window);
                 if (hash == sub.result_hash) continue;
                 Staged::Told told{id, hash, result.columns, std::nullopt};
                 if (sub.deltas) {
@@ -15597,6 +16583,11 @@ struct QueryWatch::Impl {
             analysed_under = std::move(staged.generation);
             unsettled = staged.unsettled;
         }
+        for (const auto& [id, window] : staged.windows) {
+            if (auto it = subscriptions.find(id); it != subscriptions.end()) {
+                it->second.time = window.bounded() ? std::optional(window) : std::nullopt;
+            }
+        }
         for (const auto& failure : staged.failures) {
             auto& sub = subscriptions.find(failure.id)->second;
             sub.result_hash.reset();
@@ -15611,7 +16602,8 @@ struct QueryWatch::Impl {
     /// and those it invalidates.
     std::set<SubscriptionId> owed_now(const std::set<std::string>& affected,
                                       const Changeset* changeset, Invalidation invalidation,
-                                      bool schema_changed, bool reanalysed) const {
+                                      bool schema_changed, bool reanalysed,
+                                      std::optional<std::int64_t> now) const {
         if (invalidation == Invalidation::All || schema_changed || lifecycle.owe_all) {
             std::set<SubscriptionId> owed;
             for (const auto& [id, _] : subscriptions) owed.insert(id);
@@ -15623,6 +16615,12 @@ struct QueryWatch::Impl {
         // notify. Failed queries retry on a known dependency change,
         // bypassing predicate narrowing until they have recovered.
         for (const auto& [id, sub] : subscriptions) {
+            // The clock has left the step this one's answer was given in.
+            // Nothing else about the clock makes a subscription due.
+            if (now && sub.time && !sub.time->holds(*now)) owed.insert(id);
+            // A tick says no table changed: a query that runs at every
+            // notify for want of knowing its tables does not run for it.
+            if (invalidation == Invalidation::Time && !reanalysed) continue;
             if (sub.failed) {
                 if (std::any_of(sub.tables.begin(), sub.tables.end(), [&](const auto& table) {
                         if (!db) return affected.contains(table);
@@ -15634,7 +16632,7 @@ struct QueryWatch::Impl {
                 owed.insert(id);
             }
         }
-        if (reanalysed) return owed;
+        if (reanalysed || invalidation == Invalidation::Time) return owed;
         if (changeset && !changeset->empty() && !prog_index.empty()) {
             // VM evaluation: iterate changeset once, run compiled
             // programs for each subscription.
@@ -15666,6 +16664,7 @@ struct QueryWatch::Impl {
 QueryWatch::QueryWatch(sqlite3* db)
     : impl_(std::make_unique<Impl>()) {
     impl_->db = db;
+    if (db) impl_->time = detail::connection_time(db);
 }
 
 #ifndef EMSCRIPTEN
@@ -15847,6 +16846,9 @@ SubscriptionId QueryWatch::register_query(const std::string& sql,
     }
 #endif
 #endif
+    // The analysis listens to what SQLite is asked for on the connection:
+    // another thread's statement must not be heard as this query's.
+    detail::ConnectionLock lock(impl_->db);
     auto generation = impl_->schema_cookie();
     auto schema = detail::build_schema_map(impl_->db);
     auto analysed = impl_->analyse(schema, sql, params, options.key);
@@ -15909,6 +16911,10 @@ std::vector<QueryResult> QueryWatch::notify(
     return impl_->evaluate_invalidated(affected_tables, &changeset_data);
 }
 
+std::vector<QueryResult> QueryWatch::tick() {
+    return impl_->evaluate_invalidated({}, nullptr, Impl::Invalidation::Time);
+}
+
 std::span<const QueryFailure> QueryWatch::failures() const noexcept {
     return impl_->failures;
 }
@@ -15919,6 +16925,45 @@ bool QueryWatch::empty() const noexcept {
 
 std::size_t QueryWatch::subscription_count() const {
     return impl_->subscriptions.size();
+}
+
+std::optional<std::chrono::system_clock::time_point> QueryWatch::next_time_boundary() const {
+    if (!impl_->time) return std::nullopt;
+    const auto now = detail::current_time(impl_->db, *impl_->time);
+    std::optional<std::int64_t> next;
+    for (const auto& [id, sub] : impl_->subscriptions) {
+        if (!sub.time) continue;
+        // Already outside its step, on either side: due now.
+        if (!sub.time->holds(now.ms)) return now.at;
+        // Past the range no clock arrives that this could be asked of.
+        if (sub.time->until > kEndTimeMs) continue;
+        if (!next || sub.time->until < *next) next = sub.time->until;
+    }
+    if (!next) return std::nullopt;
+    return detail::time_point_of(*next);
+}
+
+void set_clock(sqlite3* db, WallClock clock) {
+    const auto time = detail::connection_time(db);
+    auto held = clock ? std::make_shared<const WallClock>(std::move(clock)) : nullptr;
+    detail::ConnectionLock lock(db);
+    // The old clock goes when `held` does, after the lock, or when a call
+    // of it that is under way is over.
+    time->clock.swap(held);
+}
+
+void set_time(sqlite3* db, std::int64_t unix_ms) {
+    if (unix_ms < kFirstTimeMs || unix_ms >= kEndTimeMs) {
+        throw Error(ErrorCode::InvalidState,
+                    "set_time: " + std::to_string(unix_ms) +
+                    " ms since 1970 is outside " SQLPIPE_TIME_RANGE);
+    }
+    set_clock(db, [at = detail::time_point_of(unix_ms)] { return at; });
+}
+
+std::chrono::system_clock::time_point clock_now(sqlite3* db) {
+    const auto time = detail::connection_time(db);
+    return detail::current_time(db, *time).at;
 }
 
 
@@ -17296,6 +18341,14 @@ void Database::notify(const std::set<std::string>& affected_tables) {
 
 void Database::notify() {
     impl_->notify({}, Impl::Invalidation::All);
+}
+
+std::optional<std::chrono::system_clock::time_point> Database::next_time_boundary() const {
+    return impl_->watch.next_time_boundary();
+}
+
+void Database::tick() {
+    impl_->notify({}, Impl::Invalidation::Time);
 }
 
 namespace {

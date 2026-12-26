@@ -591,6 +591,34 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   between messages is read in silently first. There is no per-channel
   subscribe (removed in v0.42.0). A replica's scope comes from
   `Replica::set_scope_queries`, not from subscriptions.
+- **Time in a subscribed query**: `sqlpipe_now('<step>')`
+  (`detail::now_function`, registered per connection by
+  `detail::connection_time`) returns the time floored to a UTC step and
+  narrows the `detail::TimeWindow` of the evaluation under way
+  (`detail::RecordedTime`); the window is published with the result. A
+  subscription is due when the reading pinned for a notify
+  (`detail::PinnedTime`) is outside its window, on either side.
+  `next_time_boundary()` is the least `until`; `tick()` is
+  `Invalidation::Time`, which evaluates what is due or owed and not the
+  queries that run at every notify. The dependency is recorded by the call,
+  not read from the SQL, so views, CTEs and computed steps need no parser.
+  The refusal is the static half: `detail::builtin_clock` refuses a query
+  that reads SQLite's clock (`kClockFunctions`, `kClockKeywords`,
+  `kNowWords`; a test holds these lists to the vendored SQLite's source), in
+  its own text, a view's or a bound value, each parameter by its own number
+  (`ParameterPlaces`), at subscribe and at each re-analysis, and reports
+  whether every time value is fixed (then the date functions count as
+  pure). Limits and units are the constants above `parse_time_step`
+  (`kMinTimeStepMs`, `kMaxTimeStepMs`, `kTimeUnits`). Every time given out
+  is in one range, `kFirstTimeMs` to `kEndTimeMs` (the years 1678 to 2261,
+  what a `time_point` of nanoseconds holds), checked in `now_function` and
+  `set_time` and nowhere else. `detail::ConnectionTime` is read and written
+  under the connection's mutex, which a notify or tick holds throughout. The
+  clock is `sqlpipe::set_clock`; tests never sleep. A new time call goes in
+  every binding, with a step for it in
+  `go/sqlpipe/testdata/granular-time.json`, which all of them run. The C API's subscribe keeps
+  what its initial evaluation produced for other subscriptions and hands
+  it to the next notify (`sqlpipe_query_watch::carry`).
 - **Prediction**: Replica-only SAVEPOINT sandbox
   (`begin_prediction` / `commit_prediction` / `end_prediction`).
   Not on Wasm.
@@ -701,6 +729,7 @@ Add new tests to the file matching the component:
 - `test_fourth_review.cpp` — faults the fourth review found (Astra, 2026-12-15), each from the reviewer's reproduction: `USING`/`NATURAL`, empty-named columns, tables read out of sight (`IN t`, views), repeated scans and compounds, keys that are not the first column, literals that are not finite, live schema changes under subscriptions and derived scopes, a table an older master hides, an unregistered collation; and which queries are recognised, by counting runs
 - `test_fifth_review.cpp` — faults the fifth review found (Astra, 2026-12-15), each from the reviewer's reproduction: answers that follow an index (aggregates, `GROUP BY`, `DISTINCT`, ties, `INDEXED BY`), functions that read or answer by themselves, a temporary or attached object with a table's name, what a failed notify still owes, one schema per delivery with a second connection writing, an attached database's schema, an alias with a column's name; and the narrowed shape itself with its nearest neighbours, by counting runs
 - `test_sixth_review.cpp` — reproductions from the sixth and seventh confirming reviews and the notification fault oracle. It replays the measured operation from a fresh fixture at each VM step, SQL function call, file-lock site, and C++ and SQLite allocation. It also measures and faults cleanup paths and an empty-table-set retry after a failed evaluation.
+- `test_granular_time.cpp` — time in a subscribed query (🎯T166), on a clock the test moves by hand: `sqlpipe_now('<step>')` rounds to UTC steps and refuses a bad step; a subscription runs when the clock leaves its step and not between, however often it is notified; one nearest boundary serves every step; the lists of clock words and functions held to `vendor/src/sqlite3.c`; the range; the clock called with the connection's mutex free, and set again from inside itself; no database; the scenario shared with the bindings; `tick()` runs only what the clock made due; a clock set back; one reading per notify; SQLite's own clock refused at subscribe by name, through views, CTEs, a bound `'now'`, a function name in quotes, and a view changed later; the one rule for a date function's time (fixed, or a stored table's column named directly), against names that a subquery, CTE, alias, view or join borrows from a table.
 - `test_sqlite_semantics.cpp` — the differential oracle for `detail::Narrowing` and `detail::AccountedShape`: random schemas (collations, affinities, generated columns, mixed-case and reserved-looking names, keys away from the first column, a view, now and then a temporary index with a table's name), queries of 30 shapes (joins by `ON`, `USING`, `NATURAL` and `LEFT`, `IN t`, repeated scans, compounds, views, subqueries, CTEs, `LIMIT` with and without a total order, aggregates, `DISTINCT` and `GROUP BY`, orders with ties, an application's function that reads a table, an alias with the key's name), writes and live DDL; a subscriber is told at every step SQLite's answer changes (column names, rows as a multiset, order where the query has `ORDER BY`), and a replica scoped by a query answers it as the master does, by the same comparison. `SQLPIPE_SEMANTIC_SEEDS` sets how many (default 400)
 - `upgrade/peer.cpp` with `scripts/check-upgrade.py` — one master or replica as a process, built against v0.39.0 and against the tree and joined by pipes in all four pairings under `Adopt` and `Refuse`: no pairing loses a table's rows
 - `test_session_ratchet.cpp` — characterisation ratchet: each replica, master and peer session transition's state, error and seq (🎯T100)

@@ -655,6 +655,55 @@ a result that changed nothing is empty. Go and Swift detect the changed
 tables themselves; TypeScript is given them, from `result.changes`. There
 is no `Replica.Subscribe` or `Peer.Subscribe`, and `HandleResult` carries
 no subscription results.
+
+### Time in a subscribed query
+
+A subscribed query reads the time through `sqlpipe_now('<step>')`, never
+through SQLite's clock. Subscribing `datetime('now')`,
+`unixepoch('subsec')`, `unixepoch()`, `julianday()`, `strftime` without a time, or `CURRENT_TIMESTAMP` /
+`CURRENT_DATE` / `CURRENT_TIME` (directly or through a view) fails with
+`QueryFailed` and a message that names `sqlpipe_now`: nothing would
+evaluate such a query again when time passes.
+
+```sql
+-- rows still held, checked once a minute (hold.until is Unix ms)
+SELECT id FROM hold WHERE until > unixepoch(sqlpipe_now('1 minute')) * 1000;
+-- the last seven UTC days
+SELECT * FROM visit WHERE at >= datetime(sqlpipe_now('1 day'), '-7 days');
+```
+
+- It returns `'YYYY-MM-DD HH:MM:SS'` in UTC, floored to a multiple of the
+  step counted from 1970-01-01. Steps: a whole number of `seconds`,
+  `minutes`, `hours` or `days`; the smallest is `'1 second'`. A bad step is
+  an SQL error.
+- The subscription is evaluated again when the clock leaves the step its
+  answer was given in, and at no other time because of the clock. The
+  subscriber is told only if the answer changed.
+- sqlpipe has no timer. Ask the watch for `next_time_boundary()` (Go
+  `NextTimeBoundary()`, Swift and TypeScript `nextTimeBoundary()`), arm one
+  timer for it, and at that time call `tick()` (Go `Tick()`), which runs
+  only what the clock made due. Ask again after every subscribe, notify and
+  tick. One timer serves every subscription, whatever their steps.
+- A watch or Database serves one thread at a time. Never call `tick()` from
+  a timer's own thread beside `notify`, `exec` or `subscribe`: post it to
+  their thread or take their lock.
+- The clock works for the years 1678 to 2261; outside them the function is
+  an SQL error.
+- Choose the coarsest step the screen or rule needs. For a local day use
+  `date(sqlpipe_now('15 minutes'), 'localtime')`.
+- In a test, move the clock by hand: `sqlpipe::set_time(db, unix_ms)` or
+  `set_clock(db, clock)`, C `sqlpipe_set_time(db, unix_ms)`, Go
+  `Database.SetTime(t)`, Swift `QueryWatch.setTime(date)`, TypeScript
+  `Database.setTime(date)`. Never sleep.
+- The time given to `date`, `time`, `datetime`, `julianday`, `unixepoch`,
+  `strftime` or `timediff` in a subscribed query must be a literal or bound
+  value (not `'now'`), `sqlpipe_now()`, or a column of a stored table named
+  directly (`datetime(due)`, evaluated at every notify). Anything else is
+  refused: a column of a view, subquery, CTE or `json_each`, and any
+  expression. So write `max(datetime(due))`, not `datetime(max(due))`; call
+  the function inside the view or CTE; and for Unix ms use a generated
+  column, `due_s AS (due_ms / 1000)`, then `datetime(due_s, 'unixepoch')`.
+- Not available on the Postgres engine.
 Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
 Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
