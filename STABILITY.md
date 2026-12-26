@@ -29,7 +29,7 @@ API surface complexity:
 The clock starts from the last breaking change to the interaction surface.
 
 Current surface: over 100 items → 4 months. Last breaking change: a
-subscribed query may not read SQLite's clock, in the release after v0.46.0
+subscribed query may not read SQLite's clock, in v0.47.0
 (2026-12-26), which starts the settling period again. The one before it was
 the removal of per-channel subscriptions in v0.42.0 (2026-12-21). What an
 existing caller has to change (since v0.38.0):
@@ -455,15 +455,15 @@ Eligible: 2027-04-21.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.46.0. Items annotated with stability assessments.
+Snapshot as of v0.47.0. Items annotated with stability assessments.
 
 ### Version macros
 
 | Macro | Value | Stability |
 |---|---|---|
-| `SQLPIPE_VERSION` | `"0.46.0"` | **Stable** |
+| `SQLPIPE_VERSION` | `"0.47.0"` | **Stable** |
 | `SQLPIPE_VERSION_MAJOR` | `0` | **Stable** |
-| `SQLPIPE_VERSION_MINOR` | `46` | **Stable** |
+| `SQLPIPE_VERSION_MINOR` | `47` | **Stable** |
 | `SQLPIPE_VERSION_PATCH` | `0` | **Stable** |
 | `SQLDEEP_VERSION` | `"0.23.0"` | **Stable** (bundled) |
 | `SQLIFT_VERSION` | `"0.21.0"` | **Stable** (bundled) |
