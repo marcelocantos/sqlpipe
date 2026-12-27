@@ -6,15 +6,21 @@ import textwrap
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
+catalogue = "docs/agent-tests.md"
 docs = ("AGENTS.md", "CLAUDE.md", "README.md", "STABILITY.md",
-        "dist/sqlpipe-agents-guide.md", "docs/convergence-report.md")
+        "dist/sqlpipe-agents-guide.md", "docs/convergence-report.md",
+        "docs/agent-build.md", "docs/agent-machines.md", "docs/agent-replication.md",
+        "docs/agent-subscriptions.md", catalogue)
+instructions = (root / "AGENTS.md").read_text()
 for name in docs:
+    if name.startswith("docs/agent-") and f"]({name})" not in instructions:
+        raise SystemExit(f"AGENTS.md: missing link to {name}")
     for number, line in enumerate((root / name).read_text().splitlines(), 1):
         if re.search(r"spdlog", line, re.I):
             raise SystemExit(f"{name}:{number}: obsolete logger reference")
         if re.search(r"\b\d+\s+(?:(?:test\s+)?cases|assertions)\b", line, re.I):
             raise SystemExit(f"{name}:{number}: frozen test count; run cv test")
-listed = set(re.findall(r"`(test_[A-Za-z0-9_]+\.cpp)`", (root / "AGENTS.md").read_text()))
+listed = set(re.findall(r"`(test_[A-Za-z0-9_]+\.cpp)`", (root / catalogue).read_text()))
 actual = {p.name for p in (root / "tests").glob("test_*.cpp")}
 if listed != actual:
     raise SystemExit(f"Test catalogue drift: missing={sorted(actual-listed)}, "
