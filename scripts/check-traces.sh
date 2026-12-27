@@ -137,8 +137,8 @@ reject_fault session-left-open 'else stash_session();' 'else {}'
 # A master that reads "written since the buckets were compared" from its
 # own session (the defect fixed with Round::since).
 reject_fault round-reads-master-session \
-    'round.touched = session_rowids(round.since.get());' \
-    'round.touched = session_rowids(session.get());'
+    'const auto written = extract_changeset(round.since.get());' \
+    'const auto written = extract_changeset(session.get());'
 
 # A restarted master that takes no sequence number.
 reject_fault restart-without-mark \
