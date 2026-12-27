@@ -889,6 +889,15 @@ TypeScript have the same API, and Go's `ws.Server` gives each connection
 its own view (`Server.View`). SQLite engine only. Design, bindings and
 limits: [docs/scoped-replication.md](docs/scoped-replication.md).
 
+A scope can also be stated exactly, rows and columns, as queries:
+`replica.set_query_scope({"SELECT title FROM docs WHERE folder = 7"})` on
+the replica, `MasterViewConfig::limit_queries` / `fixed_queries` on the
+server. Columns the query does not read never cross the wire. Only a few
+query shapes are accepted; any other is refused by name (`ScopeRefused`),
+never widened. A join is not an access check for a parent row: a parent
+with no matching child is still held. C++, C and Go; not yet Swift or
+TypeScript.
+
 ### Reconnection
 
 **Convergence loop** (preferred): Call `converge()` at any time to sync
