@@ -22,6 +22,17 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
     scope.where("customers", {{"id", ScopeOp::Ge, {std::int64_t{9007199254740993}}}});
     scope.where("orders", {}, {{"customer_id", "customers"}});
     scope.whole("notes");
+    // A scope that projects columns: one table with columns named, one
+    // with none (the key alone), one with them all.
+    Scope projected;
+    projected.where("customers", {{"region", ScopeOp::Eq, {std::string("EU")}}});
+    projected.project("customers", {"name", "region"});
+    projected.whole("orders");
+    projected.project("orders", {});
+    projected.whole("notes");
+    Scope keys_only;
+    keys_only.whole("notes");
+    keys_only.project("notes", {});
     ChangesetMsg scoped_changeset{7, {1, 2, 255}};
     scoped_changeset.scoped = true;
     scoped_changeset.deletes = {{"t", {-2, 4}}, {"u", {}}};
@@ -64,13 +75,18 @@ TEST_CASE("wire corpus matches shipped C++ encoder") {
         scoped_diff,
         part,
         scoped_part,
-        withheld_diff
+        withheld_diff,
+        // A scope that projects columns (appended: the cases above are
+        // the bytes peers without projection write and read).
+        BucketHashesMsg{{{"t", -2, 1023, 0xabcdef0123456789ULL, 100}}, 42, kProtocolVersion,
+                        {1, 3}, kRound, projected},
+        BucketHashesMsg{{}, -1, kProtocolVersion, {1, 3}, 0, keys_only}
     };
     // Cover every source variant, plus raw and compressed Changesets.
     std::set<size_t> variants;
     for (const auto& msg : cases) variants.insert(msg.index());
     REQUIRE(variants.size() == std::variant_size_v<Message>);
-    REQUIRE(cases.size() == std::variant_size_v<Message> + 15);
+    REQUIRE(cases.size() == std::variant_size_v<Message> + 17);
     nlohmann::json actual = nlohmann::json::array();
     for (const auto& msg : cases) {
         auto bytes = serialize(msg);

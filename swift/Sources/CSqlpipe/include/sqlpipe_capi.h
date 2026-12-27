@@ -279,6 +279,26 @@ sqlpipe_error sqlpipe_replica_scope(sqlpipe_replica* r, sqlpipe_buf* out);
 // The scope that holds every row `sql` can read (sqlpipe::scope_of_query).
 sqlpipe_error sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* out);
 
+// The scope these queries state, rows and columns alike
+// (sqlpipe::query_scope), as JSON. A query of a shape that is not accepted
+// fails with code 11 (ScopeRefused) and a message that names the
+// construct and the rule it breaks.
+sqlpipe_error sqlpipe_query_scope(
+    sqlite3* db, const char* const* sqls, size_t count, sqlpipe_buf* out);
+// Hold exactly what these queries state (sqlpipe::Replica::set_query_scope).
+sqlpipe_error sqlpipe_replica_set_query_scope(
+    sqlpipe_replica* r, const char* const* sqls, size_t count);
+// As sqlpipe_master_view_new, with the limit or the fixed scope given as
+// the queries that state it (sqlpipe::MasterViewConfig::limit_queries,
+// fixed_queries). has_limit and has_fixed say whether each list is given:
+// an empty list that is given holds nothing. limit_json and fixed_json are
+// as for sqlpipe_master_view_new; give a scope or its queries, not both.
+sqlpipe_error sqlpipe_master_view_new_queries(
+    sqlpipe_master* m, const char* limit_json, const char* fixed_json,
+    const char* const* limit_sqls, size_t limit_count, uint8_t has_limit,
+    const char* const* fixed_sqls, size_t fixed_count, uint8_t has_fixed,
+    sqlpipe_master_view** out);
+
 // One replica's view of a master (sqlpipe::MasterView). limit_json and
 // fixed_json are scopes or NULL. Free the view before its master.
 sqlpipe_error sqlpipe_master_view_new(

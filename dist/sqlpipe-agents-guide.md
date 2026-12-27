@@ -619,6 +619,18 @@ send(view.filter(master.flush()));    // every flush, in order
   narrows by literal comparisons, makes a table follow a narrowed table
   it is inner-joined to on that table's key, and leaves tables whole for
   outer joins, subqueries, parameters and self-joins.
+- `query_scope(db, sql)` — the scope that holds exactly what `sql`
+  reads, rows and columns; a shape it does not accept throws
+  `ScopeRefused` naming the rule, and is never widened.
+  `Replica::set_query_scope(queries)` keeps a replica on the union;
+  `MasterViewConfig::limit_queries` / `fixed_queries` state a view's
+  scope the same way. Accepted today: plain columns of stored tables,
+  `WHERE` an `AND` of column-against-literal comparisons, inner joins on
+  another table's key; no `LIMIT`, parameters, functions or `OR` across
+  columns.
+- `Scope::project(table, columns)` — hold only those columns (and the
+  key). A column left out is NULL on the replica, or its constant
+  DEFAULT if it is NOT NULL; it never crosses the wire.
 - `scope_to_json(scope)` / `scope_from_json(text)` — the form the
   bindings pass; `scope_from_json` throws `ProtocolError` on bad input.
 - `scope_union(a, b)` drops a follow that would close a cycle.
@@ -640,7 +652,7 @@ send(view.filter(master.flush()));    // every flush, in order
 
 `SqliteError`, `ProtocolError`, `SchemaMismatch`, `InvalidState`,
 `OwnershipRejected`, `WithoutRowidTable`, `PostgresError`,
-`UnsupportedTable`, `QueryFailed`, `ResyncNeeded`.
+`UnsupportedTable`, `QueryFailed`, `ResyncNeeded`, `ScopeRefused`.
 
 `ResyncNeeded` is not a failure. A master sends it from `flush()` when
 another connection has committed to its database: change capture sees

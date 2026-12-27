@@ -435,6 +435,7 @@ struct TableColumn {
     std::string name;
     std::string type;        ///< As declared.
     std::string fallback;    ///< The DEFAULT clause's expression; empty without one.
+    bool not_null = false;   ///< Declared NOT NULL.
     int  pk = 0;             ///< 1-based place in the primary key; 0 outside it.
     /// Computed from other columns (or hidden): no INSERT names it and no
     /// changeset carries it.
@@ -667,11 +668,35 @@ struct RowHashInfo {
     std::uint64_t hash;
 };
 
+/// query_scope (below, with scope_of_query) for a caller that knows what
+/// it replicates.
+Scope query_scope(sqlite3* db, const std::string& sql,
+                  const std::vector<std::string>* replicated);
+Scope query_scope(sqlite3* db, const std::vector<std::string>& queries,
+                  const std::vector<std::string>* replicated);
+
+/// A test seam, not in sqlpipe.h: each bit takes one rule of projection or
+/// of query scopes away, so tests/test_query_scopes.cpp can show that the
+/// suite notices its absence. Zero outside that test.
+inline constexpr unsigned kFaultHashWholeRow = 1;     ///< hash rows without the projection
+inline constexpr unsigned kFaultSendWholeRow = 2;     ///< build patchsets without it
+inline constexpr unsigned kFaultLimitColumns = 4;     ///< a request's columns pass the limit's
+inline constexpr unsigned kFaultWithheldTerm = 8;     ///< a request may compare a withheld column
+inline constexpr unsigned kFaultAcceptLimit = 16;     ///< query_scope takes a LIMIT
+inline constexpr unsigned kFaultAcceptOpaque = 32;    ///< query_scope drops a WHERE term it cannot state
+inline constexpr unsigned kFaultTellHiddenWrite = 64; ///< a write to a column left out is sent
+inline constexpr unsigned kFaultUnionFirst = 128;     ///< a union keeps one side's projection
+inline constexpr unsigned kFaultSkipKeyJoin = 256;    ///< query_scope takes a join that is on no key
+extern unsigned scope_faults;
+
 /// Compute per-row hashes for rows in [lo, hi] rowid range.
 /// `where`, when given, is a further predicate on the table's rows.
+/// `select`, when given, stands in for the table's writable columns: one
+/// expression for each, in their order (a projection; ScopeSql::select).
 std::vector<RowHashInfo> compute_row_hashes(
     sqlite3* db, const std::string& table,
-    std::int64_t lo, std::int64_t hi, const std::string* where = nullptr);
+    std::int64_t lo, std::int64_t hi, const std::string* where = nullptr,
+    const std::string* select = nullptr);
 
 struct BucketInfo {
     std::int64_t  lo, hi;
@@ -689,9 +714,11 @@ std::vector<BucketHashEntry> compute_all_buckets(
     std::int64_t bucket_size);
 
 /// Build an INSERT patchset for specific rowids in a table.
+/// `select` as for compute_row_hashes: what the patchset carries in place
+/// of each writable column.
 Changeset build_insert_patchset(
     sqlite3* db, const std::string& table,
-    const std::vector<std::int64_t>& rowids);
+    const std::vector<std::int64_t>& rowids, const std::string* select = nullptr);
 
 /// Combine multiple patchsets into one via sqlite3changegroup.
 Changeset combine_patchsets(const std::vector<Changeset>& parts);
@@ -1082,7 +1109,13 @@ constexpr std::uint32_t kMaxScopeValues = 65536;
 // A scope literal: [u8 type] then i64, f64 bits, or length-prefixed bytes.
 enum class ScopeValueTag : std::uint8_t { Integer = 1, Real = 2, Text = 3, Blob = 4 };
 
-void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope) {
+/// Most columns a table's projection may name: SQLite's own ceiling on a
+/// table's columns.
+constexpr std::uint32_t kMaxScopeColumns = 32767;
+
+/// `projected`: each table ends with its projection, [u8 0] for every
+/// column or [u8 1][u32 n] and n names (kBucketHashesProjectedScope).
+void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope, bool projected) {
     put_u32(buf, static_cast<std::uint32_t>(scope.tables.size()));
     for (const auto& table : scope.tables) {
         put_string(buf, table.table);
@@ -1120,10 +1153,23 @@ void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope) {
                 put_string(buf, follow.parent);
             }
         }
+        if (!projected) continue;
+        put_u8(buf, table.columns ? 1 : 0);
+        if (table.columns) {
+            put_u32(buf, static_cast<std::uint32_t>(table.columns->size()));
+            for (const auto& column : *table.columns) put_string(buf, column);
+        }
     }
 }
 
-Scope read_scope(Reader& r) {
+/// Whether any table of the scope has a projection, which only the
+/// projected form of a scope can say.
+bool scope_projects(const Scope& scope) {
+    return std::ranges::any_of(scope.tables,
+                               [](const TableScope& t) { return t.columns.has_value(); });
+}
+
+Scope read_scope(Reader& r, bool projected) {
     // The least each element takes on the wire: a string is its u32 length,
     // a count a u32, a value its type byte and at least four bytes.
     constexpr std::size_t kTableBytes = 4 + 4, kClauseBytes = 4 + 4, kTermBytes = 4 + 1 + 4,
@@ -1175,6 +1221,14 @@ Scope read_scope(Reader& r) {
                 follow.parent = r.read_string();
             }
         }
+        if (!projected) continue;
+        const auto has = r.read_u8();
+        if (has > 1) throw Error(ErrorCode::ProtocolError, "unknown scope projection flag");
+        if (has) {
+            table.columns.emplace();
+            table.columns->resize(bounded(kMaxScopeColumns, 4, "columns"));
+            for (auto& column : *table.columns) column = r.read_string();
+        }
     }
     return scope;
 }
@@ -1221,6 +1275,11 @@ constexpr std::uint8_t kChangesetScoped = 1;
 /// rather than apply one part as if it were the whole changeset.
 constexpr std::uint8_t kChangesetParts = 2;
 constexpr std::uint8_t kBucketHashesScope = 1;
+/// A scope with a projection (TableScope::columns), sent only when some
+/// table has one. A master that predates projections refuses the byte
+/// ("unknown BucketHashes extension"), which is right: it would otherwise
+/// send every column.
+constexpr std::uint8_t kBucketHashesProjectedScope = 2;
 
 // ── serialize ───────────────────────────────────────────────────────
 
@@ -1285,8 +1344,9 @@ std::vector<std::uint8_t> serialize(const Message& msg) {
             }
             if (m.round != 0 || m.scope) put_u64(buf, m.round);
             if (m.scope) {
-                put_u8(buf, kBucketHashesScope);
-                put_scope(buf, *m.scope);
+                const bool projected = scope_projects(*m.scope);
+                put_u8(buf, projected ? kBucketHashesProjectedScope : kBucketHashesScope);
+                put_scope(buf, *m.scope, projected);
             }
         }
         else if constexpr (std::is_same_v<T, NeedBucketsMsg>) {
@@ -1443,11 +1503,12 @@ Message deserialize(std::span<const std::uint8_t> buf) {
             }
             if (!r.at_end()) m.round = r.read_u64();
             if (!r.at_end()) {
-                if (r.read_u8() != kBucketHashesScope) {
+                const auto form = r.read_u8();
+                if (form != kBucketHashesScope && form != kBucketHashesProjectedScope) {
                     throw Error(ErrorCode::ProtocolError,
                                 "unknown BucketHashes extension");
                 }
-                m.scope = read_scope(r);
+                m.scope = read_scope(r, form == kBucketHashesProjectedScope);
             }
             return m;
         }
@@ -1854,7 +1915,7 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table,
     // hidden: 0 for an ordinary column, 2 and 3 for a generated one
     // (virtual and stored), 1 for a hidden column of a virtual table.
     // cid, name, type, notnull, dflt_value, pk, hidden, in cid order.
-    constexpr int kName = 1, kType = 2, kDefault = 4, kPk = 5, kHidden = 6;
+    constexpr int kName = 1, kType = 2, kNotNull = 3, kDefault = 4, kPk = 5, kHidden = 6;
     auto stmt = catalogue(db, "table_xinfo", &table, database);
     std::vector<TableColumn> columns;
     int carried = 0;
@@ -1867,12 +1928,65 @@ std::vector<TableColumn> table_columns(sqlite3* db, const std::string& table,
         c.name = text(kName);
         c.type = text(kType);
         c.fallback = text(kDefault);
+        c.not_null = sqlite3_column_int(stmt.get(), kNotNull) != 0;
         c.pk = sqlite3_column_int(stmt.get(), kPk);
         c.generated = sqlite3_column_int(stmt.get(), kHidden) != 0;
         if (!c.generated) c.position = carried++;
         columns.push_back(std::move(c));
     }
     return columns;
+}
+
+/// Whether a main table is STRICT.
+bool table_is_strict(sqlite3* db, const std::string& table) {
+    // schema, name, type, ncol, wr, strict.
+    bool strict = false;
+    auto listed = catalogue(db, "table_list", &table);
+    while (step_row(listed.get())) strict |= sqlite3_column_int(listed.get(), 5) != 0;
+    return strict;
+}
+
+/// The value a row has in a column with this default, as the table stores
+/// it: of the type the column gives it, which is what a row's hash is of.
+/// nullopt when that cannot be worked out here (a default that calls a
+/// function only the application's connection has, say).
+std::optional<Value> stored_default(const TableColumn& c, bool strict) {
+    if (c.fallback.empty()) return Value{};
+    auto scratch = open_scratch();
+    sqlite3* raw = scratch.get();
+    // ANY keeps what it is given in a STRICT table, and is NUMERIC in any
+    // other. Quoted, a type still says the same of what it stores.
+    const bool any = c.type.empty() || (strict && fold_name(c.type) == "any");
+    const std::string column = "CREATE TABLE d (k INTEGER PRIMARY KEY, c " +
+                               (any ? std::string() : quote_ident(c.type)) + " DEFAULT ";
+    // The catalogue drops the brackets an expression needs, and a bare
+    // word is text only without them.
+    for (const auto& clause : {"(" + c.fallback + "\n)", c.fallback + "\n"}) {
+        if (sqlite3_exec(raw, (column + clause + ")").c_str(), nullptr, nullptr, nullptr) !=
+            SQLITE_OK) continue;
+        if (sqlite3_exec(raw, "INSERT INTO d (k) VALUES (1)", nullptr, nullptr, nullptr) !=
+            SQLITE_OK) return std::nullopt;
+        auto stmt = prepare(raw, "SELECT c FROM d");
+        if (!step_row(stmt.get())) return std::nullopt;
+        return to_value(sqlite3_column_value(stmt.get(), 0));
+    }
+    return std::nullopt;
+}
+
+/// Whether SQLite takes the column's default for a constant, the same for
+/// every row and every clock: it adds a column to a table that has rows
+/// only when the default is one (CURRENT_TIMESTAMP and random() are not).
+bool constant_default(const TableColumn& c) {
+    if (c.fallback.empty()) return true;
+    for (const auto& clause : {"(" + c.fallback + "\n)", c.fallback + "\n"}) {
+        auto scratch = open_scratch();
+        sqlite3* raw = scratch.get();
+        if (sqlite3_exec(raw, "CREATE TABLE d (k INTEGER PRIMARY KEY); INSERT INTO d VALUES (1)",
+                         nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        if (sqlite3_exec(raw, ("ALTER TABLE d ADD COLUMN c DEFAULT " + clause).c_str(),
+                         nullptr, nullptr, nullptr) == SQLITE_OK) return true;
+    }
+    return false;
 }
 
 std::vector<ForeignKeyColumn> foreign_keys(sqlite3* db, const std::string& table) {
@@ -2908,9 +3022,12 @@ WritableColumns writable_columns(sqlite3* db, const std::string& table) {
 
 std::vector<RowHashInfo> compute_row_hashes(
         sqlite3* db, const std::string& table,
-        std::int64_t lo, std::int64_t hi, const std::string* where) {
+        std::int64_t lo, std::int64_t hi, const std::string* where,
+        const std::string* select) {
     auto columns = writable_columns(db, table);
-    std::string sql = "SELECT rowid, " + columns.names + " FROM " + quote_ident(table) +
+    if (scope_faults & kFaultHashWholeRow) select = nullptr;
+    std::string sql = "SELECT rowid, " + (select ? *select : columns.names) +
+                      " FROM " + quote_ident(table) +
                       " WHERE rowid >= ? AND rowid <= ?" +
                       (where ? " AND (" + *where + ")" : "") + " ORDER BY rowid";
     auto stmt = prepare(db, sql.c_str());
@@ -3460,10 +3577,10 @@ private:
     /// Hash bucket `k` of `table` again, through `where` if given.
     void rehash(sqlite3* db, const std::string& table, const std::string* where,
                 std::int64_t k, std::int64_t bucket_size, Buckets& buckets,
-                const Look& look = {}) {
+                const Look& look = {}, const std::string* select = nullptr) {
         auto blo = saturating_mul_bucket(k, bucket_size);
         auto bhi = bucket_hi_inclusive(blo, bucket_size);
-        auto rows = compute_row_hashes(db, table, blo, bhi, where);
+        auto rows = compute_row_hashes(db, table, blo, bhi, where, select);
         rows_hashed += rows.size();
         if (look) look(table, blo, bhi, rows);
         if (rows.empty()) {
@@ -3594,6 +3711,27 @@ struct ScopeSql {
     /// Table → positions, in a changeset, of the columns its own
     /// predicate reads.
     NameMap<std::set<int>> reads;
+    /// Table → what is read of a row in place of its writable columns,
+    /// one expression for each in their order: the column itself, or, for
+    /// a column the projection leaves out, the value the replica holds
+    /// there (NULL, or the column's DEFAULT where it is NOT NULL). The
+    /// master hashes and sends this row, so it is the row the replica
+    /// holds, and a column left out is never read. Absent: every column.
+    NameMap<std::string> select;
+    /// Table → positions, in a changeset, of the columns `select` reads.
+    NameMap<std::set<int>> carried;
+
+    const std::string* select_of(const std::string& table) const {
+        auto it = select.find(table);
+        return it == select.end() ? nullptr : &it->second;
+    }
+    /// What the hash cache keeps a table's buckets under: its rows and
+    /// its columns.
+    std::string cache_key(const std::string& table) const {
+        std::string key = where.find(table)->second;
+        if (auto* columns = select_of(table)) key += "\n" + *columns;
+        return key;
+    }
 };
 
 /// Compiles `requested`, narrowed to `limit`, against the tables in
@@ -3618,7 +3756,10 @@ public:
             }
         }
         for (const auto& table : tracked_) {
-            if (auto w = effective(table)) out_.where[table] = *w;
+            if (auto w = effective(table)) {
+                out_.where[table] = *w;
+                project(table);
+            }
         }
         return std::move(out_);
     }
@@ -3626,6 +3767,93 @@ public:
 private:
     [[noreturn]] static void fail(const std::string& what) {
         throw Error(ErrorCode::ProtocolError, what);
+    }
+
+    /// The columns `scope` holds of `table`, as the table spells them, or
+    /// nullopt for every column: the union over the entries that list the
+    /// table, any of which may ask for them all.
+    std::optional<NameSet> projection(const Scope* scope, const std::string& table) {
+        if (!scope) return std::nullopt;
+        std::optional<NameSet> held;
+        bool listed = false, every = false;
+        for (const auto& t : scope->tables) {
+            if (!same_name(t.table, table)) continue;
+            listed = true;
+            if (!t.columns) {
+                every = true;
+                continue;
+            }
+            if (!held) held.emplace();
+            const auto& cols = columns(table);
+            for (const auto& name : *t.columns) {
+                auto it = cols.find(name);
+                if (it == cols.end()) {
+                    fail("scope projects a column " + table + " does not have: " + name);
+                }
+                if (it->second < 0) {
+                    // Computed on the replica from columns that may be
+                    // left out, so what it held there would not be the
+                    // master's value.
+                    fail("scope projects a generated column of " + table + ": " + name);
+                }
+                held->insert(it->first);
+            }
+        }
+        if (!listed || every) return std::nullopt;
+        return held;
+    }
+
+    /// The columns of `table` the limit lets a replica hold; nullopt for
+    /// every column.
+    const std::optional<NameSet>& granted(const std::string& table) {
+        auto it = granted_.find(table);
+        if (it == granted_.end()) it = granted_.emplace(table, projection(limit_, table)).first;
+        return it->second;
+    }
+
+    /// Works out what is read of a row of `table`: the request's columns
+    /// inside the limit's, and for each column left out the value the
+    /// replica holds in its place.
+    void project(const std::string& table) {
+        auto held = granted(table);
+        if (auto asked = projection(requested_, table)) {
+            if (!held || (scope_faults & kFaultLimitColumns)) {
+                held = std::move(asked);
+            } else {
+                std::erase_if(*held, [&](const auto& name) { return !asked->contains(name); });
+            }
+        }
+        if (!held) return;
+        std::string select;
+        std::set<int> carried;
+        std::optional<bool> strict;
+        for (const auto& c : table_columns(db_, table)) {
+            if (c.generated) continue;
+            if (!select.empty()) select += ", ";
+            // The key is the row's identity: it is held whatever is asked.
+            if (c.pk != 0 || held->contains(c.name)) {
+                select += quote_ident(c.name);
+                carried.insert(c.position);
+                continue;
+            }
+            if (!c.not_null) {
+                select += "NULL";
+                continue;
+            }
+            // The replica's table refuses a NULL here. It holds what a row
+            // has when nothing is said of the column: its default.
+            if (!strict) strict = table_is_strict(db_, table);
+            std::optional<Value> stored;
+            if (!c.fallback.empty() && constant_default(c)) stored = stored_default(c, *strict);
+            if (!stored || std::holds_alternative<std::monostate>(*stored)) {
+                fail("scope leaves out column " + table + "." + c.name +
+                     ", which is NOT NULL and has no constant DEFAULT: the replica "
+                     "would have no value to hold there");
+            }
+            select += literal(*stored);
+        }
+        out_.select[table] = std::move(select);
+        out_.carried[table] = std::move(carried);
     }
 
     /// Column → its place in a changeset, or -1 for a generated column.
@@ -3648,6 +3876,19 @@ private:
             // No changeset carries it, so a write that moves a row into
             // or out of scope could not be seen.
             fail("scope names a generated column of " + table + ": " + name);
+        }
+        if (guarding_ && !(scope_faults & kFaultWithheldTerm)) {
+            // The master does not decide, on a replica's word, by a column
+            // it withholds from that replica: which rows came back would
+            // say what the column holds.
+            const auto& may = granted(table);
+            const auto key = std::ranges::any_of(table_columns(db_, table), [&](const auto& c) {
+                return c.pk != 0 && same_name(c.name, it->first);
+            });
+            if (may && !key && !may->contains(it->first)) {
+                fail("scope compares or follows a column the view does not grant: " +
+                     table + "." + it->first);
+            }
         }
         out_.reads[table].insert(it->second);
         return it->first;
@@ -3779,8 +4020,12 @@ private:
     std::optional<std::string> limited(const std::string& table) {
         if (!limit_) return std::string("1");
         return memo(limit_done_, limit_busy_, table, [&] {
-            return where_of(*limit_, table,
-                            [&](const std::string& p) { return limited(p); });
+            // The limit is the server's own: it reads what it likes.
+            const bool guarding = std::exchange(guarding_, false);
+            auto w = where_of(*limit_, table,
+                              [&](const std::string& p) { return limited(p); });
+            guarding_ = guarding;
+            return w;
         });
     }
 
@@ -3790,8 +4035,10 @@ private:
             auto l = limited(table);
             if (!l) return std::nullopt;
             if (!requested_) return l;
+            const bool guarding = std::exchange(guarding_, limit_ != nullptr);
             auto r = where_of(*requested_, table,
                               [&](const std::string& p) { return effective(p); });
+            guarding_ = guarding;
             if (!r) return std::nullopt;
             return "(" + *l + ") AND (" + *r + ")";
         });
@@ -3804,6 +4051,9 @@ private:
     NameMap<NameMap<int>> columns_;
     NameMap<std::optional<std::string>> limit_done_, done_;
     NameSet limit_busy_, busy_;
+    NameMap<std::optional<NameSet>> granted_;
+    /// Set while the request's own predicate is compiled under a limit.
+    bool guarding_ = false;
     ScopeSql out_;
 };
 
@@ -3820,7 +4070,8 @@ std::vector<BucketHashEntry> compute_scoped_buckets(
         if (it == scope.where.end()) continue;
         auto rows = compute_row_hashes(
             db, table, std::numeric_limits<std::int64_t>::min(),
-            std::numeric_limits<std::int64_t>::max(), &it->second);
+            std::numeric_limits<std::int64_t>::max(), &it->second,
+            scope.select_of(table));
         if (look) {
             look(table, std::numeric_limits<std::int64_t>::min(),
                  std::numeric_limits<std::int64_t>::max(), rows);
@@ -3877,13 +4128,14 @@ std::vector<BucketHashEntry> BucketCache::scoped(
     for (const auto& table : get_tracked_tables(db, filter)) {
         auto w = scope.where.find(table);
         if (w == scope.where.end()) continue;
-        auto [it, fresh] = scoped_.try_emplace({table, w->second});
+        auto [it, fresh] = scoped_.try_emplace({table, scope.cache_key(table)});
         auto& entry = it->second;
         if (fresh) {
             entry.parents = parents[table];
             auto rows = compute_row_hashes(
                 db, table, std::numeric_limits<std::int64_t>::min(),
-                std::numeric_limits<std::int64_t>::max(), &w->second);
+                std::numeric_limits<std::int64_t>::max(), &w->second,
+                scope.select_of(table));
             rows_hashed += rows.size();
             if (look) {
                 try {
@@ -3904,7 +4156,8 @@ std::vector<BucketHashEntry> BucketCache::scoped(
             }
         } else {
             for (auto k : entry.pending) {
-                rehash(db, table, &w->second, k, bucket_size, entry.buckets, look);
+                rehash(db, table, &w->second, k, bucket_size, entry.buckets, look,
+                       scope.select_of(table));
             }
         }
         entry.pending.clear();
@@ -3983,8 +4236,9 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
 
 Changeset build_insert_patchset(
         sqlite3* db, const std::string& table,
-        const std::vector<std::int64_t>& rowids) {
+        const std::vector<std::int64_t>& rowids, const std::string* select) {
     if (rowids.empty()) return {};
+    if (scope_faults & kFaultSendWholeRow) select = nullptr;
 
     auto columns = writable_columns(db, table);
     auto name = quote_ident(table);
@@ -4022,7 +4276,8 @@ Changeset build_insert_patchset(
 
     {
         std::string ins_sql = "INSERT INTO " + staged + " (" + columns.names +
-            ") SELECT " + columns.names + " FROM main." + name + " WHERE rowid = ?";
+            ") SELECT " + (select ? *select : columns.names) + " FROM main." + name +
+            " WHERE rowid = ?";
         auto ins_stmt = prepare(db, ins_sql.c_str());
         for (auto rid : rowids) {
             sqlite3_bind_int64(ins_stmt.get(), 1, rid);
@@ -4201,6 +4456,8 @@ std::vector<Changeset> split_changeset(
 // ── changeset_iter.cpp ──────────────────────────────────────────
 
 namespace sqlpipe::detail {
+
+unsigned scope_faults = 0;
 
 Value to_value(sqlite3_value* val) {
     if (!val) return std::monostate{};
@@ -7581,6 +7838,10 @@ inline std::size_t scope_bytes(const Scope& scope) {
     std::size_t n = sizeof(Scope) + scope.tables.size() * sizeof(TableScope);
     for (const auto& t : scope.tables) {
         n += t.table.size() + t.any_of.size() * sizeof(ScopeClause);
+        if (t.columns) {
+            n += t.columns->size() * sizeof(std::string);
+            for (const auto& column : *t.columns) n += column.size();
+        }
         for (const auto& c : t.any_of) {
             n += c.terms.size() * sizeof(ScopeTerm) + c.follows.size() * sizeof(ScopeFollow);
             for (const auto& term : c.terms) {
@@ -8110,31 +8371,8 @@ private:
         step_done(db, stmt.get());
     }
 
-    /// The value a row has in a column added with this default, as the table
-    /// stores it: of the type the column gives it, which is what a row's hash
-    /// is of. nullopt when that cannot be worked out here (a default that
-    /// calls a function only the application's connection has, say).
     static std::optional<Value> default_value(const TableColumn& c, bool strict) {
-        if (c.fallback.empty()) return Value{};
-        auto scratch = open_scratch();
-        sqlite3* raw = scratch.get();
-        // ANY keeps what it is given in a STRICT table, and is NUMERIC in any
-        // other. Quoted, a type still says the same of what it stores.
-        const bool any = c.type.empty() || (strict && fold_name(c.type) == "any");
-        const std::string column = "CREATE TABLE d (k INTEGER PRIMARY KEY, c " +
-                                   (any ? std::string() : quote_ident(c.type)) + " DEFAULT ";
-        // The catalogue drops the brackets an expression needs, and a bare
-        // word is text only without them.
-        for (const auto& clause : {"(" + c.fallback + "\n)", c.fallback + "\n"}) {
-            if (sqlite3_exec(raw, (column + clause + ")").c_str(), nullptr, nullptr, nullptr) !=
-                SQLITE_OK) continue;
-            if (sqlite3_exec(raw, "INSERT INTO d (k) VALUES (1)", nullptr, nullptr, nullptr) !=
-                SQLITE_OK) return std::nullopt;
-            auto stmt = prepare(raw, "SELECT c FROM d");
-            if (!step_row(stmt.get())) return std::nullopt;
-            return to_value(sqlite3_column_value(stmt.get(), 0));
-        }
-        return std::nullopt;
+        return stored_default(c, strict);
     }
 
     /// Whether a schema change since the columns were `then` took the values
@@ -11005,7 +11243,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     master_rows = detail::compute_row_hashes(self.db, table, lo, hi);
                 } else if (auto w = scope->where.find(table); w != scope->where.end()) {
                     master_rows = detail::compute_row_hashes(
-                        self.db, table, lo, hi, &w->second);
+                        self.db, table, lo, hi, &w->second, scope->select_of(table));
                 }
 
                 // Build replica's row hash map for this range.
@@ -11113,14 +11351,15 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                     }
                     n = std::min(batch, n);
                 }
+                const std::string* select = scope ? scope->select_of(table) : nullptr;
                 auto ps = detail::build_insert_patchset(
                     self.db, table,
-                    std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
+                    std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n), select);
                 while (bounded && used + ps.size() > budget && n > 1) {
                     n /= 2;
                     ps = detail::build_insert_patchset(
                         self.db, table,
-                        std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n));
+                        std::vector<std::int64_t>(all.begin() + i, all.begin() + i + n), select);
                 }
                 if (n == 1 && ps.size() > kMaxChangesetBytes) {
                     // No message carries this row, even alone. It is left
@@ -11512,7 +11751,24 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                         if (v) rowid = sqlite3_value_int64(v);
                     }
                     if (!rowid) continue;
-                    if (in_scope) rows[table].insert(*rowid);
+                    // An update that changes no column this replica holds
+                    // and none its scope reads is no change to it. Sending
+                    // the row again would say that something it may not
+                    // see was written.
+                    auto changed = [&](const detail::NameMap<std::set<int>>& of) {
+                        auto columns = of.find(table);
+                        if (columns == of.end()) return false;
+                        for (int c : columns->second) {
+                            sqlite3_value* v = nullptr;
+                            if (c < ncol) sqlite3changeset_new(raw, c, &v);
+                            if (v) return true;
+                        }
+                        return false;
+                    };
+                    const bool shows = op != SQLITE_UPDATE || !scope.carried.contains(table) ||
+                                       (detail::scope_faults & detail::kFaultTellHiddenWrite) ||
+                                       changed(scope.carried) || changed(scope.reads);
+                    if (in_scope && shows) rows[table].insert(*rowid);
                     if (!followed) continue;
                     bool may_move = op != SQLITE_UPDATE;
                     if (!may_move) {
@@ -11548,7 +11804,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                         .push_back(rid);
                 }
                 if (!upserts.empty()) {
-                    auto ps = detail::build_insert_patchset(db, table, upserts);
+                    auto ps = detail::build_insert_patchset(db, table, upserts,
+                                                            scope.select_of(table));
                     used += ps.size();
                     if (!ps.empty()) patchsets.push_back(std::move(ps));
                 }
@@ -11761,14 +12018,48 @@ struct MasterView::Impl {
     std::optional<Scope> requested;
     /// The version the replica's session runs at (session_version).
     std::uint32_t version = 0;
+    /// The schema config.limit and config.fixed were derived under, when
+    /// they come from queries (limit_queries, fixed_queries).
+    std::optional<detail::SchemaGeneration> derived_under;
 
     bool scoped() const {
         return config.limit || config.fixed || requested;
     }
 
-    /// The scope in force, as SQL for the database as it is now.
-    detail::ScopeSql compile() const {
+    /// config.limit and config.fixed from their queries, for the schema as
+    /// it is now. Throws, changing nothing, when a query is refused.
+    void derive() {
         auto& m = *master->impl_;
+        auto now = detail::schema_generation(m.db);
+        if (derived_under == now) return;
+        const auto replicated = detail::get_tracked_tables(m.db, m.filter());
+        std::optional<Scope> limit, fixed;
+        if (config.limit_queries) {
+            limit = detail::query_scope(m.db, *config.limit_queries, &replicated);
+        }
+        if (config.fixed_queries) {
+            fixed = detail::query_scope(m.db, *config.fixed_queries, &replicated);
+        }
+        if (config.limit_queries) config.limit = std::move(limit);
+        if (config.fixed_queries) config.fixed = std::move(fixed);
+        if (sqlite3_get_autocommit(m.db) != 0) derived_under = std::move(now);
+    }
+
+    /// The scope in force, as SQL for the database as it is now.
+    detail::ScopeSql compile() {
+        auto& m = *master->impl_;
+        if (config.limit_queries || config.fixed_queries) {
+            try {
+                derive();
+            } catch (const Error& e) {
+                // Never wider than the queries said: the scopes they gave
+                // under the old schema stand, and compiling them fails if
+                // they no longer fit.
+                SQLPIPE_LOG(m.config.on_log, LogLevel::Error,
+                            "a view's scope query is refused under the new schema and "
+                            "keeps its last scope: {}", e.what());
+            }
+        }
         const Scope* wanted = config.fixed ? &*config.fixed
                             : requested ? &*requested : nullptr;
         const Scope* limit = config.limit ? &*config.limit : nullptr;
@@ -11791,7 +12082,14 @@ MasterView::MasterView(Master& master, MasterViewConfig config)
     }
     impl_->master = &master;
     impl_->config = std::move(config);
+    if ((impl_->config.limit && impl_->config.limit_queries) ||
+        (impl_->config.fixed && impl_->config.fixed_queries)) {
+        throw Error(ErrorCode::InvalidState,
+                    "a MasterView takes a scope or the queries that state it, not both");
+    }
     detail::ConnectionLock lock(master.impl_->db);
+    // A query of a shape that is not accepted is refused here, by name.
+    if (impl_->config.limit_queries || impl_->config.fixed_queries) impl_->derive();
     // A scope written into the server's own configuration that does not
     // fit the database is a mistake to report now, not per message.
     if (impl_->scoped()) (void)impl_->compile();
@@ -14434,15 +14732,35 @@ public:
     /// The names FROM gives, as written (no schema).
     const std::vector<std::string>& named() const { return named_; }
 
+    /// The tables scanned, and of each the columns the text reads.
+    const NameSet& tables() const { return tables_; }
+    const NameMap<NameSet>& read() const { return read_; }
+
+    /// Why select() or matches() said no: the first construct found that
+    /// is outside the shape, and the rule it breaks (the rules are listed
+    /// in docs/scoped-replication.md, "The ladder"). For query_scope,
+    /// which must say; narrowing only needs the answer.
+    struct Refusal {
+        std::string rule, construct, needs;
+    };
+    const Refusal& refusal() const { return refusal_; }
+
     bool select(const LpNode* ast) {
-        if (!ast || ast->kind != LP_STMT_SELECT) return false;
-        const auto& s = ast->u.select;
-        if (s.distinct || s.with || s.sqldeep_recurse || s.sqldeep_singular ||
-            s.sqldeep_from_first || s.window_defs.count != 0 ||
-            s.group_by.count != 0 || s.having) {
-            return false;
+        if (!ast || ast->kind != LP_STMT_SELECT) {
+            return no(kOneSelect, ast && ast->kind == LP_COMPOUND_SELECT
+                                      ? "a compound SELECT (UNION, INTERSECT, EXCEPT)"
+                                      : "a statement that is not one SELECT");
         }
-        if (!s.from || !from(s.from)) return false;
+        const auto& s = ast->u.select;
+        if (const char* extra = s.distinct ? "DISTINCT" : s.with ? "WITH"
+                              : s.window_defs.count != 0 ? "a window"
+                              : s.group_by.count != 0 ? "GROUP BY" : s.having ? "HAVING"
+                              : s.sqldeep_recurse || s.sqldeep_singular || s.sqldeep_from_first
+                                    ? "a sqldeep construct" : nullptr) {
+            return no(kOneSelect, extra);
+        }
+        if (!s.from) return no(kStoredTables, "a SELECT with no FROM");
+        if (!from(s.from)) return false;
         if (s.result_columns.count == 0) return false;
         // A result column is its expression, with or without an alias; a
         // bare `*` comes from the parser as the expression alone.
@@ -14452,20 +14770,32 @@ public:
             if (!rc) return false;
             const bool wrapped = rc->kind == LP_RESULT_COLUMN;
             const LpNode* e = wrapped ? rc->u.result_column.expr : rc;
-            if (!e || (e->kind != LP_EXPR_STAR && e->kind != LP_EXPR_COLUMN_REF)) return false;
+            if (!e || (e->kind != LP_EXPR_STAR && e->kind != LP_EXPR_COLUMN_REF)) {
+                return no(kPlainColumns, "a result column that is " + describe(e));
+            }
             results.push_back(e);
             const char* alias = wrapped ? rc->u.result_column.alias : nullptr;
             if (!alias) continue;
             // Two result columns of one name: which a reference means is
             // SQLite's to say.
-            if (e->kind == LP_EXPR_STAR || !aliases_.emplace(alias, e).second) return false;
+            if (e->kind == LP_EXPR_STAR || !aliases_.emplace(alias, e).second) {
+                return no(kPlainColumns, std::string("the alias ") + alias +
+                                             ", given twice or to *");
+            }
         }
-        if (!aliases_name_nothing_else()) return false;
+        if (!aliases_name_nothing_else()) {
+            return no(kPlainColumns, "an alias that is another column's name, or a rowid's");
+        }
         for (const LpNode* e : results) {
-            if (!(e->kind == LP_EXPR_STAR ? star(e) : column(e))) return false;
+            if (!(e->kind == LP_EXPR_STAR ? star(e) : column(e))) {
+                return no(kPlainColumns, "a result column that is " + describe(e) +
+                                             ", which names no one column of a FROM table");
+            }
         }
         for (const LpNode* on : on_) {
-            if (!(schema_ ? equalities(on) : condition(on))) return false;
+            if (!(schema_ ? equalities(on) : condition(on))) {
+                return no(kKeyJoins, "an ON that is not an AND of column = column");
+            }
         }
         if (!condition(s.where) || !order(s.order_by)) return false;
         if (s.limit) {
@@ -14474,7 +14804,7 @@ public:
             // SQLite reads (found by tests/test_sqlite_semantics.cpp).
             if (s.limit->kind != LP_LIMIT || !count(s.limit->u.limit.count) ||
                 !count(s.limit->u.limit.offset) || (schema_ && s.order_by.count == 0)) {
-                return false;
+                return no(kTotalOrder, "a LIMIT with no total order, or that is not a number");
             }
         }
         return true;
@@ -14483,17 +14813,23 @@ public:
     /// Whether SQLite read the tables and columns found in the text, and
     /// nothing else, and called no function.
     bool matches(const QueryReads& reads) const {
-        if (reads.rc != SQLITE_OK || !reads.functions.empty() ||
-            reads.tables.size() != tables_.size()) {
-            return false;
+        if (!reads.functions.empty()) {
+            return no(kComparisons, "the function " + *reads.functions.begin());
+        }
+        if (reads.rc != SQLITE_OK || reads.tables.size() != tables_.size()) {
+            return no(kAsSqliteReads, "a table SQLite reads that FROM does not name");
         }
         for (const auto& table : reads.tables) {
-            if (!tables_.contains(table)) return false;
+            if (!tables_.contains(table)) {
+                return no(kAsSqliteReads, "the table " + table + ", which FROM does not name");
+            }
         }
         static const NameSet kNone;
         for (const auto& table : tables_) {
             auto theirs = reads.columns.find(table);
-            if (theirs == reads.columns.end()) return false;
+            if (theirs == reads.columns.end()) {
+                return no(kAsSqliteReads, "the table " + table + ", which SQLite does not read");
+            }
             auto mine = read_.find(table);
             const NameSet& found = mine == read_.end() ? kNone : mine->second;
             std::size_t named = 0;
@@ -14501,52 +14837,155 @@ public:
                 // No column in particular (a table joined for its rows
                 // alone); no table here has a column named "".
                 if (column.empty()) continue;
-                if (!found.contains(column)) return false;
+                if (!found.contains(column)) {
+                    return no(kAsSqliteReads, "the column " + table + "." + column +
+                                                  ", which SQLite reads and the text does not name");
+                }
                 ++named;
             }
-            if (named != found.size()) return false;
+            if (named != found.size()) {
+                return no(kAsSqliteReads, "a column of " + table +
+                                              " the text names and SQLite does not read");
+            }
         }
         return true;
     }
 
+    // The rules, by the name a refusal carries.
+    static constexpr const char* kOneSelect = "one-select";
+    static constexpr const char* kStoredTables = "stored-tables";
+    static constexpr const char* kPlainColumns = "plain-columns";
+    static constexpr const char* kComparisons = "literal-comparisons";
+    static constexpr const char* kKeyJoins = "key-joins";
+    static constexpr const char* kTotalOrder = "total-order";
+    static constexpr const char* kAsSqliteReads = "as-sqlite-reads";
+
+    /// What a rule requires, for the refusal's last part.
+    static const char* needs(const std::string& rule) {
+        if (rule == kOneSelect) {
+            return "a scope is made from one SELECT, with no DISTINCT, GROUP BY, HAVING, "
+                   "WITH, window, compound operator or subquery";
+        }
+        if (rule == kStoredTables) {
+            return "FROM names stored tables of the main database, each once";
+        }
+        if (rule == kPlainColumns) {
+            return "a result column is a column of a FROM table, or *";
+        }
+        if (rule == kComparisons) {
+            return "a WHERE is an AND of comparisons between a column and literals "
+                   "(= <> < <= > >= IS NULL, BETWEEN, IN (list)), with no function or expression";
+        }
+        if (rule == kKeyJoins) {
+            return "tables are joined by inner joins, each on a column set equal to the "
+                   "other table's INTEGER PRIMARY KEY";
+        }
+        if (rule == kTotalOrder) {
+            return "an ORDER BY is over one table and ends on its INTEGER PRIMARY KEY";
+        }
+        return "the tables and columns in the text are exactly the ones SQLite reads "
+               "(no view, generated column or hidden rowid)";
+    }
+
+    /// An expression by its kind, for a refusal.
+    static std::string describe(const LpNode* node) {
+        if (!node) return "nothing";
+        switch (node->kind) {
+        case LP_EXPR_FUNCTION: return "a function call";
+        case LP_EXPR_CAST: return "a CAST";
+        case LP_EXPR_COLLATE: return "a COLLATE";
+        case LP_EXPR_CASE: return "a CASE";
+        case LP_EXPR_EXISTS: return "an EXISTS";
+        case LP_EXPR_SUBQUERY: return "a subquery";
+        case LP_EXPR_VARIABLE: return "a bound parameter";
+        case LP_EXPR_BETWEEN: return "a BETWEEN over something other than a column and literals";
+        case LP_EXPR_IN: return "an IN over a table, a subquery or expressions";
+        case LP_EXPR_BINARY_OP:
+            return node->u.binary.op == LP_OP_OR ? "an OR"
+                                                 : "an operator that is not a comparison";
+        case LP_EXPR_UNARY_OP: return "a NOT or a sign over an expression";
+        case LP_EXPR_COLUMN_REF:
+            return std::string("the column ") +
+                   (node->u.column_ref.column ? node->u.column_ref.column : "");
+        case LP_EXPR_LITERAL_INT:
+        case LP_EXPR_LITERAL_FLOAT:
+        case LP_EXPR_LITERAL_STRING:
+        case LP_EXPR_LITERAL_BLOB:
+        case LP_EXPR_LITERAL_NULL:
+        case LP_EXPR_LITERAL_BOOL:
+            return "a literal";
+        default:
+            return "an expression";
+        }
+    }
+
 private:
+    /// Notes the first refusal and answers false.
+    bool no(const char* rule, std::string construct) const {
+        if (refusal_.rule.empty()) refusal_ = {rule, std::move(construct), needs(rule)};
+        return false;
+    }
+
     bool from(const LpNode* node) {
         if (!node) return false;
         if (node->kind == LP_FROM_TABLE) {
             const auto& t = node->u.from_table;
-            if (!t.name || t.func_args.count != 0 || t.indexed_by || t.not_indexed) return false;
+            if (!t.name || t.func_args.count != 0 || t.indexed_by || t.not_indexed) {
+                return no(kStoredTables, !t.name || t.func_args.count != 0
+                                             ? "a table-valued function in FROM"
+                                             : "INDEXED BY or NOT INDEXED");
+            }
             if (!schema_) {
                 if (t.schema) return false;
                 named_.push_back(t.name);
                 return true;
             }
-            if (t.schema && !same_name(t.schema, "main")) return false;
+            if (t.schema && !same_name(t.schema, "main")) {
+                return no(kStoredTables, std::string("the table ") + t.schema + "." + t.name +
+                                             " of another database");
+            }
             // A name another database uses too: what it means here is
             // SQLite's to say.
             if (schema_->shadowed.contains(t.name) ||
                 (t.alias && schema_->shadowed.contains(t.alias))) {
-                return false;
+                return no(kStoredTables, std::string("the name ") + t.name +
+                                             ", which the temporary or an attached database "
+                                             "also uses");
             }
             auto it = schema_->find(t.name);
-            if (it == schema_->end() || !it->second.ordinary) return false;
-            for (const auto& column : it->second) {
-                if (column.name.empty()) return false;
+            if (it == schema_->end() || !it->second.ordinary) {
+                return no(kStoredTables, std::string("FROM ") + t.name +
+                                             ", which is a view or no table of the main database");
             }
-            if (!tables_.insert(it->first).second) return false;
+            for (const auto& column : it->second) {
+                if (column.name.empty()) {
+                    return no(kStoredTables, "the table " + it->first +
+                                                 ", which has a column with no name");
+                }
+            }
+            if (!tables_.insert(it->first).second) {
+                return no(kStoredTables, "the table " + it->first +
+                                             " read twice (a self-join)");
+            }
             // Under an alias SQLite knows the table by the alias alone.
-            return names_.emplace(t.alias ? t.alias : t.name, it->first).second;
+            if (!names_.emplace(t.alias ? t.alias : t.name, it->first).second) {
+                return no(kStoredTables, "one name given to two tables");
+            }
+            return true;
         }
         if (node->kind == LP_JOIN_CLAUSE) {
             const auto& j = node->u.join;
             if (schema_ && ((j.join_type & ~(LP_JOIN_INNER | LP_JOIN_CROSS)) != 0 ||
                             j.using_columns.count != 0)) {
-                return false;
+                return no(kKeyJoins, j.using_columns.count != 0
+                                         ? "a join by USING"
+                                         : "an outer or NATURAL join");
             }
             // Read once every table has its name.
             if (j.on_expr) on_.push_back(j.on_expr);
             return from(j.left) && from(j.right);
         }
-        return false;
+        return no(kOneSelect, "a subquery in FROM");
     }
 
     /// An alias that is also a column's name means one or the other by
@@ -14576,19 +15015,23 @@ private:
             const LpNode* term = terms.items[i];
             if (!term || term->kind != LP_ORDER_TERM) return false;
             last = term->u.order_term.expr;
-            if (!last || last->kind != LP_EXPR_COLUMN_REF || !column(last)) return false;
+            if (!last || last->kind != LP_EXPR_COLUMN_REF || !column(last)) {
+                return no(kTotalOrder, "an ORDER BY term that is " + describe(last));
+            }
         }
         if (!schema_ || !last) return true;
-        if (tables_.size() != 1) return false;
+        if (tables_.size() != 1) return no(kTotalOrder, "an ORDER BY over a join");
         auto found = resolve(last);
         if (!found) {
             auto alias = aliases_.find(last->u.column_ref.column);
-            if (alias == aliases_.end()) return false;
-            found = resolve(alias->second);
+            if (alias != aliases_.end()) found = resolve(alias->second);
         }
-        if (!found) return false;
-        auto* info = schema_->find(found->first)->second.column(found->second);
-        return info && info->rowid_key;
+        const ColumnInfo* info =
+            found ? schema_->find(found->first)->second.column(found->second) : nullptr;
+        if (!info || !info->rowid_key) {
+            return no(kTotalOrder, "an ORDER BY that does not end on the table's key");
+        }
+        return true;
     }
 
     /// `*` and `t.*`: every column of the tables it stands for.
@@ -14673,17 +15116,22 @@ private:
     /// What a comparison compares: a column, a literal or a parameter.
     bool operand(const LpNode* node) {
         if (!node) return false;
-        if (node->kind == LP_EXPR_COLUMN_REF) return column(node);
+        if (node->kind == LP_EXPR_COLUMN_REF) {
+            return column(node) ||
+                   no(kComparisons, describe(node) + ", which names no one column of a FROM table");
+        }
         if (node->kind == LP_EXPR_LITERAL_BOOL) {
             // TRUE and FALSE are a column's where a table has one.
             if (!schema_) return true;
             for (const auto& table : tables_) {
                 const auto& columns = schema_->find(table)->second;
-                if (columns.column("true") || columns.column("false")) return false;
+                if (columns.column("true") || columns.column("false")) {
+                    return no(kComparisons, "TRUE or FALSE beside a column of that name");
+                }
             }
             return true;
         }
-        return literal(node);
+        return literal(node) || no(kComparisons, describe(node));
     }
 
     /// A WHERE: AND, OR and NOT over comparisons, BETWEEN and IN (list).
@@ -14706,26 +15154,29 @@ private:
             case LP_OP_ISNOT:
                 return !b.escape && operand(b.left) && operand(b.right);
             default:
-                return false;
+                return no(kComparisons, describe(node));
             }
         }
         case LP_EXPR_UNARY_OP:
-            return node->u.unary.op == LP_UOP_NOT && node->u.unary.operand &&
-                   condition(node->u.unary.operand);
+            return (node->u.unary.op == LP_UOP_NOT && node->u.unary.operand &&
+                    condition(node->u.unary.operand)) ||
+                   no(kComparisons, describe(node));
         case LP_EXPR_BETWEEN:
             return operand(node->u.between.expr) && operand(node->u.between.low) &&
                    operand(node->u.between.high);
         case LP_EXPR_IN: {
             // `x IN t` and `x IN (SELECT ...)` read a table of their own.
             const auto& in = node->u.in;
-            if (in.select || in.values.count == 0 || !operand(in.expr)) return false;
+            if (in.select || in.values.count == 0 || !operand(in.expr)) {
+                return no(kComparisons, describe(node));
+            }
             for (int i = 0; i < in.values.count; ++i) {
-                if (!literal(in.values.items[i])) return false;
+                if (!literal(in.values.items[i])) return no(kComparisons, describe(node));
             }
             return true;
         }
         default:
-            return false;
+            return no(kComparisons, describe(node));
         }
     }
 
@@ -14746,6 +15197,7 @@ private:
     NameMap<NameSet> read_;        // table → the columns the text reads
     NameMap<const LpNode*> aliases_;  // a result column's alias → the column reference
     std::vector<const LpNode*> on_;
+    mutable Refusal refusal_;
 };
 
 /// Whether `sql` is one of the queries narrowing is applied to (above).
@@ -17202,6 +17654,282 @@ bool detail::comparisons_are_necessary(const std::string& sql, const RANode* ra)
 
 namespace detail {
 
+/// The column of `table` that is its rowid (a single ascending INTEGER
+/// PRIMARY KEY), or empty when it has none.
+std::string rowid_key(sqlite3* db, const std::string& table) {
+    std::string name;
+    int keys = 0;
+    for (const auto& column : table_columns(db, table)) {
+        if (column.pk == 0) continue;
+        ++keys;
+        // SQLite reads a type's keywords as it reads names.
+        if (same_name(column.type, "INTEGER")) name = column.name;
+    }
+    if (keys != 1 || name.empty()) return {};
+    // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
+    return has_key_index(db, table) ? std::string{} : name;
+}
+
+/// An inner equijoin on a parent's key: a row of the child reaches the
+/// result only beside the parent row it names, so the child needs only
+/// the rows that name a parent row in scope. Worth saying when the parent
+/// is narrowed, and only while the follows form no cycle. Adds those
+/// follows to `clauses`.
+template <typename ScannedOnce>
+void derive_follows(sqlite3* db, const SchemaMap& schema,
+                    const std::vector<JoinEquality>& joins,
+                    NameMap<ScopeClause>& clauses, ScannedOnce scanned_once) {
+    auto reaches = [&](const std::string& from, const std::string& to) {
+        NameSet seen;
+        std::vector<std::string> todo{from};
+        while (!todo.empty()) {
+            auto table = std::move(todo.back());
+            todo.pop_back();
+            if (same_name(table, to)) return true;
+            if (!seen.insert(table).second) continue;
+            for (const auto& f : clauses[table].follows) todo.push_back(f.parent);
+        }
+        return false;
+    };
+    for (bool added = true; added;) {
+        added = false;
+        for (const auto& eq : joins) {
+            for (bool swap : {false, true}) {
+                const auto& child = swap ? eq.right_table : eq.left_table;
+                const auto& column = swap ? eq.right_column : eq.left_column;
+                const auto& parent = swap ? eq.left_table : eq.right_table;
+                const auto& key = swap ? eq.left_column : eq.right_column;
+                if (same_name(child, parent) ||
+                    !scanned_once(child) || !scanned_once(parent) ||
+                    !clauses.contains(child) || !clauses.contains(parent)) {
+                    continue;
+                }
+                const auto& pc = clauses[parent];
+                if (pc.terms.empty() && pc.follows.empty()) continue;
+                auto alias = rowid_key(db, parent);
+                if (alias.empty() || !same_name(alias, key)) continue;
+                if (!Narrowing::follows(schema, child, column)) continue;
+                auto& follows = clauses[child].follows;
+                bool have = std::any_of(follows.begin(), follows.end(), [&](const auto& f) {
+                    return same_name(f.parent, parent) && same_name(f.column, column);
+                });
+                if (have || reaches(parent, child)) continue;
+                follows.push_back({column, parent});
+                added = true;
+            }
+        }
+    }
+}
+
+[[noreturn]] void refuse_scope(const std::string& rule, const std::string& construct,
+                               const std::string& needs) {
+    throw Error(ErrorCode::ScopeRefused,
+                "query scope refused [" + rule + "]: " + construct + ": " + needs);
+}
+
+/// query_scope for one query. `replicated`, when given, is what the caller
+/// replicates: a query that reads any other table is refused.
+///
+/// The ladder (docs/scoped-replication.md). Each step below is one rule,
+/// and each refuses by name. A new rung is a rule added here, to the shape
+/// AccountedShape recognises if the query is of a new form, and to
+/// kQueryRungs in tests/test_query_scopes.cpp; the scope it gives is the
+/// same Scope, so the wire and the master need no change while a rung's
+/// rows are an OR of ANDs of comparisons and follows.
+Scope query_scope(sqlite3* db, const std::string& sql,
+                  const std::vector<std::string>* replicated) {
+    // valid-sql: SQLite prepares it, and it is one statement.
+    const auto reads = query_reads(db, sql);
+    if (reads.rc != SQLITE_OK) {
+        refuse_scope("valid-sql", "a query SQLite does not prepare (" + reads.error + ")",
+                     "a scope is made from a query that runs");
+    }
+    {
+        const char* tail = nullptr;
+        sqlite3_stmt* first = nullptr;
+        sqlite3_prepare_v2(db, sql.c_str(), -1, &first, &tail);
+        StmtGuard one(first);
+        sqlite3_stmt* second = nullptr;
+        const int rc = tail ? sqlite3_prepare_v2(db, tail, -1, &second, nullptr) : SQLITE_OK;
+        StmtGuard two(second);
+        if (rc != SQLITE_OK || second) {
+            refuse_scope("one-select", "a second statement after the first",
+                         "a scope is made from one SELECT");
+        }
+    }
+    // literals-only: the values are in the text.
+    const auto shape = scan_query_shape(sql);
+    if (shape.parameters) {
+        refuse_scope("literals-only", "a bound parameter",
+                     "a scope is made from the text alone, so each value is written as a literal");
+    }
+
+    const auto schema = build_schema_map(db);
+    struct Arena {
+        arena_t* arena = arena_create(4096);
+        ~Arena() { if (arena) arena_destroy(arena); }
+    } arena;
+    const char* err = nullptr;
+    const LpNode* ast = arena.arena ? lp_parse(sql.c_str(), arena.arena, &err) : nullptr;
+    // one-select, stored-tables, plain-columns, literal-comparisons,
+    // key-joins (inner joins only), total-order, as-sqlite-reads: the
+    // shape narrowing is for.
+    AccountedShape accounted(&schema);
+    if (!ast || !accounted.select(ast) || !accounted.matches(reads)) {
+        const auto& why = accounted.refusal();
+        if (why.rule.empty()) {
+            refuse_scope("one-select", "a statement this parser does not read as one SELECT",
+                         "a scope is made from one SELECT of plain columns");
+        }
+        refuse_scope(why.rule, why.construct, why.needs);
+    }
+    const auto& select = ast->u.select;
+    // no-limit: a scope is every row that passes the WHERE.
+    if (select.limit && !(scope_faults & kFaultAcceptLimit)) {
+        refuse_scope("no-limit", "a LIMIT",
+                     "a scope holds every row that passes the WHERE, so a LIMIT would be "
+                     "dropped; leave it out here and apply it where the query runs");
+    }
+    // replicated-tables.
+    if (replicated) {
+        const NameSet ours(replicated->begin(), replicated->end());
+        for (const auto& table : accounted.tables()) {
+            if (!ours.contains(table)) {
+                refuse_scope("replicated-tables", "the table " + table,
+                             "every table the query reads is one that is replicated here");
+            }
+        }
+    }
+
+    AliasMap aliases;
+    const RAPtr ra = select_to_ra(ast, schema, aliases);
+    std::vector<JoinEquality> joins;
+    collect_equijoins(ra.get(), joins);
+
+    // literal-comparisons, again and exactly: every part of the WHERE is
+    // either a comparison the scope states or a join's equality. One it
+    // could not state would be dropped, and the table sent wider than the
+    // query asks.
+    NameMap<ScopeClause> clauses;
+    for (const auto& table : accounted.tables()) clauses[table];
+    std::vector<const LpNode*> parts{select.where};
+    while (!parts.empty()) {
+        const LpNode* part = parts.back();
+        parts.pop_back();
+        if (!part) continue;
+        if (part->kind == LP_EXPR_BINARY_OP && part->u.binary.op == LP_OP_AND) {
+            parts.push_back(part->u.binary.left);
+            parts.push_back(part->u.binary.right);
+            continue;
+        }
+        std::vector<ResolvedPredicate> found;
+        bool opaque = false;
+        extract_predicates(part, schema, aliases, found, opaque);
+        if (opaque) {
+            if (part->kind == LP_EXPR_BINARY_OP && part->u.binary.op == LP_OP_EQ &&
+                is_column_ref(part->u.binary.left) && is_column_ref(part->u.binary.right)) {
+                std::string lt, lc, rt, rc;
+                int li = 0, ri = 0;
+                if (resolve_column(part->u.binary.left, schema, aliases, lt, lc, li) &&
+                    resolve_column(part->u.binary.right, schema, aliases, rt, rc, ri) &&
+                    !same_name(lt, rt)) {
+                    continue;  // a join's equality, held to key-joins below
+                }
+            }
+            if (scope_faults & kFaultAcceptOpaque) continue;
+            refuse_scope("literal-comparisons",
+                         "a WHERE term that is " + AccountedShape::describe(part) +
+                             ", which a scope cannot state",
+                         AccountedShape::needs("literal-comparisons"));
+        }
+        for (const auto& p : found) {
+            auto term = to_scope_term(p);
+            if (!term) {
+                refuse_scope("literal-comparisons",
+                             "a comparison on " + p.table + "." + p.column +
+                                 " a scope cannot state (NOT IN, or a NULL in a list)",
+                             AccountedShape::needs("literal-comparisons"));
+            }
+            if (term->values.size() > kMaxScopeValues) {
+                refuse_scope("literal-comparisons",
+                             "an IN list on " + p.table + "." + p.column + " longer than " +
+                                 std::to_string(kMaxScopeValues),
+                             "a scope's list fits one message");
+            }
+            clauses[p.table].terms.push_back(std::move(*term));
+        }
+    }
+    for (const auto& [table, clause] : clauses) {
+        if (clause.terms.size() > kMaxScopeTerms) {
+            refuse_scope("literal-comparisons", "more than " + std::to_string(kMaxScopeTerms) +
+                                                    " comparisons on " + table,
+                         "a scope's comparisons fit one message");
+        }
+    }
+
+    // key-joins: each equality sets a column equal to the other table's
+    // key, and the equalities join every table to the rest.
+    if (!(scope_faults & kFaultSkipKeyJoin)) {
+        NameMap<std::string> group;
+        for (const auto& table : accounted.tables()) group[table] = table;
+        auto root = [&](std::string table) {
+            while (!same_name(group[table], table)) table = group[table];
+            return table;
+        };
+        for (const auto& eq : joins) {
+            const bool left_key = same_name(rowid_key(db, eq.left_table), eq.left_column) &&
+                                  Narrowing::follows(schema, eq.right_table, eq.right_column);
+            const bool right_key = same_name(rowid_key(db, eq.right_table), eq.right_column) &&
+                                   Narrowing::follows(schema, eq.left_table, eq.left_column);
+            if (same_name(eq.left_table, eq.right_table) || !(left_key || right_key)) {
+                refuse_scope("key-joins",
+                             "the join " + eq.left_table + "." + eq.left_column + " = " +
+                                 eq.right_table + "." + eq.right_column,
+                             AccountedShape::needs("key-joins"));
+            }
+            group[root(eq.left_table)] = root(eq.right_table);
+        }
+        const auto first = root(*accounted.tables().begin());
+        for (const auto& table : accounted.tables()) {
+            if (!same_name(root(table), first)) {
+                refuse_scope("key-joins",
+                             "the table " + table + ", joined to the others by no equality",
+                             AccountedShape::needs("key-joins"));
+            }
+        }
+    }
+    derive_follows(db, schema, joins, clauses, [](const std::string&) { return true; });
+
+    // The projection: of each table, the columns the query reads.
+    Scope scope;
+    for (auto& [table, clause] : clauses) {
+        std::vector<std::string> columns;
+        if (auto read = accounted.read().find(table); read != accounted.read().end()) {
+            columns.assign(read->second.begin(), read->second.end());
+        }
+        for (const auto& c : table_columns(db, table)) {
+            if (c.generated && std::ranges::any_of(columns, [&](const auto& name) {
+                    return same_name(name, c.name);
+                })) {
+                refuse_scope("as-sqlite-reads", "the generated column " + table + "." + c.name,
+                             AccountedShape::needs("as-sqlite-reads"));
+            }
+        }
+        scope.tables.push_back({table, {std::move(clause)}, std::move(columns)});
+    }
+    return scope;
+}
+
+/// The union of query_scope over `queries`.
+Scope query_scope(sqlite3* db, const std::vector<std::string>& queries,
+                  const std::vector<std::string>* replicated) {
+    Scope wanted;
+    for (const auto& sql : queries) {
+        wanted = scope_union(wanted, query_scope(db, sql, replicated));
+    }
+    return wanted;
+}
+
 /// scope_of_query for a replica, which knows what it replicates: the
 /// tables its table_filter leaves it, or every table that can be. A
 /// scope names those and no other. A table of the replica's own that the
@@ -17267,64 +17995,7 @@ Scope scope_of_query(sqlite3* db, const std::string& sql,
         }
     }
 
-    // An inner equijoin on a parent's key: a row of the child reaches the
-    // result only beside the parent row it names, so the child needs only
-    // the rows that name a parent row in scope. Worth saying when the
-    // parent is narrowed, and only while the follows form no cycle.
-    auto rowid_alias = [&](const std::string& table) -> std::string {
-        std::string name;
-        int keys = 0;
-        for (const auto& column : detail::table_columns(db, table)) {
-            if (column.pk == 0) continue;
-            ++keys;
-            // SQLite reads a type's keywords as it reads names.
-            if (detail::same_name(column.type, "INTEGER")) name = column.name;
-        }
-        if (keys != 1 || name.empty()) return {};
-        // A descending INTEGER PRIMARY KEY has an index and is not the rowid.
-        return detail::has_key_index(db, table) ? std::string{} : name;
-    };
-    auto reaches = [&](const std::string& from, const std::string& to) {
-        detail::NameSet seen;
-        std::vector<std::string> todo{from};
-        while (!todo.empty()) {
-            auto table = std::move(todo.back());
-            todo.pop_back();
-            if (detail::same_name(table, to)) return true;
-            if (!seen.insert(table).second) continue;
-            for (const auto& f : clauses[table].follows) todo.push_back(f.parent);
-        }
-        return false;
-    };
-    for (bool added = true; added;) {
-        added = false;
-        for (const auto& eq : joins) {
-            for (bool swap : {false, true}) {
-                const auto& child = swap ? eq.right_table : eq.left_table;
-                const auto& column = swap ? eq.right_column : eq.left_column;
-                const auto& parent = swap ? eq.left_table : eq.right_table;
-                const auto& key = swap ? eq.left_column : eq.right_column;
-                if (detail::same_name(child, parent) ||
-                    !scanned_once(child) || !scanned_once(parent) ||
-                    !clauses.contains(child) || !clauses.contains(parent)) {
-                    continue;
-                }
-                const auto& pc = clauses[parent];
-                if (pc.terms.empty() && pc.follows.empty()) continue;
-                auto alias = rowid_alias(parent);
-                if (alias.empty() || !detail::same_name(alias, key)) continue;
-                if (!detail::Narrowing::follows(schema, child, column)) continue;
-                auto& follows = clauses[child].follows;
-                bool have = std::any_of(follows.begin(), follows.end(), [&](const auto& f) {
-                    return detail::same_name(f.parent, parent) &&
-                           detail::same_name(f.column, column);
-                });
-                if (have || reaches(parent, child)) continue;
-                follows.push_back({column, parent});
-                added = true;
-            }
-        }
-    }
+    detail::derive_follows(db, schema, joins, clauses, scanned_once);
 
     Scope scope;
     for (auto& [table, clause] : clauses) {
@@ -17337,6 +18008,16 @@ Scope scope_of_query(sqlite3* db, const std::string& sql,
 
 Scope scope_of_query(sqlite3* db, const std::string& sql) {
     return detail::scope_of_query(db, sql, nullptr);
+}
+
+Scope query_scope(sqlite3* db, const std::string& sql) {
+    detail::ConnectionLock lock(db);
+    return detail::query_scope(db, sql, nullptr);
+}
+
+Scope query_scope(sqlite3* db, const std::vector<std::string>& queries) {
+    detail::ConnectionLock lock(db);
+    return detail::query_scope(db, queries, nullptr);
 }
 
 // ── Scopes as JSON ──────────────────────────────────────────────
@@ -17464,7 +18145,9 @@ std::string scope_to_json(const Scope& scope) {
             }
             any_of.push_back({{"terms", terms}, {"follows", follows}});
         }
-        tables.push_back({{"table", t.table}, {"any_of", any_of}});
+        json table{{"table", t.table}, {"any_of", any_of}};
+        if (t.columns) table["columns"] = *t.columns;
+        tables.push_back(std::move(table));
     }
     return json{{"tables", tables}}.dump();
 }
@@ -17508,6 +18191,14 @@ Scope scope_from_json(std::string_view text) {
             }
             table.any_of.push_back(std::move(clause));
         }
+        if (auto columns = t.find("columns"); columns != t.end() && !columns->is_null()) {
+            if (!columns->is_array()) bad_scope_json("\"columns\" is not an array");
+            table.columns.emplace();
+            for (const auto& c : *columns) {
+                if (!c.is_string()) bad_scope_json("a column is not a string");
+                table.columns->push_back(c.get<std::string>());
+            }
+        }
         scope.tables.push_back(std::move(table));
     }
     return scope;
@@ -17529,6 +18220,19 @@ Scope scope_union(const Scope& a, const Scope& b) {
             out.tables.push_back(t);
         } else {
             it->any_of.insert(it->any_of.end(), t.any_of.begin(), t.any_of.end());
+            // The columns either side holds: every column if either does.
+            if (detail::scope_faults & detail::kFaultUnionFirst) continue;
+            if (!it->columns || !t.columns) {
+                it->columns.reset();
+            } else {
+                for (const auto& column : *t.columns) {
+                    if (std::ranges::none_of(*it->columns, [&](const auto& have) {
+                            return detail::same_name(have, column);
+                        })) {
+                        it->columns->push_back(column);
+                    }
+                }
+            }
         }
     }
     // Each side's follows may run the other way (orders follow customers
@@ -18714,6 +19418,10 @@ struct Replica::Impl {
     std::optional<std::vector<std::string>> scope_queries;
     std::vector<Scope> query_scopes;
     std::optional<detail::SchemaGeneration> scopes_derived_under;
+    /// The queries state the scope exactly (Replica::set_query_scope):
+    /// each is derived by query_scope, which refuses what it cannot state,
+    /// and none is ever widened.
+    bool exact_scopes = false;
 
     detail::SchemaGeneration schema_cookie() const {
         return detail::schema_generation(db, &schema_watch);
@@ -18722,7 +19430,8 @@ struct Replica::Impl {
     /// The scope of one query, over the tables this replica replicates.
     Scope scope_of(const std::string& sql) const {
         const auto replicated = detail::get_tracked_tables(db, filter());
-        return detail::scope_of_query(db, sql, &replicated);
+        return exact_scopes ? detail::query_scope(db, sql, &replicated)
+                            : detail::scope_of_query(db, sql, &replicated);
     }
 
     /// A schema read inside a transaction may be rolled back, and SQLite
@@ -18734,11 +19443,17 @@ struct Replica::Impl {
     }
 
     /// Throws with nothing changed.
-    void derive_scopes(std::vector<std::string> queries) {
+    void derive_scopes(std::vector<std::string> queries, bool exact) {
         auto generation = schema_cookie();
         std::vector<Scope> derived;
         derived.reserve(queries.size());
-        for (const auto& sql : queries) derived.push_back(scope_of(sql));
+        const bool was = std::exchange(exact_scopes, exact);
+        try {
+            for (const auto& sql : queries) derived.push_back(scope_of(sql));
+        } catch (...) {
+            exact_scopes = was;
+            throw;
+        }
         scope_queries = std::move(queries);
         query_scopes = std::move(derived);
         scopes_are_of(std::move(generation));
@@ -18753,9 +19468,19 @@ struct Replica::Impl {
         for (std::size_t i = 0; i < scope_queries->size(); ++i) {
             try {
                 query_scopes[i] = scope_of((*scope_queries)[i]);
-            } catch (const Error&) {
+            } catch (const Error& e) {
+                if (exact_scopes) {
+                    // Never wider than the query said: the scope it gave
+                    // under the old schema stands, and the master refuses
+                    // the round if that no longer fits its own.
+                    SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                                "a scope query is refused under the new schema and keeps "
+                                "its last scope: {}", e.what());
+                    continue;
+                }
                 for (auto& table : query_scopes[i].tables) {
                     table.any_of = {ScopeClause{}};
+                    table.columns.reset();
                 }
             }
         }
@@ -21604,6 +22329,7 @@ void Replica::set_scope(std::optional<Scope> scope) {
     impl_->scope = std::move(scope);
     impl_->scope_queries.reset();
     impl_->query_scopes.clear();
+    impl_->exact_scopes = false;
 }
 
 void Replica::set_scope_queries(std::vector<std::string> queries) {
@@ -21612,7 +22338,16 @@ void Replica::set_scope_queries(std::vector<std::string> queries) {
                     "a scope is not supported on the Postgres engine");
     }
     detail::ConnectionLock lock(impl_->db);
-    impl_->derive_scopes(std::move(queries));
+    impl_->derive_scopes(std::move(queries), false);
+}
+
+void Replica::set_query_scope(std::vector<std::string> queries) {
+    if (!impl_->db) {
+        throw Error(ErrorCode::InvalidState,
+                    "a scope is not supported on the Postgres engine");
+    }
+    detail::ConnectionLock lock(impl_->db);
+    impl_->derive_scopes(std::move(queries), true);
 }
 
 const std::optional<Scope>& Replica::scope() const { return impl_->scope; }

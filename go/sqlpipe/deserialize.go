@@ -427,10 +427,10 @@ func deserializeBucketHashes(r *reader) (BucketHashesMsg, error) {
 		if err != nil {
 			return BucketHashesMsg{}, err
 		}
-		if flag != bucketHashesScope {
+		if flag != bucketHashesScope && flag != bucketHashesProjectedScope {
 			return BucketHashesMsg{}, errorf(ErrProtocol, "unknown BucketHashes extension")
 		}
-		if scope, err = r.readScope(); err != nil {
+		if scope, err = r.readScope(flag == bucketHashesProjectedScope); err != nil {
 			return BucketHashesMsg{}, err
 		}
 	}

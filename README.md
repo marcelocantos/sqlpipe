@@ -1069,6 +1069,7 @@ try {
 | `OwnershipRejected` | Peer ownership request rejected | Server's `approve_ownership` returned false, a claim fell outside its `table_filter`, or it has no `approve_ownership` (set it, or `approve_any_ownership`; a `table_filter` approves nothing) |
 | `WithoutRowidTable` | Table uses `WITHOUT ROWID`, or its PK is not a single `INTEGER PRIMARY KEY` rowid alias | Use a rowid table with a single `INTEGER PRIMARY KEY` |
 | `ResyncNeeded` | Not a failure. The master's rows changed outside its change capture: another connection committed, a table was dropped and made again, or an earlier master stopped before it flushed | None: the replica converges by itself. Forward its messages as usual |
+| `ScopeRefused` | `query_scope` or `set_query_scope` was given a query of a shape it does not accept. Local: never sent | Read the message: it names the rule and the construct. Change the query, or state the scope with `Scope` |
 | `QueryFailed` | Subscription SQL failed to prepare or evaluate. Not a wire `ErrorMsg` | Fix the SQL or the rows and notify again. An empty notify is not this error |
 
 ## Schema migration

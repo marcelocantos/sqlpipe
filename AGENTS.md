@@ -530,7 +530,16 @@ The method is pigeon's (`docs/formal-state-machines.md` there).
   the scope admits, so rows out of scope are deleted by the ordinary
   diff. `detail::ScopeCompiler` turns a scope into one SQL predicate per
   table after checking every name; never build SQL from a scope any
-  other way. `Master::Impl::scoped_share` is a replica's share of a
+  other way. A table's scope may project columns: the master hashes and
+  sends the masked row (`ScopeSql::select`: a column left out is NULL or
+  its constant default), which is the row the replica holds, so the
+  replica's hashing is unchanged. `query_scope` (strict; refuses with
+  `ScopeRefused`, by rule) states a scope as SQL; `scope_of_query`
+  (lenient; widens) is unchanged. A new accepted shape is a rung: one
+  check in `detail::query_scope`, one generator in
+  `tests/test_query_scopes.cpp`, one row in the note.
+  `detail::scope_faults` is a test seam that turns single rules off.
+  `Master::Impl::scoped_share` is a replica's share of a
   flush: touched rows re-read from the database, upserted if in scope
   and deleted if not, plus the rows that follow a row that moved. The
   session machines know nothing of scopes: it all lives in effects, and
@@ -717,6 +726,7 @@ Add new tests to the file matching the component:
 - `test_schema_rows.cpp` — prototype of 🎯T155 (docs/schema-as-rows.md): a system channel carrying named schemas' definitions as rows, ordering against the rows' channels, parameters, `sqlpipe_param` defaults (`SCHEMA_SEEDS=1500` for a longer random run)
 - `test_two_pads.cpp` — prototype of 🎯T155: a hub that defines the schema its pads send, on files, with every fact in the frame's bytes; restarts, restores, late packets, diffs in parts, tables made again; the protocol-10 offer to v0.42.0 (`SCHEMA_SEEDS=50 SCHEMA_FROM=1` for a longer random run, from 1000 for one heavy on definitions and restores; `SCHEMA_WITHOUT=50 SCHEMA_RULE=n` counts the runs that go wrong without a rule)
 - `test_scoped.cpp` — scoped replication against SQL on the master: scopes, follows, limits, live shares, derived scopes
+- `test_query_scopes.cpp` — column projection and query scopes: the ladder's property per rung, what crosses the wire, refusals, limits, seeded faults
 - `test_foreign_writes.cpp` — commits by another connection, the resync notice, a row never flushed before a restart
 - `test_incremental_hashes.cpp` — kept bucket hashes against a full scan; what drops them; the rows-hashed cost ratchet
 - `test_convergence_interleave.cpp` — interleaved writes, schema changes, and resyncs under reordered messages

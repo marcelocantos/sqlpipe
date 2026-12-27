@@ -1089,6 +1089,10 @@ enum class ErrorCode : int {
                         ///< committed, a table was dropped and made
                         ///< again, an earlier master stopped before it
                         ///< flushed). A replica answers by converging.
+    ScopeRefused,       ///< A query is not of a shape a scope can be made
+                        ///< from (query_scope). The message names the
+                        ///< construct and the rule it breaks. Local only:
+                        ///< not a wire ErrorMsg.
 };
 
 /// Exception thrown by sqlpipe operations.
@@ -1296,6 +1300,13 @@ struct ScopeClause {
 struct TableScope {
     std::string              table;
     std::vector<ScopeClause> any_of;
+    /// The columns the replica holds of those rows (a projection); nullopt
+    /// is every column. The table's key is always held, named or not: it
+    /// is the row's identity. A column left out never crosses the wire.
+    /// On the replica it holds NULL, or its DEFAULT where it is NOT NULL;
+    /// a NOT NULL column with no literal DEFAULT, and a generated column,
+    /// cannot be left out or named (docs/scoped-replication.md).
+    std::optional<std::vector<std::string>> columns;
 };
 
 /// The rows of a database a replica holds. A table that is not listed has
@@ -1305,7 +1316,7 @@ struct Scope {
 
     /// Admit every row of `table`.
     Scope& whole(std::string table) {
-        tables.push_back({std::move(table), {ScopeClause{}}});
+        tables.push_back({std::move(table), {ScopeClause{}}, {}});
         return *this;
     }
     /// Admit the rows of `table` that satisfy every term.
@@ -1318,7 +1329,15 @@ struct Scope {
             }
         }
         tables.push_back({std::move(table),
-                          {ScopeClause{std::move(terms), std::move(follows)}}});
+                          {ScopeClause{std::move(terms), std::move(follows)}}, {}});
+        return *this;
+    }
+    /// Hold only `columns` (and the key) of the rows of `table` this scope
+    /// admits. The table must already be listed (whole or where).
+    Scope& project(const std::string& table, std::vector<std::string> columns) {
+        for (auto& t : tables) {
+            if (t.table == table) t.columns = columns;
+        }
         return *this;
     }
 };
@@ -1337,12 +1356,34 @@ Scope scope_union(const Scope& a, const Scope& b);
 /// query needs.
 Scope scope_of_query(sqlite3* db, const std::string& sql);
 
+/// The scope a query states, rows and columns alike: the rows that pass
+/// its WHERE (and, of a table joined to another's key, the rows that name
+/// a row held there), and of those rows the columns the query reads. A
+/// replica that holds this scope answers the query as the master does.
+///
+/// Only a query of an accepted shape gives a scope. The shapes are a
+/// ladder of rules (docs/scoped-replication.md, "The ladder"): one SELECT
+/// of plain columns from one stored table with a WHERE of comparisons
+/// with literals (rung 1), or from several joined on a table's INTEGER
+/// PRIMARY KEY (rung 2). Any other query throws ScopeRefused, with a
+/// message of the form
+///
+///     query scope refused [<rule>]: <construct>: <what the rule requires>
+///
+/// and is never widened to whole tables, as scope_of_query widens.
+Scope query_scope(sqlite3* db, const std::string& sql);
+/// The union of query_scope over `queries`. None gives a scope that holds
+/// nothing.
+Scope query_scope(sqlite3* db, const std::vector<std::string>& queries);
+
 /// A scope as JSON, the form the Go, Swift and TypeScript bindings pass:
 ///
 ///     {"tables": [{"table": "orders", "any_of": [{
 ///         "terms":   [{"column": "total", "op": ">", "values": [5]}],
-///         "follows": [{"column": "customer_id", "parent": "customers"}]}]}]}
+///         "follows": [{"column": "customer_id", "parent": "customers"}]}],
+///         "columns": ["id", "total"]}]}
 ///
+/// "columns" is the projection and is absent for every column.
 /// `op` is one of = <> < <= > >= "is null" "is not null" "in". A value is
 /// a JSON integer, a string, {"real": n}, {"int": "…"} for an integer a
 /// JSON number cannot hold exactly, or {"blob": "hex"}; a JSON number with
@@ -2035,14 +2076,25 @@ private:
 };
 
 struct MasterViewConfig {
-    /// The rows this replica may ever be sent. Whatever scope it asks for
-    /// is narrowed to this, so a replica cannot widen it. nullopt = every
-    /// row the master tracks.
+    /// The rows this replica may ever be sent, and the columns of them.
+    /// Whatever scope it asks for is narrowed to this, rows and columns,
+    /// so a replica cannot widen it: a column the limit leaves out is
+    /// never sent, and a request that compares or follows such a column
+    /// is refused for that round (ProtocolError). nullopt = every row the
+    /// master tracks.
     std::optional<Scope> limit;
 
     /// The replica's scope, decided here. A scope the replica sends is
     /// ignored. nullopt = the replica chooses, inside `limit`.
     std::optional<Scope> fixed;
+
+    /// `limit` and `fixed` as queries: the union of query_scope() over
+    /// them, derived against the master's database when the view is made
+    /// and again when its schema changes. A query of a shape that is not
+    /// accepted throws ScopeRefused from the constructor. Give a scope or
+    /// its queries, not both (InvalidState).
+    std::optional<std::vector<std::string>> limit_queries;
+    std::optional<std::vector<std::string>> fixed_queries;
 };
 
 /// One replica's view of a Master: the part of the database that replica
@@ -2401,6 +2453,18 @@ public:
     /// (Database::subscribe, or QueryWatch over the handle): the two lists
     /// are independent. SQLite engine only.
     void set_scope_queries(std::vector<std::string> queries);
+
+    /// Hold exactly what these queries state, rows and columns alike: the
+    /// union of query_scope() over them, derived again when the schema
+    /// changes. Unlike set_scope_queries, a query of a shape that is not
+    /// accepted, or one that reads a table this replica does not
+    /// replicate, throws ScopeRefused with nothing changed, and is never
+    /// widened to whole tables. If a later schema change leaves a query
+    /// refused, that query keeps the scope it last gave, the refusal is
+    /// logged at Error, and the master refuses the round if the scope no
+    /// longer fits its schema. Replaces any scope set; takes effect with
+    /// the next converge(). SQLite engine only.
+    void set_query_scope(std::vector<std::string> queries);
 
     /// The scope in effect: the last set, or derived by the last converge()
     /// from set_scope_queries().

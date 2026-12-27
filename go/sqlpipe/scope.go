@@ -53,9 +53,16 @@ type ScopeClause struct {
 }
 
 // TableScope admits a row of Table when any clause holds.
+//
+// Columns is the projection: the columns the replica holds of those rows.
+// nil is every column; a list that is not nil, even an empty one, is those
+// columns and the table's key, which is always held. A column left out
+// never crosses the wire: on the replica it holds NULL, or its DEFAULT
+// where it is NOT NULL.
 type TableScope struct {
-	Table string
-	AnyOf []ScopeClause
+	Table   string
+	AnyOf   []ScopeClause
+	Columns []string
 }
 
 // Scope says which rows a replica holds (docs/scoped-replication.md). A
@@ -84,6 +91,20 @@ func (s *Scope) Where(table string, terms []ScopeTerm, follows []ScopeFollow) *S
 	return s
 }
 
+// Project holds only columns (and the key) of the rows of table this scope
+// admits. The table must already be listed (Whole or Where).
+func (s *Scope) Project(table string, columns ...string) *Scope {
+	if columns == nil {
+		columns = []string{}
+	}
+	for i := range s.Tables {
+		if s.Tables[i].Table == table {
+			s.Tables[i].Columns = columns
+		}
+	}
+	return s
+}
+
 // ── JSON: the form a scope crosses the C boundary in ────────────
 
 // maxSafeJSONInt is the largest magnitude a JSON number holds exactly in
@@ -95,8 +116,9 @@ type scopeJSON struct {
 }
 
 type tableScopeJSON struct {
-	Table string            `json:"table"`
-	AnyOf []scopeClauseJSON `json:"any_of"`
+	Table   string            `json:"table"`
+	AnyOf   []scopeClauseJSON `json:"any_of"`
+	Columns *[]string         `json:"columns,omitempty"`
 }
 
 type scopeClauseJSON struct {
@@ -174,6 +196,10 @@ func (s Scope) MarshalJSON() ([]byte, error) {
 				jc.Follows = append(jc.Follows, scopeFollowJSON(f))
 			}
 			jt.AnyOf = append(jt.AnyOf, jc)
+		}
+		if t.Columns != nil {
+			columns := t.Columns
+			jt.Columns = &columns
 		}
 		out.Tables = append(out.Tables, jt)
 	}
@@ -263,6 +289,9 @@ func (s *Scope) UnmarshalJSON(data []byte) error {
 			}
 			t.AnyOf = append(t.AnyOf, c)
 		}
+		if jt.Columns != nil {
+			t.Columns = append([]string{}, *jt.Columns...)
+		}
 		out.Tables = append(out.Tables, t)
 	}
 	*s = out
@@ -277,7 +306,19 @@ const (
 	maxScopeClauses = 256
 	maxScopeTerms   = 256
 	maxScopeValues  = 65536
+	maxScopeColumns = 32767
 )
+
+// projects reports whether any table has a projection, which only the
+// projected form of a scope on the wire can say.
+func (s *Scope) projects() bool {
+	for _, t := range s.Tables {
+		if t.Columns != nil {
+			return true
+		}
+	}
+	return false
+}
 
 // A scope literal on the wire: [u8 type] then i64, f64 bits, or
 // length-prefixed bytes.
@@ -290,7 +331,9 @@ const (
 
 // putScope appends a scope. A value of a type the wire cannot carry panics:
 // Serialize has no error return, and such a scope is a programming error.
-func putScope(buf []byte, s *Scope) []byte {
+// projected: each table ends with its projection, [u8 0] for every column
+// or [u8 1][u32 n] and n names (bucketHashesProjectedScope).
+func putScope(buf []byte, s *Scope, projected bool) []byte {
 	buf = putU32(buf, uint32(len(s.Tables)))
 	for _, t := range s.Tables {
 		buf = putString(buf, t.Table)
@@ -325,6 +368,17 @@ func putScope(buf []byte, s *Scope) []byte {
 				buf = putString(buf, f.Parent)
 			}
 		}
+		if !projected {
+			continue
+		}
+		if t.Columns == nil {
+			buf = append(buf, 0)
+			continue
+		}
+		buf = putU32(append(buf, 1), uint32(len(t.Columns)))
+		for _, column := range t.Columns {
+			buf = putString(buf, column)
+		}
 	}
 	return buf
 }
@@ -345,7 +399,7 @@ func (r *reader) readBounded(limit uint32, minBytes int, what string) (uint32, e
 	return n, nil
 }
 
-func (r *reader) readScope() (*Scope, error) {
+func (r *reader) readScope(projected bool) (*Scope, error) {
 	s := &Scope{}
 	tables, err := r.readBounded(maxScopeTables, 4+4, "tables")
 	if err != nil {
@@ -407,6 +461,28 @@ func (r *reader) readScope() (*Scope, error) {
 					return nil, err
 				}
 				c.Follows = append(c.Follows, f)
+			}
+		}
+		if !projected {
+			continue
+		}
+		has, err := r.readU8()
+		if err != nil {
+			return nil, err
+		}
+		if has > 1 {
+			return nil, errorf(ErrProtocol, "unknown scope projection flag")
+		}
+		if has == 1 {
+			columns, err := r.readBounded(maxScopeColumns, 4, "columns")
+			if err != nil {
+				return nil, err
+			}
+			t.Columns = make([]string, columns)
+			for i := range t.Columns {
+				if t.Columns[i], err = r.readString(); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

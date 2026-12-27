@@ -87,8 +87,13 @@ func Serialize(msg Message) []byte {
 			buf = putU64(buf, uint64(m.Round))
 		}
 		if m.Scope != nil {
-			buf = append(buf, bucketHashesScope)
-			buf = putScope(buf, m.Scope)
+			projected := m.Scope.projects()
+			if projected {
+				buf = append(buf, bucketHashesProjectedScope)
+			} else {
+				buf = append(buf, bucketHashesScope)
+			}
+			buf = putScope(buf, m.Scope, projected)
 		}
 
 	case NeedBucketsMsg:
@@ -229,6 +234,9 @@ const (
 	changesetScoped   byte = 1
 	changesetParts    byte = 2
 	bucketHashesScope byte = 1
+	// bucketHashesProjectedScope is ahead of a scope that has a projection
+	// (TableScope.Columns); a master that predates projections refuses it.
+	bucketHashesProjectedScope byte = 2
 )
 
 // putDeletes appends per-table rowids to delete.

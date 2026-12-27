@@ -20,6 +20,9 @@ const (
 	ErrUnsupportedTable ErrorCode = 8
 	ErrQueryFailed      ErrorCode = 9
 	ErrResyncNeeded     ErrorCode = 10
+	// ErrScopeRefused: a query is not of a shape a scope can be made from
+	// (QueryScope). The message names the construct and the rule it breaks.
+	ErrScopeRefused ErrorCode = 11
 )
 
 // Error is the error type returned by sqlpipe operations.

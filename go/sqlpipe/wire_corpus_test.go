@@ -26,6 +26,12 @@ func TestWireCorpus(t *testing.T) {
 	scope.Where("customers", []ScopeTerm{{"id", ScopeGe, []Value{int64(9007199254740993)}}}, nil)
 	scope.Where("orders", nil, []ScopeFollow{{"customer_id", "customers"}})
 	scope.Whole("notes")
+	projected := &Scope{}
+	projected.Where("customers", []ScopeTerm{{"region", ScopeEq, []Value{"EU"}}}, nil)
+	projected.Project("customers", "name", "region")
+	projected.Whole("orders").Project("orders")
+	projected.Whole("notes")
+	keysOnly := (&Scope{}).Whole("notes").Project("notes")
 	cases := []Message{
 		HelloMsg{ProtocolVersion, SchemaVersion{1, 3}, []string{"z", "a", "z"}, -1},
 		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}}, ChangesetMsg{Seq: 99, Data: large}, AckMsg{55},
@@ -53,6 +59,9 @@ func TestWireCorpus(t *testing.T) {
 		ChangesetMsg{Seq: 7, Data: Changeset{1, 2, 255}, Scoped: true, Deletes: []TableDeletes{{"t", []int64{-2, 4}}, {"u", nil}}, Part: 0, Parts: 2},
 		// A complete diff that left rows out.
 		DiffReadyMsg{99, Changeset{1, 2, 255}, []TableDeletes{{"t", []int64{-2, 4}}}, false, round, false, 3},
+		// A scope that projects columns.
+		BucketHashesMsg{[]BucketHashEntry{{"t", -2, 1023, 0xabcdef0123456789, 100}}, 42, ProtocolVersion, SchemaVersion{1, 3}, round, projected},
+		BucketHashesMsg{nil, -1, ProtocolVersion, SchemaVersion{1, 3}, 0, keysOnly},
 	}
 	raw, err := os.ReadFile("testdata/wire.json")
 	if err != nil {
@@ -113,7 +122,7 @@ func TestScopeJSONMatchesNative(t *testing.T) {
 			t.Errorf("accepted %s", bad)
 		}
 	}
-	if _, err := json.Marshal(Scope{Tables: []TableScope{{"t", []ScopeClause{{Terms: []ScopeTerm{{"c", ScopeEq, []Value{nil}}}}}}}}); err == nil {
+	if _, err := json.Marshal(Scope{Tables: []TableScope{{Table: "t", AnyOf: []ScopeClause{{Terms: []ScopeTerm{{"c", ScopeEq, []Value{nil}}}}}}}}); err == nil {
 		t.Error("marshalled a nil scope value")
 	}
 }

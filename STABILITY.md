@@ -500,7 +500,7 @@ Snapshot as of v0.49.0. Items annotated with stability assessments.
 | `Delivery` | `Reliable=0, BestEffort=1` | **Fluid** (introduced v0.15.0, removed v0.17.0, reinstated v0.24.0) |
 | `ConflictAction` | `Omit, Replace, Abort` | **Stable** |
 | `ConflictType` | `Data, NotFound, Conflict, Constraint, ForeignKey` | **Stable** |
-| `ErrorCode` | `Ok=0, SqliteError, ProtocolError, SchemaMismatch, InvalidState, OwnershipRejected, WithoutRowidTable, PostgresError, UnsupportedTable, QueryFailed, ResyncNeeded` | **Stable** (`QueryFailed` is local; it is not a wire `ErrorMsg`. `ResyncNeeded` is new and is a request to converge, not a failure) |
+| `ErrorCode` | `Ok=0, SqliteError, ProtocolError, SchemaMismatch, InvalidState, OwnershipRejected, WithoutRowidTable, PostgresError, UnsupportedTable, QueryFailed, ResyncNeeded, ScopeRefused` | **Stable** (`QueryFailed` is local; it is not a wire `ErrorMsg`. `ScopeRefused` is new and local too: `query_scope` refusing a query's shape. `ResyncNeeded` is new and is a request to converge, not a failure) |
 | `DiffPhase` | `ComputingBuckets, ComparingBuckets, ComputingRowHashes, BuildingPatchset, ApplyingPatchset` | **Stable** |
 | `LogLevel` | `Debug=0, Info, Warn, Error` | **Stable** |
 | `MessageTag` | `Hello=0x01, Changeset=0x03, Ack=0x08, Error=0x09, BucketHashes=0x0A, NeedBuckets=0x0B, RowHashes=0x0C, DiffReady=0x0D` | **Stable** |
@@ -785,6 +785,7 @@ class Subscription {
 | `std::vector<uint8_t> serialize(const PeerMessage&)` | **Stable** |
 | `PeerMessage deserialize_peer(std::span<const uint8_t>)` | **Stable** |
 | `Scope scope_of_query(sqlite3*, const std::string& sql)`, `Scope scope_union(const Scope&, const Scope&)` | **Fluid** (new) |
+| `Scope query_scope(sqlite3*, const std::string& sql)`, `Scope query_scope(sqlite3*, const std::vector<std::string>&)`, `Replica::set_query_scope(queries)`, `MasterViewConfig::limit_queries`, `fixed_queries`, `TableScope::columns`, `Scope::project(table, columns)` | **Fluid** (new: column projection and scopes stated as SQL; a query of a shape not accepted throws `ScopeRefused` and is never widened; the accepted shapes grow by rungs, docs/scoped-replication.md. C++, C and Go; not yet Swift or TypeScript) |
 | `std::string scope_to_json(const Scope&)`, `Scope scope_from_json(std::string_view)` | **Fluid** (new; the form the bindings pass a scope in) |
 | `class MasterView` — `MasterView(Master&, MasterViewConfig = {})`, `handle_message`, `filter`, `scoped` | **Fluid** (new; SQLite only; also in Go, Swift and TypeScript) |
 | `std::uint32_t session_version(const Message&, std::uint32_t so_far)`, `std::vector<OutMessage> share_for_version(const std::vector<OutMessage>&, std::uint32_t)` | **Fluid** (new: one session's share of a flush for its protocol version; Go `SessionVersion`, `ShareForVersion`; Swift `shareForVersion`; C `sqlpipe_share_for_version`) |

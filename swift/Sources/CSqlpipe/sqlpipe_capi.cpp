@@ -601,6 +601,46 @@ sqlpipe_error sqlpipe_scope_of_query(sqlite3* db, const char* sql, sqlpipe_buf* 
     });
 }
 
+sqlpipe_error sqlpipe_query_scope(
+    sqlite3* db, const char* const* sqls, size_t count, sqlpipe_buf* out) {
+    return guard([&] {
+        std::vector<std::string> queries;
+        for (size_t i = 0; i < count; ++i) queries.emplace_back(sqls[i]);
+        *out = to_buf(sqlpipe::scope_to_json(sqlpipe::query_scope(db, queries)));
+    });
+}
+
+sqlpipe_error sqlpipe_replica_set_query_scope(
+    sqlpipe_replica* r, const char* const* sqls, size_t count) {
+    return guard([&] {
+        std::vector<std::string> queries;
+        for (size_t i = 0; i < count; ++i) queries.emplace_back(sqls[i]);
+        r->impl.set_query_scope(std::move(queries));
+    });
+}
+
+sqlpipe_error sqlpipe_master_view_new_queries(
+    sqlpipe_master* m, const char* limit_json, const char* fixed_json,
+    const char* const* limit_sqls, size_t limit_count, uint8_t has_limit,
+    const char* const* fixed_sqls, size_t fixed_count, uint8_t has_fixed,
+    sqlpipe_master_view** out) {
+    *out = nullptr;
+    return guard([&] {
+        sqlpipe::MasterViewConfig cfg;
+        if (limit_json) cfg.limit = sqlpipe::scope_from_json(limit_json);
+        if (fixed_json) cfg.fixed = sqlpipe::scope_from_json(fixed_json);
+        if (has_limit) {
+            cfg.limit_queries.emplace();
+            for (size_t i = 0; i < limit_count; ++i) cfg.limit_queries->emplace_back(limit_sqls[i]);
+        }
+        if (has_fixed) {
+            cfg.fixed_queries.emplace();
+            for (size_t i = 0; i < fixed_count; ++i) cfg.fixed_queries->emplace_back(fixed_sqls[i]);
+        }
+        *out = new sqlpipe_master_view(m->impl, std::move(cfg));
+    });
+}
+
 sqlpipe_error sqlpipe_master_view_new(
     sqlpipe_master* m, const char* limit_json, const char* fixed_json,
     sqlpipe_master_view** out) {

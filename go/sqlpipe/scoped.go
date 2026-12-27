@@ -81,6 +81,65 @@ func (r *Replica) SetScopeQueries(queries []string) error {
 	return convertError(C.sqlpipe_replica_set_scope_queries(r.ptr, first, C.size_t(len(cs))))
 }
 
+// cStrings copies strings for a C call that takes an array of them. The
+// caller frees them with the function returned.
+func cStrings(list []string) (**C.char, func()) {
+	cs := make([]*C.char, len(list))
+	for i, s := range list {
+		cs[i] = C.CString(s)
+	}
+	free := func() {
+		for _, c := range cs {
+			C.free(unsafe.Pointer(c))
+		}
+	}
+	if len(cs) == 0 {
+		return nil, free
+	}
+	return &cs[0], free
+}
+
+// SetQueryScope makes the replica hold exactly what these queries state,
+// rows and columns alike: the union of QueryScope over them, derived again
+// when the schema changes. A query of a shape that is not accepted, or one
+// that reads a table the replica does not replicate, fails with
+// ErrScopeRefused and nothing changed; it is never widened to whole
+// tables, as SetScopeQueries widens. It replaces any scope set and takes
+// effect at the next Converge; serve the replica through a MasterView.
+// SQLite engine only.
+func (r *Replica) SetQueryScope(queries ...string) error {
+	first, free := cStrings(queries)
+	defer free()
+	return convertError(C.sqlpipe_replica_set_query_scope(r.ptr, first, C.size_t(len(queries))))
+}
+
+// QueryScope returns the scope the queries state, rows and columns alike:
+// of each table a query reads, the rows that pass its WHERE (and, of a
+// table joined to another's key, the rows that name a row held there), and
+// of those rows the columns the query reads. A replica that holds it
+// answers each query as the master does.
+//
+// Only a query of an accepted shape gives a scope
+// (docs/scoped-replication.md, "The ladder"): one SELECT of plain columns
+// from one stored table with a WHERE of comparisons with literals, or from
+// several joined on a table's INTEGER PRIMARY KEY. Any other fails with
+// ErrScopeRefused and a message of the form
+//
+//	query scope refused [<rule>]: <construct>: <what the rule requires>
+func QueryScope(db *Database, queries ...string) (*Scope, error) {
+	first, free := cStrings(queries)
+	defer free()
+	var buf C.sqlpipe_buf
+	if err := convertError(C.sqlpipe_query_scope(db.db, first, C.size_t(len(queries)), &buf)); err != nil {
+		return nil, err
+	}
+	scope, err := scopeFromBuf(buf)
+	if err == nil && scope == nil {
+		scope = &Scope{}
+	}
+	return scope, err
+}
+
 // Scope returns the scope in effect: the last set, or derived by the last
 // Converge from SetScopeQueries; nil when the replica holds everything.
 func (r *Replica) Scope() (*Scope, error) {
@@ -111,12 +170,23 @@ func ScopeOfQuery(db *Database, sql string) (*Scope, error) {
 
 // MasterViewConfig configures a MasterView.
 type MasterViewConfig struct {
-	// Limit is the rows this replica may ever be sent. Whatever scope it
-	// asks for is narrowed to it. nil = no limit.
+	// Limit is the rows this replica may ever be sent, and the columns of
+	// them. Whatever scope it asks for is narrowed to it, rows and
+	// columns: a column the limit leaves out is never sent, and a request
+	// that compares or follows such a column is refused for that round.
+	// nil = no limit.
 	Limit *Scope
 	// Fixed is the replica's scope, decided here; a scope the replica
 	// sends is ignored. nil = the replica chooses.
 	Fixed *Scope
+	// LimitQueries and FixedQueries give Limit and Fixed as the queries
+	// that state them (QueryScope), derived against the master's database
+	// when the view is made and again when its schema changes. A query of
+	// a shape that is not accepted fails NewMasterView with
+	// ErrScopeRefused. nil = not given; a list that is not nil, even an
+	// empty one, is given. Give a scope or its queries, not both.
+	LimitQueries []string
+	FixedQueries []string
 }
 
 // MasterView is one replica's view of a Master: it answers that replica's
@@ -141,7 +211,27 @@ func NewMasterView(master *Master, config MasterViewConfig) (*MasterView, error)
 	}
 	defer C.free(unsafe.Pointer(fixed))
 	v := &MasterView{}
-	if err := convertError(C.sqlpipe_master_view_new(master.ptr, limit, fixed, &v.ptr)); err != nil {
+	if config.LimitQueries == nil && config.FixedQueries == nil {
+		if err := convertError(C.sqlpipe_master_view_new(master.ptr, limit, fixed, &v.ptr)); err != nil {
+			return nil, err
+		}
+		return v, nil
+	}
+	limitSQL, freeLimit := cStrings(config.LimitQueries)
+	defer freeLimit()
+	fixedSQL, freeFixed := cStrings(config.FixedQueries)
+	defer freeFixed()
+	given := func(list []string) C.uint8_t {
+		if list == nil {
+			return 0
+		}
+		return 1
+	}
+	if err := convertError(C.sqlpipe_master_view_new_queries(
+		master.ptr, limit, fixed,
+		limitSQL, C.size_t(len(config.LimitQueries)), given(config.LimitQueries),
+		fixedSQL, C.size_t(len(config.FixedQueries)), given(config.FixedQueries),
+		&v.ptr)); err != nil {
 		return nil, err
 	}
 	return v, nil
