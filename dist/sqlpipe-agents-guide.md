@@ -612,6 +612,16 @@ send(view.filter(master.flush()));    // every flush, in order
 - `view.filter()` returns a `ChangesetMsg` with `scoped = true` for every
   flushed changeset, even when it is empty, so the replica's sequence
   keeps up. Do not feed a scoped replica the unfiltered flush.
+- A view sends rows only under a scope it has granted: one that compiled
+  from the limit and the replica's request in a round the master took.
+  Before the first, `filter()` passes no changeset. A request it refuses
+  (`ProtocolError` for the round) leaves the scope last granted. When
+  the master's schema changes the grant ends, `filter()` passes no
+  changeset, and the replica is told to converge. A scope is an access
+  boundary only through a view: `master.handle_message` ignores it.
+- Table and column names in a scope are SQLite's: `T` and `t` are one
+  table. `project` on a table the scope does not list throws
+  `InvalidState`.
 - A row leaving the scope is deleted on the replica; rows that follow it
   go too. A table the scope stops listing is emptied: keep the replica's
   own local tables out of `ReplicaConfig::table_filter`.
@@ -622,12 +632,18 @@ send(view.filter(master.flush()));    // every flush, in order
 - `query_scope(db, sql)` — the scope that holds exactly what `sql`
   reads, rows and columns; a shape it does not accept throws
   `ScopeRefused` naming the rule, and is never widened.
-  `Replica::set_query_scope(queries)` keeps a replica on the union;
-  `MasterViewConfig::limit_queries` / `fixed_queries` state a view's
-  scope the same way. Accepted today: plain columns of stored tables,
-  `WHERE` an `AND` of column-against-literal comparisons, inner joins on
-  another table's key; no `LIMIT`, parameters, functions or `OR` across
-  columns.
+  `Replica::set_query_scope(queries)` keeps a replica on the scope of
+  the list; `MasterViewConfig::limit_queries` / `fixed_queries` state a
+  view's scope the same way. Accepted today: plain columns of stored
+  tables that have an `INTEGER PRIMARY KEY`, `WHERE` an `AND` of
+  column-against-literal comparisons, inner joins each on another
+  table's key (one column per key, no cycle); no `LIMIT`, parameters,
+  functions or `OR` across columns. In a list, queries that read one
+  table must read the same columns of it (`[same-columns]`). A refused
+  text is never prepared, so it runs nothing on the connection. If a
+  schema change leaves a replica's queries refused, `converge()` throws
+  `ScopeRefused` until queries the schema takes are set; a view whose
+  queries are refused sends no rows.
 - `Scope::project(table, columns)` — hold only those columns (and the
   key). A column left out is NULL on the replica, or its constant
   DEFAULT if it is NOT NULL; it never crosses the wire.

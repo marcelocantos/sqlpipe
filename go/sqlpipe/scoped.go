@@ -100,13 +100,17 @@ func cStrings(list []string) (**C.char, func()) {
 }
 
 // SetQueryScope makes the replica hold exactly what these queries state,
-// rows and columns alike: the union of QueryScope over them, derived again
-// when the schema changes. A query of a shape that is not accepted, or one
-// that reads a table the replica does not replicate, fails with
-// ErrScopeRefused and nothing changed; it is never widened to whole
-// tables, as SetScopeQueries widens. It replaces any scope set and takes
-// effect at the next Converge; serve the replica through a MasterView.
-// SQLite engine only.
+// rows and columns alike: QueryScope of the list, derived again when the
+// schema changes. A list that is not accepted (a query of another shape,
+// one that reads a table the replica does not replicate, two that read
+// different columns of one table) fails with ErrScopeRefused and nothing
+// changed; it is never widened to whole tables, as SetScopeQueries
+// widens. If a later schema change leaves the list refused, the replica
+// states no scope from the schema before: Converge fails with
+// ErrScopeRefused, and so does HandleMessage for a message that would
+// start a round, until queries the schema takes are set. It replaces any
+// scope set and takes effect at the next Converge; serve the replica
+// through a MasterView. SQLite engine only.
 func (r *Replica) SetQueryScope(queries ...string) error {
 	first, free := cStrings(queries)
 	defer free()
@@ -122,10 +126,16 @@ func (r *Replica) SetQueryScope(queries ...string) error {
 // Only a query of an accepted shape gives a scope
 // (docs/scoped-replication.md, "The ladder"): one SELECT of plain columns
 // from one stored table with a WHERE of comparisons with literals, or from
-// several joined on a table's INTEGER PRIMARY KEY. Any other fails with
-// ErrScopeRefused and a message of the form
+// several, each with an INTEGER PRIMARY KEY, joined in a chain on those
+// keys. Any other fails with ErrScopeRefused and a message of the form
 //
 //	query scope refused [<rule>]: <construct>: <what the rule requires>
+//
+// A text that is refused is never given to SQLite: it runs nothing on db.
+// A list is taken only where one scope says exactly what its queries do:
+// two queries that read one table read the same columns of it, and a
+// table one query joins to by its key is read with the same comparisons
+// by every query that reads it.
 func QueryScope(db *Database, queries ...string) (*Scope, error) {
 	first, free := cStrings(queries)
 	defer free()
@@ -181,17 +191,23 @@ type MasterViewConfig struct {
 	Fixed *Scope
 	// LimitQueries and FixedQueries give Limit and Fixed as the queries
 	// that state them (QueryScope), derived against the master's database
-	// when the view is made and again when its schema changes. A query of
-	// a shape that is not accepted fails NewMasterView with
-	// ErrScopeRefused. nil = not given; a list that is not nil, even an
-	// empty one, is given. Give a scope or its queries, not both.
+	// when the view is made and again when its schema changes. A list
+	// that is not accepted fails NewMasterView with ErrScopeRefused; one
+	// that a later schema refuses states no scope, and the view sends its
+	// replica no rows until the schema takes the queries again. nil = not
+	// given; a list that is not nil, even an empty one, is given. Give a
+	// scope or its queries, not both.
 	LimitQueries []string
 	FixedQueries []string
 }
 
 // MasterView is one replica's view of a Master: it answers that replica's
 // messages from the rows its scope admits, and turns each flush into the
-// replica's share. One per connected replica. It makes native calls into
+// replica's share. Rows reach the replica only under a scope the view has
+// granted in a round (or handshake) it took: before the first, Filter
+// passes no changeset; a request it refuses leaves the scope last
+// granted; and a grant ends when the master's schema changes, until the
+// replica converges again. One per connected replica. It makes native calls into
 // its Master, so serialize it with every other use of that Master, and
 // close it before the Master. SQLite engine only.
 type MasterView struct {

@@ -48,9 +48,69 @@ A table the scope does not list has no rows in scope. `nullopt` in place
 of a scope means everything.
 
 A scope is data, not SQL. The master checks every table and column name
-against its own schema, quotes them, and writes every value as a literal.
-A name the database does not have is refused with a `ProtocolError` for
-that round.
+against its own schema, quotes them, and writes every value as a literal
+(a real in a form that does not depend on the process's locale). A name
+the database does not have is refused with a `ProtocolError` for that
+round.
+
+Names are SQLite's: `T` and `t` are one table, and `V` and `v` one
+column, in the builders (`whole`, `where`, `project`), in a scope read
+from the wire or from JSON, and in everything the master does with one.
+`project` on a table the scope does not list is an error (`InvalidState`;
+in Go the scope keeps it and `SetScope` and `NewMasterView` return it):
+it is not a projection of nothing. A scope that lists a table more than
+once must say the same of its columns each time, or it is refused.
+
+## A scope is an access boundary
+
+A replica must never hold a row or a column outside its scope, even for
+a moment. One rule carries that, in `MasterView`:
+
+> **Rows reach a replica only through a grant. No grant, nothing sent.**
+
+A *grant* is a scope that compiled, against the schema as it is, from
+the view's limit (or fixed scope) and from what the replica asked for in
+a round the master took. There is no other way to make one, and nothing
+is delivered by a scope that is merely stored, requested or remembered.
+It follows that:
+
+- **Before the first grant** `filter()` passes notices and no changeset.
+  A connection that is in the server's broadcast before its first
+  request is sent no rows.
+- **A refused request changes nothing.** The request is compiled before
+  anything is replaced. If it does not compile (a name the database does
+  not have, a column the limit withholds, a view query the schema
+  refuses), the round is refused with a `ProtocolError` and the replica
+  goes on under the grant it had, or under none. It is never reset to
+  the limit alone or to everything.
+- **A grant is of one schema.** It records the schema it was compiled
+  against. When the master's schema changes, the grant ends: `filter()`
+  passes no changeset, and the replica is told to converge (by the
+  master's own notice of the change, or by `ResyncNeeded`). The round
+  that follows grants again under the new schema, or is refused. A
+  change that leaves the replicated tables as they were (an index, an
+  `ATTACH`) has the grant compiled again from the same sources, and ends
+  it if that fails. A scope derived under an earlier schema is never
+  kept: a query that named `p.id` as a key does not go on granting rows
+  after `id` has become another column.
+- **A row of a round that outlived its grant is not sent.** Row hashes
+  that arrive for a round whose grant has ended are refused, and the
+  replica converges again.
+
+A view with no limit and no fixed scope, whose replica asks for no
+scope, is granted everything by its handshake or first round, and from
+then on exchanges the same bytes as a replica served by the `Master`
+directly.
+
+The replica's side of the rule: a replica whose scope is stated as
+queries (`set_query_scope`) sends a scope only if the queries state one
+under its schema as it is. If they do not, it sends nothing (see "A
+master's limit bounds a query").
+
+A scope that would not fit one message (more than 1024 tables, 256
+alternatives for a table, 256 terms in one, 65536 values in a term) is
+refused where it is set or derived, not later when a master fails to
+read it.
 
 ### Supported query shapes
 
@@ -115,7 +175,12 @@ admits").
 `scope_union` joins two scopes. If the follows of one run against the
 follows of the other (orders follow customers in one, customers follow
 orders in the other), the union drops the follows that would close the
-cycle, which only widens it.
+cycle, which only widens it. For a table both list it holds the rows of
+either with the columns of both, which is wider than either when their
+columns differ: `v` of row 1 joined with `secret` of row 2 holds `secret`
+of row 1. It is for scopes that are supersets by design
+(`scope_of_query`), not for joining grants; a list of query scopes is
+not joined this way (see "Several queries").
 
 ## Columns: a scope projects as well as filters
 
@@ -157,10 +222,17 @@ per (table, predicate, projection).
 
 **Live changes.** A flushed change to a row in scope is re-read and sent
 masked. An `UPDATE` that touches no held column and no column the scope's
-predicate reads is not sent at all, so the timing of writes to a column
-left out is not visible either. (A write that moves the row across the
-predicate is visible as the row arriving or leaving; that is what the
-predicate grants.)
+predicate reads sends no row, live or in a diff round it lands in the
+middle of. It is not invisible, though: every flush sends each scoped
+replica one message with the flush's sequence number, so a replica sees
+*that* the master committed something, and when. What it cannot see is
+what: the message for a write to a column left out is, but for its
+sequence number, byte for byte the message for a write to a table the
+replica holds nothing of: a changeset with no row. A deployment that
+must hide commit timing as well has to hide it from every replica of the
+master, which is outside this design. (A write that moves the row across
+the predicate is visible as the row arriving or leaving; that is what
+the predicate grants.)
 
 **Under a master's limit.** The columns a replica holds are the limit's
 intersected with its request's: a limit of `name, region` and a request
@@ -171,8 +243,9 @@ which rows have that secret by which rows arrive. Such a round is refused
 grant: t.c"). The limit's own predicate may read any column; it is the
 master's. A fixed scope is used as given.
 
-**A union** of two scopes on one table holds the columns of both; all
-columns on either side is all columns.
+**A union** of two scopes on one table (`scope_union`) holds the columns
+of both, for the rows of both; all columns on either side is all
+columns. That widens, as said above.
 
 ## Query scopes: a scope stated as SQL
 
@@ -180,10 +253,19 @@ columns on either side is all columns.
 exactly what the query reads: the rows its `WHERE` and joins admit and
 the columns its text names. It only reads the text and the schema; it
 never runs the query. `Replica::set_query_scope(queries)` asks for the
-union of those scopes at each `converge()`, and
+scope of the list at each `converge()`, and
 `MasterViewConfig::limit_queries` / `fixed_queries` state a view's limit
 or fixed scope the same way. (Give a view a `Scope` or queries for each,
 not both.)
+
+The text is read by sqlpipe's own parser first. Only a text that parser
+reads as one `SELECT` of an accepted shape is then given to SQLite to
+prepare (which is what says which columns SQLite reads). A text that is
+refused is never prepared, so it changes nothing on the caller's
+connection: `PRAGMA reverse_unordered_selects = ON`, alone or after a
+`SELECT;`, is refused as text. (`scope_of_query`, the older call, does
+prepare whatever it is given; SQLite runs some `PRAGMA`s as it prepares
+them, so give it only queries.)
 
 The promise: **a replica that converges under `query_scope(q)` answers
 `q` exactly as the master does**, and holds nothing `q` does not read.
@@ -215,24 +297,28 @@ live flush, and after a second converge (which must send nothing).
 
 | Rung | Shape | What the scope is |
 |---|---|---|
-| 1 | One stored table. `SELECT` of plain columns (or `*`). `WHERE` is an `AND` of comparisons of a column with literals: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IN (literals)`, `BETWEEN`, or an `OR` of such on one column. Optional `ORDER BY` over plain columns ending in the key. | The comparisons as terms; the columns the text reads (selected, compared, ordered by) |
-| 2 | Rung 1 over several tables inner-joined (`JOIN … ON` or comma with `WHERE`), each join an equality of a column with **another table's key**, the tables connected. | Each table's own terms; a table joined to a narrowed parent's key follows it; the join columns are held so the replica can run the join |
+| 1 | One stored table with an `INTEGER PRIMARY KEY`. `SELECT` of plain columns (or `*`). `WHERE` is an `AND` of comparisons of a column with literals: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IS literal` (which is `=` for a literal that is not NULL), `IN (literals)`, `BETWEEN`, or an `OR` of equalities (`=`, `IN`) on one column. A literal is a number, a string, a blob or `NULL`, and a number may carry one sign (`-1`, `+2.5`). Optional `ORDER BY` over plain columns ending in the key. | The comparisons as terms; the columns the text reads (selected, compared, ordered by) |
+| 2 | Rung 1 over several such tables, inner-joined (`JOIN … ON`, `CROSS JOIN … ON`, which SQLite reads as the same join, or comma with `WHERE`). Each join is one equality of a column with **another table's key**; each key is joined to by one column of one table; the tables are connected and no table is reached from itself. No `ORDER BY`. | Each table's own terms; a table joined to a parent's key follows it, whether or not the parent is narrowed; the join columns are held so the replica can run the join |
 
 Rules, by name (the name is in the error):
 
 | Rule | Requires |
 |---|---|
+| `one-select` | a text sqlpipe's parser reads as one plain `SELECT`: no second statement, compound, `DISTINCT`, `GROUP BY`, `WITH`, subquery in `FROM`, and nothing that is not a `SELECT`. Checked before SQLite sees the text |
 | `valid-sql` | SQLite prepares the text against this schema |
-| `one-select` | one plain `SELECT`: no second statement, compound, `DISTINCT`, `GROUP BY`, `WITH`, subquery in `FROM`, and nothing that is not a `SELECT` |
 | `literals-only` | no bound parameters: a scope is a fixed statement |
 | `stored-tables` | each source is a stored table of the main database, once: no view, virtual or table-valued source, self-join or other database |
 | `plain-columns` | each result is a column, not a function, operator, `CASE` or subquery |
 | `literal-comparisons` | each `WHERE` conjunct compares one column with literals, with the column's own collation; no `OR` across columns, `NOT`, `LIKE`, function or subquery |
-| `key-joins` | each join is an inner join on an equality with another table's key; no outer, `USING` or `NATURAL` join, no cross product |
-| `total-order` | an `ORDER BY` is over plain columns and ends in a key, so the order does not depend on rows left out |
+| `keyed-tables` | each table has an `INTEGER PRIMARY KEY`: it is the row's identity in buckets and changesets, and what a join follows |
+| `key-joins` | each join is an inner join on one equality with another table's key, with one column joined to each key and no cycle; no outer, `USING` or `NATURAL` join, no cross product |
+| `total-order` | an `ORDER BY` is over the plain columns of one table and ends in its key, so the order does not depend on rows left out; none over a join |
 | `no-limit` | no `LIMIT` or `OFFSET` |
 | `replicated-tables` | (on a replica) every table read is one the replica replicates |
 | `as-sqlite-reads` | the columns the text names are stored columns (not generated ones) |
+| `same-columns` | (a list) two queries that read one table read the same columns of it |
+| `one-parent-scope` | (a list) a table that one query joins to by its key is read with the same comparisons by every query that reads it |
+| `fits-one-message` | the scope fits the message that carries it to a master |
 
 **Adding a rung** is local: relax or add the one check in
 `detail::query_scope` that refuses the shape, state how the shape maps to
@@ -241,15 +327,56 @@ term), add a generator to `kQueryRungs`, move the shape's line from the
 refusal table in the test (`kRefused`) to the generator, and add the row
 above. Nothing in hashing, diffing or the wire changes unless `Scope`
 does. Candidates, in rough order of use: `OR` as alternatives (a scope's
-`any_of` already holds them); a child narrowed and its parents followed
-"upwards" (today a parent that is not narrowed is held whole, which
-answers the query but holds more rows than it reads); `LIMIT` over a
-total order (needs the master to keep a boundary); parameters bound at
-`set_query_scope`.
+`any_of` already holds them); a grant per query, so that queries with
+different columns of one table can share a list (needs `Scope` to hold a
+column set per alternative, and the master to mask each row by the
+alternatives it passes); a child narrowed and its parents followed
+"upwards"; an `ORDER BY` over a join; `LIMIT` over a total order (needs
+the master to keep a boundary); parameters bound at `set_query_scope`.
 
-One over-hold remains inside rung 2 and is deliberate: a parent table
-with no terms of its own is held whole (its read columns only), because a
-follow runs from child to parent's key and not back.
+**What rung 2 holds, exactly.** The join's equalities run from a child's
+column to a parent's key. Each becomes a follow on the child, always:
+also when the parent has no comparison of its own, since a child whose
+column is NULL, or names a parent that is not there, is not in the join
+and is not held. (Dropping the follow for an unnarrowed parent sent such
+children to the replica.) The shape is held to what a follow can say: a
+follow reads one column, so a parent's key is joined to by one column
+(`b.aid = a.id AND b.other = a.id` is refused, not read as two parents);
+follows do not form cycles, so neither may the joins.
+
+With that, the table no other table joins to (the one at the bottom of
+the joins) holds exactly the rows the query reads of it. A parent holds
+the rows the query would read of it *with the tables that join to it
+left out*: its own comparisons and its own parents, but not "has a child
+in the result". That over-hold is deliberate, since a follow runs from
+child to parent's key and not back: `orders o JOIN customers c ON
+o.customer_id = c.id WHERE c.region = 'EU'` holds every EU customer (the
+columns the query reads of them), with or without orders. No child
+outside the join is held.
+
+### Several queries
+
+`query_scope(db, queries)`, `set_query_scope`, `limit_queries` and
+`fixed_queries` take a list. A `Scope` holds one set of columns for a
+table and one scope for a table that others follow, so a list is taken
+only where one scope says exactly what the queries do, and is refused,
+by rule, where it would say more:
+
+- `same-columns`: two queries that read one table must read the same
+  columns of it (the key, which is always held, does not count).
+  `SELECT v FROM t WHERE id = 1` with `SELECT secret FROM t WHERE id = 2`
+  is refused: the columns of both for the rows of both would hold
+  `secret` of row 1, which neither query reads.
+- `one-parent-scope`: a table that one query joins to by its key must be
+  read with the same comparisons by every query that reads it. The
+  children follow the parent's whole scope, so another query's rows of
+  the parent would bring their children with them.
+
+Queries that are equal count once. The scope of a list that passes is
+the rows of each query, with the columns they all read. To hold two
+different column sets of one table, use two replicas, or one query that
+reads both. (This was chosen over a grant per query, which would be
+exact for any list but needs a new kind of scope; see "Adding a rung".)
 
 ### A master's limit bounds a query
 
@@ -260,9 +387,20 @@ the limit withholds. A refused or over-reaching query never falls back to
 something wider; the round fails and the replica keeps what it had.
 
 When the schema changes, a replica and a view derive their queries'
-scopes again. One whose query is now refused keeps the scope it last
-derived, never a wider one, and logs the refusal at Error; the round
-fails if that scope no longer fits the schema.
+scopes again, and a list the new schema refuses states **no scope**. The
+scope it gave under the old schema is of other tables and keys, and is
+not kept:
+
+- A view (`limit_queries`, `fixed_queries`) ends its grant, as any grant
+  ends with its schema, sends its replica no rows, and refuses each round
+  with the rule's name (`query scope refused [key-joins]: …`) until the
+  schema takes the queries again. The refusal is logged at Error.
+- A replica (`set_query_scope`) starts no round: `converge()` throws
+  `ScopeRefused` with nothing changed. When a message from the master
+  would start one (its notice of a schema change), the message is
+  handled, the round is not sent, and `handle_message` throws
+  `ScopeRefused`; to the master that is a round lost on the way. The
+  application sets queries the schema takes and converges.
 
 ### On the wire
 
@@ -340,7 +478,8 @@ chunked, carries the rows.
 | | How |
 |---|---|
 | The replica | `Replica::set_scope(scope)`, then `converge()` |
-| The replica's queries | `Replica::set_scope_queries(queries)`: each `converge()` asks for the union of `scope_of_query` over the queries set then, naming only tables the replica replicates (its `table_filter`, if it has one) |
+| The replica's queries, widely | `Replica::set_scope_queries(queries)`: each `converge()` asks for the union of `scope_of_query` over the queries set then, naming only tables the replica replicates (its `table_filter`, if it has one). A superset by design: a query it cannot narrow is whole tables |
+| The replica's queries, exactly | `Replica::set_query_scope(queries)`: the scope of the list, or a refusal |
 | The server, as an upper bound | `MasterViewConfig::limit`: whatever the replica asks for is ANDed with it, and a follow in the request reads the limited parent |
 | The server alone | `MasterViewConfig::fixed`: the replica's own scope is ignored |
 
@@ -416,7 +555,12 @@ Column projection and query scopes:
 
 The Go WebSocket server serves each connection through its own view when
 `ws.Server.View` is set: it is called with the upgrade request and
-returns that replica's `MasterViewConfig`, or an error to refuse it.
+returns that replica's `MasterViewConfig`, or an error to refuse it. A
+connection is in the server's broadcast from the moment it is accepted;
+its view sends it no rows until it has been granted a scope. A message
+the server cannot read (a scope in a form it does not know, from a newer
+replica) is answered with an `ErrorMsg` (`ProtocolError`, "the server
+could not read a message: …") before the connection is closed.
 
 ```go
 server := &ws.Server{Master: master, View: func(r *http.Request) (*sqlpipe.MasterViewConfig, error) {
@@ -434,7 +578,8 @@ server := &ws.Server{Master: master, View: func(r *http.Request) (*sqlpipe.Maste
 ## What is unchanged
 
 A replica that sets no scope, served directly or through a `MasterView`
-with no limit, exchanges the same bytes as before. The scope, the
+with no limit, exchanges the same bytes as before (through a view, from
+its handshake or first round on: a view passes no changeset before it). The scope, the
 `scoped` flag on a changeset and the flag on a diff are optional trailing
 fields, present only when used, and only in a protocol-9 session. A scope
 that names no columns is written as it was before projection existed.
@@ -451,9 +596,23 @@ that names no columns is written as it was before projection existed.
   directly, with no view; scoped replication over Go's transports is
   `transport/ws`.
 - A table in a query scope needs an `INTEGER PRIMARY KEY`, and a column
-  left out must be nullable or have a constant default. A `CHECK` that a
-  stand-in value fails is not foreseen: the replica refuses the row when
-  it arrives.
+  left out must be nullable or have a constant default. A `CHECK` or a
+  `UNIQUE` that a stand-in value breaks is not foreseen by the master
+  (two rows whose `UNIQUE NOT NULL` column is left out both hold its
+  default). The replica refuses the rows when they arrive, takes none of
+  that diff or changeset, goes to `Error` and throws from
+  `handle_message` ("… refused: a constraint failed"): the failure is
+  visible, and the fix is the schema's or the scope's (name the column,
+  or do not constrain it on the replica).
+- Several queries in one list must read the same columns of a table they
+  share ("Several queries").
+- With `ws.Server.View` unset, or a `Master` served with no
+  `MasterView`, a replica's scope is ignored and it is sent everything:
+  a boundary needs a view.
+- A scope's predicates name tables without a database (`"t"`, not
+  `main."t"`). A `TEMP` table of the same name on the master's
+  connection would be read in its place. A query scope refuses such a
+  name; a scope given as data does not check.
 - Column projection and query scopes are not in the Swift or TypeScript
   wrappers yet.
 - The session machines are unchanged, so the model in `formal/Sync.tla`

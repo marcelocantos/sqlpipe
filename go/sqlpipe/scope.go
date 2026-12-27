@@ -68,8 +68,41 @@ type TableScope struct {
 // Scope says which rows a replica holds (docs/scoped-replication.md). A
 // table it does not list has no rows in scope. Set one with
 // Replica.SetScope and serve the replica through a MasterView.
+//
+// The builders name a table as SQLite does: "T" and "t" are one table.
 type Scope struct {
 	Tables []TableScope
+
+	// err is the first mistake a builder met (Project on a table the
+	// scope does not list). A scope that has one is refused wherever it
+	// is used, with that error; Err reports it.
+	err error
+}
+
+// Err reports the first mistake made while building the scope, or nil.
+// SetScope and NewMasterView refuse a scope that has one.
+func (s *Scope) Err() error {
+	return s.err
+}
+
+// sameName reports whether two spellings name one table or one column to
+// SQLite: equal but for the case of the letters A to Z.
+func sameName(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	fold := func(c byte) byte {
+		if 'A' <= c && c <= 'Z' {
+			return c + ('a' - 'A')
+		}
+		return c
+	}
+	for i := 0; i < len(a); i++ {
+		if fold(a[i]) != fold(b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Whole adds every row of table.
@@ -82,7 +115,7 @@ func (s *Scope) Whole(table string) *Scope {
 func (s *Scope) Where(table string, terms []ScopeTerm, follows []ScopeFollow) *Scope {
 	clause := ScopeClause{Terms: terms, Follows: follows}
 	for i := range s.Tables {
-		if s.Tables[i].Table == table {
+		if sameName(s.Tables[i].Table, table) {
 			s.Tables[i].AnyOf = append(s.Tables[i].AnyOf, clause)
 			return s
 		}
@@ -92,15 +125,24 @@ func (s *Scope) Where(table string, terms []ScopeTerm, follows []ScopeFollow) *S
 }
 
 // Project holds only columns (and the key) of the rows of table this scope
-// admits. The table must already be listed (Whole or Where).
+// admits. The table must already be listed (Whole or Where). A projection
+// of a table the scope does not list is a mistake, not a projection of
+// nothing: dropping it would leave the table with every column, so the
+// scope keeps the error and is refused where it is used (Err).
 func (s *Scope) Project(table string, columns ...string) *Scope {
 	if columns == nil {
 		columns = []string{}
 	}
+	listed := false
 	for i := range s.Tables {
-		if s.Tables[i].Table == table {
+		if sameName(s.Tables[i].Table, table) {
 			s.Tables[i].Columns = columns
+			listed = true
 		}
+	}
+	if !listed && s.err == nil {
+		s.err = errorf(ErrInvalidState,
+			"Scope.Project: the scope does not list the table %s; list it with Whole or Where first", table)
 	}
 	return s
 }
@@ -173,6 +215,9 @@ func scopeValueJSON(v Value) (json.RawMessage, error) {
 
 // MarshalJSON writes the form sqlpipe::scope_from_json reads.
 func (s Scope) MarshalJSON() ([]byte, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
 	out := scopeJSON{Tables: []tableScopeJSON{}}
 	for _, t := range s.Tables {
 		jt := tableScopeJSON{Table: t.Table, AnyOf: []scopeClauseJSON{}}

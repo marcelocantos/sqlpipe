@@ -12,7 +12,9 @@
 #include <sqlpipe.h>
 
 #include <algorithm>
+#include <clocale>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <random>
@@ -45,17 +47,33 @@ struct DB {
             throw std::runtime_error(msg + ": " + sql);
         }
     }
-    // Every row of a query, one per line, each value with its type.
+    // Every row of a query, one per line, each value with its type and
+    // exactly: a real by its bits and a blob by its bytes, so that two
+    // values print alike only when they are the same value.
     std::vector<std::string> rows(const std::string& sql) {
+        static const char* hex = "0123456789abcdef";
         std::vector<std::string> out;
         for (const auto& row : query(db, sql).rows) {
             std::string line;
             for (const auto& v : row) {
-                if (auto* i = std::get_if<std::int64_t>(&v)) line += "i" + std::to_string(*i);
-                else if (auto* d = std::get_if<double>(&v)) line += "r" + std::to_string(*d);
-                else if (auto* s = std::get_if<std::string>(&v)) line += "t" + *s;
-                else if (std::holds_alternative<std::vector<std::uint8_t>>(v)) line += "b";
-                else line += "NULL";
+                if (auto* i = std::get_if<std::int64_t>(&v)) {
+                    line += "i" + std::to_string(*i);
+                } else if (auto* d = std::get_if<double>(&v)) {
+                    std::uint64_t bits;
+                    std::memcpy(&bits, d, sizeof bits);
+                    line += "r";
+                    for (int shift = 60; shift >= 0; shift -= 4) line += hex[(bits >> shift) & 15];
+                } else if (auto* s = std::get_if<std::string>(&v)) {
+                    line += "t" + *s;
+                } else if (auto* b = std::get_if<std::vector<std::uint8_t>>(&v)) {
+                    line += "b";
+                    for (auto byte : *b) {
+                        line += hex[byte >> 4];
+                        line += hex[byte & 15];
+                    }
+                } else {
+                    line += "NULL";
+                }
                 line += '|';
             }
             out.push_back(std::move(line));
@@ -104,6 +122,18 @@ struct Link {
     int carried_rows = 0;
     /// Refusals sent to the replica.
     std::vector<std::string> refusals;
+    /// Every row sent to the replica to hold, as "table:rowid", and every
+    /// row it was told is gone, as "-table:rowid".
+    std::vector<std::string> sent;
+    /// The changesets sent, with rows or without.
+    int changesets = 0;
+    /// The messages of the last flush(), as their wire bytes.
+    std::vector<std::vector<std::uint8_t>> last_flush;
+    /// Notices that asked the replica to converge.
+    int resyncs = 0;
+    /// Called once, when the replica's row hashes are about to reach the
+    /// master: the middle of a round, after the buckets were compared.
+    std::function<void()> mid_round;
 
     Link(const std::string& schema, const std::string& data, MasterViewConfig config = {}) {
         m.exec(schema);
@@ -114,18 +144,73 @@ struct Link {
         replica = std::make_unique<Replica>(r.db);
     }
 
+    // The rows of a changeset or patchset, by table and key.
+    void note_rows(const Changeset& data, const std::vector<TableDeletes>& deletes) {
+        if (!data.empty()) {
+            sqlite3_changeset_iter* it = nullptr;
+            REQUIRE(sqlite3changeset_start(&it, static_cast<int>(data.size()),
+                                           const_cast<void*>(static_cast<const void*>(data.data()))) ==
+                    SQLITE_OK);
+            while (sqlite3changeset_next(it) == SQLITE_ROW) {
+                const char* table = nullptr;
+                int ncol = 0, op = 0, indirect = 0;
+                sqlite3changeset_op(it, &table, &ncol, &op, &indirect);
+                unsigned char* is_pk = nullptr;
+                int npk = 0;
+                sqlite3changeset_pk(it, &is_pk, &npk);
+                for (int c = 0; c < npk; ++c) {
+                    if (!is_pk[c]) continue;
+                    sqlite3_value* v = nullptr;
+                    if (op == SQLITE_DELETE) sqlite3changeset_old(it, c, &v);
+                    else sqlite3changeset_new(it, c, &v);
+                    if (!v) sqlite3changeset_old(it, c, &v);
+                    sent.push_back(std::string(op == SQLITE_DELETE ? "-" : "") + table + ":" +
+                                   std::to_string(v ? sqlite3_value_int64(v) : -1));
+                    break;
+                }
+            }
+            sqlite3changeset_finalize(it);
+        }
+        for (const auto& t : deletes) {
+            for (auto rid : t.rowids) sent.push_back("-" + t.table + ":" + std::to_string(rid));
+        }
+    }
+    bool was_sent(const std::string& row) const {
+        return std::find(sent.begin(), sent.end(), row) != sent.end();
+    }
+    // Whether the last flush's messages are `other`'s but for the
+    // sequence number each changeset carries. "" when they are.
+    std::string same_but_for_seq(const std::vector<std::vector<std::uint8_t>>& other) const {
+        if (last_flush.size() != other.size()) return "the two flushes differ in their messages";
+        for (std::size_t i = 0; i < other.size(); ++i) {
+            auto mine = deserialize(last_flush[i]), theirs = deserialize(other[i]);
+            auto* a = std::get_if<ChangesetMsg>(&mine);
+            auto* b = std::get_if<ChangesetMsg>(&theirs);
+            if (!a || !b) return "a flush sent something that is not a changeset";
+            b->seq = a->seq;
+            if (serialize(mine) != serialize(theirs)) {
+                return "the two flushes differ beyond their sequence numbers";
+            }
+        }
+        return "";
+    }
+
     std::vector<OutMessage> to_replica(const Message& msg) {
         auto bytes = serialize(msg);
         crossed.append(bytes.begin(), bytes.end());
         auto raw = [&](const Changeset& data) { crossed.append(data.begin(), data.end()); };
         if (auto* cs = std::get_if<ChangesetMsg>(&msg)) {
+            ++changesets;
             raw(cs->data);
+            note_rows(cs->data, cs->deletes);
             if (!cs->data.empty() || !cs->deletes.empty()) ++carried_rows;
         } else if (auto* diff = std::get_if<DiffReadyMsg>(&msg)) {
             raw(diff->patchset);
+            note_rows(diff->patchset, diff->deletes);
             if (!diff->patchset.empty() || !diff->deletes.empty()) ++carried_rows;
         } else if (auto* err = std::get_if<ErrorMsg>(&msg)) {
             if (err->code != ErrorCode::ResyncNeeded) refusals.push_back(err->detail);
+            else ++resyncs;
         }
         return replica->handle_message(deserialize(bytes)).messages;
     }
@@ -135,6 +220,9 @@ struct Link {
             if (guard > 200) throw std::runtime_error("the round never ends");
             std::vector<OutMessage> next;
             for (auto& out : to_master) {
+                if (mid_round && std::holds_alternative<RowHashesMsg>(out.msg)) {
+                    std::exchange(mid_round, nullptr)();
+                }
                 for (auto& reply : view->handle_message(deserialize(serialize(out.msg)))) {
                     auto more = to_replica(reply.msg);
                     next.insert(next.end(), more.begin(), more.end());
@@ -148,7 +236,9 @@ struct Link {
     // flush, and whatever that starts.
     void flush() {
         std::vector<OutMessage> back;
+        last_flush.clear();
         for (auto& out : view->filter(master->flush())) {
+            last_flush.push_back(serialize(out.msg));
             auto more = to_replica(out.msg);
             back.insert(back.end(), more.begin(), more.end());
         }
@@ -227,14 +317,14 @@ std::string customer_row(Rng& rng, int id) {
 std::string order_row(Rng& rng, int id) {
     static const char* status[] = {"open", "closed"};
     return "(" + std::to_string(id) + ", " + maybe(rng, std::to_string(1 + pick(rng, 16))) + ", " +
-           maybe(rng, std::to_string(pick(rng, 20)) + ".5") + ", " +
+           maybe(rng, std::to_string(pick(rng, 20) - 5) + ".5") + ", " +
            maybe(rng, text(status[pick(rng, 2)])) + ", " + maybe(rng, marker(rng)) + ")";
 }
 std::string item_row(Rng& rng, int id) {
     static const char* sku[] = {"a", "b", "c"};
     return "(" + std::to_string(id) + ", " + maybe(rng, std::to_string(98 + pick(rng, 40))) +
            ", " + maybe(rng, text(sku[pick(rng, 3)])) + ", " +
-           maybe(rng, std::to_string(pick(rng, 6))) + ", " + maybe(rng, marker(rng)) + ")";
+           maybe(rng, std::to_string(pick(rng, 6) - 1)) + ", " + maybe(rng, marker(rng)) + ")";
 }
 
 std::string random_data(Rng& rng) {
@@ -256,7 +346,7 @@ std::string random_write(Rng& rng, int& next_id) {
     case 4: return "UPDATE customers SET tier = " + maybe(rng, std::to_string(pick(rng, 4))) + " WHERE id = " + std::to_string(1 + pick(rng, 12));
     case 5: return "UPDATE customers SET note = " + marker(rng) + ", token = " + marker(rng) + " WHERE id = " + std::to_string(1 + pick(rng, 12));
     case 6: return "UPDATE orders SET customer_id = " + maybe(rng, std::to_string(1 + pick(rng, 16))) + " WHERE id = " + std::to_string(100 + pick(rng, 30));
-    case 7: return "UPDATE orders SET total = " + maybe(rng, std::to_string(pick(rng, 20)) + ".5") + ", status = 'open' WHERE id = " + std::to_string(100 + pick(rng, 30));
+    case 7: return "UPDATE orders SET total = " + maybe(rng, std::to_string(pick(rng, 20) - 5) + ".5") + ", status = 'open' WHERE id = " + std::to_string(100 + pick(rng, 30));
     case 8: return "UPDATE orders SET memo = " + marker(rng) + " WHERE id = " + std::to_string(100 + pick(rng, 30));
     case 9: return "UPDATE items SET order_id = " + maybe(rng, std::to_string(98 + pick(rng, 40))) + " WHERE id = " + std::to_string(1000 + pick(rng, 40));
     case 10: return "UPDATE items SET qty = " + maybe(rng, std::to_string(pick(rng, 6))) + ", memo = " + marker(rng) + " WHERE id = " + std::to_string(1000 + pick(rng, 40));
@@ -272,7 +362,13 @@ struct Query {
     std::string sql;
     std::map<std::string, std::set<std::string>> reads;  // table → columns
     bool ordered = false;
-    std::string table, where;  // rung 1: its table and its WHERE
+    /// Table → a query for the keys of the rows of it a replica must hold,
+    /// and no others: the oracle's own statement of the scope, in SQL the
+    /// master runs. For the table a join starts from that is the rows the
+    /// query reads. For a table joined to by its key it is the rows the
+    /// query would read with the tables that name it left out (the
+    /// documented over-hold: a parent row no child names is still held).
+    std::map<std::string, std::string> rows;
 };
 
 // A comparison a WHERE may make; @ stands for the table's qualifier.
@@ -287,14 +383,20 @@ const std::map<std::string, std::vector<Cond>> kConds = {
       {"(@region = 'EU' OR @region = 'APAC')", {"region"}},
       {"@region IS NULL", {"region"}},
       {"@region <> 'US'", {"region"}},
+      {"@region IS 'US'", {"region"}},
       {"@tier >= 2", {"tier"}},
       {"@tier BETWEEN 1 AND 2", {"tier"}},
       {"1 < @tier", {"tier"}},
+      {"@tier IS 2", {"tier"}},
+      {"@tier > -1", {"tier"}},
       {"@name IS NOT NULL", {"name"}},
       {"@id < 8", {"id"}},
       {"@id IN (2, 3, 5, 7, 11, 40)", {"id"}}}},
     {"orders",
      {{"@total > 5.5", {"total"}},
+      {"@total >= -2.5", {"total"}},
+      {"@total IN (-1.5, 0.5, 2.5, 7.5)", {"total"}},
+      {"@total BETWEEN -3.5 AND +4.5", {"total"}},
       {"@total IS NULL", {"total"}},
       {"@status = 'open'", {"status"}},
       {"@status IN ('open', 'closed')", {"status"}},
@@ -304,6 +406,7 @@ const std::map<std::string, std::vector<Cond>> kConds = {
     {"items",
      {{"@qty <= 3", {"qty"}},
       {"@qty IS NULL", {"qty"}},
+      {"@qty <> -1", {"qty"}},
       {"@sku = 'a'", {"sku"}},
       {"@order_id IN (100, 101, 102, 110, 120)", {"order_id"}},
       {"@id > 1010", {"id"}}}},
@@ -331,29 +434,29 @@ std::vector<std::string> some_columns(Rng& rng, const std::string& table, bool m
 Query rung_one(Rng& rng, bool markers) {
     static const char* tables[] = {"customers", "orders", "items"};
     Query q;
-    q.table = tables[pick(rng, 3)];
-    auto& reads = q.reads[q.table];
-    std::string list;
+    const std::string table = tables[pick(rng, 3)];
+    auto& reads = q.reads[table];
+    std::string list, where;
     if (markers && pick(rng, 6) == 0) {
         list = "*";
-        reads.insert(kColumns.at(q.table).begin(), kColumns.at(q.table).end());
+        reads.insert(kColumns.at(table).begin(), kColumns.at(table).end());
     } else {
-        for (const auto& column : some_columns(rng, q.table, markers)) {
+        for (const auto& column : some_columns(rng, table, markers)) {
             list += (list.empty() ? "" : ", ") + column;
             reads.insert(column);
         }
     }
-    const auto& conds = kConds.at(q.table);
+    const auto& conds = kConds.at(table);
     for (int i = pick(rng, 4); i > 0; --i) {
         const auto& cond = conds[static_cast<std::size_t>(pick(rng, static_cast<int>(conds.size())))];
-        q.where += (q.where.empty() ? "" : " AND ") + qualified(cond.text, "");
+        where += (where.empty() ? "" : " AND ") + qualified(cond.text, "");
         reads.insert(cond.columns.begin(), cond.columns.end());
     }
-    q.sql = "SELECT " + list + " FROM " + q.table;
-    if (!q.where.empty()) q.sql += " WHERE " + q.where;
-    if (q.where.empty()) q.where = "1";
+    q.sql = "SELECT " + list + " FROM " + table;
+    if (!where.empty()) q.sql += " WHERE " + where;
+    q.rows[table] = "SELECT id FROM " + table + " WHERE " + (where.empty() ? "1" : where);
     if (pick(rng, 3) == 0) {
-        const auto& by = kColumns.at(q.table)[1 + static_cast<std::size_t>(pick(rng, 3))];
+        const auto& by = kColumns.at(table)[1 + static_cast<std::size_t>(pick(rng, 3))];
         q.sql += " ORDER BY " + by + ", id";
         reads.insert(by);
         reads.insert("id");
@@ -364,57 +467,76 @@ Query rung_one(Rng& rng, bool markers) {
 
 // Rung 2: tables joined on a parent's key, by ON or in the WHERE.
 Query rung_two(Rng& rng, bool markers) {
-    struct Joined {
-        const char* table;
-        const char* alias;
-    };
     struct Shape {
-        std::vector<Joined> tables;
+        /// The tables from the one the join starts from up through the
+        /// keys it names: each names the key of the next.
+        std::vector<const char*> chain;
         const char* from;
         const char* join;  // equalities for the WHERE; empty when FROM has them
-        std::vector<std::pair<const char*, const char*>> read;  // the join's columns
     };
+    static const std::map<std::string, std::string> alias = {
+        {"customers", "c"}, {"orders", "o"}, {"items", "i"}};
+    // How a table names the key of the one above it in a chain.
+    static const std::map<std::string, std::pair<std::string, std::string>> names = {
+        {"orders", {"customer_id", "o.customer_id = c.id"}},
+        {"items", {"order_id", "i.order_id = o.id"}}};
     static const std::vector<Shape> shapes = {
-        {{{"orders", "o"}, {"customers", "c"}},
-         "orders o JOIN customers c ON o.customer_id = c.id", "",
-         {{"orders", "customer_id"}, {"customers", "id"}}},
-        {{{"items", "i"}, {"orders", "o"}},
-         "items i INNER JOIN orders o ON i.order_id = o.id", "",
-         {{"items", "order_id"}, {"orders", "id"}}},
-        {{{"items", "i"}, {"orders", "o"}, {"customers", "c"}},
-         "items i JOIN orders o ON i.order_id = o.id JOIN customers c ON o.customer_id = c.id", "",
-         {{"items", "order_id"}, {"orders", "id"}, {"orders", "customer_id"}, {"customers", "id"}}},
-        {{{"orders", "o"}, {"customers", "c"}},
-         "orders o, customers c", "c.id = o.customer_id",
-         {{"orders", "customer_id"}, {"customers", "id"}}},
-        {{{"customers", "c"}, {"orders", "o"}, {"items", "i"}},
-         "customers c, orders o, items i", "o.customer_id = c.id AND i.order_id = o.id",
-         {{"items", "order_id"}, {"orders", "id"}, {"orders", "customer_id"}, {"customers", "id"}}},
+        {{"orders", "customers"}, "orders o JOIN customers c ON o.customer_id = c.id", ""},
+        {{"items", "orders"}, "items i INNER JOIN orders o ON i.order_id = o.id", ""},
+        {{"items", "orders", "customers"},
+         "items i JOIN orders o ON i.order_id = o.id JOIN customers c ON o.customer_id = c.id", ""},
+        {{"orders", "customers"}, "orders o, customers c", "c.id = o.customer_id"},
+        {{"items", "orders", "customers"},
+         "customers c, orders o, items i", "o.customer_id = c.id AND i.order_id = o.id"},
+        {{"orders", "customers"}, "orders o CROSS JOIN customers c ON o.customer_id = c.id", ""},
+        {{"orders", "customers"}, "customers c JOIN orders o ON c.id = o.customer_id", ""},
+        {{"items", "orders", "customers"},
+         "customers c JOIN orders o ON c.id = o.customer_id, items i", "o.id = i.order_id"},
     };
     const auto& shape = shapes[static_cast<std::size_t>(pick(rng, static_cast<int>(shapes.size())))];
     Query q;
-    for (const auto& [table, column] : shape.read) q.reads[table].insert(column);
     std::string list, where = shape.join;
-    for (const auto& t : shape.tables) {
-        q.reads[t.table];
-        for (const auto& column : some_columns(rng, t.table, markers)) {
+    std::map<std::string, std::string> own;  // table → its own comparisons
+    for (std::size_t k = 0; k < shape.chain.size(); ++k) {
+        const std::string table = shape.chain[k];
+        const std::string a = alias.at(table);
+        auto& reads = q.reads[table];
+        if (k + 1 < shape.chain.size()) reads.insert(names.at(table).first);
+        if (k > 0) reads.insert("id");
+        for (const auto& column : some_columns(rng, table, markers)) {
             if (pick(rng, 2)) continue;
-            list += (list.empty() ? "" : ", ") + std::string(t.alias) + "." + column;
-            q.reads[t.table].insert(column);
+            list += (list.empty() ? "" : ", ") + a + "." + column;
+            reads.insert(column);
         }
-        const auto& conds = kConds.at(t.table);
+        const auto& conds = kConds.at(table);
         for (int i = pick(rng, 3); i > 0; --i) {
             const auto& cond = conds[static_cast<std::size_t>(pick(rng, static_cast<int>(conds.size())))];
-            where += (where.empty() ? "" : " AND ") + qualified(cond.text, std::string(t.alias) + ".");
-            q.reads[t.table].insert(cond.columns.begin(), cond.columns.end());
+            const auto text = qualified(cond.text, a + ".");
+            where += (where.empty() ? "" : " AND ") + text;
+            own[table] += " AND " + text;
+            reads.insert(cond.columns.begin(), cond.columns.end());
         }
     }
     if (list.empty()) {
-        list = std::string(shape.tables[0].alias) + ".id";
-        q.reads[shape.tables[0].table].insert("id");
+        const std::string first = shape.chain[0];
+        list = alias.at(first) + ".id";
+        q.reads[first].insert("id");
     }
     q.sql = "SELECT " + list + " FROM " + shape.from;
     if (!where.empty()) q.sql += " WHERE " + where;
+    // A table's rows: the join of it and the tables above it, written here
+    // with commas whatever the query's own spelling.
+    for (std::size_t k = 0; k < shape.chain.size(); ++k) {
+        std::string from, on = "1";
+        for (std::size_t j = k; j < shape.chain.size(); ++j) {
+            const std::string table = shape.chain[j];
+            from += (from.empty() ? "" : ", ") + table + " " + alias.at(table);
+            if (j + 1 < shape.chain.size()) on += " AND " + names.at(table).second;
+            on += own[table];
+        }
+        const std::string table = shape.chain[k];
+        q.rows[table] = "SELECT " + alias.at(table) + ".id FROM " + from + " WHERE " + on;
+    }
     return q;
 }
 
@@ -454,13 +576,39 @@ void limit_copy(DB& master, DB& out) {
              "UPDATE orders SET memo = NULL; UPDATE items SET memo = NULL;");
 }
 
-// Whether the replica answers `q` as the master does, holds nothing the
-// query does not read, and was sent nothing of it. "" when all of it
-// holds; otherwise what did not.
+// Whether the replica holds exactly `q`'s scope and answers `q` as the
+// master does. Exactly, per table: the rows the oracle's own SQL selects
+// on the master (Query::rows) and no others; of those rows the columns the
+// query reads, value for value; and in every other column what a replica
+// holds of a column it was not sent. And nothing of a column left out
+// crossed the wire or is in the replica's file. "" when all of it holds;
+// otherwise what did not.
 std::string holds(Link& link, const Query& q, bool limited) {
     DB seen;
     if (limited) limit_copy(link.m, seen);
     DB& truth = limited ? seen : link.m;
+    bool reads_marker = false;
+    for (const auto& [table, columns] : kColumns) {
+        auto read = q.reads.find(table);
+        if (read == q.reads.end()) {
+            if (link.r.count(table) != 0) return "the replica holds rows of " + table;
+            continue;
+        }
+        std::string list;
+        for (const auto& column : columns) {
+            const bool held = column == "id" || read->second.contains(column);
+            reads_marker = reads_marker || (held && is_marker(column));
+            list += (list.empty() ? "" : ", ") +
+                    (held ? column : column == "token" ? std::string("''") : std::string("NULL"));
+        }
+        const auto expected = truth.rows("SELECT " + list + " FROM " + table + " WHERE id IN (" +
+                                         q.rows.at(table) + ") ORDER BY id");
+        const auto got = link.r.rows("SELECT * FROM " + table + " ORDER BY id");
+        if (expected != got) {
+            return "the replica's rows of " + table + " are not the scope's: " +
+                   std::to_string(got.size()) + " held for " + std::to_string(expected.size());
+        }
+    }
     auto expected = truth.rows(q.sql), got = link.r.rows(q.sql);
     if (!q.ordered) {
         std::sort(expected.begin(), expected.end());
@@ -469,29 +617,6 @@ std::string holds(Link& link, const Query& q, bool limited) {
     if (expected != got) {
         return "the replica answers differently: " + std::to_string(got.size()) + " rows for " +
                std::to_string(expected.size());
-    }
-    bool reads_marker = false;
-    for (const auto& [table, columns] : kColumns) {
-        auto read = q.reads.find(table);
-        if (read == q.reads.end()) {
-            if (link.r.count(table) != 0) return "the replica holds rows of " + table;
-            continue;
-        }
-        for (const auto& column : columns) {
-            if (read->second.contains(column)) {
-                reads_marker = reads_marker || is_marker(column);
-                continue;
-            }
-            if (column == "id") continue;  // the key is always held
-            const auto held = column == "token" ? "token <> ''" : column + " IS NOT NULL";
-            if (link.r.count(table, held) != 0) {
-                return "the replica holds " + table + "." + column + ", which the query does not read";
-            }
-        }
-    }
-    if (!limited && !q.table.empty() &&
-        link.r.count(q.table) != link.m.count(q.table, q.where)) {
-        return "the replica holds rows of " + q.table + " that fail the WHERE";
     }
     if (!reads_marker || limited) {
         if (contains(link.crossed, kMarker)) return "a column left out crossed the wire";
@@ -581,10 +706,24 @@ std::string projection_holds() {
         int sent = link.carried_rows;
         link.converge();
         if (link.carried_rows != sent) return "converge does not agree on projected rows";
-        // A write to columns left out is no change to this replica.
+        // A write to columns left out is no change to this replica. What
+        // it is sent for that flush is what it is sent for any flush that
+        // touches none of its rows: the same messages, the same bytes but
+        // for the sequence number. (That a flush happened does show: every
+        // replica is sent one message a flush, to keep its sequence.)
+        link.m.exec("UPDATE runs SET log = 'elsewhere' WHERE id = 10");
+        link.flush();
+        const auto unrelated = link.last_flush;
+        const auto rows_before = link.sent.size();
         link.m.exec("UPDATE jobs SET secret = 'ZQX-new', token = 'ZQX-t9', tries = 9 WHERE id = 1");
         link.flush();
-        if (link.carried_rows != sent) return "a write to a column left out was sent";
+        if (link.carried_rows != sent || link.sent.size() != rows_before) {
+            return "a write to a column left out was sent";
+        }
+        if (link.last_flush.size() != unrelated.size()) {
+            return "a write to a column left out is told apart by its messages";
+        }
+        if (auto bad = link.same_but_for_seq(unrelated); !bad.empty()) return bad;
         if (auto bad = same("after a hidden write"); !bad.empty()) return bad;
         // A write to a column held arrives, with the others still left out.
         link.m.exec("UPDATE jobs SET state = 'failed', secret = 'ZQX-x' WHERE id = 2;"
@@ -679,10 +818,19 @@ const Refused kRefused[] = {
     {"INSERT INTO jobs (id) VALUES (99)", "one-select", "not one SELECT"},
     {"PRAGMA writable_schema = 1", "one-select", ""},
     {"ATTACH ':memory:' AS other", "one-select", ""},
-    // valid-sql
-    {"SELECT nothing FROM nowhere", "valid-sql", "does not prepare"},
-    {"SELEC id FROM jobs", "valid-sql", "does not prepare"},
+    // Nothing is prepared for a text that is not one SELECT of the shape,
+    // so what SQLite would say of it is never asked.
+    {"SELECT missing FROM nowhere", "stored-tables", "nowhere"},
+    {"SELEC id FROM jobs", "one-select", "does not read as one SELECT"},
     {"", "", ""},
+    // Statements SQLite carries out as it prepares them, first or after a
+    // `;`: refused from the text, with the connection as it was.
+    {"PRAGMA reverse_unordered_selects = ON", "one-select", ""},
+    {"SELECT id FROM jobs; PRAGMA reverse_unordered_selects = ON", "one-select", "second statement"},
+    {"SELECT id FROM jobs;;; /* */ PRAGMA foreign_keys = ON -- x", "one-select", "second statement"},
+    {"PRAGMA foreign_keys = ON", "one-select", ""},
+    {"PRAGMA case_sensitive_like = ON", "one-select", ""},
+    {"DETACH scratchpad", "one-select", ""},
     // stored-tables
     {"SELECT id FROM done_jobs", "stored-tables", "view"},
     {"SELECT name FROM sqlite_master", "", ""},
@@ -711,6 +859,9 @@ const Refused kRefused[] = {
     {"SELECT id FROM jobs WHERE state = 'done' COLLATE NOCASE", "literal-comparisons", ""},
     {"SELECT id FROM jobs WHERE random() > 0", "literal-comparisons", ""},
     {"SELECT id FROM jobs WHERE id NOT BETWEEN 1 AND 2", "literal-comparisons", ""},
+    {"SELECT id FROM jobs WHERE id < 2 OR id > 5", "literal-comparisons", "OR"},
+    {"SELECT id FROM jobs WHERE id = 1 OR id IS NULL", "literal-comparisons", "OR"},
+    {"SELECT id FROM jobs WHERE id = - -1", "literal-comparisons", ""},
     // literals-only
     {"SELECT id FROM jobs WHERE state = ?", "literals-only", "parameter"},
     {"SELECT id FROM jobs WHERE state = :state", "literals-only", "parameter"},
@@ -721,8 +872,22 @@ const Refused kRefused[] = {
     {"SELECT j.id FROM jobs j JOIN runs r ON r.log = j.state", "key-joins", "runs.log"},
     {"SELECT j.id FROM jobs j, runs r", "key-joins", "no equality"},
     {"SELECT j.id FROM jobs j JOIN runs r ON r.job_id > j.id", "key-joins", ""},
+    // Two columns set equal to one key, by one table or by two; a cycle.
+    {"SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id AND r.other = j.id", "key-joins",
+     "second column"},
+    {"SELECT r.id FROM runs r, jobs j WHERE r.job_id = j.id AND r.other = j.id", "key-joins",
+     "second column"},
+    {"SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id JOIN marks k ON k.job_id = j.id",
+     "key-joins", "second column"},
+    {"SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id AND j.tries = r.id", "key-joins",
+     "back to it"},
+    // keyed-tables
+    {"SELECT name FROM loose", "keyed-tables", "no INTEGER PRIMARY KEY"},
+    {"SELECT name FROM lettered", "keyed-tables", "no INTEGER PRIMARY KEY"},
     // total-order and no-limit
     {"SELECT id FROM jobs ORDER BY state", "total-order", "ORDER BY"},
+    {"SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id ORDER BY r.id", "total-order",
+     "over a join"},
     {"SELECT id FROM jobs ORDER BY id LIMIT 1", "no-limit", "LIMIT"},
     {"SELECT id FROM jobs LIMIT 1", "", "LIMIT"},
     // as-sqlite-reads
@@ -735,8 +900,27 @@ const Refused kRefused[] = {
     {"SELECT id FROM \"jobs\" WHERE (((((((((id = 1 OR 1)))))))))", "", ""},
 };
 
+// The connection's own state, which a statement can change without
+// touching a row or the schema: the settings a PRAGMA writes, and the
+// databases attached.
+std::string connection_state(DB& db) {
+    std::string out;
+    for (const char* pragma : {"reverse_unordered_selects", "foreign_keys", "writable_schema",
+                               "recursive_triggers", "query_only", "defer_foreign_keys",
+                               "ignore_check_constraints", "legacy_alter_table",
+                               "trusted_schema", "cell_size_check", "read_uncommitted",
+                               "synchronous", "cache_size", "automatic_index", "temp_store",
+                               "user_version", "application_id", "database_list"}) {
+        out += std::string(pragma) + "=" + db.dump(std::string("PRAGMA ") + pragma) + ";";
+    }
+    // case_sensitive_like has no reader: what LIKE does is its state.
+    out += "like=" + db.dump("SELECT 'a' LIKE 'A'");
+    return out;
+}
+
 // Every query of kRefused is refused with ScopeRefused, by the rule and
-// naming the construct, and none of them does anything to the database.
+// naming the construct, and none of them does anything to the database
+// or to the connection.
 std::string refusals_hold() {
     DB db;
     try {
@@ -744,11 +928,17 @@ std::string refusals_hold() {
         db.exec(kWideData);
         db.exec("CREATE VIEW done_jobs AS SELECT * FROM jobs WHERE state = 'done';"
                 "CREATE TEMP TABLE scratch (id INTEGER PRIMARY KEY);"
+                "ATTACH ':memory:' AS scratchpad;"
+                "ALTER TABLE runs ADD COLUMN other INTEGER;"
+                "CREATE TABLE marks (id INTEGER PRIMARY KEY, job_id INTEGER);"
+                "CREATE TABLE loose (name TEXT);"
+                "CREATE TABLE lettered (code TEXT PRIMARY KEY, name TEXT);"
                 "CREATE TABLE tagged (id INTEGER PRIMARY KEY, tag TEXT,"
                 "                     label TEXT GENERATED ALWAYS AS (tag || '!') VIRTUAL);");
         const auto schema = db.dump("SELECT type, name, sql FROM sqlite_master ORDER BY name");
         const auto jobs = db.dump("SELECT * FROM jobs ORDER BY id");
         const auto runs = db.dump("SELECT * FROM runs ORDER BY id");
+        const auto connection = connection_state(db);
         for (const auto& r : kRefused) {
             try {
                 (void)query_scope(db.db, r.sql);
@@ -770,6 +960,9 @@ std::string refusals_hold() {
                 db.dump("SELECT * FROM runs ORDER BY id") != runs) {
                 return std::string("changed the database: ") + r.sql;
             }
+            if (connection_state(db) != connection) {
+                return std::string("changed the connection: ") + r.sql;
+            }
         }
         // An IN list longer than a scope may carry.
         std::string list;
@@ -786,14 +979,15 @@ std::string refusals_hold() {
     return "";
 }
 
-// Two queries on one table: the union holds the rows and the columns of
-// each, so each is still answered as on the master.
+// scope_union of two scopes on one table holds the rows of either and the
+// columns of both (it widens, and says so), so each query is still
+// answered as on the master.
 std::string union_holds() {
     try {
         Link link(kWide, kWideData);
         const std::string one = "SELECT state FROM jobs WHERE owner = 'ann'";
         const std::string two = "SELECT id, tries FROM jobs WHERE state = 'running'";
-        link.replica->set_query_scope({one, two});
+        link.replica->set_scope(scope_union(query_scope(link.r.db, one), query_scope(link.r.db, two)));
         link.converge();
         for (const auto& q : {one, two}) {
             if (link.r.dump(q) != link.m.dump(q)) return "the union does not answer " + q;
@@ -806,6 +1000,206 @@ std::string union_holds() {
     }
     return "";
 }
+
+// ── The rule: no compiled scope, nothing sent ───────────────────
+//
+// The cases below were each reproduced against the code before the rule
+// (Astra review, 2026-12-27). Those that a seeded fault can take back are
+// functions, so the last test can show the check notices.
+
+const char* kTenants =
+    "CREATE TABLE docs (id INTEGER PRIMARY KEY, tenant TEXT, title TEXT, secret TEXT);";
+const char* kTenantData =
+    "INSERT INTO docs VALUES (1, 'a', 'one', 'ZQX-1'), (2, 'a', 'two', 'ZQX-2'),"
+    "                        (3, 'b', 'three', 'ZQX-3');";
+
+// A request the view refuses leaves the replica with the scope it was
+// last granted: not the limit, and not the whole database.
+std::string refused_request_keeps_grant(bool limited) {
+    try {
+        MasterViewConfig config;
+        if (limited) {
+            Scope limit;
+            limit.whole("docs").project("docs", {"tenant", "title"});
+            config.limit = std::move(limit);
+        }
+        Link link(kTenants, kTenantData, std::move(config));
+        Scope mine;
+        mine.where("docs", {{"tenant", ScopeOp::Eq, {std::string("a")}}})
+            .project("docs", {"tenant", "title"});
+        link.replica->set_scope(mine);
+        link.converge();
+        if (link.r.count("docs") != 2) return "the first scope was not granted";
+        // A request this database cannot answer.
+        Scope bad;
+        bad.where("docs", {{"no_such_column", ScopeOp::Eq, {std::string("x")}}});
+        link.replica->set_scope(bad);
+        link.converge();
+        if (link.refusals.empty()) return "the bad request was not refused";
+        // Writes inside the limit, and outside the scope last granted.
+        link.sent.clear();
+        link.m.exec("INSERT INTO docs VALUES (4, 'b', 'four', 'ZQX-4');"
+                    "INSERT INTO docs VALUES (5, 'a', 'five', 'ZQX-5')");
+        link.flush();
+        if (link.was_sent("docs:4")) return "a row outside the granted scope crossed after a refusal";
+        if (!link.was_sent("docs:5")) return "a row inside the granted scope was not sent";
+        if (contains(link.crossed, kMarker)) return "a column left out crossed after a refusal";
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+const char* kFamily =
+    "CREATE TABLE parent (id INTEGER PRIMARY KEY, region TEXT);"
+    "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER, v TEXT);";
+const char* kFamilyData =
+    "INSERT INTO parent VALUES (1, 'EU'), (2, 'US');"
+    "INSERT INTO child VALUES (10, 1, 'eu-child'), (11, 2, 'us-child');";
+const char* kFamilyQuery =
+    "SELECT c.v FROM child c JOIN parent p ON c.pid = p.id WHERE p.region = 'EU'";
+// After this the query no longer says what it said: `p.id` is a new, plain
+// column, and the key it was written for has another name.
+const char* kFamilyRekey =
+    "ALTER TABLE parent RENAME COLUMN id TO old_id; ALTER TABLE parent ADD COLUMN id INTEGER";
+
+// A view whose queries the new schema refuses sends nothing more by the
+// scope they gave under the old one, and tells its replica.
+std::string stale_scope_is_suspended(bool as_limit) {
+    try {
+        Link link(kFamily, kFamilyData, as_limit ? with_limit_queries({kFamilyQuery})
+                                                 : with_fixed_queries({kFamilyQuery}));
+        link.converge();
+        if (link.r.count("child") != 1) return "the scope was not granted";
+        link.m.exec(kFamilyRekey);
+        link.sent.clear();
+        // A child of the EU parent by the old key: under the old follow on
+        // rowid it is in scope, and by the query as it now reads it is not.
+        link.m.exec("INSERT INTO child VALUES (12, 1, 'ZQX-new-child')");
+        const auto share = link.view->filter(link.master->flush());
+        bool told = false;
+        for (const auto& out : share) {
+            const auto bytes = serialize(out.msg);
+            link.crossed.append(bytes.begin(), bytes.end());
+            if (auto* cs = std::get_if<ChangesetMsg>(&out.msg)) {
+                link.crossed.append(cs->data.begin(), cs->data.end());
+                link.note_rows(cs->data, cs->deletes);
+            }
+            if (auto* e = std::get_if<ErrorMsg>(&out.msg)) told = told || e->round == 0;
+        }
+        if (link.was_sent("child:12") || contains(link.crossed, kMarker)) {
+            return "a row crossed under a scope the new schema refuses";
+        }
+        if (!told) return "the replica was not told that its scope is suspended";
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+const char* kChain =
+    "CREATE TABLE a (id INTEGER PRIMARY KEY, live INTEGER, note TEXT);"
+    "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, note TEXT);"
+    "CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER, note TEXT);";
+const char* kChainData =
+    "INSERT INTO a VALUES (1, 1, 'a1'), (2, 1, 'a2');"
+    "INSERT INTO b VALUES (10, 1, 'b10'), (20, 2, 'b20');"
+    "INSERT INTO c VALUES (100, 10, 'c100'), (200, 20, 'c200');";
+Scope chain_scope() {
+    Scope scope;
+    scope.where("a", {{"live", ScopeOp::Eq, {std::int64_t{1}}}});
+    scope.where("b", {}, {{"a_id", "a"}});
+    scope.where("c", {}, {{"b_id", "b"}});
+    return scope;
+}
+std::string chain_state(DB& db) {
+    return db.dump("SELECT 'a', id, note FROM a WHERE live = 1 UNION ALL "
+                   "SELECT 'b', id, note FROM b WHERE a_id IN (SELECT id FROM a WHERE live = 1) "
+                   "UNION ALL SELECT 'c', id, note FROM c WHERE b_id IN "
+                   "(SELECT id FROM b WHERE a_id IN (SELECT id FROM a WHERE live = 1)) "
+                   "ORDER BY 1, 2");
+}
+std::string chain_held(DB& db) {
+    return db.dump("SELECT 'a', id, note FROM a UNION ALL SELECT 'b', id, note FROM b "
+                   "UNION ALL SELECT 'c', id, note FROM c ORDER BY 1, 2");
+}
+
+// A row at the top of a chain leaves the scope, and comes back, in the
+// same flush as a write to the row between it and the leaf. The leaf goes
+// and comes back with them, live and when the writes land mid-round.
+std::string chain_follows(bool mid_round) {
+    try {
+        Link link(kChain, kChainData);
+        link.replica->set_scope(chain_scope());
+        link.converge();
+        if (chain_held(link.r) != chain_state(link.m)) return "the chain did not converge";
+        const char* steps[] = {
+            // a1 leaves; b10, between a1 and c100, is written too.
+            "UPDATE a SET live = 0 WHERE id = 1; UPDATE b SET note = 'b10-x' WHERE id = 10",
+            // a1 comes back; b10 is written again.
+            "UPDATE a SET live = 1 WHERE id = 1; UPDATE b SET note = 'b10-y' WHERE id = 10",
+        };
+        for (const char* step : steps) {
+            if (mid_round) {
+                // Something for the round to find, so that it asks for row
+                // hashes; the step lands after the buckets were compared.
+                link.m.exec("UPDATE a SET note = note || '+' WHERE id = 2");
+                link.mid_round = [&] { link.m.exec(step); };
+                link.converge();
+                if (link.mid_round) return "the round asked for no row hashes";
+                // The flush that follows carries the same writes; nothing
+                // it says may undo what the diff said.
+                link.flush();
+            } else {
+                link.m.exec(step);
+                link.flush();
+            }
+            if (chain_held(link.r) != chain_state(link.m)) {
+                return std::string("the leaf did not follow its grandparent after: ") + step;
+            }
+        }
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+// A child that names no parent, or one that is not there, is not in a
+// join and is not held, whether or not the parent has a comparison.
+std::string join_is_exact() {
+    try {
+        const char* data =
+            "INSERT INTO parent VALUES (1, 'EU'), (2, 'US');"
+            "INSERT INTO child VALUES (10, 1, 'joined'), (11, NULL, 'ZQX-null'),"
+            "                         (12, 99, 'ZQX-dangling'), (13, 2, 'joined-too');";
+        const std::string q = "SELECT c.v FROM child c JOIN parent p ON c.pid = p.id";
+        const std::string truth = "SELECT c.id FROM child c JOIN parent p ON c.pid = p.id ORDER BY c.id";
+        Link link(kFamily, data);
+        link.replica->set_query_scope({q});
+        link.converge();
+        if (!link.refusals.empty()) return link.refusals[0];
+        if (link.r.dump("SELECT id FROM child ORDER BY id") != "i10|\ni13|\n") {
+            return "a child that is not in the join is held";
+        }
+        if (contains(link.crossed, kMarker)) return "a child that is not in the join crossed";
+        // Live: a child gains a parent that then goes, one loses its
+        // parent, a parent goes, and children arrive with and without one.
+        link.m.exec("UPDATE child SET pid = 2, v = 'ZQX-joined-and-gone' WHERE id = 11;"
+                    "UPDATE child SET pid = NULL, v = 'ZQX-unjoined' WHERE id = 10;"
+                    "DELETE FROM parent WHERE id = 2;"
+                    "INSERT INTO child VALUES (14, 98, 'ZQX-dangling-too'), (15, 1, 'joined-live')");
+        link.flush();
+        if (link.r.dump("SELECT id FROM child ORDER BY id") != link.m.dump(truth)) {
+            return "after writes the replica's children are not the join's";
+        }
+        if (link.r.count("child") != 1) return "the join is not the one child expected";
+        if (contains(link.crossed, kMarker)) return "a child that left the join crossed";
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
 
 }  // namespace
 
@@ -1038,7 +1432,7 @@ TEST_CASE("query scopes: a refused query changes nothing on a replica") {
     CHECK(link.r.count("jobs") == 3);
 }
 
-TEST_CASE("query scopes: two queries on one table hold the columns of both") {
+TEST_CASE("query scopes: scope_union holds the rows of either and the columns of both") {
     CHECK(union_holds() == "");
 }
 
@@ -1091,6 +1485,452 @@ TEST_CASE("query scopes: a projection on the wire and as JSON") {
     CHECK_THROWS_AS(scope_from_json(R"({"tables":[{"table":"t","any_of":[],"columns":[1]}]})"), Error);
 }
 
+// ── The rule: no compiled scope, nothing sent ───────────────────
+
+TEST_CASE("query scopes: a table is one table however its name is spelled") {
+    // `whole("T")` and `project("t", ...)` were two tables: the projection
+    // named nothing, and T crossed with every column.
+    const char* schema = "CREATE TABLE T (id INTEGER PRIMARY KEY, v TEXT, secret TEXT)";
+    const char* data = "INSERT INTO T VALUES (1, 'shown', 'ZQX-hidden')";
+    {
+        Scope limit;
+        limit.whole("T").project("t", {"v"});
+        REQUIRE(limit.tables.size() == 1);
+        Link link(schema, data, with_limit(limit));
+        link.converge();
+        CHECK(link.r.dump("SELECT id, v, secret FROM T") == "i1|tshown|NULL|\n");
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+    // The builders agree with each other in any spelling.
+    Scope scope;
+    scope.whole("T").where("t", {{"v", ScopeOp::Eq, {std::string("x")}}}).whole("T");
+    REQUIRE(scope.tables.size() == 1);
+    CHECK(scope.tables[0].any_of.size() == 3);
+    // A projection of a table the scope does not list is refused, not dropped.
+    CHECK_THROWS_AS(scope.project("u", {"v"}), Error);
+    CHECK_THROWS_AS(Scope{}.project("T", {"v"}), Error);
+    // A scope built by hand (or read from JSON) that lists a table twice
+    // and says two things of its columns is refused: an entry with no
+    // projection beside one with is not "every column".
+    Scope twice;
+    twice.tables.push_back({"T", {ScopeClause{}}, {}});
+    twice.tables.push_back({"t", {ScopeClause{}}, std::vector<std::string>{"v"}});
+    {
+        Link link(schema, data);
+        CHECK_THROWS_AS(MasterView(*link.master, with_limit(twice)), Error);
+        link.replica->set_scope(twice);
+        link.converge();
+        REQUIRE_FALSE(link.refusals.empty());
+        CHECK(contains(link.refusals[0], "more than once with different columns"));
+        CHECK(link.r.count("T") == 0);
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+    // Columns too: a term, a follow and a projection in another case.
+    {
+        Scope ask;
+        ask.where("t", {{"V", ScopeOp::Eq, {std::string("shown")}}}).project("T", {"V"});
+        Link link(schema, data);
+        link.replica->set_scope(ask);
+        link.converge();
+        CHECK(link.refusals.empty());
+        CHECK(link.r.dump("SELECT id, v, secret FROM T") == "i1|tshown|NULL|\n");
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+}
+
+TEST_CASE("query scopes: a real is written the same in every locale") {
+    // Under a locale that writes 1,25 for 1.25, `x IN (1.25)` became
+    // `x IN (1,25)`, the rows x = 1 and x = 25, and a default of 1.25 for a
+    // column left out became two expressions.
+    const std::string before = std::setlocale(LC_ALL, nullptr);
+    const char* found = nullptr;
+    for (const char* name : {"de_DE.UTF-8", "de_DE", "fr_FR.UTF-8", "fr_FR", "de_DE.utf8",
+                             "fr_FR.utf8", "nl_NL.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8"}) {
+        if (std::setlocale(LC_ALL, name) && *std::localeconv()->decimal_point == ',') {
+            found = name;
+            break;
+        }
+    }
+    struct Restore {
+        std::string name;
+        ~Restore() { std::setlocale(LC_ALL, name.c_str()); }
+    } restore{before};
+    if (!found) {
+        std::setlocale(LC_ALL, before.c_str());
+        WARN_MESSAGE(false, "no locale with a decimal comma is installed: the locale half of "
+                            "this test did not run");
+    }
+    const char* schema =
+        "CREATE TABLE m (id INTEGER PRIMARY KEY, x REAL, y TEXT,"
+        "                w REAL NOT NULL DEFAULT 1.25, z REAL NOT NULL DEFAULT 1e-7)";
+    const char* data =
+        "INSERT INTO m VALUES (1, 1.25, 'want', 9.5, 9.5), (2, 1, 'ZQX-one', 9.5, 9.5),"
+        "                     (3, 25, 'ZQX-twentyfive', 9.5, 9.5), (4, 0.1, 'tenth', 9.5, 9.5),"
+        "                     (5, 12345678.900000001, 'long', 9.5, 9.5)";
+    Link link(schema, data);
+    Scope scope;
+    scope.where("m", {{"x", ScopeOp::In, {1.25, 0.1, 12345678.900000001}}}).project("m", {"x", "y"});
+    link.replica->set_scope(scope);
+    link.converge();
+    CHECK(link.refusals.empty());
+    CHECK(link.r.dump("SELECT id, x, y, w, z FROM m ORDER BY id") ==
+          link.m.dump("SELECT id, x, y, 1.25, 1e-7 FROM m WHERE id IN (1, 4, 5) ORDER BY id"));
+    CHECK_FALSE(contains(link.crossed, kMarker));
+    // And live, and as a query's literal.
+    link.m.exec("INSERT INTO m VALUES (6, 1, 'ZQX-live', 9.5, 9.5), (7, 1.25, 'live', 9.5, 9.5)");
+    link.flush();
+    CHECK(link.r.count("m") == 4);
+    CHECK_FALSE(contains(link.crossed, kMarker));
+    Link asked(schema, data);
+    asked.replica->set_query_scope({"SELECT y FROM m WHERE x IN (1.25, 0.1) AND x > -0.5"});
+    asked.converge();
+    CHECK(asked.refusals.empty());
+    CHECK(asked.r.dump("SELECT id, y FROM m ORDER BY id") == "i1|twant|\ni4|ttenth|\n");
+    CHECK_FALSE(contains(asked.crossed, kMarker));
+}
+
+TEST_CASE("query scopes: a refused request leaves the scope last granted") {
+    CHECK(refused_request_keeps_grant(true) == "");
+    CHECK(refused_request_keeps_grant(false) == "");
+}
+
+TEST_CASE("query scopes: a view sends no rows before it has granted a scope") {
+    Scope limit;
+    limit.whole("docs").project("docs", {"tenant", "title"});
+    for (const bool limited : {true, false}) {
+        CAPTURE(limited);
+        Link link(kTenants, kTenantData, limited ? with_limit(limit) : MasterViewConfig{});
+        // The replica has said nothing yet: a flush is not its to see.
+        link.m.exec("INSERT INTO docs VALUES (4, 'a', 'early', 'ZQX-early')");
+        link.flush();
+        CHECK(link.changesets == 0);
+        CHECK(link.sent.empty());
+        CHECK_FALSE(contains(link.crossed, "early"));
+        // Nor after a first request that is refused.
+        Scope bad;
+        bad.whole("no_such_table");
+        link.replica->set_scope(bad);
+        link.converge();
+        CHECK_FALSE(link.refusals.empty());
+        link.m.exec("INSERT INTO docs VALUES (5, 'a', 'still-early', 'ZQX-still')");
+        link.flush();
+        CHECK(link.changesets == 0);
+        CHECK(link.sent.empty());
+        CHECK_FALSE(contains(link.crossed, "early"));
+        // The first round taken grants, and then the flushes are sent.
+        Scope mine;
+        mine.where("docs", {{"tenant", ScopeOp::Eq, {std::string("a")}}})
+            .project("docs", {"tenant", "title"});
+        link.replica->set_scope(mine);
+        link.converge();
+        CHECK(link.r.count("docs") == 4);
+        link.m.exec("INSERT INTO docs VALUES (6, 'a', 'granted', 'ZQX-6')");
+        link.flush();
+        CHECK(link.was_sent("docs:6"));
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+}
+
+TEST_CASE("query scopes: a scope the new schema refuses is suspended, not kept") {
+    // A view's fixed queries and its limit's.
+    CHECK(stale_scope_is_suspended(false) == "");
+    CHECK(stale_scope_is_suspended(true) == "");
+    // A round under the new schema is refused by name while the query
+    // stands refused, and granted again once the schema takes it back.
+    {
+        Link link(kFamily, kFamilyData, with_fixed_queries({kFamilyQuery}));
+        link.converge();
+        link.m.exec(kFamilyRekey);
+        link.r.exec(kFamilyRekey);
+        link.flush();
+        link.converge();
+        REQUIRE_FALSE(link.refusals.empty());
+        CHECK(contains(link.refusals.back(), "query scope refused [key-joins]"));
+        link.m.exec("INSERT INTO child VALUES (13, 1, 'ZQX-later')");
+        link.flush();
+        CHECK_FALSE(link.was_sent("child:13"));
+        CHECK_FALSE(contains(link.crossed, kMarker));
+        const char* back = "ALTER TABLE parent DROP COLUMN id;"
+                           "ALTER TABLE parent RENAME COLUMN old_id TO id";
+        link.m.exec(back);
+        link.r.exec(back);
+        link.m.exec("UPDATE child SET v = 'later' WHERE id = 13");
+        link.flush();
+        link.refusals.clear();
+        link.converge();
+        CHECK(link.refusals.empty());
+        CHECK(link.r.dump("SELECT id FROM child ORDER BY id") == "i10|\ni13|\n");
+    }
+    // A replica's own queries: converge throws, and sends no scope from
+    // the schema before.
+    {
+        Link link(kFamily, kFamilyData);
+        link.replica->set_query_scope({kFamilyQuery});
+        link.converge();
+        CHECK(link.r.count("child") == 1);
+        link.m.exec(kFamilyRekey);
+        link.r.exec(kFamilyRekey);
+        link.m.exec("INSERT INTO child VALUES (12, 1, 'ZQX-new-child')");
+        // The master's notice of its new schema would start a round: the
+        // replica has no scope to state, and says so to its caller.
+        const auto asked = link.crossed.size();
+        try {
+            link.flush();
+            FAIL("a round was started under a scope the schema refuses");
+        } catch (const Error& e) {
+            CHECK(e.code() == ErrorCode::ScopeRefused);
+            CHECK(contains(e.what(), "[key-joins]"));
+        }
+        CHECK(link.crossed.size() > asked);  // the notice did arrive
+        try {
+            link.converge();
+            FAIL("a round was started under a scope the schema refuses");
+        } catch (const Error& e) {
+            CHECK(e.code() == ErrorCode::ScopeRefused);
+            CHECK(contains(e.what(), "[key-joins]"));
+        }
+        CHECK_FALSE(link.was_sent("child:12"));
+        CHECK_FALSE(contains(link.crossed, kMarker));
+        // Queries the schema takes start rounds again.
+        link.replica->set_query_scope({"SELECT c.v FROM child c JOIN parent p ON c.pid = p.old_id "
+                                       "WHERE p.region = 'EU'"});
+        link.m.exec("UPDATE child SET v = 'new-child' WHERE id = 12");
+        link.flush();
+        link.converge();
+        CHECK(link.r.dump("SELECT id FROM child ORDER BY id") == "i10|\ni12|\n");
+    }
+    // A replica's request that is a scope, not queries: it was stated
+    // under the schema of its round, and ends with that schema.
+    {
+        Link link(kFamily, kFamilyData);
+        Scope ask;
+        ask.where("parent", {{"region", ScopeOp::Eq, {std::string("EU")}}});
+        ask.where("child", {}, {{"pid", "parent"}});
+        link.replica->set_scope(ask);
+        link.converge();
+        CHECK(link.r.count("child") == 1);
+        link.m.exec(kFamilyRekey);
+        link.m.exec("INSERT INTO child VALUES (12, 1, 'ZQX-new-child')");
+        link.sent.clear();
+        for (const auto& out : link.view->filter(link.master->flush())) {
+            if (auto* cs = std::get_if<ChangesetMsg>(&out.msg)) link.note_rows(cs->data, cs->deletes);
+        }
+        CHECK(link.sent.empty());
+    }
+}
+
+TEST_CASE("query scopes: a join holds the rows it joins and no others") {
+    CHECK(join_is_exact() == "");
+    // The scope states the follow whatever the parent's comparisons.
+    DB db;
+    db.exec(kFamily);
+    const auto scope = query_scope(db.db, "SELECT c.v FROM child c JOIN parent p ON c.pid = p.id");
+    bool follows = false;
+    for (const auto& t : scope.tables) {
+        if (t.table != "child") continue;
+        REQUIRE(t.any_of.size() == 1);
+        follows = t.any_of[0].follows.size() == 1;
+    }
+    CHECK(follows);
+}
+
+TEST_CASE("query scopes: a row follows its grandparent through a row written in the same flush") {
+    CHECK(chain_follows(false) == "");
+    CHECK(chain_follows(true) == "");
+}
+
+TEST_CASE("query scopes: a write to a column left out sends no row in the middle of a round") {
+    Link link(kWide, kWideData);
+    Scope scope;
+    scope.whole("jobs").project("jobs", {"state", "owner"});
+    scope.where("runs", {}, {{"job_id", "jobs"}}).project("runs", {"job_id"});
+    link.replica->set_scope(scope);
+    link.converge();
+    // Something for the round to find, and then, after the buckets were
+    // compared, writes to columns the replica does not hold: of a row, and
+    // of a row that others follow.
+    link.m.exec("UPDATE jobs SET state = 'paused' WHERE id = 3");
+    link.mid_round = [&] {
+        link.m.exec("UPDATE jobs SET secret = 'ZQX-mid', tries = 12 WHERE id = 1;"
+                    "UPDATE runs SET log = 'ZQX-mid-log' WHERE id = 11");
+    };
+    link.sent.clear();
+    link.converge();
+    REQUIRE_FALSE(link.mid_round);
+    CHECK(link.was_sent("jobs:3"));
+    CHECK_FALSE(link.was_sent("jobs:1"));
+    CHECK_FALSE(link.was_sent("runs:10"));
+    CHECK_FALSE(link.was_sent("runs:11"));
+    CHECK_FALSE(contains(link.crossed, kMarker));
+    // A write the replica does hold still arrives when it lands mid-round.
+    link.m.exec("UPDATE jobs SET state = 'again' WHERE id = 3");
+    link.mid_round = [&] { link.m.exec("UPDATE jobs SET owner = 'dee' WHERE id = 1"); };
+    link.sent.clear();
+    link.converge();
+    REQUIRE_FALSE(link.mid_round);
+    CHECK(link.was_sent("jobs:1"));
+    CHECK(link.r.dump("SELECT id, state, owner FROM jobs ORDER BY id") ==
+          link.m.dump("SELECT id, state, owner FROM jobs ORDER BY id"));
+}
+
+TEST_CASE("query scopes: a list of queries is taken only where it is exactly their scopes") {
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, secret TEXT)";
+    const char* data = "INSERT INTO t VALUES (1, 'v1', 'ZQX-s1'), (2, 'v2', 's2-granted')";
+    // `v` of row 1 and `secret` of row 2 is not `secret` of row 1.
+    auto refused = [&](std::vector<std::string> queries, const char* rule) {
+        Link link(schema, data);
+        try {
+            (void)query_scope(link.m.db, queries);
+            return std::string("accepted");
+        } catch (const Error& e) {
+            if (e.code() != ErrorCode::ScopeRefused) return std::string("not a ScopeRefused");
+            if (!contains(e.what(), std::string("[") + rule + "]")) return std::string(e.what());
+        }
+        // The same list as a view's limit, its fixed scope and a replica's own.
+        CHECK_THROWS_AS(MasterView(*link.master, with_limit_queries(queries)), Error);
+        CHECK_THROWS_AS(MasterView(*link.master, with_fixed_queries(queries)), Error);
+        CHECK_THROWS_AS(link.replica->set_query_scope(queries), Error);
+        return std::string();
+    };
+    CHECK(refused({"SELECT v FROM t WHERE id = 1", "SELECT secret FROM t WHERE id = 2"},
+                  "same-columns") == "");
+    // Queries that read the same columns of a table are the rows of each.
+    {
+        Link link(schema, data + std::string("; INSERT INTO t VALUES (3, 'v3', 'ZQX-s3')"),
+                  with_limit_queries({"SELECT id, v FROM t WHERE id = 1",
+                                      "SELECT v, id FROM t WHERE id = 2",
+                                      "SELECT id, v FROM t WHERE id = 1"}));
+        link.converge();
+        CHECK(link.r.dump("SELECT * FROM t ORDER BY id") == "i1|tv1|NULL|\ni2|tv2|NULL|\n");
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+    // A table one query joins to is read with the same comparisons by the
+    // others: its rows bring the rows that follow them.
+    Link family(kFamily, kFamilyData);
+    try {
+        (void)query_scope(family.m.db, std::vector<std::string>{
+            kFamilyQuery, "SELECT id, region FROM parent WHERE region = 'US'"});
+        FAIL("accepted");
+    } catch (const Error& e) {
+        CHECK(e.code() == ErrorCode::ScopeRefused);
+        CHECK(contains(e.what(), "[one-parent-scope]"));
+    }
+    CHECK_NOTHROW((void)query_scope(family.m.db, std::vector<std::string>{
+        kFamilyQuery, "SELECT region, id FROM parent WHERE region = 'EU'",
+        "SELECT v, pid FROM child WHERE id > 10"}));
+    {
+        Link link(kFamily, kFamilyData);
+        link.replica->set_query_scope({kFamilyQuery, "SELECT v, pid FROM child WHERE id > 10"});
+        link.converge();
+        CHECK(link.refusals.empty());
+        CHECK(link.r.dump("SELECT id FROM child ORDER BY id") == "i10|\ni11|\n");
+        CHECK(link.r.dump("SELECT id FROM parent ORDER BY id") == "i1|\n");
+    }
+}
+
+TEST_CASE("query scopes: a scope that is taken is one a master can read") {
+    const char* schema = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)";
+    std::string data;
+    for (int i = 1; i <= 300; ++i) {
+        data += "INSERT INTO t VALUES (" + std::to_string(i) + ", 'v" + std::to_string(i) + "');";
+    }
+    // The same query many times is one query.
+    {
+        Link link(schema, data);
+        link.replica->set_query_scope(std::vector<std::string>(257, "SELECT v FROM t WHERE id < 4"));
+        link.converge();
+        CHECK(link.refusals.empty());
+        CHECK(link.r.count("t") == 3);
+    }
+    // As many alternatives as a message carries are taken, and cross.
+    auto distinct = [](int n) {
+        std::vector<std::string> queries;
+        for (int i = 1; i <= n; ++i) queries.push_back("SELECT v FROM t WHERE id = " + std::to_string(i));
+        return queries;
+    };
+    {
+        Link link(schema, data);
+        link.replica->set_query_scope(distinct(256));
+        link.converge();
+        CHECK(link.refusals.empty());
+        CHECK(link.r.count("t") == 256);
+    }
+    // One more is refused where it is set, by name, with nothing changed:
+    // before, it was taken there and lost when the master read it.
+    {
+        Link link(schema, data);
+        link.replica->set_query_scope({"SELECT v FROM t WHERE id = 7"});
+        try {
+            link.replica->set_query_scope(distinct(257));
+            FAIL("accepted");
+        } catch (const Error& e) {
+            CHECK(e.code() == ErrorCode::ScopeRefused);
+            CHECK(contains(e.what(), "[fits-one-message]"));
+        }
+        link.converge();
+        CHECK(link.r.count("t") == 1);
+        CHECK_THROWS_AS(MasterView(*link.master, with_limit_queries(distinct(257))), Error);
+    }
+    // A scope given as a scope is held to the same.
+    Scope wide;
+    for (int i = 0; i < 257; ++i) wide.where("t", {{"id", ScopeOp::Eq, {std::int64_t{i}}}});
+    Link link(schema, data);
+    CHECK_THROWS_AS(link.replica->set_scope(wide), Error);
+    auto asking = [](Scope scope) {
+        BucketHashesMsg msg;
+        msg.protocol_version = kProtocolVersion;
+        msg.round = 7;
+        msg.scope = std::move(scope);
+        return Message{std::move(msg)};
+    };
+    CHECK_THROWS_AS(serialize(asking(wide)), Error);
+    // What is written is read back, at the limit.
+    Scope most;
+    for (int i = 0; i < 256; ++i) most.where("t", {{"id", ScopeOp::Eq, {std::int64_t{i}}}});
+    CHECK_NOTHROW(deserialize(serialize(asking(most))));
+}
+
+TEST_CASE("query scopes: a constraint a stand-in value breaks is a refusal the replica shows") {
+    // A column left out holds its stand-in on the replica: NULL, or its
+    // DEFAULT. A UNIQUE or a CHECK over such a column is the replica's own
+    // to keep, and the master does not foresee what it will say. When the
+    // stand-in breaks one, the replica refuses the rows as they arrive,
+    // takes none of them, and says so: it does not go on without them.
+    struct Case {
+        const char* what;
+        const char* schema;
+        const char* data;
+    };
+    const Case cases[] = {
+        // Two rows, one stand-in, and the column is UNIQUE.
+        {"UNIQUE",
+         "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT,"
+         "                code TEXT NOT NULL DEFAULT 'none' UNIQUE)",
+         "INSERT INTO u VALUES (1, 'one', 'ZQX-c1'), (2, 'two', 'ZQX-c2')"},
+        // A CHECK the stand-in does not pass.
+        {"CHECK",
+         "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT,"
+         "                code TEXT CHECK (code IS NOT NULL))",
+         "INSERT INTO u VALUES (1, 'one', 'ZQX-c1')"},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        Link link(c.schema, c.data);
+        Scope scope;
+        scope.whole("u").project("u", {"name"});
+        link.replica->set_scope(scope);
+        try {
+            link.converge();
+            FAIL("the replica took rows its constraint refuses");
+        } catch (const Error& e) {
+            CHECK(contains(e.what(), "constraint failed"));
+        }
+        CHECK(link.replica->state() == Replica::State::Error);
+        CHECK(link.r.count("u") == 0);
+        CHECK_FALSE(contains(link.crossed, kMarker));
+    }
+}
+
 // ── Seeded faults ───────────────────────────────────────────────
 //
 // Each rule of projection and of query scopes is taken away in turn
@@ -1115,6 +1955,13 @@ TEST_CASE("query scopes: each seeded fault fails the check that guards its rule"
         {64, "a write to a column left out is not sent", projection_holds},
         {128, "a union holds both sides' columns", union_holds},
         {256, "a join on no key is refused", refusals_hold},
+        {512, "a row's followers are looked for though it is already due to be sent",
+         [] { return chain_follows(false) + chain_follows(true); }},
+        {1024, "a child follows a parent that has no comparison of its own", join_is_exact},
+        {2048, "a refused request leaves the scope last granted",
+         [] { return refused_request_keeps_grant(true); }},
+        {4096, "a grant ends with the schema it was made under",
+         [] { return stale_scope_is_suspended(false) + stale_scope_is_suspended(true); }},
     };
     // With no fault every check passes; the rung properties among them.
     REQUIRE(sqlpipe::detail::scope_faults == 0);

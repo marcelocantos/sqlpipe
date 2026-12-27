@@ -284,6 +284,24 @@ inline bool same_name(std::string_view a, std::string_view b) {
     return compare_names(a, b) == 0;
 }
 
+/// A finite REAL as an SQL literal that SQLite reads back as that same
+/// value, whatever the process's locale. printf's %g writes the locale's
+/// decimal separator: under de_DE 1.25 came out as `1,25`, which in an IN
+/// list is the two values 1 and 25 and in a DEFAULT two expressions
+/// (Astra review, 2026-12-27). std::to_chars has no locale and writes the
+/// shortest digits that give the value back.
+inline std::string real_literal(double value) {
+    char buf[40];
+    auto [end, ec] = std::to_chars(buf, buf + sizeof buf, value);
+    if (ec != std::errc{}) {
+        throw Error(ErrorCode::InvalidState, "a REAL could not be written as a literal");
+    }
+    std::string text(buf, end);
+    // Keep it a REAL literal: `2` would be read as an INTEGER.
+    if (text.find_first_of(".eE") == std::string::npos) text += ".0";
+    return text;
+}
+
 struct NameLess {
     using is_transparent = void;
     bool exact = false;  ///< Postgres: names that differ by case differ.
@@ -687,6 +705,10 @@ inline constexpr unsigned kFaultAcceptOpaque = 32;    ///< query_scope drops a W
 inline constexpr unsigned kFaultTellHiddenWrite = 64; ///< a write to a column left out is sent
 inline constexpr unsigned kFaultUnionFirst = 128;     ///< a union keeps one side's projection
 inline constexpr unsigned kFaultSkipKeyJoin = 256;    ///< query_scope takes a join that is on no key
+inline constexpr unsigned kFaultFollowScheduled = 512;  ///< a row due to be sent is taken as traversed
+inline constexpr unsigned kFaultWholeParent = 1024;   ///< a child does not follow a parent with no terms
+inline constexpr unsigned kFaultResetGrant = 2048;    ///< a refused request leaves the view's limit as the grant
+inline constexpr unsigned kFaultKeepGrant = 4096;     ///< a grant outlives the schema it was made under
 extern unsigned scope_faults;
 
 /// Compute per-row hashes for rows in [lo, hi] rowid range.
@@ -1113,9 +1135,47 @@ enum class ScopeValueTag : std::uint8_t { Integer = 1, Real = 2, Text = 3, Blob 
 /// table's columns.
 constexpr std::uint32_t kMaxScopeColumns = 32767;
 
+/// Why a reader of the wire would refuse `scope`, or empty when it fits:
+/// the counts read_scope bounds. A scope is checked where it is made, so
+/// that one a master could not read is refused by name here and not as a
+/// message that fails to decode there (257 copies of one query were taken
+/// and then lost on the wire; Astra review, 2026-12-27).
+std::string scope_oversize(const Scope& scope) {
+    auto over = [](std::size_t n, std::uint32_t most, const std::string& what) {
+        return n > most ? what + " (" + std::to_string(n) + ", and a message carries " +
+                              std::to_string(most) + ")"
+                        : std::string();
+    };
+    if (auto bad = over(scope.tables.size(), kMaxScopeTables, "tables"); !bad.empty()) return bad;
+    for (const auto& t : scope.tables) {
+        if (auto bad = over(t.any_of.size(), kMaxScopeClauses, "alternatives for " + t.table);
+            !bad.empty()) return bad;
+        if (t.columns) {
+            if (auto bad = over(t.columns->size(), kMaxScopeColumns, "columns of " + t.table);
+                !bad.empty()) return bad;
+        }
+        for (const auto& clause : t.any_of) {
+            if (auto bad = over(clause.terms.size(), kMaxScopeTerms, "comparisons on " + t.table);
+                !bad.empty()) return bad;
+            if (auto bad = over(clause.follows.size(), kMaxScopeTerms, "follows of " + t.table);
+                !bad.empty()) return bad;
+            for (const auto& term : clause.terms) {
+                if (auto bad = over(term.values.size(), kMaxScopeValues,
+                                    "values compared with " + t.table + "." + term.column);
+                    !bad.empty()) return bad;
+            }
+        }
+    }
+    return {};
+}
+
 /// `projected`: each table ends with its projection, [u8 0] for every
 /// column or [u8 1][u32 n] and n names (kBucketHashesProjectedScope).
 void put_scope(std::vector<std::uint8_t>& buf, const Scope& scope, bool projected) {
+    if (auto bad = scope_oversize(scope); !bad.empty()) {
+        throw Error(ErrorCode::InvalidState,
+                    "a scope with too many " + bad + " cannot be written: no reader takes it");
+    }
     put_u32(buf, static_cast<std::uint32_t>(scope.tables.size()));
     for (const auto& table : scope.tables) {
         put_string(buf, table.table);
@@ -3770,36 +3830,44 @@ private:
     }
 
     /// The columns `scope` holds of `table`, as the table spells them, or
-    /// nullopt for every column: the union over the entries that list the
-    /// table, any of which may ask for them all.
+    /// nullopt for every column. A scope that lists the table more than
+    /// once must say the same of its columns each time: entries that
+    /// differ would have to be read as the columns of both for the rows of
+    /// either, which grants each entry's rows the other's columns, and an
+    /// entry with no projection beside one with would grant every column
+    /// (`whole("T")` and a projection of `t` did, when the builders told
+    /// the two spellings apart; Astra review, 2026-12-27). Such a scope is
+    /// refused.
     std::optional<NameSet> projection(const Scope* scope, const std::string& table) {
         if (!scope) return std::nullopt;
         std::optional<NameSet> held;
-        bool listed = false, every = false;
+        bool listed = false;
         for (const auto& t : scope->tables) {
             if (!same_name(t.table, table)) continue;
+            std::optional<NameSet> mine;
+            if (t.columns) {
+                mine.emplace();
+                const auto& cols = columns(table);
+                for (const auto& name : *t.columns) {
+                    auto it = cols.find(name);
+                    if (it == cols.end()) {
+                        fail("scope projects a column " + table + " does not have: " + name);
+                    }
+                    if (it->second < 0) {
+                        // Computed on the replica from columns that may be
+                        // left out, so what it held there would not be the
+                        // master's value.
+                        fail("scope projects a generated column of " + table + ": " + name);
+                    }
+                    mine->insert(it->first);
+                }
+            }
+            if (listed && mine != held) {
+                fail("scope lists " + table + " more than once with different columns");
+            }
             listed = true;
-            if (!t.columns) {
-                every = true;
-                continue;
-            }
-            if (!held) held.emplace();
-            const auto& cols = columns(table);
-            for (const auto& name : *t.columns) {
-                auto it = cols.find(name);
-                if (it == cols.end()) {
-                    fail("scope projects a column " + table + " does not have: " + name);
-                }
-                if (it->second < 0) {
-                    // Computed on the replica from columns that may be
-                    // left out, so what it held there would not be the
-                    // master's value.
-                    fail("scope projects a generated column of " + table + ": " + name);
-                }
-                held->insert(it->first);
-            }
+            held = std::move(mine);
         }
-        if (!listed || every) return std::nullopt;
         return held;
     }
 
@@ -3903,12 +3971,7 @@ private:
         if (auto* i = std::get_if<std::int64_t>(&value)) return std::to_string(*i);
         if (auto* d = std::get_if<double>(&value)) {
             if (!std::isfinite(*d)) fail("scope value is not a finite number");
-            char buf[40];
-            std::snprintf(buf, sizeof buf, "%.17g", *d);
-            std::string text(buf);
-            // Keep it a REAL literal.
-            if (text.find_first_of(".eE") == std::string::npos) text += ".0";
-            return text;
+            return real_literal(*d);
         }
         if (auto* s = std::get_if<std::string>(&value)) {
             std::string text = "'";
@@ -4197,6 +4260,13 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
                    std::map<std::string, std::set<std::int64_t>>& rows,
                    std::map<std::string, std::set<std::int64_t>> moved,
                    std::size_t max_rows) {
+    // The rows whose followers have been, or are about to be, looked for.
+    // This is not `rows`: a row already due to be sent, because it was
+    // written in the same flush, has not had its own followers looked for
+    // on that account. Taking one for the other left a grandchild on the
+    // replica when its parent, written in a column the scope does not
+    // read, left the scope with the grandparent (Astra review, 2026-12-27).
+    auto visited = moved;
     std::size_t added = 0;
     while (!moved.empty()) {
         std::map<std::string, std::set<std::int64_t>> next;
@@ -4222,7 +4292,9 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
                     sqlite3_bind_int64(stmt.get(), 1, parent_row);
                     while (detail::step_row(stmt.get())) {
                         auto rid = sqlite3_column_int64(stmt.get(), 0);
-                        if (!rows[table].insert(rid).second) continue;
+                        const bool scheduled = !rows[table].insert(rid).second;
+                        if (scheduled && (scope_faults & kFaultFollowScheduled)) continue;
+                        if (!visited[table].insert(rid).second) continue;
                         if (++added > max_rows) return false;
                         next[table].insert(rid);
                     }
@@ -9663,6 +9735,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         /// What `since` holds, read when the replica's hashes arrive; absent
         /// when it can no longer say.
         std::optional<std::map<std::string, std::set<std::int64_t>>> touched;
+        /// Under a scope: those of `touched`, and rows of tables only
+        /// followed, whose own place in the scope may have changed, so
+        /// that the rows that follow them may have moved with them
+        /// (scope_touches).
+        std::optional<std::map<std::string, std::set<std::int64_t>>> moved;
         std::uint64_t opened = 0;  ///< Order of opening, for eviction.
         /// The scope the bucket comparison used, when the round came
         /// through a MasterView or this master has an origin. The diff is
@@ -10904,9 +10981,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
 
     /// Rowids a session has recorded since it began, per table: every row
     /// that is not now as it was when the session first saw it written.
-    std::map<std::string, std::set<std::int64_t>> session_rowids(sqlite3_session* from) {
+    static std::map<std::string, std::set<std::int64_t>> changeset_rowids(
+            const Changeset& written) {
         std::map<std::string, std::set<std::int64_t>> out;
-        for (const auto& ev : detail::collect_events(extract_changeset(from))) {
+        for (const auto& ev : detail::collect_events(written)) {
             for (std::size_t i = 0; i < ev.pk_flags.size(); ++i) {
                 if (!ev.pk_flags[i]) continue;
                 for (const auto* vals : {&ev.old_values, &ev.new_values}) {
@@ -11294,8 +11372,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             // A write to a row that others follow can move them in or out
             // of scope. If there are too many to list, the diff says what
             // it can and the next round finds the rest by hash.
-            detail::add_followers(self.db, *scope, touched, touched,
-                                  kMaxScopedRows);
+            detail::add_followers(self.db, *scope, touched,
+                                  round->moved ? *round->moved : touched, kMaxScopedRows);
         }
         for (const auto& [table, rowids] : touched) {
             // A table dropped since those writes has nothing to send.
@@ -11695,6 +11773,77 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// Past it the replica is asked to converge, which is bounded.
     static constexpr std::size_t kMaxScopedRows = 100'000;
 
+    /// What a changeset's writes are to a replica under `scope`. Adds to
+    /// `rows` the rows written that the replica must be sent as they now
+    /// stand (or told are gone), and to `moved` those among them that
+    /// other rows follow and whose own place in the scope may have
+    /// changed: any insert or delete, and an update to a column the
+    /// scope's predicate reads.
+    ///
+    /// An update that changes no column the replica holds and none its
+    /// scope reads is no change to it, and adds nothing: sending the row
+    /// again would say that something it may not see was written. This is
+    /// one rule for a live share and for the rows written while a diff
+    /// round is open, which used to send such a row again (Astra review,
+    /// 2026-12-27).
+    static void scope_touches(const Changeset& data, const detail::ScopeSql& scope,
+                              std::map<std::string, std::set<std::int64_t>>& rows,
+                              std::map<std::string, std::set<std::int64_t>>& moved) {
+        if (data.empty()) return;
+        sqlite3_changeset_iter* raw = nullptr;
+        if (sqlite3changeset_start(
+                &raw, static_cast<int>(data.size()),
+                const_cast<void*>(static_cast<const void*>(data.data())))
+            != SQLITE_OK) {
+            throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
+        }
+        struct Finalize {
+            sqlite3_changeset_iter* it;
+            ~Finalize() { sqlite3changeset_finalize(it); }
+        } finalize{raw};
+        int rc;
+        while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
+            const char* name = nullptr;
+            int ncol = 0, op = 0, indirect = 0;
+            sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
+            std::string table = name ? name : "";
+            const bool in_scope = scope.where.contains(table);
+            const bool followed = scope.followers.contains(table);
+            if (!in_scope && !followed) continue;
+            unsigned char* is_pk = nullptr;
+            int npk = 0;
+            sqlite3changeset_pk(raw, &is_pk, &npk);
+            std::optional<std::int64_t> rowid;
+            for (int c = 0; c < npk && !rowid; ++c) {
+                if (!is_pk[c]) continue;
+                sqlite3_value* v = nullptr;
+                if (op == SQLITE_INSERT) sqlite3changeset_new(raw, c, &v);
+                else sqlite3changeset_old(raw, c, &v);
+                if (v) rowid = sqlite3_value_int64(v);
+            }
+            if (!rowid) continue;
+            auto changed = [&](const detail::NameMap<std::set<int>>& of) {
+                auto columns = of.find(table);
+                if (columns == of.end()) return false;
+                for (int c : columns->second) {
+                    sqlite3_value* v = nullptr;
+                    if (c < ncol) sqlite3changeset_new(raw, c, &v);
+                    if (v) return true;
+                }
+                return false;
+            };
+            const bool reads = op != SQLITE_UPDATE || changed(scope.reads);
+            const bool shows = reads || !scope.carried.contains(table) ||
+                               (detail::scope_faults & detail::kFaultTellHiddenWrite) ||
+                               changed(scope.carried);
+            if (in_scope && shows) rows[table].insert(*rowid);
+            if (followed && reads) moved[table].insert(*rowid);
+        }
+        if (rc != SQLITE_DONE) {
+            throw Error(ErrorCode::SqliteError, "sqlite3changeset_next failed");
+        }
+    }
+
     /// One replica's share of what a flush returned: for each changeset,
     /// the rows it touched that the scope admits, as they now stand, and
     /// the rows it touched that the scope does not admit, to delete. Read
@@ -11713,79 +11862,11 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 out.push_back(om);
                 continue;
             }
-            // The rows the changeset touched, and those among them that
-            // others follow and whose own place in the scope may have
-            // changed: any insert or delete, and an update to a column
-            // the scope reads.
+            // The rows the changeset touched that show under the scope,
+            // and those among them that others follow and whose own place
+            // in the scope may have changed.
             std::map<std::string, std::set<std::int64_t>> rows, moved;
-            if (!cs->data.empty()) {
-                sqlite3_changeset_iter* raw = nullptr;
-                if (sqlite3changeset_start(
-                        &raw, static_cast<int>(cs->data.size()),
-                        const_cast<void*>(static_cast<const void*>(cs->data.data())))
-                    != SQLITE_OK) {
-                    throw Error(ErrorCode::SqliteError, "sqlite3changeset_start failed");
-                }
-                struct Finalize {
-                    sqlite3_changeset_iter* it;
-                    ~Finalize() { sqlite3changeset_finalize(it); }
-                } finalize{raw};
-                int rc;
-                while ((rc = sqlite3changeset_next(raw)) == SQLITE_ROW) {
-                    const char* name = nullptr;
-                    int ncol = 0, op = 0, indirect = 0;
-                    sqlite3changeset_op(raw, &name, &ncol, &op, &indirect);
-                    std::string table = name ? name : "";
-                    const bool in_scope = scope.where.contains(table);
-                    const bool followed = scope.followers.contains(table);
-                    if (!in_scope && !followed) continue;
-                    unsigned char* is_pk = nullptr;
-                    int npk = 0;
-                    sqlite3changeset_pk(raw, &is_pk, &npk);
-                    std::optional<std::int64_t> rowid;
-                    for (int c = 0; c < npk && !rowid; ++c) {
-                        if (!is_pk[c]) continue;
-                        sqlite3_value* v = nullptr;
-                        if (op == SQLITE_INSERT) sqlite3changeset_new(raw, c, &v);
-                        else sqlite3changeset_old(raw, c, &v);
-                        if (v) rowid = sqlite3_value_int64(v);
-                    }
-                    if (!rowid) continue;
-                    // An update that changes no column this replica holds
-                    // and none its scope reads is no change to it. Sending
-                    // the row again would say that something it may not
-                    // see was written.
-                    auto changed = [&](const detail::NameMap<std::set<int>>& of) {
-                        auto columns = of.find(table);
-                        if (columns == of.end()) return false;
-                        for (int c : columns->second) {
-                            sqlite3_value* v = nullptr;
-                            if (c < ncol) sqlite3changeset_new(raw, c, &v);
-                            if (v) return true;
-                        }
-                        return false;
-                    };
-                    const bool shows = op != SQLITE_UPDATE || !scope.carried.contains(table) ||
-                                       (detail::scope_faults & detail::kFaultTellHiddenWrite) ||
-                                       changed(scope.carried) || changed(scope.reads);
-                    if (in_scope && shows) rows[table].insert(*rowid);
-                    if (!followed) continue;
-                    bool may_move = op != SQLITE_UPDATE;
-                    if (!may_move) {
-                        if (auto reads = scope.reads.find(table); reads != scope.reads.end()) {
-                            for (int c : reads->second) {
-                                sqlite3_value* v = nullptr;
-                                if (c < ncol) sqlite3changeset_new(raw, c, &v);
-                                if (v) { may_move = true; break; }
-                            }
-                        }
-                    }
-                    if (may_move) moved[table].insert(*rowid);
-                }
-                if (rc != SQLITE_DONE) {
-                    throw Error(ErrorCode::SqliteError, "sqlite3changeset_next failed");
-                }
-            }
+            scope_touches(cs->data, scope, rows, moved);
 
             // A part's share is a part of the share: the replica gathers
             // them all and applies them as one, as it does the changeset.
@@ -11838,7 +11919,8 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// diff, and such a replica is never answered from its sequence or
     /// the changeset queue, neither of which knows what it holds.
     std::vector<OutMessage> handle(const Message& msg,
-                                   const detail::ScopeSql* scope = nullptr) {
+                                   const detail::ScopeSql* scope = nullptr,
+                                   bool from_view = false) {
         // Put back as they were, and not cleared: this may be a callback's
         // call in the middle of another message's step, which goes on under
         // its own scope.
@@ -11851,7 +11933,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 self.through_view = through_view;
             }
         } active{*this};
-        through_view = scope != nullptr;
+        // `from_view`: the message is from a view's replica though no scope
+        // comes with it (a Hello, which states none).
+        through_view = scope != nullptr || from_view;
         refresh_membership();
         // The rows of this master's origin are all it publishes, to every
         // replica alike, so their sequence still says what they hold; a
@@ -11872,8 +11956,20 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && !pg) {
             if (auto slot = rounds.find(rows->round); slot != rounds.end()) {
                 auto& round = *slot->second;
+                round.moved.reset();
                 try {
-                    round.touched = session_rowids(round.since.get());
+                    const auto written = extract_changeset(round.since.get());
+                    if (round.scope) {
+                        // Under a scope, the rows whose change shows to
+                        // this replica, as in a live share: a write to a
+                        // column it does not hold is no change to it.
+                        std::map<std::string, std::set<std::int64_t>> shown, moved;
+                        scope_touches(written, *round.scope, shown, moved);
+                        round.touched = std::move(shown);
+                        round.moved = std::move(moved);
+                    } else {
+                        round.touched = changeset_rowids(written);
+                    }
                 } catch (const detail::CaptureLost&) {
                     round.touched.reset();
                 }
@@ -12014,63 +12110,172 @@ HashStats Master::hash_stats() const {
 struct MasterView::Impl {
     Master*          master;
     MasterViewConfig config;
-    /// The scope the replica asked for in its last round.
-    std::optional<Scope> requested;
     /// The version the replica's session runs at (session_version).
     std::uint32_t version = 0;
-    /// The schema config.limit and config.fixed were derived under, when
-    /// they come from queries (limit_queries, fixed_queries).
-    std::optional<detail::SchemaGeneration> derived_under;
 
-    bool scoped() const {
-        return config.limit || config.fixed || requested;
-    }
+    // The rule this view is built on: rows reach the replica only through
+    // a Grant, and there is no other way to have one than make(). A grant
+    // is a scope that compiled, against the schema it names, from the
+    // view's limit as it is stated for that schema and from what the
+    // replica asked for in a round the master took. So:
+    //
+    //   - no grant, nothing sent: a view starts with none, and filter()
+    //     passes no changeset until a round has been taken;
+    //   - a refused request changes nothing: the grant is replaced only by
+    //     another that compiled, never reset to the limit or to everything;
+    //   - a grant is of one schema: when the schema moves it is made again
+    //     from its sources or it ends, and a scope derived under an earlier
+    //     schema is never kept.
+    //
+    // Before this, the replica's request was stored as soon as it arrived
+    // and dropped when it did not compile, which left the next flush
+    // filtered by the limit alone, or by nothing; and a query the new
+    // schema refused kept the scope it gave under the old one (Astra
+    // review, 2026-12-27).
+    struct Grant {
+        /// What the replica asked for in the round this grant was made
+        /// in; nullopt when it asked for no scope.
+        std::optional<Scope> requested;
+        /// The rows and columns granted. nullopt is everything the master
+        /// publishes: a view with no limit and no fixed scope, whose
+        /// replica asked for none.
+        std::optional<detail::ScopeSql> sql;
+        /// The schema it was compiled against: every database of the
+        /// connection (any DDL, ATTACH or DETACH moves it), and the
+        /// fingerprint the replica's round agreed on.
+        detail::SchemaGeneration generation;
+        SchemaVersion schema;
+    };
+    std::optional<Grant> grant;
+    /// Why the grant ended, when one did, until the replica has been told.
+    std::string lost;
 
-    /// config.limit and config.fixed from their queries, for the schema as
-    /// it is now. Throws, changing nothing, when a query is refused.
-    void derive() {
-        auto& m = *master->impl_;
-        auto now = detail::schema_generation(m.db);
-        if (derived_under == now) return;
-        const auto replicated = detail::get_tracked_tables(m.db, m.filter());
+    /// The view's own scopes as they are stated for one schema: given as
+    /// scopes, or derived from their queries.
+    struct Sources {
+        detail::SchemaGeneration generation;
         std::optional<Scope> limit, fixed;
-        if (config.limit_queries) {
-            limit = detail::query_scope(m.db, *config.limit_queries, &replicated);
-        }
-        if (config.fixed_queries) {
-            fixed = detail::query_scope(m.db, *config.fixed_queries, &replicated);
-        }
-        if (config.limit_queries) config.limit = std::move(limit);
-        if (config.fixed_queries) config.fixed = std::move(fixed);
-        if (sqlite3_get_autocommit(m.db) != 0) derived_under = std::move(now);
+    };
+    std::optional<Sources> stated;
+
+    /// Whether the server bounds this replica, whatever it asks for.
+    bool bounded() const {
+        return config.limit || config.fixed || config.limit_queries || config.fixed_queries;
     }
 
-    /// The scope in force, as SQL for the database as it is now.
-    detail::ScopeSql compile() {
+    bool scoped() const { return bounded() || (grant && grant->sql); }
+
+    /// The limit and the fixed scope for the schema as it is now. A query
+    /// the schema refuses throws: there is no scope from an earlier schema
+    /// to fall back on.
+    const Sources& sources(const detail::SchemaGeneration& now) {
+        if (stated && stated->generation == now) return *stated;
+        stated.reset();
         auto& m = *master->impl_;
+        Sources fresh{now, config.limit, config.fixed};
         if (config.limit_queries || config.fixed_queries) {
-            try {
-                derive();
-            } catch (const Error& e) {
-                // Never wider than the queries said: the scopes they gave
-                // under the old schema stand, and compiling them fails if
-                // they no longer fit.
-                SQLPIPE_LOG(m.config.on_log, LogLevel::Error,
-                            "a view's scope query is refused under the new schema and "
-                            "keeps its last scope: {}", e.what());
+            const auto replicated = detail::get_tracked_tables(m.db, m.filter());
+            if (config.limit_queries) {
+                fresh.limit = detail::query_scope(m.db, *config.limit_queries, &replicated);
+            }
+            if (config.fixed_queries) {
+                fresh.fixed = detail::query_scope(m.db, *config.fixed_queries, &replicated);
             }
         }
-        const Scope* wanted = config.fixed ? &*config.fixed
-                            : requested ? &*requested : nullptr;
-        const Scope* limit = config.limit ? &*config.limit : nullptr;
-        std::optional<Scope> own;
-        if (m.config.origin) {
-            m.refresh_origins();
-            own = m.limit_to_origin(limit);
-            limit = &*own;
+        // A schema read inside a transaction may be rolled back, and SQLite
+        // then gives the next one its number: what is derived there is
+        // used once and derived again.
+        if (sqlite3_get_autocommit(m.db) == 0) {
+            scratch = std::move(fresh);
+            return scratch;
         }
-        return detail::ScopeCompiler(
-            m.db, detail::get_tracked_tables(m.db, m.filter()), limit, wanted).compile();
+        stated = std::move(fresh);
+        return *stated;
+    }
+    Sources scratch;
+
+    /// The grant for a replica that asked for `requested`, for the schema
+    /// as it is now. Throws when the view's queries state no scope under
+    /// it, or the request does not fit the database or the limit.
+    Grant make(std::optional<Scope> requested) {
+        auto& m = *master->impl_;
+        Grant g;
+        g.generation = detail::schema_generation(m.db);
+        g.schema = m.schema_now();
+        const Sources& own = sources(g.generation);
+        const Scope* wanted = own.fixed ? &*own.fixed : requested ? &*requested : nullptr;
+        const Scope* limit = own.limit ? &*own.limit : nullptr;
+        if (limit || wanted) {
+            std::optional<Scope> published;
+            if (m.config.origin) {
+                m.refresh_origins();
+                published = m.limit_to_origin(limit);
+                limit = &*published;
+            }
+            g.sql = detail::ScopeCompiler(
+                m.db, detail::get_tracked_tables(m.db, m.filter()), limit, wanted).compile();
+        }
+        // A fixed scope is the server's: what the replica asked for is no
+        // part of the grant.
+        if (!own.fixed) g.requested = std::move(requested);
+        return g;
+    }
+
+    void end(std::string why) {
+        auto& m = *master->impl_;
+        SQLPIPE_LOG(m.config.on_log, LogLevel::Error,
+                    "a view's scope is suspended, and its replica is sent no rows until a "
+                    "round is taken: {}", why);
+        grant.reset();
+        lost = std::move(why);
+    }
+
+    /// Holds the grant to the schema as it is now. A grant of everything
+    /// has nothing a schema could change. Any other is made again from its
+    /// sources when the schema has moved, and ends when that fails or when
+    /// the schema the replica's round agreed on is no longer the master's:
+    /// the request was stated under that schema, and the replica, which
+    /// the master has just told to converge, states it again under this
+    /// one.
+    void revalidate() {
+        if (!grant || !grant->sql) return;
+        if (detail::scope_faults & detail::kFaultKeepGrant) return;
+        auto& m = *master->impl_;
+        if (grant->generation == detail::schema_generation(m.db)) return;
+        if (grant->schema != m.schema_now()) {
+            end("the master's schema has changed since the scope was granted");
+            return;
+        }
+        try {
+            grant = make(grant->requested);
+        } catch (const Error& e) {
+            end(e.what());
+        }
+    }
+
+    /// A flush as a replica with no grant gets it: the notices, which tell
+    /// it to converge, and no changeset. A replica whose grant ended is
+    /// told once, if nothing here already tells it.
+    std::vector<OutMessage> withheld(const std::vector<OutMessage>& flushed) {
+        std::vector<OutMessage> out;
+        bool told = false;
+        for (const auto& om : flushed) {
+            if (std::holds_alternative<ChangesetMsg>(om.msg)) continue;
+            if (auto* e = std::get_if<ErrorMsg>(&om.msg)) {
+                told = told || (e->round == 0 && (e->code == ErrorCode::ResyncNeeded ||
+                                                  e->code == ErrorCode::SchemaMismatch));
+            }
+            out.push_back(om);
+        }
+        if (!lost.empty()) {
+            if (!told) {
+                out.push_back(OutMessage{Message{ErrorMsg{
+                    ErrorCode::ResyncNeeded, "this replica's scope is suspended: " + lost, {}, {}}},
+                    Delivery::Reliable});
+            }
+            lost.clear();
+        }
+        return out;
     }
 };
 
@@ -12088,11 +12293,11 @@ MasterView::MasterView(Master& master, MasterViewConfig config)
                     "a MasterView takes a scope or the queries that state it, not both");
     }
     detail::ConnectionLock lock(master.impl_->db);
-    // A query of a shape that is not accepted is refused here, by name.
-    if (impl_->config.limit_queries || impl_->config.fixed_queries) impl_->derive();
-    // A scope written into the server's own configuration that does not
-    // fit the database is a mistake to report now, not per message.
-    if (impl_->scoped()) (void)impl_->compile();
+    // A query of a shape that is not accepted is refused here, by name,
+    // and a scope written into the server's own configuration that does
+    // not fit the database is a mistake to report now, not per message.
+    // What is made is only checked: the view starts with no grant.
+    if (impl_->bounded()) (void)impl_->make(std::nullopt);
 }
 
 MasterView::~MasterView() = default;
@@ -12106,32 +12311,95 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     detail::ConnectionLock lock(m.db);
     m.refuse_open_transaction();
     impl_->version = session_version(msg, impl_->version);
-    auto* buckets = std::get_if<BucketHashesMsg>(&msg);
-    if (buckets) impl_->requested = buckets->scope;
-    if (!impl_->scoped()) return m.handle(msg);
+    impl_->revalidate();
+    auto refuse = [](const std::string& why, RoundId round) {
+        ErrorMsg refusal{ErrorCode::ProtocolError, why};
+        refusal.round = round;
+        return std::vector<OutMessage>{OutMessage{Message{std::move(refusal)},
+                                                  Delivery::Reliable}};
+    };
 
-    detail::ScopeSql scope;
-    try {
-        scope = impl_->compile();
-    } catch (const Error& e) {
-        // The replica asked for something this database does not have.
-        // Forget it, so later flushes are not filtered by it.
-        impl_->requested.reset();
-        ErrorMsg refusal{ErrorCode::ProtocolError, e.what()};
-        if (buckets) refusal.round = buckets->round;
-        return {OutMessage{Message{std::move(refusal)}, Delivery::Reliable}};
+    if (auto* buckets = std::get_if<BucketHashesMsg>(&msg)) {
+        // The one message that states a scope. It is compiled before
+        // anything is changed: a request this view does not give, or a
+        // view whose own queries state no scope under this schema, is
+        // refused for the round, and the replica goes on under the grant
+        // it had, or under none.
+        std::optional<Impl::Grant> candidate;
+        try {
+            candidate = impl_->make(buckets->scope);
+        } catch (const Error& e) {
+            if (detail::scope_faults & detail::kFaultResetGrant) {
+                impl_->grant = impl_->make(std::nullopt);
+            }
+            return refuse(e.what(), buckets->round);
+        }
+        auto replies = m.handle(msg, candidate->sql ? &*candidate->sql : nullptr);
+        // The master took the round when it asked for row hashes (or said
+        // there was nothing to ask for). A round it refused, for its
+        // version or its schema, grants nothing.
+        const bool taken = std::ranges::any_of(replies, [](const OutMessage& om) {
+            return std::holds_alternative<NeedBucketsMsg>(om.msg);
+        });
+        if (!taken) return replies;
+        if (candidate->generation != detail::schema_generation(m.db)) {
+            // A callback changed the schema under the round (on_schema_mismatch):
+            // the scope it was compared by is of the schema before.
+            if (m.rounds.contains(buckets->round)) {
+                m.step_round(buckets->round, machine::MasterEvent::evict, {}, nullptr);
+            }
+            return refuse("the schema changed while the round was opened; converge again",
+                          buckets->round);
+        }
+        impl_->grant = std::move(candidate);
+        impl_->lost.clear();
+        return replies;
     }
-    return m.handle(msg, &scope);
+
+    const bool scoped = impl_->scoped();
+    if (std::holds_alternative<HelloMsg>(msg)) {
+        // A replica that holds part of the database is not answered from
+        // its sequence, and a Hello states no scope: it is told to compare,
+        // and the round that follows is what grants.
+        if (scoped) return m.handle(msg, nullptr, true);
+        auto replies = m.handle(msg);
+        const bool taken = std::ranges::any_of(replies, [](const OutMessage& om) {
+            return std::holds_alternative<HelloMsg>(om.msg);
+        });
+        // No limit, no fixed scope and no scope asked for: everything.
+        if (taken && !impl_->grant) impl_->grant = impl_->make(std::nullopt);
+        return replies;
+    }
+
+    if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && scoped && !impl_->grant) {
+        // The round was opened under a grant that has ended since: its
+        // scope is of a schema, or of queries, that no longer stand.
+        if (m.rounds.contains(rows->round)) {
+            m.step_round(rows->round, machine::MasterEvent::evict, {}, nullptr);
+        }
+        return refuse("this replica's scope is suspended" +
+                          (impl_->lost.empty() ? std::string() : ": " + impl_->lost) +
+                          "; converge again",
+                      rows->round);
+    }
+    const detail::ScopeSql* sql = impl_->grant && impl_->grant->sql ? &*impl_->grant->sql
+                                                                     : nullptr;
+    return m.handle(msg, sql, scoped);
 }
 
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
-    if (!impl_->scoped()) return share_for_version(flushed, impl_->version);
-    detail::ConnectionLock lock(impl_->master->impl_->db);
+    // No grant, nothing sent: before the replica's first round is taken,
+    // and after a grant has ended.
+    if (!impl_->grant) return share_for_version(impl_->withheld(flushed), impl_->version);
+    if (!impl_->grant->sql) return share_for_version(flushed, impl_->version);
+    auto& m = *impl_->master->impl_;
+    detail::ConnectionLock lock(m.db);
     // The share is read from the rows as they stand: not from rows a
     // transaction opened since the flush may yet roll back.
-    impl_->master->impl_->refuse_open_transaction();
-    return share_for_version(impl_->master->impl_->scoped_share(flushed, impl_->compile()),
-                             impl_->version);
+    m.refuse_open_transaction();
+    impl_->revalidate();
+    if (!impl_->grant) return share_for_version(impl_->withheld(flushed), impl_->version);
+    return share_for_version(m.scoped_share(flushed, *impl_->grant->sql), impl_->version);
 }
 
 std::optional<std::string> Master::origin() {
@@ -12463,8 +12731,23 @@ struct Narrowing {
             }
             return Value{std::move(blob)};
         }
+        case LP_EXPR_UNARY_OP:
         case LP_EXPR_LITERAL_INT:
         case LP_EXPR_LITERAL_FLOAT: {
+            // A sign and its number are read together, as SQLite reads
+            // them: -9223372036854775808 is an INTEGER, though the digits
+            // alone are not.
+            const char* sign = "";
+            if (node->kind == LP_EXPR_UNARY_OP) {
+                const auto& u = node->u.unary;
+                if ((u.op != LP_UOP_MINUS && u.op != LP_UOP_PLUS) || !u.operand ||
+                    (u.operand->kind != LP_EXPR_LITERAL_INT &&
+                     u.operand->kind != LP_EXPR_LITERAL_FLOAT)) {
+                    return std::nullopt;
+                }
+                sign = u.op == LP_UOP_MINUS ? "-" : "+";
+                node = u.operand;
+            }
             const char* text = node->u.literal.value;
             if (!text || !*text || !schema.db) return std::nullopt;
             // Nothing but what a numeric literal is made of goes into SQL.
@@ -12478,7 +12761,7 @@ struct Narrowing {
                 return std::nullopt;
             }
             sqlite3_stmt* raw = nullptr;
-            std::string sql = std::string("SELECT ") + text;
+            std::string sql = std::string("SELECT ") + sign + text;
             if (sqlite3_prepare_v2(schema.db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
                 if (raw) sqlite3_finalize(raw);
                 return std::nullopt;
@@ -12762,8 +13045,18 @@ std::string resolve_unqualified_column(
 // ── AST → RA transform ────────────────────────────────────────
 
 /// Check if a liteparser node is a literal value.
+/// A number under a sign: `-5`, `+2.5`. SQLite reads it as the number.
+bool is_signed_number(const LpNode* node) {
+    if (!node || node->kind != LP_EXPR_UNARY_OP) return false;
+    const auto& u = node->u.unary;
+    return (u.op == LP_UOP_MINUS || u.op == LP_UOP_PLUS) && u.operand &&
+           (u.operand->kind == LP_EXPR_LITERAL_INT ||
+            u.operand->kind == LP_EXPR_LITERAL_FLOAT);
+}
+
 bool is_literal(const LpNode* node) {
     return node && (
+        is_signed_number(node) ||
         node->kind == LP_EXPR_LITERAL_INT ||
         node->kind == LP_EXPR_LITERAL_FLOAT ||
         node->kind == LP_EXPR_LITERAL_STRING ||
@@ -14735,6 +15028,8 @@ public:
     /// The tables scanned, and of each the columns the text reads.
     const NameSet& tables() const { return tables_; }
     const NameMap<NameSet>& read() const { return read_; }
+    /// Each join's ON, which select() holds to an AND of column = column.
+    const std::vector<const LpNode*>& on() const { return on_; }
 
     /// Why select() or matches() said no: the first construct found that
     /// is outside the shape, and the rule it breaks (the rules are listed
@@ -14878,7 +15173,8 @@ public:
         }
         if (rule == kKeyJoins) {
             return "tables are joined by inner joins, each on a column set equal to the "
-                   "other table's INTEGER PRIMARY KEY";
+                   "other table's INTEGER PRIMARY KEY, with one column joined to each key "
+                   "and no cycle";
         }
         if (rule == kTotalOrder) {
             return "an ORDER BY is over one table and ends on its INTEGER PRIMARY KEY";
@@ -17727,6 +18023,50 @@ void derive_follows(sqlite3* db, const SchemaMap& schema,
                 "query scope refused [" + rule + "]: " + construct + ": " + needs);
 }
 
+/// Whether `sql` holds anything after its first statement: a `;` outside
+/// a string, a quoted name and a comment, with more after it than
+/// whitespace, comments and further `;`. Read from the text alone.
+bool has_second_statement(const std::string& sql) {
+    bool ended = false;
+    for (std::size_t i = 0; i < sql.size();) {
+        const char c = sql[i];
+        if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
+            while (i < sql.size() && sql[i] != '\n') ++i;
+        } else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+            auto end = sql.find("*/", i + 2);
+            i = end == std::string::npos ? sql.size() : end + 2;
+        } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
+            ++i;
+        } else if (c == ';') {
+            ended = true;
+            ++i;
+        } else if (ended) {
+            return true;
+        } else if (c == '\'' || c == '"' || c == '`') {
+            // A doubled quote stays inside the literal.
+            for (++i; i < sql.size(); ++i) {
+                if (sql[i] != c) continue;
+                if (i + 1 < sql.size() && sql[i + 1] == c) { ++i; continue; }
+                break;
+            }
+            ++i;
+        } else if (c == '[') {
+            while (i < sql.size() && sql[i] != ']') ++i;
+            ++i;
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
+void refuse_oversize(const Scope& scope) {
+    if (auto bad = scope_oversize(scope); !bad.empty()) {
+        refuse_scope("fits-one-message", "a scope with too many " + bad,
+                     "a scope crosses to the master in one message");
+    }
+}
+
 /// query_scope for one query. `replicated`, when given, is what the caller
 /// replicates: a query that reads any other table is refused.
 ///
@@ -17736,53 +18076,58 @@ void derive_follows(sqlite3* db, const SchemaMap& schema,
 /// kQueryRungs in tests/test_query_scopes.cpp; the scope it gives is the
 /// same Scope, so the wire and the master need no change while a rung's
 /// rows are an OR of ANDs of comparisons and follows.
+///
+/// The scope must be exactly the query's, never wider: a part of the query
+/// this cannot state is a refusal, not a part left out.
 Scope query_scope(sqlite3* db, const std::string& sql,
                   const std::vector<std::string>* replicated) {
-    // valid-sql: SQLite prepares it, and it is one statement.
-    const auto reads = query_reads(db, sql);
-    if (reads.rc != SQLITE_OK) {
-        refuse_scope("valid-sql", "a query SQLite does not prepare (" + reads.error + ")",
-                     "a scope is made from a query that runs");
+    // one-select and literals-only, from the text alone. Nothing is
+    // prepared on the caller's connection until the text is known to be
+    // one SELECT of the accepted shape: SQLite carries out some statements
+    // as it prepares them, so `PRAGMA reverse_unordered_selects = ON` took
+    // effect though it was refused, first or after a `;` (Astra review,
+    // 2026-12-27).
+    if (has_second_statement(sql)) {
+        refuse_scope("one-select", "a second statement after the first",
+                     "a scope is made from one SELECT");
     }
-    {
-        const char* tail = nullptr;
-        sqlite3_stmt* first = nullptr;
-        sqlite3_prepare_v2(db, sql.c_str(), -1, &first, &tail);
-        StmtGuard one(first);
-        sqlite3_stmt* second = nullptr;
-        const int rc = tail ? sqlite3_prepare_v2(db, tail, -1, &second, nullptr) : SQLITE_OK;
-        StmtGuard two(second);
-        if (rc != SQLITE_OK || second) {
-            refuse_scope("one-select", "a second statement after the first",
-                         "a scope is made from one SELECT");
-        }
-    }
-    // literals-only: the values are in the text.
     const auto shape = scan_query_shape(sql);
     if (shape.parameters) {
         refuse_scope("literals-only", "a bound parameter",
                      "a scope is made from the text alone, so each value is written as a literal");
     }
-
-    const auto schema = build_schema_map(db);
     struct Arena {
         arena_t* arena = arena_create(4096);
         ~Arena() { if (arena) arena_destroy(arena); }
     } arena;
     const char* err = nullptr;
     const LpNode* ast = arena.arena ? lp_parse(sql.c_str(), arena.arena, &err) : nullptr;
+    if (!ast) {
+        refuse_scope("one-select", "a text this parser does not read as one SELECT",
+                     "a scope is made from one SELECT of plain columns");
+    }
     // one-select, stored-tables, plain-columns, literal-comparisons,
-    // key-joins (inner joins only), total-order, as-sqlite-reads: the
-    // shape narrowing is for.
+    // key-joins (inner joins only), total-order: the shape, from the text
+    // and the catalogue.
+    const auto schema = build_schema_map(db);
     AccountedShape accounted(&schema);
-    if (!ast || !accounted.select(ast) || !accounted.matches(reads)) {
+    auto refuse_shape = [&] {
         const auto& why = accounted.refusal();
         if (why.rule.empty()) {
             refuse_scope("one-select", "a statement this parser does not read as one SELECT",
                          "a scope is made from one SELECT of plain columns");
         }
         refuse_scope(why.rule, why.construct, why.needs);
+    };
+    if (!accounted.select(ast)) refuse_shape();
+    // valid-sql and as-sqlite-reads: SQLite prepares it, and reads the
+    // tables and columns the text names and no others.
+    const auto reads = query_reads(db, sql);
+    if (reads.rc != SQLITE_OK) {
+        refuse_scope("valid-sql", "a query SQLite does not prepare (" + reads.error + ")",
+                     "a scope is made from a query that runs");
     }
+    if (!accounted.matches(reads)) refuse_shape();
     const auto& select = ast->u.select;
     // no-limit: a scope is every row that passes the WHERE.
     if (select.limit && !(scope_faults & kFaultAcceptLimit)) {
@@ -17800,11 +18145,62 @@ Scope query_scope(sqlite3* db, const std::string& sql,
             }
         }
     }
+    // keyed-tables: the key is the row's identity in buckets, changesets
+    // and follows.
+    NameMap<std::string> key;
+    for (const auto& table : accounted.tables()) {
+        key[table] = rowid_key(db, table);
+        if (key[table].empty()) {
+            refuse_scope("keyed-tables", "the table " + table + ", which has no INTEGER PRIMARY KEY",
+                         "every table read has an INTEGER PRIMARY KEY, the row's identity in a scope");
+        }
+    }
 
     AliasMap aliases;
-    const RAPtr ra = select_to_ra(ast, schema, aliases);
-    std::vector<JoinEquality> joins;
-    collect_equijoins(ra.get(), joins);
+    (void)select_to_ra(ast, schema, aliases);
+
+    // The joins' equalities, from the text: each ON, and each part of the
+    // WHERE that sets a column of one table equal to a column of another.
+    struct Equality {
+        std::string left_table, left_column, right_table, right_column;
+        std::string text() const {
+            return left_table + "." + left_column + " = " + right_table + "." + right_column;
+        }
+    };
+    std::vector<Equality> equalities;
+    auto equality = [&](const LpNode* part, bool across_tables) {
+        if (!part || part->kind != LP_EXPR_BINARY_OP || part->u.binary.op != LP_OP_EQ ||
+            !is_column_ref(part->u.binary.left) || !is_column_ref(part->u.binary.right)) {
+            return false;
+        }
+        Equality eq;
+        int li = 0, ri = 0;
+        if (!resolve_column(part->u.binary.left, schema, aliases, eq.left_table,
+                            eq.left_column, li) ||
+            !resolve_column(part->u.binary.right, schema, aliases, eq.right_table,
+                            eq.right_column, ri)) {
+            return false;
+        }
+        if (across_tables && same_name(eq.left_table, eq.right_table)) return false;
+        equalities.push_back(std::move(eq));
+        return true;
+    };
+    {
+        std::vector<const LpNode*> parts(accounted.on().begin(), accounted.on().end());
+        while (!parts.empty()) {
+            const LpNode* part = parts.back();
+            parts.pop_back();
+            if (part && part->kind == LP_EXPR_BINARY_OP && part->u.binary.op == LP_OP_AND) {
+                parts.push_back(part->u.binary.left);
+                parts.push_back(part->u.binary.right);
+                continue;
+            }
+            if (!equality(part, false)) {
+                refuse_scope("key-joins", "an ON that is not an AND of column = column",
+                             AccountedShape::needs("key-joins"));
+            }
+        }
+    }
 
     // literal-comparisons, again and exactly: every part of the WHERE is
     // either a comparison the scope states or a join's equality. One it
@@ -17826,16 +18222,7 @@ Scope query_scope(sqlite3* db, const std::string& sql,
         bool opaque = false;
         extract_predicates(part, schema, aliases, found, opaque);
         if (opaque) {
-            if (part->kind == LP_EXPR_BINARY_OP && part->u.binary.op == LP_OP_EQ &&
-                is_column_ref(part->u.binary.left) && is_column_ref(part->u.binary.right)) {
-                std::string lt, lc, rt, rc;
-                int li = 0, ri = 0;
-                if (resolve_column(part->u.binary.left, schema, aliases, lt, lc, li) &&
-                    resolve_column(part->u.binary.right, schema, aliases, rt, rc, ri) &&
-                    !same_name(lt, rt)) {
-                    continue;  // a join's equality, held to key-joins below
-                }
-            }
+            if (equality(part, true)) continue;  // a join's equality, held to key-joins below
             if (scope_faults & kFaultAcceptOpaque) continue;
             refuse_scope("literal-comparisons",
                          "a WHERE term that is " + AccountedShape::describe(part) +
@@ -17850,45 +18237,103 @@ Scope query_scope(sqlite3* db, const std::string& sql,
                                  " a scope cannot state (NOT IN, or a NULL in a list)",
                              AccountedShape::needs("literal-comparisons"));
             }
-            if (term->values.size() > kMaxScopeValues) {
-                refuse_scope("literal-comparisons",
-                             "an IN list on " + p.table + "." + p.column + " longer than " +
-                                 std::to_string(kMaxScopeValues),
-                             "a scope's list fits one message");
+            if (!clauses.contains(p.table)) {
+                refuse_scope("literal-comparisons", "a comparison on " + p.table + "." + p.column +
+                                                        ", a table FROM does not name",
+                             AccountedShape::needs("literal-comparisons"));
             }
             clauses[p.table].terms.push_back(std::move(*term));
         }
     }
-    for (const auto& [table, clause] : clauses) {
-        if (clause.terms.size() > kMaxScopeTerms) {
-            refuse_scope("literal-comparisons", "more than " + std::to_string(kMaxScopeTerms) +
-                                                    " comparisons on " + table,
-                         "a scope's comparisons fit one message");
-        }
-    }
 
-    // key-joins: each equality sets a column equal to the other table's
-    // key, and the equalities join every table to the rest.
+    // key-joins. A join is stated by a follow: the rows of the child whose
+    // column names a row of the parent that is in scope. That is exactly
+    // the join for the child when each equality sets a column equal to
+    // another table's key, each key is joined to by one column, and the
+    // joins form no cycle. Then the tables are a chain from one table up
+    // through the keys it names, and every row of a table that the query
+    // joins to the tables above it is held, and no other. Any other shape
+    // is refused, never held wider:
+    //
+    //   - two columns set equal to one key (`b.x = a.id AND b.y = a.id`, or
+    //     two tables that name one parent) also say those columns are equal
+    //     to each other, which a follow on each cannot say: rows passed by
+    //     naming two different parents;
+    //   - a cycle of follows has no compiled form;
+    //   - a parent with no comparison of its own is followed all the same:
+    //     a child that names no parent, or one that is not there, is not in
+    //     the join.
+    //
+    // Before, a follow was left out when the parent had no terms or when it
+    // closed a cycle, and the child was held by its own terms alone (Astra
+    // review, 2026-12-27).
     if (!(scope_faults & kFaultSkipKeyJoin)) {
+        // An equality written twice, either way round, is one.
+        std::set<std::string> seen;
+        std::erase_if(equalities, [&](const Equality& eq) {
+            auto side = [](const std::string& t, const std::string& c) {
+                return fold_name(t) + "\n" + fold_name(c);
+            };
+            auto a = side(eq.left_table, eq.left_column);
+            auto b = side(eq.right_table, eq.right_column);
+            if (b < a) std::swap(a, b);
+            return !seen.insert(a + "\n\n" + b).second;
+        });
+        struct Edge {
+            std::string child, column, parent;
+        };
+        std::vector<Edge> edges;
+        NameMap<std::pair<std::string, std::string>> joined;  // parent → what names its key
+        auto take = [&](const std::string& child, const std::string& column,
+                        const std::string& parent) {
+            auto [it, fresh] = joined.try_emplace(parent, child, column);
+            if (fresh) edges.push_back({child, column, parent});
+            return fresh;
+        };
+        auto refuse_join = [&](const Equality& eq, const std::string& why) {
+            refuse_scope("key-joins", "the join " + eq.text() + why,
+                         AccountedShape::needs("key-joins"));
+        };
+        // A key set equal to a key can be read either way: read last, by
+        // whichever way leaves each key with one column.
+        std::vector<const Equality*> either;
+        for (const auto& eq : equalities) {
+            if (same_name(eq.left_table, eq.right_table)) {
+                refuse_join(eq, ", between two columns of one table");
+            }
+            const bool left_follows =
+                same_name(key[eq.right_table], eq.right_column) &&
+                Narrowing::follows(schema, eq.left_table, eq.left_column);
+            const bool right_follows =
+                same_name(key[eq.left_table], eq.left_column) &&
+                Narrowing::follows(schema, eq.right_table, eq.right_column);
+            if (!left_follows && !right_follows) refuse_join(eq, ", which is on no table's key");
+            if (left_follows && right_follows) {
+                either.push_back(&eq);
+                continue;
+            }
+            const bool taken = left_follows
+                ? take(eq.left_table, eq.left_column, eq.right_table)
+                : take(eq.right_table, eq.right_column, eq.left_table);
+            if (!taken) {
+                refuse_join(eq, ", a second column set equal to the key of " +
+                                    (left_follows ? eq.right_table : eq.left_table));
+            }
+        }
+        for (const Equality* eq : either) {
+            if (!take(eq->left_table, eq->left_column, eq->right_table) &&
+                !take(eq->right_table, eq->right_column, eq->left_table)) {
+                refuse_join(*eq, ", a second column set equal to each table's key");
+            }
+        }
+        // Every table is joined to the rest.
         NameMap<std::string> group;
         for (const auto& table : accounted.tables()) group[table] = table;
         auto root = [&](std::string table) {
             while (!same_name(group[table], table)) table = group[table];
             return table;
         };
-        for (const auto& eq : joins) {
-            const bool left_key = same_name(rowid_key(db, eq.left_table), eq.left_column) &&
-                                  Narrowing::follows(schema, eq.right_table, eq.right_column);
-            const bool right_key = same_name(rowid_key(db, eq.right_table), eq.right_column) &&
-                                   Narrowing::follows(schema, eq.left_table, eq.left_column);
-            if (same_name(eq.left_table, eq.right_table) || !(left_key || right_key)) {
-                refuse_scope("key-joins",
-                             "the join " + eq.left_table + "." + eq.left_column + " = " +
-                                 eq.right_table + "." + eq.right_column,
-                             AccountedShape::needs("key-joins"));
-            }
-            group[root(eq.left_table)] = root(eq.right_table);
-        }
+        for (const auto& e : edges) group[root(e.child)] = root(e.parent);
         const auto first = root(*accounted.tables().begin());
         for (const auto& table : accounted.tables()) {
             if (!same_name(root(table), first)) {
@@ -17897,8 +18342,29 @@ Scope query_scope(sqlite3* db, const std::string& sql,
                              AccountedShape::needs("key-joins"));
             }
         }
+        // No table is reached again from itself.
+        for (const auto& start : accounted.tables()) {
+            NameSet above;
+            std::vector<std::string> todo{start};
+            while (!todo.empty()) {
+                auto table = std::move(todo.back());
+                todo.pop_back();
+                for (const auto& e : edges) {
+                    if (!same_name(e.child, table)) continue;
+                    if (same_name(e.parent, start)) {
+                        refuse_scope("key-joins",
+                                     "joins that lead from " + start + " back to it",
+                                     AccountedShape::needs("key-joins"));
+                    }
+                    if (above.insert(e.parent).second) todo.push_back(e.parent);
+                }
+            }
+        }
+        for (const auto& e : edges) {
+            if ((scope_faults & kFaultWholeParent) && clauses[e.parent].terms.empty()) continue;
+            clauses[e.child].follows.push_back({e.column, e.parent});
+        }
     }
-    derive_follows(db, schema, joins, clauses, [](const std::string&) { return true; });
 
     // The projection: of each table, the columns the query reads.
     Scope scope;
@@ -17917,16 +18383,124 @@ Scope query_scope(sqlite3* db, const std::string& sql,
         }
         scope.tables.push_back({table, {std::move(clause)}, std::move(columns)});
     }
+    refuse_oversize(scope);
     return scope;
 }
 
-/// The union of query_scope over `queries`.
+namespace {
+
+/// A clause as bytes that are equal for equal clauses, whatever the order
+/// its terms and follows were written in and the case of its names.
+std::string clause_identity(const ScopeClause& clause) {
+    std::vector<std::string> parts;
+    for (const auto& term : clause.terms) {
+        std::vector<std::uint8_t> buf;
+        put_u8(buf, 'T');
+        put_string(buf, fold_name(term.column));
+        put_u8(buf, static_cast<std::uint8_t>(term.op));
+        for (const auto& value : term.values) {
+            // The type first: 1 and 1.0 and '1' are three values.
+            put_u8(buf, static_cast<std::uint8_t>(value.index()));
+            if (auto* i = std::get_if<std::int64_t>(&value)) {
+                put_i64(buf, *i);
+            } else if (auto* d = std::get_if<double>(&value)) {
+                put_u64(buf, std::bit_cast<std::uint64_t>(*d));
+            } else if (auto* t = std::get_if<std::string>(&value)) {
+                put_string(buf, *t);
+            } else if (auto* b = std::get_if<std::vector<std::uint8_t>>(&value)) {
+                put_bytes(buf, b->data(), static_cast<std::uint32_t>(b->size()));
+            }
+        }
+        parts.emplace_back(buf.begin(), buf.end());
+    }
+    for (const auto& follow : clause.follows) {
+        std::vector<std::uint8_t> buf;
+        put_u8(buf, 'F');
+        put_string(buf, fold_name(follow.column));
+        put_string(buf, fold_name(follow.parent));
+        parts.emplace_back(buf.begin(), buf.end());
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string out;
+    for (const auto& part : parts) {
+        out += std::to_string(part.size()) + ":" + part;
+    }
+    return out;
+}
+
+}  // namespace
+
+/// The scope of a list of queries: the rows of each, and of those rows the
+/// columns that query reads. A Scope holds one set of columns for a table
+/// and one scope for a table that others follow, so the list is taken
+/// only where joining the queries' scopes says exactly that, and is
+/// refused where it would say more:
+///
+///   - same-columns: two queries that read one table read the same
+///     columns of it. The columns of both, for the rows of both, would
+///     give each query's rows the other's columns;
+///   - one-parent-scope: a table that a query joins to by its key is read
+///     with the same comparisons by every query that reads it. The rows
+///     joined to it follow its whole scope, so another query's rows of
+///     the parent would bring their children with them.
+///
+/// Until both were held, a list granted `v` for one row and `secret` for
+/// another as `secret` for both (Astra review, 2026-12-27). Queries that
+/// are equal add nothing, and the result is held to what one message
+/// carries.
 Scope query_scope(sqlite3* db, const std::vector<std::string>& queries,
                   const std::vector<std::string>* replicated) {
     Scope wanted;
+    std::vector<std::set<std::string>> held;  // per table of `wanted`, its clauses' identities
     for (const auto& sql : queries) {
-        wanted = scope_union(wanted, query_scope(db, sql, replicated));
+        auto one = query_scope(db, sql, replicated);
+        for (auto& t : one.tables) {
+            auto it = std::find_if(wanted.tables.begin(), wanted.tables.end(),
+                [&](const TableScope& o) { return same_name(o.table, t.table); });
+            if (it == wanted.tables.end()) {
+                std::set<std::string> ids;
+                for (const auto& clause : t.any_of) ids.insert(clause_identity(clause));
+                held.push_back(std::move(ids));
+                wanted.tables.push_back(std::move(t));
+                continue;
+            }
+            // The key is held whether a query reads it or not.
+            NameSet mine(it->columns->begin(), it->columns->end());
+            NameSet theirs(t.columns->begin(), t.columns->end());
+            const auto key = rowid_key(db, it->table);
+            mine.insert(key);
+            theirs.insert(key);
+            if (mine.size() != theirs.size() ||
+                !std::ranges::all_of(theirs, [&](const auto& c) { return mine.contains(c); })) {
+                refuse_scope("same-columns",
+                             "the table " + it->table + ", of which two queries read different columns",
+                             "queries that read one table read the same columns of it: a scope "
+                             "holds one set of columns for a table's rows");
+            }
+            auto& ids = held[static_cast<std::size_t>(it - wanted.tables.begin())];
+            for (auto& clause : t.any_of) {
+                if (ids.insert(clause_identity(clause)).second) {
+                    it->any_of.push_back(std::move(clause));
+                }
+            }
+        }
     }
+    for (const auto& t : wanted.tables) {
+        for (const auto& clause : t.any_of) {
+            for (const auto& follow : clause.follows) {
+                auto parent = std::find_if(wanted.tables.begin(), wanted.tables.end(),
+                    [&](const TableScope& o) { return same_name(o.table, follow.parent); });
+                if (parent != wanted.tables.end() && parent->any_of.size() > 1) {
+                    refuse_scope("one-parent-scope",
+                                 "the table " + parent->table + ", which one query joins " +
+                                     t.table + " to and another reads with other comparisons",
+                                 "a table that a query joins to by its key is read with the "
+                                 "same comparisons by every query in the list");
+                }
+            }
+        }
+    }
+    refuse_oversize(wanted);
     return wanted;
 }
 
@@ -18202,6 +18776,43 @@ Scope scope_from_json(std::string_view text) {
         scope.tables.push_back(std::move(table));
     }
     return scope;
+}
+
+// The builders name a table as SQLite does (same_name). Told apart by
+// case, `whole("T")` and `project("t", ...)` were two tables: the
+// projection named nothing and was dropped, and T crossed with every
+// column (Astra review, 2026-12-27).
+
+Scope& Scope::whole(std::string table) {
+    return where(std::move(table), {}, {});
+}
+
+Scope& Scope::where(std::string table, std::vector<ScopeTerm> terms,
+                    std::vector<ScopeFollow> follows) {
+    ScopeClause clause{std::move(terms), std::move(follows)};
+    for (auto& t : tables) {
+        if (detail::same_name(t.table, table)) {
+            t.any_of.push_back(std::move(clause));
+            return *this;
+        }
+    }
+    tables.push_back({std::move(table), {std::move(clause)}, {}});
+    return *this;
+}
+
+Scope& Scope::project(const std::string& table, std::vector<std::string> columns) {
+    bool listed = false;
+    for (auto& t : tables) {
+        if (!detail::same_name(t.table, table)) continue;
+        t.columns = columns;
+        listed = true;
+    }
+    if (!listed) {
+        throw Error(ErrorCode::InvalidState,
+                    "Scope::project: the scope does not list the table " + table +
+                    "; list it with whole() or where() first");
+    }
+    return *this;
 }
 
 Scope scope_union(const Scope& a, const Scope& b) {
@@ -19442,18 +20053,30 @@ struct Replica::Impl {
         else scopes_derived_under = std::move(generation);
     }
 
+    /// The scope of the list, stated exactly (detail::query_scope): one
+    /// scope for all of it, since the list is taken or refused as a whole.
+    std::vector<Scope> exact_scope_of(const std::vector<std::string>& queries) const {
+        const auto replicated = detail::get_tracked_tables(db, filter());
+        return {detail::query_scope(db, queries, &replicated)};
+    }
+
     /// Throws with nothing changed.
     void derive_scopes(std::vector<std::string> queries, bool exact) {
         auto generation = schema_cookie();
         std::vector<Scope> derived;
-        derived.reserve(queries.size());
-        const bool was = std::exchange(exact_scopes, exact);
-        try {
-            for (const auto& sql : queries) derived.push_back(scope_of(sql));
-        } catch (...) {
-            exact_scopes = was;
-            throw;
+        if (exact) {
+            derived = exact_scope_of(queries);
+        } else {
+            derived.reserve(queries.size());
+            const bool was = std::exchange(exact_scopes, false);
+            try {
+                for (const auto& sql : queries) derived.push_back(scope_of(sql));
+            } catch (...) {
+                exact_scopes = was;
+                throw;
+            }
         }
+        exact_scopes = exact;
         scope_queries = std::move(queries);
         query_scopes = std::move(derived);
         scopes_are_of(std::move(generation));
@@ -19465,19 +20088,28 @@ struct Replica::Impl {
     void refresh_scopes() {
         auto now = schema_cookie();
         if (scopes_derived_under == now) return;
+        if (exact_scopes) {
+            // The queries state the scope, and they are read against the
+            // schema as it is. One the schema now refuses has no scope:
+            // the one it gave under the old schema is of other tables and
+            // keys, and sending it would ask for rows the query does not
+            // read (Astra review, 2026-12-27). The round is not started;
+            // the caller sets queries the schema takes.
+            try {
+                query_scopes = exact_scope_of(*scope_queries);
+            } catch (const Error& e) {
+                SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                            "a scope query is refused under the schema as it is now, and no "
+                            "round is started until the queries are set again: {}", e.what());
+                throw;
+            }
+            scopes_are_of(std::move(now));
+            return;
+        }
         for (std::size_t i = 0; i < scope_queries->size(); ++i) {
             try {
                 query_scopes[i] = scope_of((*scope_queries)[i]);
-            } catch (const Error& e) {
-                if (exact_scopes) {
-                    // Never wider than the query said: the scope it gave
-                    // under the old schema stands, and the master refuses
-                    // the round if that no longer fits its own.
-                    SQLPIPE_LOG(config.on_log, LogLevel::Error,
-                                "a scope query is refused under the new schema and keeps "
-                                "its last scope: {}", e.what());
-                    continue;
-                }
+            } catch (const Error&) {
                 for (auto& table : query_scopes[i].tables) {
                     table.any_of = {ScopeClause{}};
                     table.columns.reset();
@@ -21568,6 +22200,12 @@ struct Replica::Impl {
             for (const auto& s : query_scopes) wanted = scope_union(wanted, s);
             scope = std::move(wanted);
         }
+        if (scope) {
+            if (auto bad = scope_oversize(*scope); !bad.empty()) {
+                throw Error(ErrorCode::InvalidState,
+                            "the scope has too many " + bad + " to be sent to a master");
+            }
+        }
         report(DiffPhase::ComputingBuckets, {}, 0, 0);
         // A channel that owns one origin of a table compares only those
         // rows: the rest belong to other channels, and a master told of
@@ -21763,7 +22401,17 @@ struct Replica::Impl {
                 break;
             case K::send_bucket_hashes:
                 drop_parts();
-                out.messages.push_back(bucket_hashes_msg(step.vars));
+                try {
+                    out.messages.push_back(bucket_hashes_msg(step.vars));
+                } catch (const Error&) {
+                    // The replica has no scope to state: its queries are
+                    // refused under its schema as it is now, or state more
+                    // than a message carries. No round is sent, which the
+                    // master cannot tell from one that was lost, and the
+                    // step is finished before the caller is told: it sets
+                    // queries the schema takes and converges.
+                    raise = std::current_exception();
+                }
                 break;
             case K::send_row_hashes:
                 out.messages.push_back(row_hashes_msg(
@@ -22085,6 +22733,10 @@ std::vector<OutMessage> Replica::converge() {
     // the master's NeedBuckets response. Can be called in any state.
     detail::ConnectionLock lock(impl_->db);
     impl_->refuse_open_transaction("converge");
+    // A scope stated as queries is read again here when the schema has
+    // changed, before anything is started: a query the schema now refuses
+    // throws ScopeRefused with the replica as it was.
+    if (impl_->db && impl_->scope_queries) impl_->refresh_scopes();
     impl_->drop_parts();
     impl_->rows_moved();
     return impl_->dispatch(machine::ReplicaEvent::call_converge, {}, nullptr)
@@ -22325,6 +22977,13 @@ void Replica::set_scope(std::optional<Scope> scope) {
     if (!impl_->db) {
         throw Error(ErrorCode::InvalidState,
                     "a scope is not supported on the Postgres engine");
+    }
+    if (scope) {
+        // One a master could not read is refused here, by name.
+        if (auto bad = scope_oversize(*scope); !bad.empty()) {
+            throw Error(ErrorCode::InvalidState,
+                        "a scope with too many " + bad + " cannot be sent to a master");
+        }
     }
     impl_->scope = std::move(scope);
     impl_->scope_queries.reset();

@@ -1314,36 +1314,30 @@ struct TableScope {
 struct Scope {
     std::vector<TableScope> tables;
 
+    // The builders name a table as SQLite does: `T` and `t` are one table
+    // (ASCII case is not told apart), so a second call for a table in
+    // another spelling adds to the entry the first made.
+
     /// Admit every row of `table`.
-    Scope& whole(std::string table) {
-        tables.push_back({std::move(table), {ScopeClause{}}, {}});
-        return *this;
-    }
-    /// Admit the rows of `table` that satisfy every term.
+    Scope& whole(std::string table);
+    /// Admit the rows of `table` that satisfy every term. A second call
+    /// for the table adds an alternative.
     Scope& where(std::string table, std::vector<ScopeTerm> terms,
-                 std::vector<ScopeFollow> follows = {}) {
-        for (auto& t : tables) {
-            if (t.table == table) {
-                t.any_of.push_back({std::move(terms), std::move(follows)});
-                return *this;
-            }
-        }
-        tables.push_back({std::move(table),
-                          {ScopeClause{std::move(terms), std::move(follows)}}, {}});
-        return *this;
-    }
+                 std::vector<ScopeFollow> follows = {});
     /// Hold only `columns` (and the key) of the rows of `table` this scope
-    /// admits. The table must already be listed (whole or where).
-    Scope& project(const std::string& table, std::vector<std::string> columns) {
-        for (auto& t : tables) {
-            if (t.table == table) t.columns = columns;
-        }
-        return *this;
-    }
+    /// admits. The table must already be listed (whole or where): a
+    /// projection that names no listed table throws InvalidState, since
+    /// dropping it would leave the table with every column.
+    Scope& project(const std::string& table, std::vector<std::string> columns);
 };
 
-/// The rows either scope admits. A follow that would close a cycle with
-/// the other side's follows is dropped, which only widens the result.
+/// The rows either scope admits, and for a table both list, the columns
+/// of both: every row of that table is held with every column either side
+/// names (all of them when either side has no projection). That is wider
+/// than either side when their rows or columns differ; use it for scopes
+/// that are not an access boundary, or whose columns agree. A follow that
+/// would close a cycle with the other side's follows is dropped, which
+/// only widens the result.
 Scope scope_union(const Scope& a, const Scope& b);
 
 /// A scope that holds every row `sql` can read: for each table, the
@@ -1364,16 +1358,26 @@ Scope scope_of_query(sqlite3* db, const std::string& sql);
 /// Only a query of an accepted shape gives a scope. The shapes are a
 /// ladder of rules (docs/scoped-replication.md, "The ladder"): one SELECT
 /// of plain columns from one stored table with a WHERE of comparisons
-/// with literals (rung 1), or from several joined on a table's INTEGER
-/// PRIMARY KEY (rung 2). Any other query throws ScopeRefused, with a
-/// message of the form
+/// with literals (rung 1), or from several, each with an INTEGER PRIMARY
+/// KEY, joined in a chain on those keys (rung 2). Any other query throws
+/// ScopeRefused, with a message of the form
 ///
 ///     query scope refused [<rule>]: <construct>: <what the rule requires>
 ///
-/// and is never widened to whole tables, as scope_of_query widens.
+/// and is never widened to whole tables, as scope_of_query widens. The
+/// text is read by sqlpipe's own parser first, and a text that is refused
+/// is never given to SQLite: it runs nothing and changes nothing on `db`,
+/// whatever it is (a PRAGMA, a second statement).
 Scope query_scope(sqlite3* db, const std::string& sql);
-/// The union of query_scope over `queries`. None gives a scope that holds
-/// nothing.
+/// The scope of a list of queries: the rows of each, with the columns
+/// each reads. A Scope holds one set of columns for a table, so the list
+/// is taken only where that is exactly what the queries state: two
+/// queries that read one table must read the same columns of it
+/// ([same-columns]), and a table that one query joins to by its key must
+/// be read with the same comparisons by every query that reads it
+/// ([one-parent-scope]). A list that states more than one message carries
+/// is refused too ([fits-one-message]). Equal queries count once. None
+/// gives a scope that holds nothing.
 Scope query_scope(sqlite3* db, const std::vector<std::string>& queries);
 
 /// A scope as JSON, the form the Go, Swift and TypeScript bindings pass:
@@ -2088,11 +2092,13 @@ struct MasterViewConfig {
     /// ignored. nullopt = the replica chooses, inside `limit`.
     std::optional<Scope> fixed;
 
-    /// `limit` and `fixed` as queries: the union of query_scope() over
-    /// them, derived against the master's database when the view is made
-    /// and again when its schema changes. A query of a shape that is not
-    /// accepted throws ScopeRefused from the constructor. Give a scope or
-    /// its queries, not both (InvalidState).
+    /// `limit` and `fixed` as queries: query_scope() of the list, derived
+    /// against the master's database when the view is made and again
+    /// when its schema changes. A list that is not accepted throws
+    /// ScopeRefused from the constructor. One that a later schema refuses
+    /// states no scope: the view sends this replica no rows, and refuses
+    /// its rounds by the rule's name, until the schema takes the queries
+    /// again. Give a scope or its queries, not both (InvalidState).
     std::optional<std::vector<std::string>> limit_queries;
     std::optional<std::vector<std::string>> fixed_queries;
 };
@@ -2109,8 +2115,26 @@ struct MasterViewConfig {
 /// A replica says what it wants with Replica::set_scope, which travels in
 /// every round it starts. The view compares and diffs only the rows in
 /// scope, and filter() turns each flushed changeset into the rows that
-/// replica should now hold and the rows it should drop. With no limit, no
-/// fixed scope and a replica that asks for none, a view changes nothing.
+/// replica should now hold and the rows it should drop.
+///
+/// Rows reach the replica only under a scope this view has granted: one
+/// that compiled, against the schema as it is, from the limit and from
+/// what the replica asked for in a round the master took (or, for a
+/// replica that states no scope, in its handshake).
+///
+///   - Before the first grant filter() passes no changeset, only notices.
+///   - A request the view refuses (ProtocolError for that round) changes
+///     nothing: the replica goes on under the scope it was last granted,
+///     or under none.
+///   - A grant is of one schema. When the master's schema changes, the
+///     grant ends: filter() passes no changeset and tells the replica to
+///     converge (the master's own notice of the change, or ResyncNeeded),
+///     and the round that follows grants again under the new schema, or
+///     is refused.
+///
+/// With no limit, no fixed scope and a replica that asks for none, the
+/// grant is everything the master publishes, and from the replica's
+/// handshake on the view changes nothing.
 ///
 /// SQLite engine only. The view must not outlive its Master.
 class MasterView {
@@ -2454,16 +2478,19 @@ public:
     /// are independent. SQLite engine only.
     void set_scope_queries(std::vector<std::string> queries);
 
-    /// Hold exactly what these queries state, rows and columns alike: the
-    /// union of query_scope() over them, derived again when the schema
-    /// changes. Unlike set_scope_queries, a query of a shape that is not
-    /// accepted, or one that reads a table this replica does not
-    /// replicate, throws ScopeRefused with nothing changed, and is never
-    /// widened to whole tables. If a later schema change leaves a query
-    /// refused, that query keeps the scope it last gave, the refusal is
-    /// logged at Error, and the master refuses the round if the scope no
-    /// longer fits its schema. Replaces any scope set; takes effect with
-    /// the next converge(). SQLite engine only.
+    /// Hold exactly what these queries state, rows and columns alike:
+    /// query_scope() of the list, derived again when the schema changes.
+    /// Unlike set_scope_queries, a list that is not accepted (a query of
+    /// another shape, one that reads a table this replica does not
+    /// replicate, two that read different columns of one table) throws
+    /// ScopeRefused with nothing changed, and is never widened to whole
+    /// tables. If a later schema change leaves the list refused, the
+    /// replica has no scope to state and states none from the schema
+    /// before: converge() throws ScopeRefused with nothing changed, and a
+    /// message from the master that would start a round is handled, its
+    /// round is not sent, and handle_message throws ScopeRefused. Set
+    /// queries the schema takes and converge. Replaces any scope set;
+    /// takes effect with the next converge(). SQLite engine only.
     void set_query_scope(std::vector<std::string> queries);
 
     /// The scope in effect: the last set, or derived by the last converge()

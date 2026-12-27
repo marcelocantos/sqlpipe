@@ -58,7 +58,7 @@ func TestQueryScopeStatesRowsAndColumns(t *testing.T) {
 		"SELECT id FROM customers WHERE name = ?":                        "[literals-only]",
 		"SELECT id FROM customers WHERE upper(name) = 'ADA'":             "[literal-comparisons]",
 		"SELECT c.id FROM customers c JOIN orders o ON o.total = c.name": "[key-joins]",
-		"SELECT id FROM nowhere":                                         "[valid-sql]",
+		"SELECT id FROM nowhere":                                         "[stored-tables]",
 	} {
 		_, err := QueryScope(db, query)
 		var refused *Error

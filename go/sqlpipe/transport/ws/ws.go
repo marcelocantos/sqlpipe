@@ -191,9 +191,13 @@ type Server struct {
 	// connection is accepted. The connection is then served through a
 	// MasterView built from the config it returns: its Limit bounds
 	// whatever scope the replica asks for, and its Fixed scope replaces
-	// it. A nil config serves the replica everything; an error refuses
-	// the connection with 403. With View unset, a scope a replica asks
-	// for is ignored and it is sent everything.
+	// it. Such a connection is sent no rows until the view has taken a
+	// round from it, and none wider than that round's scope after: a
+	// flush that comes before its first round reaches it as nothing, and
+	// a round the view refuses leaves it with what the last one granted.
+	// A nil config serves the replica everything; an error refuses the
+	// connection with 403. With View unset, a scope a replica asks for is
+	// ignored and it is sent everything.
 	View func(r *http.Request) (*sqlpipe.MasterViewConfig, error)
 
 	mu sync.Mutex
@@ -278,6 +282,17 @@ func (s *Server) serve(ctx context.Context, conn *Conn, sess *session) error {
 		}
 		msg, err := sqlpipe.Deserialize(data)
 		if err != nil {
+			// A message this server cannot read: one from a later
+			// protocol, say, or a scope in a form it does not know. The
+			// replica is told why before the connection ends; a silent
+			// close looked to it like a network fault, and it dialled
+			// again with the same message.
+			s.mu.Lock()
+			_ = sendAll(ctx, conn, []sqlpipe.OutMessage{{Msg: sqlpipe.ErrorMsg{
+				Code:   sqlpipe.ErrProtocol,
+				Detail: "the server could not read a message: " + err.Error(),
+			}}})
+			s.mu.Unlock()
 			return err
 		}
 		// The answer is written under the lock, so it cannot be overtaken
