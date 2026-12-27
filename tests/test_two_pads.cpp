@@ -1964,7 +1964,10 @@ TEST_CASE("random: the same runs go wrong without each rule") {
     const unsigned many = env("SCHEMA_WITHOUT", 0), only = env("SCHEMA_RULE", 0), from = env("SCHEMA_FROM", 1);
     for (auto& [what, without, seed] : std::vector<std::tuple<std::string, Without, unsigned>>{
              std::tuple{"a changeset of another run is applied", Without::Fence, 13u},
-             std::tuple{"the same on the system channel", Without::SysFence, 1170u},
+             // 1170 until a view sent nothing before its first grant (T168),
+             // which changes what every run sends. Of seeds 1 to 1600 and 4001
+             // to 8500, 41 go wrong without the rule, 114 the first.
+             std::tuple{"the same on the system channel", Without::SysFence, 114u},
              std::tuple{"a sequence is trusted without its epoch", Without::Epoch, 4u},
              std::tuple{"the definition is not checked by the sender", Without::Definition, 11u}}) {
         CAPTURE(what);
