@@ -643,7 +643,11 @@ send(view.filter(master.flush()));    // every flush, in order
   text is never prepared, so it runs nothing on the connection. If a
   schema change leaves a replica's queries refused, `converge()` throws
   `ScopeRefused` until queries the schema takes are set; a view whose
-  queries are refused sends no rows.
+  queries are refused sends no rows. A parent row with no matching
+  child is still held: `documents d JOIN published p ON p.doc_id = d.id
+  WHERE d.tenant = 't1'` holds t1's unpublished documents. A join is not
+  an access check for a parent: only a comparison on the parent, or on a
+  table it joins to, keeps a parent row out.
 - `Scope::project(table, columns)` — hold only those columns (and the
   key). A column left out is NULL on the replica, or its constant
   DEFAULT if it is NOT NULL; it never crosses the wire.

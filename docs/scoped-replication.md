@@ -383,11 +383,21 @@ the rows the query would read of it *with the tables that join to it
 left out*, so also a parent that nothing in the result joins to:
 `orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'`
 holds every EU customer (the columns the query reads of them), with or
-without orders. No child outside the join is held. Taking a comparison
-lower down, or leaving a childless parent out, needs a follow that runs
-upwards, which a `Scope` does not have yet; where either matters, give
-the parent its own comparison (a tenant or owner column) or use a
-replica per table.
+without orders. No child outside the join is held.
+
+A join therefore does not keep a parent row from a replica, in a
+replica's own query or in a master's `limit_queries`:
+
+```sql
+SELECT d.title, p.url FROM documents d
+JOIN published p ON p.doc_id = d.id WHERE d.tenant = 't1'
+```
+
+holds every document of `t1`, the unpublished ones too. Taking a
+comparison lower down, or leaving a childless parent out, needs a follow
+that runs upwards, which a `Scope` does not have yet. Where a parent row
+must not be sent, the parent needs its own comparison (a tenant, owner
+or published column), or one on a table it joins to.
 
 ### Several queries
 

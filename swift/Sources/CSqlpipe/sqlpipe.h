@@ -1363,8 +1363,20 @@ Scope scope_of_query(sqlite3* db, const std::string& sql);
 /// comparison is on each table that is joined to by its key, or on a table
 /// that one joins to in turn ([narrowed-parents]): a table joined to is
 /// held by its own comparisons, so one made elsewhere would leave it
-/// holding rows the query does not read. Any other query throws
-/// ScopeRefused, with a message of the form
+/// holding rows the query does not read.
+///
+/// A parent row with no matching child is still held. A join does not
+/// leave a parent out for want of a child: of
+///
+///     SELECT d.title, p.url FROM documents d
+///     JOIN published p ON p.doc_id = d.id WHERE d.tenant = 't1'
+///
+/// the scope holds every document of t1, the unpublished ones too (the
+/// columns the query reads of them). So a join does not keep a parent row
+/// from a replica; only a comparison on the parent, or on a table the
+/// parent joins to, does.
+///
+/// Any other query throws ScopeRefused, with a message of the form
 ///
 ///     query scope refused [<rule>]: <construct>: <what the rule requires>
 ///
@@ -2103,6 +2115,18 @@ struct MasterViewConfig {
     /// states no scope: the view sends this replica no rows, and refuses
     /// its rounds by the rule's name, until the schema takes the queries
     /// again. Give a scope or its queries, not both (InvalidState).
+    ///
+    /// A parent row with no matching child is still held, so a join in
+    /// these queries does not keep a parent row from the replica. Limited
+    /// to
+    ///
+    ///     SELECT d.title, p.url FROM documents d
+    ///     JOIN published p ON p.doc_id = d.id WHERE d.tenant = 't1'
+    ///
+    /// the replica may be sent the unpublished documents of t1 too (the
+    /// columns the query reads of them). What bounds a parent's rows is a
+    /// comparison on the parent, or on a table the parent joins to
+    /// (query_scope()).
     std::optional<std::vector<std::string>> limit_queries;
     std::optional<std::vector<std::string>> fixed_queries;
 };

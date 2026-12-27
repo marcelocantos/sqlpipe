@@ -9715,11 +9715,13 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     std::vector<Withheld> withheld;
     /// Master::rows_too_large.
     std::uint64_t rows_too_large = 0;
-    /// A diff round waiting for its replica's row hashes. Each replica's
-    /// round is separate, keyed by the id the replica chose, so two rounds
-    /// in flight do not share ranges (T50) and a duplicate or late message
-    /// lands on its own round or on none (T51). Protocol-7 replicas send no
-    /// id and share round 0, as they always did.
+    /// A diff round waiting for its replica's row hashes. Each round is
+    /// separate, keyed by the connection that opened it and the id the
+    /// replica chose (RoundKey), so two rounds in flight do not share
+    /// ranges (T50) and a duplicate or late message lands on its own round
+    /// or on none (T51). Protocol-7 replicas send no id: theirs is round 0,
+    /// which those on the Master's own handle_message share and each
+    /// MasterView has to itself.
     struct Round {
         machine::MasterState state = machine::MasterState::Idle;
         machine::MasterVars  vars;
