@@ -374,6 +374,8 @@ struct Query {
     /// query would read with the tables that name it left out (the
     /// documented over-hold: a parent row no child names is still held).
     std::map<std::string, std::string> rows;
+    /// The rule the query is to be refused by; empty when it is taken.
+    std::string refused;
 };
 
 // A comparison a WHERE may make; @ stands for the table's qualifier.
@@ -502,6 +504,10 @@ Query rung_two(Rng& rng, bool markers) {
     Query q;
     std::string list, where = shape.join;
     std::map<std::string, std::string> own;  // table → its own comparisons
+    // Comparisons go on the table the chain ends at, which the others
+    // narrow by following it. One query in four may put them lower down,
+    // and then it is one that must be refused.
+    const bool below = pick(rng, 4) == 0;
     for (std::size_t k = 0; k < shape.chain.size(); ++k) {
         const std::string table = shape.chain[k];
         const std::string a = alias.at(table);
@@ -514,9 +520,11 @@ Query rung_two(Rng& rng, bool markers) {
             reads.insert(column);
         }
         const auto& conds = kConds.at(table);
-        for (int i = pick(rng, 3); i > 0; --i) {
+        const bool top = k + 1 == shape.chain.size();
+        for (int i = top || below ? pick(rng, 3) : 0; i > 0; --i) {
             const auto& cond = conds[static_cast<std::size_t>(pick(rng, static_cast<int>(conds.size())))];
             const auto text = qualified(cond.text, a + ".");
+            if (!top) q.refused = "narrowed-parents";
             where += (where.empty() ? "" : " AND ") + text;
             own[table] += " AND " + text;
             reads.insert(cond.columns.begin(), cond.columns.end());
@@ -639,6 +647,15 @@ std::string run_rung(const Rung& rung, unsigned seed, bool limited) {
     const Query q = rung.make(rng, !limited && pick(rng, 4) == 0);
     try {
         Link link(kSchema, random_data(rng), limited ? limit_config() : MasterViewConfig{});
+        if (!q.refused.empty()) {
+            try {
+                link.replica->set_query_scope({q.sql});
+            } catch (const Error& e) {
+                if (contains(e.what(), "[" + q.refused + "]")) return "";
+                throw;
+            }
+            return "taken, though it would hold rows it does not read: " + q.sql;
+        }
         link.replica->set_query_scope({q.sql});
         link.converge();
         if (auto bad = holds(link, q, limited); !bad.empty()) return bad + " [converge] " + q.sql;
@@ -886,6 +903,13 @@ const Refused kRefused[] = {
      "key-joins", "second column"},
     {"SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id AND j.tries = r.id", "key-joins",
      "back to it"},
+    // narrowed-parents
+    {"SELECT j.state FROM runs r JOIN jobs j ON r.job_id = j.id WHERE r.id = 10",
+     "narrowed-parents", "runs.id"},
+    {"SELECT j.state FROM runs r JOIN jobs j ON r.job_id = j.id WHERE r.job_id = 1",
+     "narrowed-parents", "runs.job_id"},
+    {"SELECT j.state FROM runs r, jobs j WHERE r.job_id = j.id AND j.owner = 'ann' "
+     "AND r.id > 10", "narrowed-parents", "runs.id"},
     // keyed-tables
     {"SELECT name FROM loose", "keyed-tables", "no INTEGER PRIMARY KEY"},
     {"SELECT name FROM lettered", "keyed-tables", "no INTEGER PRIMARY KEY"},
@@ -1205,6 +1229,222 @@ std::string join_is_exact() {
     return "";
 }
 
+// ── A join narrowed below a table it joins to ───────────────────
+//
+// A follow runs from a child up to its parent, so a comparison on the
+// child does not narrow the parent: the replica held every document's
+// title under a query that read bob's (review, 2026-12-27).
+
+const char* kShared =
+    "CREATE TABLE documents (id INTEGER PRIMARY KEY, title TEXT, body TEXT);"
+    "CREATE TABLE shares (id INTEGER PRIMARY KEY, doc_id INTEGER, user TEXT);";
+const char* kSharedData =
+    "INSERT INTO documents VALUES (1, 'bobs', 'b1'), (2, 'ZQX-alices', 'b2'),"
+    "                             (3, 'ZQX-nobodys', 'b3');"
+    "INSERT INTO shares VALUES (10, 1, 'bob'), (11, 2, 'alice');";
+const char* kThree =
+    "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT);"
+    "CREATE TABLE b (id INTEGER PRIMARY KEY, aid INTEGER, y TEXT);"
+    "CREATE TABLE c (id INTEGER PRIMARY KEY, bid INTEGER, z TEXT);";
+const char* kThreeData =
+    "INSERT INTO a VALUES (1, 'a1'), (2, 'ZQX-a2');"
+    "INSERT INTO b VALUES (1, 1, 'b1'), (2, 2, 'ZQX-b2'), (3, 2, 'ZQX-b3');"
+    "INSERT INTO c VALUES (1, 1, 'keep'), (2, 3, 'other');";
+
+// "" when `q` is refused by narrowed-parents wherever a query states a
+// scope; otherwise what a replica under it as a limit came to hold.
+std::string narrowed_below_is_refused(const char* schema, const char* data, const std::string& q) {
+    try {
+        Link link(schema, data);
+        auto refused = [](const std::function<void()>& state) -> std::string {
+            try {
+                state();
+            } catch (const Error& e) {
+                if (e.code() == ErrorCode::ScopeRefused && contains(e.what(), "[narrowed-parents]")) {
+                    return "";
+                }
+                return e.what();
+            }
+            return "taken";
+        };
+        if (refused([&] { (void)query_scope(link.m.db, q); }) == "taken") {
+            Link held(schema, data, with_limit_queries({q}));
+            held.converge();
+            return contains(held.crossed, kMarker)
+                       ? "taken, and rows the query does not read crossed: " + q
+                       : "taken: " + q;
+        }
+        for (const auto& bad :
+             {refused([&] { (void)query_scope(link.m.db, q); }),
+              refused([&] { MasterView view(*link.master, with_limit_queries({q})); }),
+              refused([&] { MasterView view(*link.master, with_fixed_queries({q})); }),
+              refused([&] { link.replica->set_query_scope({q}); })}) {
+            if (!bad.empty()) return bad + ": " + q;
+        }
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+std::string parents_are_not_over_held() {
+    const std::pair<const char*, const char*> shared = {kShared, kSharedData};
+    const std::pair<const char*, const char*> three = {kThree, kThreeData};
+    const std::vector<std::pair<std::pair<const char*, const char*>, const char*>> cases = {
+        // Narrowed on the child alone, on three tables at the bottom alone,
+        // on both but for a comparison of the child's own, and in the middle.
+        {shared, "SELECT d.title, s.user FROM documents d JOIN shares s ON s.doc_id = d.id "
+                 "WHERE s.user = 'bob'"},
+        {shared, "SELECT d.title, s.user FROM documents d JOIN shares s ON s.doc_id = d.id "
+                 "WHERE d.body <> 'b9' AND s.user = 'bob'"},
+        {three, "SELECT a.x, b.y, c.z FROM a JOIN b ON b.aid = a.id JOIN c ON c.bid = b.id "
+                "WHERE c.z = 'keep'"},
+        {three, "SELECT a.x, b.y, c.z FROM a JOIN b ON b.aid = a.id JOIN c ON c.bid = b.id "
+                "WHERE b.y = 'b1'"},
+        // Two parents of one child: a comparison on either leaves the other
+        // held whole.
+        {three, "SELECT a.x, b.y, c.z FROM c JOIN b ON c.bid = b.id JOIN a ON c.id = a.id "
+                "WHERE b.y = 'b1'"},
+    };
+    for (const auto& [db, q] : cases) {
+        if (auto bad = narrowed_below_is_refused(db.first, db.second, q); !bad.empty()) return bad;
+    }
+    return "";
+}
+
+// ── Two connections' rounds ─────────────────────────────────────
+
+const char* kOwned = "CREATE TABLE t (id INTEGER PRIMARY KEY, owner TEXT, v TEXT);";
+const char* kOwnedData =
+    "INSERT INTO t VALUES (1, 'a', 'a-one'), (2, 'a', 'a-two'), (3, 'b', 'b-one');";
+
+Scope owned_by(const std::string& who) {
+    Scope scope;
+    scope.where("t", {{"owner", ScopeOp::Eq, {who}}});
+    return scope;
+}
+
+Message over_the_wire(const Message& msg) { return deserialize(serialize(msg)); }
+
+// Whether any of the messages carries a row or a delete.
+bool carries_rows(const std::vector<OutMessage>& out) {
+    return std::ranges::any_of(out, [](const OutMessage& om) {
+        if (auto* d = std::get_if<DiffReadyMsg>(&om.msg)) {
+            return !d->patchset.empty() || !d->deletes.empty();
+        }
+        if (auto* c = std::get_if<ChangesetMsg>(&om.msg)) {
+            return !c->data.empty() || !c->deletes.empty();
+        }
+        return false;
+    });
+}
+
+bool is_refusal(const std::vector<OutMessage>& out) {
+    if (out.size() != 1) return false;
+    auto* e = std::get_if<ErrorMsg>(&out[0].msg);
+    return e && e->code == ErrorCode::ProtocolError;
+}
+
+// One replica of kOwned behind its own view of a shared master, delivering
+// a message at a time so that rounds can be interleaved.
+struct Seat {
+    DB r;
+    std::unique_ptr<MasterView> view;
+    std::unique_ptr<Replica> replica;
+    std::vector<Message> to_master;
+
+    Seat(Master& master, MasterViewConfig config, std::uint32_t version = kProtocolVersion) {
+        r.exec(kOwned);
+        view = std::make_unique<MasterView>(master, std::move(config));
+        ReplicaConfig rc;
+        rc.protocol_version = version;
+        replica = std::make_unique<Replica>(r.db, rc);
+    }
+    void take(const std::vector<OutMessage>& out) {
+        for (const auto& om : out) to_master.push_back(over_the_wire(om.msg));
+    }
+    void start() { take(replica->converge()); }
+    void receive(const std::vector<OutMessage>& replies) {
+        for (const auto& reply : replies) {
+            take(replica->handle_message(over_the_wire(reply.msg)).messages);
+        }
+    }
+    void step() {
+        const Message next = to_master.front();
+        to_master.erase(to_master.begin());
+        receive(view->handle_message(next));
+    }
+    void run() {
+        for (int guard = 0; !to_master.empty(); ++guard) {
+            if (guard > 100) throw std::runtime_error("the round never ends");
+            step();
+        }
+    }
+    // Opens a round and stops with its row hashes ready to be sent.
+    RowHashesMsg open_round() {
+        start();
+        step();
+        if (to_master.size() != 1) throw std::runtime_error("the round asked for no row hashes");
+        return std::get<RowHashesMsg>(to_master.front());
+    }
+    std::string held() { return r.dump("SELECT id, owner, v FROM t ORDER BY id"); }
+};
+
+std::string rows_of_owner(DB& m, const std::string& who) {
+    return m.dump("SELECT id, owner, v FROM t WHERE owner = '" + who + "' ORDER BY id");
+}
+
+// Two replicas behind two views, their rounds delivered in a seeded order,
+// converging twice with writes between: each holds its own rows and no
+// others. At protocol 7 every round's id is 0.
+std::string rounds_stay_apart() {
+    for (std::uint32_t version : {kBaseProtocolVersion, kProtocolVersion}) {
+        for (unsigned seed = 0; seed < 40; ++seed) {
+            Rng rng(seed);
+            const std::string at = " (version " + std::to_string(version) + ", seed " +
+                                   std::to_string(seed) + ")";
+            try {
+                DB m;
+                m.exec(kOwned);
+                m.exec(kOwnedData);
+                Master master(m.db);
+                Seat a(master, with_limit(owned_by("a")), version);
+                Seat b(master, with_limit(owned_by("b")), version);
+                Seat* seats[] = {&a, &b};
+                for (int pass = 0; pass < 2; ++pass) {
+                    // One of the two may start late, and on the second pass
+                    // may find that nothing differs.
+                    const int first = pick(rng, 2);
+                    seats[first]->start();
+                    bool other_started = false;
+                    for (int guard = 0;; ++guard) {
+                        if (guard > 100) return "the rounds never end" + at;
+                        Seat* second = seats[1 - first];
+                        if (!other_started && (seats[first]->to_master.empty() || pick(rng, 2))) {
+                            second->start();
+                            other_started = true;
+                        }
+                        std::vector<Seat*> ready;
+                        for (Seat* s : seats) {
+                            if (!s->to_master.empty()) ready.push_back(s);
+                        }
+                        if (ready.empty()) break;
+                        ready[static_cast<std::size_t>(pick(rng, static_cast<int>(ready.size())))]->step();
+                    }
+                    if (a.held() != rows_of_owner(m, "a")) return "a does not hold its own rows" + at;
+                    if (b.held() != rows_of_owner(m, "b")) return "b does not hold its own rows" + at;
+                    m.exec("UPDATE t SET v = v || '!' WHERE owner = 'a';"
+                           "INSERT OR IGNORE INTO t VALUES (" + std::to_string(4 + pick(rng, 3)) +
+                           ", 'a', 'new')");
+                    if (pick(rng, 2)) m.exec("UPDATE t SET v = v || '?' WHERE owner = 'b'");
+                }
+            } catch (const std::exception& e) {
+                return e.what() + at;
+            }
+        }
+    }
+    return "";
+}
 
 }  // namespace
 
@@ -1936,6 +2176,197 @@ TEST_CASE("query scopes: a constraint a stand-in value breaks is a refusal the r
     }
 }
 
+// ── The second review (2026-12-27) ──────────────────────────────
+
+TEST_CASE("query scopes: a join narrowed below a table it joins to is refused") {
+    CHECK(parents_are_not_over_held() == "");
+    // Narrowed on the table at the top, the join is taken and is exact.
+    Link link(kShared, kSharedData);
+    link.replica->set_query_scope({"SELECT d.title, s.user FROM documents d "
+                                   "JOIN shares s ON s.doc_id = d.id WHERE d.title = 'bobs'"});
+    link.converge();
+    CHECK(link.r.dump("SELECT id FROM documents ORDER BY id") == "i1|\n");
+    CHECK(link.r.dump("SELECT id FROM shares ORDER BY id") == "i10|\n");
+    CHECK_FALSE(contains(link.crossed, kMarker));
+    // Where a key is set equal to a key either table may be the parent,
+    // and it is the narrowed one however the equality is written.
+    for (const char* on : {"a.id = b.id", "b.id = a.id"}) {
+        for (const char* where : {"a.x = 'a1'", "b.y = 'b1'"}) {
+            CAPTURE(on);
+            CAPTURE(where);
+            Link pair(kThree, kThreeData);
+            pair.replica->set_query_scope({std::string("SELECT a.x, b.y FROM a JOIN b ON ") + on +
+                                           " WHERE " + where});
+            pair.converge();
+            CHECK(pair.r.dump("SELECT id FROM a ORDER BY id") == "i1|\n");
+            CHECK(pair.r.dump("SELECT id FROM b ORDER BY id") == "i1|\n");
+        }
+    }
+}
+
+TEST_CASE("query scopes: two views' rounds are kept apart") {
+    CHECK(rounds_stay_apart() == "");
+}
+
+TEST_CASE("query scopes: row hashes are answered only for a round their sender opened") {
+    for (std::uint32_t version : {kBaseProtocolVersion, kProtocolVersion}) {
+        CAPTURE(version);
+        DB m;
+        m.exec(kOwned);
+        m.exec(kOwnedData);
+        Master master(m.db);
+        Seat a(master, with_limit(owned_by("a")), version);
+        Seat b(master, with_limit(owned_by("b")), version);
+        b.start();
+        b.run();  // b has a grant of its own
+        const Message rows = a.open_round();
+        const auto to_b = b.view->handle_message(rows);
+        CHECK_FALSE(carries_rows(to_b));
+        CHECK(is_refusal(to_b));
+        // Nor through the master itself, which is no view.
+        const auto direct = master.handle_message(rows);
+        CHECK_FALSE(carries_rows(direct));
+        CHECK(is_refusal(direct));
+        // A view that has granted nothing may not end the round either.
+        Seat c(master, with_limit(owned_by("b")), version);
+        const auto to_c = c.view->handle_message(rows);
+        CHECK_FALSE(carries_rows(to_c));
+        // Nor a view's own round that finds nothing to fetch.
+        b.start();
+        b.run();
+        // a's round was left as it was.
+        a.run();
+        CHECK(a.held() == rows_of_owner(m, "a"));
+        CHECK(b.held() == rows_of_owner(m, "b"));
+    }
+}
+
+TEST_CASE("query scopes: a round opened with no view is not answered through a view") {
+    DB m, whole;
+    m.exec(kOwned);
+    m.exec(kOwnedData);
+    whole.exec(kOwned);
+    Master master(m.db);
+    Seat b(master, with_limit(owned_by("b")));
+    b.start();
+    b.run();
+    Replica unbounded(whole.db);
+    auto asked = master.handle_message(over_the_wire(unbounded.converge().at(0).msg));
+    REQUIRE(asked.size() == 1);
+    auto rows = unbounded.handle_message(over_the_wire(asked[0].msg)).messages;
+    REQUIRE(rows.size() == 1);
+    REQUIRE(std::holds_alternative<RowHashesMsg>(rows[0].msg));
+    const auto to_b = b.view->handle_message(over_the_wire(rows[0].msg));
+    CHECK_FALSE(carries_rows(to_b));
+    CHECK(is_refusal(to_b));
+    for (const auto& reply : master.handle_message(over_the_wire(rows[0].msg))) {
+        (void)unbounded.handle_message(over_the_wire(reply.msg));
+    }
+    CHECK(whole.count("t") == 3);
+}
+
+TEST_CASE("query scopes: one view's new rounds do not crowd out another's") {
+    DB m;
+    m.exec(kOwned);
+    m.exec(kOwnedData);
+    Master master(m.db);
+    Seat a(master, with_limit(owned_by("a")));
+    Seat b(master, with_limit(owned_by("b")));
+    (void)a.open_round();
+    b.start();
+    auto request = std::get<BucketHashesMsg>(b.to_master.front());
+    std::vector<OutMessage> last;
+    for (int i = 0; i < 200; ++i) {
+        ++request.round;
+        last = b.view->handle_message(Message{request});
+        REQUIRE(last.size() == 1);
+        REQUIRE(std::holds_alternative<NeedBucketsMsg>(last[0].msg));
+    }
+    a.run();
+    CHECK(a.held() == rows_of_owner(m, "a"));
+}
+
+TEST_CASE("query scopes: a TEMP table of a replicated table's name is never read") {
+    DB m;
+    m.exec(kOwned);
+    m.exec(kOwnedData);
+    Master master(m.db);
+    Seat b(master, with_limit(owned_by("b")));
+    const char* temp = "CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, owner TEXT, v TEXT);"
+                       "INSERT INTO temp.t VALUES (7, 'b', 'TEMP-PRIVATE')";
+    // The replica has a row the master has not, and a TEMP table of its
+    // own, which sync is not to touch.
+    b.r.exec("INSERT INTO t VALUES (9, 'b', 'stale')");
+    b.r.exec("CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, owner TEXT, v TEXT);"
+             "INSERT INTO temp.t VALUES (9, 'b', 'the-application''s')");
+    (void)b.open_round();
+    // The master's appears in the middle of the round.
+    m.exec(temp);
+    b.run();
+    const std::string mine = "SELECT id, v FROM main.t ORDER BY id";
+    CHECK(b.r.dump(mine) == "i3|tb-one|\n");
+    // Live.
+    m.exec("UPDATE main.t SET v = 'b-two' WHERE id = 3");
+    b.receive(b.view->filter(master.flush()));
+    CHECK(b.r.dump(mine) == "i3|tb-two|\n");
+    // And a round from the start, which hashes both sides' rows.
+    b.start();
+    b.run();
+    CHECK(b.r.dump(mine) == "i3|tb-two|\n");
+    CHECK(b.r.dump("SELECT id, v FROM temp.t") == "i9|tthe-application's|\n");
+}
+
+TEST_CASE("query scopes: a follow reads the parent in main, whatever TEMP has") {
+    Link link(kFamily, kFamilyData);
+    link.m.exec("CREATE TEMP TABLE parent (id INTEGER PRIMARY KEY, region TEXT);"
+                "INSERT INTO temp.parent VALUES (2, 'EU')");
+    Scope scope;
+    scope.where("parent", {{"region", ScopeOp::Eq, {std::string("EU")}}});
+    scope.where("child", {}, {{"pid", "parent"}});
+    link.replica->set_scope(scope);
+    link.converge();
+    CHECK(link.r.dump("SELECT id FROM child ORDER BY id") == "i10|\n");
+    CHECK(link.r.dump("SELECT id FROM parent ORDER BY id") == "i1|\n");
+    link.m.exec("UPDATE main.child SET v = 'live' WHERE id IN (10, 11)");
+    link.sent.clear();
+    link.flush();
+    CHECK(link.was_sent("child:10"));
+    CHECK_FALSE(link.was_sent("child:11"));
+}
+
+TEST_CASE("query scopes: a view passes a flush's notices and nothing else unfiltered") {
+    DB m;
+    m.exec(kOwned);
+    m.exec(kOwnedData);
+    Master master(m.db);
+    Seat a(master, with_limit(owned_by("a")));
+    Seat b(master, with_limit(owned_by("b")));
+    a.start();
+    a.run();
+    m.exec("UPDATE t SET v = v || '!'");
+    const auto flushed = master.flush();
+    const auto as_a = a.view->filter(flushed);
+    REQUIRE(carries_rows(as_a));
+    // b has no grant.
+    DiffReadyMsg diff{1, std::get<ChangesetMsg>(as_a.at(0).msg).data, {}};
+    const std::vector<OutMessage> mixed = {
+        {Message{diff}, Delivery::Reliable},
+        {as_a.at(0).msg, Delivery::Reliable},
+        {Message{ErrorMsg{ErrorCode::ResyncNeeded, "a notice", {}, {}}}, Delivery::Reliable},
+    };
+    const auto without = b.view->filter(mixed);
+    CHECK_FALSE(carries_rows(without));
+    REQUIRE(without.size() == 1);
+    CHECK(std::holds_alternative<ErrorMsg>(without[0].msg));
+    // And with one, another view's share and a diff are still not passed.
+    b.start();
+    b.run();
+    const auto with = b.view->filter(mixed);
+    CHECK_FALSE(carries_rows(with));
+    REQUIRE(with.size() == 1);
+    CHECK(std::holds_alternative<ErrorMsg>(with[0].msg));
+}
+
 // ── Seeded faults ───────────────────────────────────────────────
 //
 // Each rule of projection and of query scopes is taken away in turn
@@ -1967,6 +2398,8 @@ TEST_CASE("query scopes: each seeded fault fails the check that guards its rule"
          [] { return refused_request_keeps_grant(true); }},
         {4096, "a grant ends with the schema it was made under",
          [] { return stale_scope_is_suspended(false) + stale_scope_is_suspended(true); }},
+        {8192, "a join narrowed below a table it joins to is refused", parents_are_not_over_held},
+        {16384, "a view's rounds are its own", rounds_stay_apart},
     };
     // With no fault every check passes; the rung properties among them.
     REQUIRE(sqlpipe::detail::scope_faults == 0);
@@ -1986,7 +2419,7 @@ TEST_CASE("query scopes: each seeded fault fails the check that guards its rule"
         MESSAGE(rule << " -> " << found);
     }
     // The rung properties notice the faults that reach them, by themselves.
-    for (unsigned bit : {1u, 2u}) {
+    for (unsigned bit : {1u, 2u, 8192u}) {
         sqlpipe::detail::scope_faults = bit;
         const auto found = rungs();
         sqlpipe::detail::scope_faults = 0;

@@ -709,6 +709,8 @@ inline constexpr unsigned kFaultFollowScheduled = 512;  ///< a row due to be sen
 inline constexpr unsigned kFaultWholeParent = 1024;   ///< a child does not follow a parent with no terms
 inline constexpr unsigned kFaultResetGrant = 2048;    ///< a refused request leaves the view's limit as the grant
 inline constexpr unsigned kFaultKeepGrant = 4096;     ///< a grant outlives the schema it was made under
+inline constexpr unsigned kFaultNarrowedBelow = 8192; ///< query_scope takes a join narrowed below a parent
+inline constexpr unsigned kFaultSharedRounds = 16384; ///< MasterViews made now do not keep their rounds apart
 extern unsigned scope_faults;
 
 /// Compute per-row hashes for rows in [lo, hi] rowid range.
@@ -1916,6 +1918,12 @@ std::string quote_ident(const std::string& name) {
     return out;
 }
 
+/// A replicated table as SQL names it. They are all main's, and a bare
+/// name means a TEMP table of that name first, if the connection has one.
+std::string main_table(const std::string& table) {
+    return "main." + quote_ident(table);
+}
+
 /// The catalogue of a database, main unless another is named, read by
 /// PRAGMA statement.
 ///
@@ -1963,7 +1971,7 @@ bool has_key_index(sqlite3* db, const std::string& table) {
 
 bool is_without_rowid(sqlite3* db, const std::string& table) {
     // A WITHOUT ROWID table will fail when you try to select rowid.
-    std::string sql = "SELECT rowid FROM " + quote_ident(table) + " LIMIT 0";
+    std::string sql = "SELECT rowid FROM " + main_table(table) + " LIMIT 0";
     sqlite3_stmt* raw = nullptr;
     int rc = sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr);
     if (raw) sqlite3_finalize(raw);
@@ -3087,7 +3095,7 @@ std::vector<RowHashInfo> compute_row_hashes(
     auto columns = writable_columns(db, table);
     if (scope_faults & kFaultHashWholeRow) select = nullptr;
     std::string sql = "SELECT rowid, " + (select ? *select : columns.names) +
-                      " FROM " + quote_ident(table) +
+                      " FROM " + main_table(table) +
                       " WHERE rowid >= ? AND rowid <= ?" +
                       (where ? " AND (" + *where + ")" : "") + " ORDER BY rowid";
     auto stmt = prepare(db, sql.c_str());
@@ -3394,8 +3402,8 @@ std::int64_t bucket_hi_inclusive(std::int64_t blo, std::int64_t size) {
 std::vector<BucketInfo> compute_table_buckets(
         sqlite3* db, const std::string& table, std::int64_t bucket_size) {
     require_positive_bucket_size(bucket_size);
-    auto first = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table)).c_str());
-    auto next = prepare(db, ("SELECT MIN(rowid) FROM " + quote_ident(table) +
+    auto first = prepare(db, ("SELECT MIN(rowid) FROM " + main_table(table)).c_str());
+    auto next = prepare(db, ("SELECT MIN(rowid) FROM " + main_table(table) +
                              " WHERE rowid > ?").c_str());
     std::vector<BucketInfo> buckets;
     sqlite3_stmt* seek = first.get();
@@ -4052,7 +4060,7 @@ private:
                     out_.followers[followed].insert({table, name});
                     auto pw = parent(followed);
                     add(pw ? quote_ident(name) + " IN (SELECT rowid FROM " +
-                                 quote_ident(followed) + " WHERE " + *pw + ")"
+                                 main_table(followed) + " WHERE " + *pw + ")"
                            : std::string("0"));
                 }
                 if (!any.empty()) any += " OR ";
@@ -4244,7 +4252,7 @@ bool row_in_scope(sqlite3* db, const ScopeSql& scope,
                   const std::string& table, std::int64_t rowid) {
     auto it = scope.where.find(table);
     if (it == scope.where.end()) return false;
-    std::string sql = "SELECT 1 FROM " + quote_ident(table) +
+    std::string sql = "SELECT 1 FROM " + main_table(table) +
                       " WHERE rowid = ? AND (" + it->second + ")";
     auto stmt = prepare(db, sql.c_str());
     sqlite3_bind_int64(stmt.get(), 1, rowid);
@@ -4283,7 +4291,7 @@ bool add_followers(sqlite3* db, const ScopeSql& scope,
                 // scope's diff and missed here. The cast has a rowid's
                 // affinity, and unlike a look at the parent's table it
                 // still finds the children of a parent that is gone.
-                std::string sql = "SELECT rowid FROM " + quote_ident(table) +
+                std::string sql = "SELECT rowid FROM " + main_table(table) +
                                   " WHERE " + quote_ident(column) +
                                   " = CAST(? AS INTEGER)";
                 auto stmt = prepare(db, sql.c_str());
@@ -9754,7 +9762,41 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// drop every open round. So a step owns the round it works on for as long
     /// as it lasts, whatever becomes of the map meanwhile, and nothing holds a
     /// place in the map across a call.
-    std::map<RoundId, std::shared_ptr<Round>> rounds;
+    /// A round belongs to the connection that opened it: a MasterView
+    /// (its `id`), or 0 for this Master's own handle_message. Each sees
+    /// only its own rounds, so nothing one replica's connection sends (row
+    /// hashes, a new request, an error) reads, replaces or ends another's.
+    /// The ids the replicas choose are not enough to tell them apart: at
+    /// protocol 7 every one is 0.
+    using RoundKey = std::pair<std::uint64_t, RoundId>;
+    std::map<RoundKey, std::shared_ptr<Round>> rounds;
+    /// The last `id` given to a MasterView.
+    std::uint64_t views_made = 0;
+    /// Whether a connection other than `owner` has a round open as `id`.
+    bool round_of_another(std::uint64_t owner, RoundId id) const {
+        return std::ranges::any_of(rounds, [&](const auto& slot) {
+            return slot.first.first != owner && slot.first.second == id;
+        });
+    }
+    bool holds_a_round(std::uint64_t owner) const {
+        const auto first = rounds.lower_bound({owner, 0});
+        return first != rounds.end() && first->first.first == owner;
+    }
+    /// Drop `key`'s round, if it is open.
+    void evict_round(const RoundKey& key) {
+        if (rounds.contains(key)) step_round(key, machine::MasterEvent::evict, {}, nullptr);
+    }
+    /// A view serves one replica, which has one round: the one it has just
+    /// had taken (`key`) ends any other of the same view.
+    void evict_rounds_replaced_by(const RoundKey& key) {
+        if (key.first == 0) return;  // many replicas share this Master's own
+        std::vector<RoundKey> replaced;
+        for (auto slot = rounds.lower_bound({key.first, 0});
+             slot != rounds.end() && slot->first.first == key.first; ++slot) {
+            if (slot->first != key) replaced.push_back(slot->first);
+        }
+        for (const auto& old : replaced) evict_round(old);
+    }
     /// How often the open rounds were dropped for what they were compared
     /// against. A step that opens one looks whether that was meanwhile.
     std::uint64_t rounds_dropped = 0;
@@ -11030,10 +11072,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         }
         out += "],\"rounds\":[";
         bool first = true;
-        for (const auto& [id, round] : rounds) {
+        for (const auto& [key, round] : rounds) {
             out += first ? "" : ",";
             first = false;
-            out += "{\"id\":\"" + std::to_string(id) + "\",\"state\":\"" +
+            out += "{\"id\":\"" + std::to_string(key.second) + "\",\"state\":\"" +
                 machine::master_state_name(round->state) + "\",\"version\":" +
                 std::to_string(round->vars.version) + ",\"need\":[";
             for (std::size_t i = 0; i < round->pending.size(); ++i) {
@@ -11046,7 +11088,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     }
 
     bool row_exists(const std::string& table, std::int64_t rowid) {
-        std::string sql = "SELECT 1 FROM " + detail::quote_ident(table) + " WHERE rowid = ?";
+        std::string sql = "SELECT 1 FROM " + detail::main_table(table) + " WHERE rowid = ?";
         auto stmt = detail::prepare(db, sql.c_str());
         sqlite3_bind_int64(stmt.get(), 1, rowid);
         return detail::step_row(stmt.get());
@@ -11532,8 +11574,9 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     }
 
     /// The event a message is, and the facts about it the guards read.
+    /// `owner` is the connection it came from (RoundKey).
     std::pair<machine::MasterEvent, machine::MasterInput>
-    classify(const Message& msg) const {
+    classify(const Message& msg, std::uint64_t owner) const {
         using E = machine::MasterEvent;
         machine::MasterInput in;
         E event = std::visit([&](const auto& m) -> E {
@@ -11557,7 +11600,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 return E::recv_bucket_hashes;
             } else if constexpr (std::is_same_v<T, RowHashesMsg>) {
                 in.round = m.round;
-                if (auto slot = rounds.find(m.round); slot != rounds.end() && !pg) {
+                if (auto slot = rounds.find({owner, m.round}); slot != rounds.end() && !pg) {
                     // Also when it reads the same and rows may have gone
                     // unseen since the buckets were compared: the ranges
                     // asked for no longer cover what differs.
@@ -11568,7 +11611,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 // The replica sends one entry per range it was asked for.
                 using Range = std::tuple<std::string, std::int64_t, std::int64_t>;
                 std::set<Range> asked, answered;
-                if (auto slot = rounds.find(m.round); slot != rounds.end()) {
+                if (auto slot = rounds.find({owner, m.round}); slot != rounds.end()) {
                     for (const auto& r : slot->second->pending) {
                         asked.emplace(r.table, r.lo, r.hi);
                     }
@@ -11602,13 +11645,14 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// Step the machine for one round on one event and carry out what it
     /// decides. The round's new state is committed only after the commands
     /// have run.
-    std::vector<OutMessage> step_round(RoundId id, machine::MasterEvent event,
+    std::vector<OutMessage> step_round(RoundKey key, machine::MasterEvent event,
                                        const machine::MasterInput& in,
                                        const Message* msg) {
         using K = machine::MasterCmdKind;
         using S = machine::MasterState;
+        const RoundId id = key.second;
         std::shared_ptr<Round> held;
-        if (auto slot = rounds.find(id); slot != rounds.end()) held = slot->second;
+        if (auto slot = rounds.find(key); slot != rounds.end()) held = slot->second;
         const auto was = held ? held->state : S::Idle;
         const auto vars = held ? held->vars : machine::MasterVars{};
         Fx fx{*this, msg, held, 0, {}, {}, {}, {}, 0, 0, {}};
@@ -11747,7 +11791,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         // this step worked on is only still open if it is the one in the map:
         // it may have been dropped meanwhile, by this step or a callback, and
         // then it stays dropped.
-        const auto slot = rounds.find(id);
+        const auto slot = rounds.find(key);
         const bool still_open = held && slot != rounds.end() && slot->second == held;
         if (opened) {
             opened->state = step.next;
@@ -11755,7 +11799,7 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
             // Compared against rows or a schema that this Master has since
             // said, or will at its next flush, were not what they seemed.
             // The replica is told as any other whose round was dropped.
-            if (fx.compared_at == rounds_dropped) rounds[id] = std::move(opened);
+            if (fx.compared_at == rounds_dropped) rounds[key] = std::move(opened);
             else if (still_open) rounds.erase(slot);
         } else if (still_open) {
             held->state = step.next;
@@ -11849,6 +11893,16 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// the rows it touched that the scope does not admit, to delete. Read
     /// from the database rather than from the changeset, so a row that
     /// entered the scope arrives whole and one that left it is removed.
+    /// Whether a flushed message is one a replica may have whatever it is
+    /// granted: a notice to converge, or of a new schema. What a view
+    /// passes unfiltered is named here; any other message carries rows,
+    /// or may one day, and is not passed.
+    static bool is_notice(const Message& msg) {
+        const auto* e = std::get_if<ErrorMsg>(&msg);
+        return e && e->round == 0 && (e->code == ErrorCode::ResyncNeeded ||
+                                      e->code == ErrorCode::SchemaMismatch);
+    }
+
     std::vector<OutMessage> scoped_share(const std::vector<OutMessage>& flushed,
                                          const detail::ScopeSql& scope) {
         std::vector<OutMessage> out;
@@ -11858,8 +11912,10 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
         const std::size_t budget = detail::diff_budget(config.diff_chunk_bytes);
         for (const auto& om : flushed) {
             auto* cs = std::get_if<ChangesetMsg>(&om.msg);
+            // A changeset already scoped is another view's share: flush()
+            // makes none.
             if (!cs || cs->scoped) {
-                out.push_back(om);
+                if (is_notice(om.msg)) out.push_back(om);
                 continue;
             }
             // The rows the changeset touched that show under the scope,
@@ -11917,10 +11973,12 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
     /// `scope`, when given, is the scope of the replica that sent `msg`
     /// (through a MasterView). It limits the bucket comparison and the
     /// diff, and such a replica is never answered from its sequence or
-    /// the changeset queue, neither of which knows what it holds.
+    /// the changeset queue, neither of which knows what it holds. `owner`
+    /// is that view's `id`, or 0 (RoundKey).
     std::vector<OutMessage> handle(const Message& msg,
                                    const detail::ScopeSql* scope = nullptr,
-                                   bool from_view = false) {
+                                   bool from_view = false,
+                                   std::uint64_t owner = 0) {
         // Put back as they were, and not cleared: this may be a callback's
         // call in the middle of another message's step, which goes on under
         // its own scope.
@@ -11953,8 +12011,22 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                    std::holds_alternative<BucketHashesMsg>(msg))) {
             pg_capture();
         }
+        // Row hashes are answered only for a round their sender opened:
+        // the diff holds the rows of that round's scope. Another's is left
+        // as it is.
+        if (auto* rows = std::get_if<RowHashesMsg>(&msg);
+            rows && !rounds.contains({owner, rows->round}) &&
+            round_of_another(owner, rows->round)) {
+            SQLPIPE_LOG(config.on_log, LogLevel::Error,
+                        "refused row hashes for a round another connection opened");
+            ErrorMsg refusal{ErrorCode::ProtocolError,
+                             "row hashes for a round this connection did not open; "
+                             "converge again"};
+            refusal.round = rows->round;
+            return {tagged(Message{std::move(refusal)})};
+        }
         if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && !pg) {
-            if (auto slot = rounds.find(rows->round); slot != rounds.end()) {
+            if (auto slot = rounds.find({owner, rows->round}); slot != rounds.end()) {
                 auto& round = *slot->second;
                 round.moved.reset();
                 try {
@@ -11975,23 +12047,27 @@ struct Master::Impl : detail::AutoFlusher, detail::OriginWatcher {
                 }
             }
         }
-        auto [event, in] = classify(msg);
+        auto [event, in] = classify(msg, owner);
         if (through_view) in.trusted = false;
         if (event == machine::MasterEvent::recv_hello ||
             event == machine::MasterEvent::recv_bucket_hashes) {
             if (in.version < kPartialDiffProtocolVersion) served_base_version = true;
         }
         // A replica that vanishes mid-round leaves its round behind. Before
-        // another can open, the oldest is dropped.
+        // another can open, the oldest is dropped. A view that has a round
+        // open already takes no other's place: its new round replaces its
+        // own (evict_rounds_replaced_by).
+        const RoundKey key{owner, in.round};
         if (event == machine::MasterEvent::recv_bucket_hashes &&
-            !rounds.contains(in.round) && rounds.size() >= kMaxOpenRounds) {
+            !(owner == 0 ? rounds.contains(key) : holds_a_round(owner)) &&
+            rounds.size() >= kMaxOpenRounds) {
             auto oldest = std::min_element(rounds.begin(), rounds.end(),
                 [](const auto& a, const auto& b) {
                     return a.second->opened < b.second->opened;
                 });
             step_round(oldest->first, machine::MasterEvent::evict, {}, nullptr);
         }
-        return step_round(in.round, event, in, &msg);
+        return step_round(key, event, in, &msg);
     }
 
     bool probe_registered = false;
@@ -12110,6 +12186,8 @@ HashStats Master::hash_stats() const {
 struct MasterView::Impl {
     Master*          master;
     MasterViewConfig config;
+    /// Which of the Master's rounds are this view's (RoundKey). Never 0.
+    std::uint64_t id = 0;
     /// The version the replica's session runs at (session_version).
     std::uint32_t version = 0;
 
@@ -12254,17 +12332,14 @@ struct MasterView::Impl {
     }
 
     /// A flush as a replica with no grant gets it: the notices, which tell
-    /// it to converge, and no changeset. A replica whose grant ended is
+    /// it to converge, and nothing else. A replica whose grant ended is
     /// told once, if nothing here already tells it.
     std::vector<OutMessage> withheld(const std::vector<OutMessage>& flushed) {
         std::vector<OutMessage> out;
         bool told = false;
         for (const auto& om : flushed) {
-            if (std::holds_alternative<ChangesetMsg>(om.msg)) continue;
-            if (auto* e = std::get_if<ErrorMsg>(&om.msg)) {
-                told = told || (e->round == 0 && (e->code == ErrorCode::ResyncNeeded ||
-                                                  e->code == ErrorCode::SchemaMismatch));
-            }
+            if (!Master::Impl::is_notice(om.msg)) continue;
+            told = true;
             out.push_back(om);
         }
         if (!lost.empty()) {
@@ -12293,6 +12368,8 @@ MasterView::MasterView(Master& master, MasterViewConfig config)
                     "a MasterView takes a scope or the queries that state it, not both");
     }
     detail::ConnectionLock lock(master.impl_->db);
+    impl_->id = detail::scope_faults & detail::kFaultSharedRounds
+                    ? 0 : ++master.impl_->views_made;
     // A query of a shape that is not accepted is refused here, by name,
     // and a scope written into the server's own configuration that does
     // not fit the database is a mistake to report now, not per message.
@@ -12334,7 +12411,8 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
             }
             return refuse(e.what(), buckets->round);
         }
-        auto replies = m.handle(msg, candidate->sql ? &*candidate->sql : nullptr);
+        auto replies = m.handle(msg, candidate->sql ? &*candidate->sql : nullptr,
+                                false, impl_->id);
         // The master took the round when it asked for row hashes (or said
         // there was nothing to ask for). A round it refused, for its
         // version or its schema, grants nothing.
@@ -12345,14 +12423,13 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
         if (candidate->generation != detail::schema_generation(m.db)) {
             // A callback changed the schema under the round (on_schema_mismatch):
             // the scope it was compared by is of the schema before.
-            if (m.rounds.contains(buckets->round)) {
-                m.step_round(buckets->round, machine::MasterEvent::evict, {}, nullptr);
-            }
+            m.evict_round({impl_->id, buckets->round});
             return refuse("the schema changed while the round was opened; converge again",
                           buckets->round);
         }
         impl_->grant = std::move(candidate);
         impl_->lost.clear();
+        m.evict_rounds_replaced_by({impl_->id, buckets->round});
         return replies;
     }
 
@@ -12361,8 +12438,8 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
         // A replica that holds part of the database is not answered from
         // its sequence, and a Hello states no scope: it is told to compare,
         // and the round that follows is what grants.
-        if (scoped) return m.handle(msg, nullptr, true);
-        auto replies = m.handle(msg);
+        if (scoped) return m.handle(msg, nullptr, true, impl_->id);
+        auto replies = m.handle(msg, nullptr, false, impl_->id);
         const bool taken = std::ranges::any_of(replies, [](const OutMessage& om) {
             return std::holds_alternative<HelloMsg>(om.msg);
         });
@@ -12374,9 +12451,7 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     if (auto* rows = std::get_if<RowHashesMsg>(&msg); rows && scoped && !impl_->grant) {
         // The round was opened under a grant that has ended since: its
         // scope is of a schema, or of queries, that no longer stand.
-        if (m.rounds.contains(rows->round)) {
-            m.step_round(rows->round, machine::MasterEvent::evict, {}, nullptr);
-        }
+        m.evict_round({impl_->id, rows->round});
         return refuse("this replica's scope is suspended" +
                           (impl_->lost.empty() ? std::string() : ": " + impl_->lost) +
                           "; converge again",
@@ -12384,7 +12459,7 @@ std::vector<OutMessage> MasterView::handle_message(const Message& msg) {
     }
     const detail::ScopeSql* sql = impl_->grant && impl_->grant->sql ? &*impl_->grant->sql
                                                                      : nullptr;
-    return m.handle(msg, sql, scoped);
+    return m.handle(msg, sql, scoped, impl_->id);
 }
 
 std::vector<OutMessage> MasterView::filter(const std::vector<OutMessage>& flushed) {
@@ -18321,8 +18396,18 @@ Scope query_scope(sqlite3* db, const std::string& sql,
             }
         }
         for (const Equality* eq : either) {
-            if (!take(eq->left_table, eq->left_column, eq->right_table) &&
-                !take(eq->right_table, eq->right_column, eq->left_table)) {
+            // Where either side may be the parent, the one with the
+            // comparisons is (narrowed-parents), however the text puts it.
+            const bool left_is_parent = !clauses[eq->left_table].terms.empty() &&
+                                        clauses[eq->right_table].terms.empty();
+            auto left_follows = [&] {
+                return take(eq->left_table, eq->left_column, eq->right_table);
+            };
+            auto right_follows = [&] {
+                return take(eq->right_table, eq->right_column, eq->left_table);
+            };
+            if (left_is_parent ? !right_follows() && !left_follows()
+                               : !left_follows() && !right_follows()) {
                 refuse_join(*eq, ", a second column set equal to each table's key");
             }
         }
@@ -18357,6 +18442,40 @@ Scope query_scope(sqlite3* db, const std::string& sql,
                                      AccountedShape::needs("key-joins"));
                     }
                     if (above.insert(e.parent).second) todo.push_back(e.parent);
+                }
+            }
+        }
+        // narrowed-parents. A follow runs from a child up to its parent
+        // and never back, so a parent is narrowed by its own comparisons
+        // and by those of the tables it joins to in turn, and by no other.
+        // A comparison anywhere else in the join left the parent holding
+        // rows the query does not read: every document's title under
+        // `... JOIN shares s ON s.doc_id = d.id WHERE s.user = 'bob'`
+        // (review, 2026-12-27). Refused until a scope can say "a row some
+        // child names".
+        if (!(scope_faults & kFaultNarrowedBelow)) {
+            for (const auto& e : edges) {
+                NameSet up{e.parent};
+                std::vector<std::string> todo{e.parent};
+                while (!todo.empty()) {
+                    auto table = std::move(todo.back());
+                    todo.pop_back();
+                    for (const auto& above : edges) {
+                        if (same_name(above.child, table) && up.insert(above.parent).second) {
+                            todo.push_back(above.parent);
+                        }
+                    }
+                }
+                for (const auto& [table, clause] : clauses) {
+                    if (clause.terms.empty() || up.contains(table)) continue;
+                    refuse_scope(
+                        "narrowed-parents",
+                        "a comparison on " + table + "." + clause.terms.front().column +
+                            ", which does not narrow " + e.parent + " (joined to by " +
+                            e.child + ")",
+                        "each comparison in a join is on every table that is joined to, or "
+                        "on a table it joins to in turn: otherwise a table joined to would "
+                        "hold rows the query does not read");
                 }
             }
         }
@@ -21618,7 +21737,7 @@ struct Replica::Impl {
                     throw Error(ErrorCode::SqliteError,
                                 "diff patchset: table '" + table + "' has no primary key");
                 }
-                del = detail::prepare(db, ("DELETE FROM " + detail::quote_ident(table) +
+                del = detail::prepare(db, ("DELETE FROM " + detail::main_table(table) +
                                            " WHERE " + where).c_str());
             }
             sqlite3_reset(del.get());
@@ -21656,7 +21775,7 @@ struct Replica::Impl {
                     ++carried;
                 }
                 if (carried == row.new_values.size()) {
-                    auto ins = detail::prepare(db, ("INSERT INTO " + detail::quote_ident(row.table) +
+                    auto ins = detail::prepare(db, ("INSERT INTO " + detail::main_table(row.table) +
                                                     " (" + names + ") VALUES (" + marks + ")").c_str());
                     detail::bind_values(db, ins.get(), row.new_values);
                     detail::step_done(db, ins.get());
@@ -21744,7 +21863,7 @@ struct Replica::Impl {
             const auto* origin = owned ? origin_table(td.table) : nullptr;
             if (origin) only = " AND (" + owned->where.at(origin->table) + ")";
             std::string sel_sql = "SELECT " + columns.names + " FROM " +
-                detail::quote_ident(td.table) + " WHERE rowid = ?" + only;
+                detail::main_table(td.table) + " WHERE rowid = ?" + only;
             for (auto rid : td.rowids) {
                 // Query the row before deleting to collect change events.
                 auto sel_stmt = detail::prepare(db, sel_sql.c_str());
@@ -21771,7 +21890,7 @@ struct Replica::Impl {
                 sel_stmt = detail::StmtGuard{};
 
                 std::string del_sql =
-                    "DELETE FROM " + detail::quote_ident(td.table) +
+                    "DELETE FROM " + detail::main_table(td.table) +
                     " WHERE rowid = ?" + only;
                 auto del_stmt = detail::prepare(db, del_sql.c_str());
                 sqlite3_bind_int64(del_stmt.get(), 1, rid);
@@ -21920,7 +22039,7 @@ struct Replica::Impl {
             const bool proof = origin && detail::needs_proof(*origin);
             std::vector<Value> cleared;
             auto rows = detail::prepare(db, ("SELECT " + columns.names + " FROM " +
-                                             detail::quote_ident(table) + only).c_str());
+                                             detail::main_table(table) + only).c_str());
             while (detail::step_row(rows.get())) {
                 ChangeEvent ev;
                 ev.table = table;
@@ -21941,10 +22060,10 @@ struct Replica::Impl {
             }
             rows = detail::StmtGuard{};
             if (!proof) {
-                detail::exec(db, ("DELETE FROM " + detail::quote_ident(table) + only).c_str());
+                detail::exec(db, ("DELETE FROM " + detail::main_table(table) + only).c_str());
                 continue;
             }
-            auto drop = detail::prepare(db, ("DELETE FROM " + detail::quote_ident(table) +
+            auto drop = detail::prepare(db, ("DELETE FROM " + detail::main_table(table) +
                                              " WHERE rowid = ?").c_str());
             for (const auto& key : cleared) {
                 detail::bind_values(db, drop.get(), {key});
@@ -22403,13 +22522,15 @@ struct Replica::Impl {
                 drop_parts();
                 try {
                     out.messages.push_back(bucket_hashes_msg(step.vars));
-                } catch (const Error&) {
+                } catch (const Error& e) {
+                    if (e.code() != ErrorCode::ScopeRefused) throw;
                     // The replica has no scope to state: its queries are
-                    // refused under its schema as it is now, or state more
-                    // than a message carries. No round is sent, which the
-                    // master cannot tell from one that was lost, and the
-                    // step is finished before the caller is told: it sets
-                    // queries the schema takes and converges.
+                    // refused under its schema as it is now (or state more
+                    // than a message carries, the rule fits-one-message).
+                    // No round is sent, which the master cannot tell from
+                    // one that was lost, and the step is finished before
+                    // the caller is told: it sets queries the schema takes
+                    // and converges.
                     raise = std::current_exception();
                 }
                 break;

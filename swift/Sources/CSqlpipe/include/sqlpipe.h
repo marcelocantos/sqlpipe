@@ -1359,7 +1359,11 @@ Scope scope_of_query(sqlite3* db, const std::string& sql);
 /// ladder of rules (docs/scoped-replication.md, "The ladder"): one SELECT
 /// of plain columns from one stored table with a WHERE of comparisons
 /// with literals (rung 1), or from several, each with an INTEGER PRIMARY
-/// KEY, joined in a chain on those keys (rung 2). Any other query throws
+/// KEY, joined in a chain on those keys (rung 2). In a join, every
+/// comparison is on each table that is joined to by its key, or on a table
+/// that one joins to in turn ([narrowed-parents]): a table joined to is
+/// held by its own comparisons, so one made elsewhere would leave it
+/// holding rows the query does not read. Any other query throws
 /// ScopeRefused, with a message of the form
 ///
 ///     query scope refused [<rule>]: <construct>: <what the rule requires>
@@ -2126,6 +2130,10 @@ struct MasterViewConfig {
 ///   - A request the view refuses (ProtocolError for that round) changes
 ///     nothing: the replica goes on under the scope it was last granted,
 ///     or under none.
+///   - A diff round belongs to the view that took it. Row hashes for a
+///     round this view's replica did not open are refused (ProtocolError),
+///     and nothing one view's replica sends reads, replaces or ends
+///     another's round, whatever ids the replicas chose.
 ///   - A grant is of one schema. When the master's schema changes, the
 ///     grant ends: filter() passes no changeset and tells the replica to
 ///     converge (the master's own notice of the change, or ResyncNeeded),
@@ -2149,7 +2157,9 @@ public:
 
     /// This replica's share of what Master::flush() returned. Call it for
     /// every flush, in order: a scoped replica is sent a message for each
-    /// sequence number even when none of its rows changed. It is also
+    /// sequence number even when none of its rows changed. Under a scope,
+    /// what passes besides its own share are flush()'s notices (ResyncNeeded
+    /// and SchemaMismatch) and nothing else. It is also
     /// share_for_version for the version this view's replica runs at, as
     /// its messages through handle_message said.
     std::vector<OutMessage> filter(const std::vector<OutMessage>& flushed);

@@ -48,7 +48,9 @@ A table the scope does not list has no rows in scope. `nullopt` in place
 of a scope means everything.
 
 A scope is data, not SQL. The master checks every table and column name
-against its own schema, quotes them, and writes every value as a literal
+against its own schema, quotes them (reading each table as `main`'s, so a
+`TEMP` table of the same name is never read), and writes every value as a
+literal
 (a real in a form that does not depend on the process's locale). A name
 the database does not have is refused with a `ProtocolError` for that
 round.
@@ -96,6 +98,16 @@ It follows that:
 - **A row of a round that outlived its grant is not sent.** Row hashes
   that arrive for a round whose grant has ended are refused, and the
   replica converges again.
+- **A round belongs to the view that took it.** Row hashes are answered
+  only for a round the sender's own view opened (the `Master`'s own
+  `handle_message` counts as one more owner); for any other they are
+  refused with a `ProtocolError`, and that round is left as it was. What
+  one replica sends never reads, replaces or ends another's round,
+  whatever ids they chose (at protocol 7 every id is 0). A view has one
+  round: the one it takes ends the one before.
+- **Only notices pass unfiltered.** Under a scope, or before one,
+  `filter()` passes this view's share of each changeset and, of anything
+  else, only `flush()`'s notices (`ResyncNeeded`, `SchemaMismatch`).
 
 A view with no limit and no fixed scope, whose replica asks for no
 scope, is granted everything by its handshake or first round, and from
@@ -268,7 +280,11 @@ prepare whatever it is given; SQLite runs some `PRAGMA`s as it prepares
 them, so give it only queries.)
 
 The promise: **a replica that converges under `query_scope(q)` answers
-`q` exactly as the master does**, and holds nothing `q` does not read.
+`q` exactly as the master does**. It holds no column `q` does not read,
+and no row `q` does not read but one kind: in a join, a row of a
+joined-to table that passes every comparison and that nothing in the
+result joins to (a customer of the region asked for who has no orders;
+see "What rung 2 holds, exactly").
 
 A query whose shape is not accepted is **refused**, never widened. This
 is the difference from `scope_of_query`, which answers anything by
@@ -297,8 +313,8 @@ live flush, and after a second converge (which must send nothing).
 
 | Rung | Shape | What the scope is |
 |---|---|---|
-| 1 | One stored table with an `INTEGER PRIMARY KEY`. `SELECT` of plain columns (or `*`). `WHERE` is an `AND` of comparisons of a column with literals: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IS literal` (which is `=` for a literal that is not NULL), `IN (literals)`, `BETWEEN`, or an `OR` of equalities (`=`, `IN`) on one column. A literal is a number, a string, a blob or `NULL`, and a number may carry one sign (`-1`, `+2.5`). Optional `ORDER BY` over plain columns ending in the key. | The comparisons as terms; the columns the text reads (selected, compared, ordered by) |
-| 2 | Rung 1 over several such tables, inner-joined (`JOIN … ON`, `CROSS JOIN … ON`, which SQLite reads as the same join, or comma with `WHERE`). Each join is one equality of a column with **another table's key**; each key is joined to by one column of one table; the tables are connected and no table is reached from itself. No `ORDER BY`. | Each table's own terms; a table joined to a parent's key follows it, whether or not the parent is narrowed; the join columns are held so the replica can run the join |
+| 1 | One stored table with an `INTEGER PRIMARY KEY`. `SELECT` of plain columns (or `*`). `WHERE` is an `AND` of comparisons of a column with literals: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, `IS literal` (which is `=`), `IN (literals)`, `BETWEEN`, or an `OR` of equalities (`=` or `IS`, not `IN` or `IS NULL`) on one column. A literal is a finite number or a string, and a number may carry one sign (`-1`, `+2.5`): not a blob, `TRUE`, `FALSE` or `NULL` (a null test is `IS NULL`). Optional `ORDER BY` over plain columns ending in the key. | The comparisons as terms; the columns the text reads (selected, compared, ordered by) |
+| 2 | Rung 1 over several such tables, inner-joined (`JOIN … ON`, `CROSS JOIN … ON`, which SQLite reads as the same join, or comma with `WHERE`). Each join is one equality of a column with **another table's key**; each key is joined to by one column of one table; the tables are connected and no table is reached from itself. Every comparison is on each table that is joined to by its key, or on a table that one joins to in turn. No `ORDER BY`. | Each table's own terms; a table joined to a parent's key follows it, whether or not the parent is narrowed; the join columns are held so the replica can run the join |
 
 Rules, by name (the name is in the error):
 
@@ -312,6 +328,7 @@ Rules, by name (the name is in the error):
 | `literal-comparisons` | each `WHERE` conjunct compares one column with literals, with the column's own collation; no `OR` across columns, `NOT`, `LIKE`, function or subquery |
 | `keyed-tables` | each table has an `INTEGER PRIMARY KEY`: it is the row's identity in buckets and changesets, and what a join follows |
 | `key-joins` | each join is an inner join on one equality with another table's key, with one column joined to each key and no cycle; no outer, `USING` or `NATURAL` join, no cross product |
+| `narrowed-parents` | in a join, no table that is joined to is less narrowed than the table joining to it: each comparison is on every joined-to table or on one it joins to in turn |
 | `total-order` | an `ORDER BY` is over the plain columns of one table and ends in its key, so the order does not depend on rows left out; none over a join |
 | `no-limit` | no `LIMIT` or `OFFSET` |
 | `replicated-tables` | (on a replica) every table read is one the replica replicates |
@@ -344,15 +361,33 @@ follow reads one column, so a parent's key is joined to by one column
 (`b.aid = a.id AND b.other = a.id` is refused, not read as two parents);
 follows do not form cycles, so neither may the joins.
 
+**A parent is narrowed from above only.** A follow runs from a child to
+its parent's key and not back, so a parent holds the rows that pass its
+own comparisons and its own parents' and no other test. A comparison
+anywhere else in the join would narrow what the query reads of that
+parent without narrowing what the replica is sent: under
+`documents d JOIN shares s ON s.doc_id = d.id WHERE s.user = 'bob'`,
+every document's title. Such a join is refused (`narrowed-parents`)
+rather than taken wide. So:
+
+- in a chain (`items` → `orders` → `customers`), comparisons go on the
+  table at the top, here `customers`, and narrow everything below it;
+- where one table joins to two others (`items` to `orders` and to
+  `products`), the join takes no comparison at all;
+- where a key is set equal to a key, either table can be the parent, and
+  the one with the comparisons is.
+
 With that, the table no other table joins to (the one at the bottom of
 the joins) holds exactly the rows the query reads of it. A parent holds
 the rows the query would read of it *with the tables that join to it
-left out*: its own comparisons and its own parents, but not "has a child
-in the result". That over-hold is deliberate, since a follow runs from
-child to parent's key and not back: `orders o JOIN customers c ON
-o.customer_id = c.id WHERE c.region = 'EU'` holds every EU customer (the
-columns the query reads of them), with or without orders. No child
-outside the join is held.
+left out*, so also a parent that nothing in the result joins to:
+`orders o JOIN customers c ON o.customer_id = c.id WHERE c.region = 'EU'`
+holds every EU customer (the columns the query reads of them), with or
+without orders. No child outside the join is held. Taking a comparison
+lower down, or leaving a childless parent out, needs a follow that runs
+upwards, which a `Scope` does not have yet; where either matters, give
+the parent its own comparison (a tenant or owner column) or use a
+replica per table.
 
 ### Several queries
 
@@ -436,8 +471,9 @@ and its scope. The master, through the replica's `MasterView`:
    are not.
 
 The scope compiled in step 1 is kept with the round, so the diff answers
-the scope the round was started with even if the replica has asked for
-another since. A `DiffReadyMsg` from a scoped round carries a flag that
+the scope the round was started with. The round is the view's own: no
+other connection's row hashes are answered by it, and the next round the
+view takes replaces it. A `DiffReadyMsg` from a scoped round carries a flag that
 tells the replica to skip its foreign-key check: a replica that holds
 part of the database can hold a row whose parent it was not sent.
 
@@ -609,10 +645,6 @@ that names no columns is written as it was before projection existed.
 - With `ws.Server.View` unset, or a `Master` served with no
   `MasterView`, a replica's scope is ignored and it is sent everything:
   a boundary needs a view.
-- A scope's predicates name tables without a database (`"t"`, not
-  `main."t"`). A `TEMP` table of the same name on the master's
-  connection would be read in its place. A query scope refuses such a
-  name; a scope given as data does not check.
 - Column projection and query scopes are not in the Swift or TypeScript
   wrappers yet.
 - The session machines are unchanged, so the model in `formal/Sync.tla`
