@@ -5,7 +5,7 @@ go 1.25.7
 toolchain go1.27.5
 
 require (
-	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.50.0
+	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.51.0
 	github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws v0.0.0
 )
 

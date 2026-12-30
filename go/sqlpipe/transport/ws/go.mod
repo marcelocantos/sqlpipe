@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.50.0
+	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.51.0
 )
 
 require github.com/pierrec/lz4/v4 v4.1.25 // indirect
