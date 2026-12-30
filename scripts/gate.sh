@@ -156,8 +156,17 @@ echo "✓ Go vulnerability scan"
 
 if need swift swift; then
     echo "→ swift test"
-    swift test
-    ./scripts/check-swift-package.sh
+    # SwiftPM wraps its manifest builds in sandbox-exec, which macOS refuses
+    # inside another sandbox (an agent's guarded shell). The outer one still
+    # applies then, so drop only SwiftPM's own.
+    swiftpm_flags=""
+    if [ "$(uname -s)" = Darwin ] &&
+        ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
+        swiftpm_flags=--disable-sandbox
+    fi
+    # shellcheck disable=SC2086 # empty or one flag
+    swift test $swiftpm_flags
+    SWIFTPM_FLAGS="$swiftpm_flags" ./scripts/check-swift-package.sh
     echo "✓ swift test"
     ran swift
 fi

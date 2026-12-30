@@ -50,4 +50,6 @@ cat >"$work/app/Sources/App/main.swift" <<'SWIFT'
 import Sqlpipe
 print("Sqlpipe resolved and linked")
 SWIFT
-(cd "$work/app" && swift build 2>&1 | tail -5 && swift run --skip-build App)
+# SWIFTPM_FLAGS: see the swift stage of gate.sh.
+# shellcheck disable=SC2086 # empty or one flag
+(cd "$work/app" && swift build ${SWIFTPM_FLAGS:-} 2>&1 | tail -5 && swift run ${SWIFTPM_FLAGS:-} --skip-build App)
