@@ -154,16 +154,14 @@ echo "→ Go vulnerability scan"
 (cd go/sqlpipe/transport/ws && GOWORK=off govulncheck ./...)
 echo "✓ Go vulnerability scan"
 
+# Recorded in the attestation: "off" only when this shell is already sandboxed.
+swift_sandbox=skipped
 if need swift swift; then
     echo "→ swift test"
-    # SwiftPM wraps its manifest builds in sandbox-exec, which macOS refuses
-    # inside another sandbox (an agent's guarded shell). The outer one still
-    # applies then, so drop only SwiftPM's own.
+    python3 scripts/tests/test_swiftpm_sandbox.py
+    swift_sandbox=$(/bin/bash scripts/swiftpm-sandbox.sh)
     swiftpm_flags=""
-    if [ "$(uname -s)" = Darwin ] &&
-        ! /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then
-        swiftpm_flags=--disable-sandbox
-    fi
+    if [ "$swift_sandbox" = off ]; then swiftpm_flags=--disable-sandbox; fi
     # shellcheck disable=SC2086 # empty or one flag
     swift test $swiftpm_flags
     SWIFTPM_FLAGS="$swiftpm_flags" ./scripts/check-swift-package.sh
@@ -209,12 +207,12 @@ if [ -n "$gate_dirty" ]; then
     dirty_count=$(printf '%s\n' "$gate_dirty" | wc -l | tr -d ' ')
 fi
 # Fields: tree, dirty count, time, suites that ran, suites skipped by name,
-# and how much TLC work was run and how much reused (no spaces: the hook
+# whether SwiftPM ran in its own sandbox, and how much TLC work was run and how much reused (no spaces: the hook
 # reads the first three fields and ignores the rest). Reused means a result
 # recorded earlier for byte-identical inputs: forced=1 means none was.
 attest_reuse() { printf '%s' "$1" | sed 's/^rule=[a-z]* //; s/ elapsed=.*//; s/ /,/g'; }
-printf '%s %s %s ran=%s skipped=%s tlc=%s traces=%s\n' "$gate_tree" "$dirty_count" \
+printf '%s %s %s ran=%s skipped=%s swift_sandbox=%s tlc=%s traces=%s\n' "$gate_tree" "$dirty_count" \
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$suites_ran" "${suites_skipped:-none}" \
-    "$(attest_reuse "$tlc_reuse")" "$(attest_reuse "$traces_reuse")" > "$record"
-echo "gate: ran $suites_ran; skipped ${suites_skipped:-none}"
+    "$swift_sandbox" "$(attest_reuse "$tlc_reuse")" "$(attest_reuse "$traces_reuse")" > "$record"
+echo "gate: ran $suites_ran; skipped ${suites_skipped:-none}; swift_sandbox=$swift_sandbox"
 mv "$record" "$attestation"

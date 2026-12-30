@@ -701,7 +701,9 @@ follow: it holds the changeset, starts a round (the `BucketHashesMsg` is in
 ### Go wrapper (`go/sqlpipe`)
 
 ```
-go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v0.46.0
+go get github.com/marcelocantos/sqlpipe/go/sqlpipe
+# only if you use the WebSocket transport (its own module):
+go get github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws
 ```
 
 Self-contained CGo module (vendored SQLite with session/preupdate + FTS5).
@@ -782,7 +784,8 @@ SELECT * FROM visit WHERE at >= datetime(sqlpipe_now('1 day'), '-7 days');
   the function inside the view or CTE; and for Unix ms use a generated
   column, `due_s AS (due_ms / 1000)`, then `datetime(due_s, 'unixepoch')`.
 - Not available on the Postgres engine.
-Use `go/sqlpipe/vX.Y.0` path-prefixed tags (created alongside root tags).
+The Go modules are versioned by path-prefixed tags, `go/sqlpipe/vX.Y.0` and
+`go/sqlpipe/transport/ws/vX.Y.0`, created alongside the root tag.
 Go, Swift and Wasm/TS share a HandleResult encoder with delivery bytes;
 Wasm has no prediction API (reduced surface). Swift `TruthReplica` wraps
 the C-API prediction symbols. The owner gate runs `swift test`.

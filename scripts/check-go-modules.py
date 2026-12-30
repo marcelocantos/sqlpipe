@@ -15,6 +15,7 @@ core that ws's go.mod names, not the one beside it in this repository.
     python3 scripts/check-go-modules.py [--root DIR]
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -40,11 +41,18 @@ def read(path):
     return path.read_text() if path.is_file() else ""
 
 
+def parsed(gomod):
+    """gomod as Go reads it: a replace or exclude line, or a comment, is not
+    a requirement."""
+    return json.loads(go(gomod.parent, "mod", "edit", "-json", gomod.name))
+
+
 def required(gomod, module):
     """The version gomod requires of module, or None."""
-    match = re.search(rf"^(?:require)?\s*{re.escape(module)} (v\S+)",
-                      read(gomod), re.M)
-    return match.group(1) if match else None
+    for entry in parsed(gomod).get("Require") or []:
+        if entry["Path"] == module:
+            return entry["Version"]
+    return None
 
 
 def consumer(root, tmp, name, imports, modules):
@@ -52,7 +60,8 @@ def consumer(root, tmp, name, imports, modules):
     module list that name its dependencies."""
     where = Path(tmp) / name
     where.mkdir()
-    lines = [f"module example.invalid/{name}", "", "go 1.25.7", ""]
+    go_version = parsed(root / "go/sqlpipe/go.mod")["Go"]
+    lines = [f"module example.invalid/{name}", "", f"go {go_version}", ""]
     for module, rel in modules:
         lines += [f"require {module} v0.0.0",
                   f"replace {module} => {root / rel}"]
@@ -94,8 +103,8 @@ def main():
                                 "the check is not measuring anything")
 
     if split:
-        version = "v" + re.search(r'\bVersion\s*=\s*"([^"]+)"',
-                                  read(core_dir / "types.go")).group(1)
+        version = "v" + re.search(r'^\s*Version\s*=\s*"([^"]+)"',
+                                  read(core_dir / "types.go"), re.M).group(1)
         for gomod in (ws_dir / "go.mod", root / "tools/blobbench/go.mod"):
             got = required(gomod, CORE)
             if got != version:

@@ -35,10 +35,11 @@ class TagGoModules(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True,
                               text=True, capture_output=True).stdout
 
-    def commit(self, version="1.2.0", requires="v1.2.0"):
+    def commit(self, version="1.2.0", requires="v1.2.0", gomod=None):
         ws = self.work / "go/sqlpipe/transport/ws"
         ws.mkdir(parents=True, exist_ok=True)
-        (ws / "go.mod").write_text(f"require (\n\t{CORE} {requires}\n)\n")
+        (ws / "go.mod").write_text(
+            gomod or f"require (\n\t{CORE} {requires}\n)\n")
         (ws.parents[1] / "types.go").write_text(f'\tVersion      = "{version}"\n')
         self.git(self.work, "add", "-A")
         self.git(self.work, "commit", "--quiet", "--allow-empty", "-m", "c")
@@ -99,6 +100,43 @@ class TagGoModules(unittest.TestCase):
         self.git(self.work, "push", "--quiet", "origin",
                  f"{other}:refs/tags/{TAGS[0]}")
         self.assert_refused("not on v1.2.0")
+
+    def local_module_tags(self):
+        return self.git(self.work, "tag", "--list", "go/*").split()
+
+    def test_completes_a_release_with_one_annotated_tag_already_there(self):
+        released = self.commit()
+        self.release()
+        self.git(self.work, "tag", "-a", "-m", "n", TAGS[1], released)
+        self.git(self.work, "push", "--quiet", "origin", TAGS[1])
+        self.git(self.work, "tag", "-d", TAGS[1])
+        annotated = self.remote_tags()[f"refs/tags/{TAGS[1]}"]
+        for _ in range(2):
+            done = self.run_script()
+            self.assertEqual(done.returncode, 0, done.stderr)
+        tags = self.remote_tags()
+        self.assertEqual(tags[f"refs/tags/{TAGS[1]}"], annotated)
+        self.assertEqual(tags[f"refs/tags/{TAGS[0]}"], released)
+
+    def test_a_refused_push_leaves_no_local_tags(self):
+        self.commit()
+        self.release()
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assert_refused("push")
+        self.assertEqual(self.local_module_tags(), [])
+
+    def test_only_a_require_line_counts_as_the_requirement(self):
+        stale = f"require {CORE} v1.1.0\n"
+        for decoy in (f"// {CORE} v1.2.0\n",
+                      f"replace (\n\t{CORE} v1.2.0 => ../..\n)\n",
+                      f"exclude (\n\t{CORE} v1.2.0\n)\n"):
+            with self.subTest(decoy=decoy):
+                self.setUp()
+                self.commit(gomod=stale + decoy)
+                self.release()
+                self.assert_refused("does not require the core at v1.2.0")
 
 
 if __name__ == "__main__":

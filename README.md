@@ -143,7 +143,7 @@ drops a duplicate changeset, as a SQLite one does.
 | Language | Location | Install | Surface vs C++ |
 |---|---|---|---|
 | C++ | `dist/sqlpipe.h` + `dist/sqlpipe.cpp` | Copy two files (includes sqlpipe + sqlift + sqldeep) | Full API, including Relay and prediction |
-| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction and scoped replication present; WebSocket transport in `transport/ws` |
+| Go | `go/sqlpipe/` | `go get github.com/marcelocantos/sqlpipe/go/sqlpipe` | C-API + a Go wire codec; prediction and scoped replication present; WebSocket transport in the separate module `transport/ws` |
 | Swift | `Package.swift`, sources in `swift/` | SPM dependency on this repository (`Sqlpipe`, `CSqlpipe`) | `SyncPeer`; prediction, `converge()` and scopes via `TruthReplica`; `Master` and `MasterView`; `make gate` runs `swift test` |
 | TypeScript/Wasm | `web/` | `npm install @marcelocantos/sqlpipe` (built by `cv wasm` then `npx tsc` in `web/`) | **Reduced:** no prediction API; scoped replication present; HandleResult shares the native delivery-byte framing |
 

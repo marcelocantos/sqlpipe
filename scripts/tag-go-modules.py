@@ -8,14 +8,18 @@ A nested Go module is found by a tag prefixed with its directory, so a release
 needs one per module, all on the release commit. The list is fixed here: the
 other go.mod files in this repository (tools, vendor) are never tagged.
 
-The tags are pushed with `git push --atomic`, so the remote takes both or
-neither. Running it again is harmless; a tag already on another commit, or a
+The tags the remote lacks are pushed with `git push --atomic`, so it takes
+all of them or none. Local tags are made only after that push succeeds.
+Running it again is harmless; a tag already on another commit, or a
 release commit whose versions disagree, stops it before anything is created.
 """
 import argparse
+import json
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 CORE_DIR = "go/sqlpipe"
 WS_DIR = CORE_DIR + "/transport/ws"
@@ -42,6 +46,22 @@ def remote_commit(remote, tag):
     return refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
 
 
+def required(gomod, module):
+    """The version this go.mod text requires of module, or None. Go parses
+    it: a replace or exclude line, or a comment, is not a requirement."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "go.mod"
+        path.write_text(gomod)
+        done = subprocess.run(["go", "mod", "edit", "-json", str(path)],
+                              cwd=tmp, text=True, capture_output=True)
+    if done.returncode != 0:
+        sys.exit(f"go mod edit -json failed:\n{done.stderr.strip()}")
+    for entry in json.loads(done.stdout).get("Require") or []:
+        if entry["Path"] == module:
+            return entry["Version"]
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("version", help="X.Y.Z, without the leading v")
@@ -58,23 +78,32 @@ def main():
         git("fetch", "--quiet", args.remote, f"refs/tags/{version}")
 
     types = git("show", f"{released}:{CORE_DIR}/types.go").stdout
-    if not re.search(rf'\bVersion\s*=\s*"{re.escape(args.version)}"', types):
+    if not re.search(rf'^\s*Version\s*=\s*"{re.escape(args.version)}"', types, re.M):
         sys.exit(f"{version}: {CORE_DIR}/types.go does not say {args.version}")
     gomod = git("show", f"{released}:{WS_DIR}/go.mod").stdout
-    want = rf"github\.com/marcelocantos/sqlpipe/{CORE_DIR} {re.escape(version)}(?!\S)"
-    if not re.search(want, gomod):
+    core = f"github.com/marcelocantos/sqlpipe/{CORE_DIR}"
+    if required(gomod, core) != version:
         sys.exit(f"{version}: {WS_DIR}/go.mod does not require the core at {version}")
 
     tags = [f"{directory}/{version}" for directory in MODULE_DIRS]
+    missing = []  # on the remote
     for tag in tags:
-        for where, got in (("here", commit_of(f"refs/tags/{tag}")),
-                           (f"on {args.remote}", remote_commit(args.remote, tag))):
+        here = commit_of(f"refs/tags/{tag}")
+        there = remote_commit(args.remote, tag)
+        for where, got in (("here", here), (f"on {args.remote}", there)):
             if got not in (None, released):
                 sys.exit(f"{tag} {where} is on {got}, not on {version} ({released})")
-    for tag in tags:
-        if commit_of(f"refs/tags/{tag}") is None:
-            git("tag", tag, released)
-    git("push", "--atomic", args.remote, *(f"refs/tags/{tag}" for tag in tags))
+        if there is None:
+            missing.append((tag, here))
+    if missing:  # A push with no refspec would push the current branch.
+        # A tag already here goes as it is; otherwise the commit is pushed
+        # under the tag's name, so a refused push leaves nothing behind.
+        git("push", "--atomic", args.remote,
+            *(f"{f'refs/tags/{tag}' if here else released}:refs/tags/{tag}"
+              for tag, here in missing))
+        for tag, here in missing:
+            if here is None:
+                git("tag", tag, released)
     print(f"✓ {args.remote} has {', '.join(tags)} on {released[:12]}")
 
 

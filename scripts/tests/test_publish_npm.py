@@ -231,8 +231,8 @@ class Sandbox(unittest.TestCase):
 
 class ReleaseTag(Sandbox):
     def test_release_commit_with_go_module_tag_publishes(self):
-        # Review 2, finding 1: every release commit carries v<X> and
-        # go/sqlpipe/v<X>; an annotated tag may sit there too.
+        # Review 2, finding 1: every release commit carries v<X> and the Go
+        # module tags (go/sqlpipe/v<X> among them); an annotated tag may too.
         self.release()
         git(self.origin, "tag", "-a", "-m", "note", "a-note")
         self.assert_published_from_origin(self.publish())

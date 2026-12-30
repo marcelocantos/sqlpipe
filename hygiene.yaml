@@ -164,7 +164,7 @@ items:
 
   - id: security.go-sum
     dim: security
-    desc: go/sqlpipe/go.sum committed — pinned Go module graph
+    desc: go/sqlpipe/go.sum committed — pinned core module graph (ws has its own check)
     state: present
     cadence: per-release
     enforce: warning
@@ -363,7 +363,7 @@ items:
     tier: 3
     reason: >-
       Library is two source files plus language wrappers; releases are git
-      tags (and go/sqlpipe/v* module tags), not CI-built binaries.
+      tags (and the two Go module tags under go/sqlpipe/), not CI-built binaries.
     evidence: {absent: {ci_job: release.yml#build}}
 
   - id: release.changelog

@@ -50,6 +50,9 @@ cat >"$work/app/Sources/App/main.swift" <<'SWIFT'
 import Sqlpipe
 print("Sqlpipe resolved and linked")
 SWIFT
-# SWIFTPM_FLAGS: see the swift stage of gate.sh.
+# SWIFTPM_FLAGS: see the swift stage of gate.sh. Never applied silently.
+if [ -n "${SWIFTPM_FLAGS:-}" ]; then
+    echo "! package check: swift runs with $SWIFTPM_FLAGS"
+fi
 # shellcheck disable=SC2086 # empty or one flag
 (cd "$work/app" && swift build ${SWIFTPM_FLAGS:-} 2>&1 | tail -5 && swift run ${SWIFTPM_FLAGS:-} --skip-build App)
