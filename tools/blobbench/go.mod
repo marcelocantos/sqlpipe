@@ -4,7 +4,10 @@ go 1.25.7
 
 toolchain go1.27.5
 
-require github.com/marcelocantos/sqlpipe/go/sqlpipe v0.0.0
+require (
+	github.com/marcelocantos/sqlpipe/go/sqlpipe v0.50.0
+	github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws v0.0.0
+)
 
 require (
 	github.com/coder/websocket v1.8.15 // indirect
@@ -12,3 +15,5 @@ require (
 )
 
 replace github.com/marcelocantos/sqlpipe/go/sqlpipe => ../../go/sqlpipe
+
+replace github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws => ../../go/sqlpipe/transport/ws

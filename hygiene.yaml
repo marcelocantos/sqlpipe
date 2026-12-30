@@ -297,6 +297,15 @@ items:
     tier: 2
     evidence: {file: {path: go/sqlpipe/go.sum, matches: 'pierrec/lz4'}}
 
+  - id: deps.go-sum-ws
+    dim: deps
+    desc: go/sqlpipe/transport/ws/go.sum pins the WebSocket transport's module graph
+    state: present
+    cadence: once-must-hold
+    enforce: warning
+    tier: 2
+    evidence: {file: {path: go/sqlpipe/transport/ws/go.sum, matches: 'coder/websocket'}}
+
   - id: deps.notices
     dim: deps
     desc: NOTICE attributes bundled third-party code

@@ -881,7 +881,7 @@ not a second stability contract:
 
 | Surface | vs C++ HEAD |
 |---|---|
-| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`) is new and **Fluid**. The blob store is present, with `BlobMasterConfig` and `BlobReplicaConfig`. |
+| Go (`go/sqlpipe`) | C-API encodes HandleResult as `[u32 count][[serialized msg][u8 delivery]]…`. Go also has its own `Serialize`/`Deserialize`. Prediction is present. `transport/ws` (`Conn`, `Server`, `Client`), a separate Go module since the release after v0.50.0, is new and **Fluid**. The blob store is present, with `BlobMasterConfig` and `BlobReplicaConfig`. |
 | Swift (`Package.swift`, `swift/`) | SPM `CSqlpipe` + `Sqlpipe`. Prediction and `converge()` via `TruthReplica`; both take a `SchemaPolicy`, and `TruthReplica` a protocol version. The owner gate runs `swift test`, including independent logs and live replication. The blob store is present; `Master` takes no configuration, so it has no `max_flush_bytes`, and `TruthReplica` takes a `bucketSize`. |
 | Wasm/TS (`web/`) | `Replica.converge()` is present. **Reduced surface:** no prediction API (`begin_prediction` / `queue_while_predicting` are absent from `sqlpipe_wapi.cpp`). HandleResult uses the shared C-API encoding `[u32 count][[serialized msg][u8 delivery]]…`. Rebuild the Wasm module and TS wrapper together: older modules omit delivery bytes. The blob store is present; `MasterConfig` has no `max_flush_bytes` or `diff_chunk_bytes`. |
 | Relay | C++ only; no C ABI. |

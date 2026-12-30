@@ -123,12 +123,26 @@ echo "→ fault suite"
 ./build/sqlpipe_tests --test-case='*fault-suite*'
 echo "✓ fault suite"
 
+echo "→ Go modules: only users of transport/ws depend on coder/websocket"
+python3 scripts/check-go-modules.py
+python3 scripts/tests/test_tag_go_modules.py
+echo "✓ Go modules"
+
 echo "→ go test"
 (
     cd go/sqlpipe
     GOWORK=off go test -count=1 ./...
     echo "→ go test -race"
     GOWORK=off go test -race -count=1 ./...
+    echo "→ transport/ws module: vet, test, race"
+    (
+        cd transport/ws
+        GOWORK=off go vet ./...
+        GOWORK=off go test -count=1 ./...
+        GOWORK=off go test -race -count=1 ./...
+    )
+    echo "→ blobbench builds against both modules"
+    (cd ../../tools/blobbench && GOWORK=off go build -o /dev/null .)
     echo "→ Go Postgres binding (live)"
     SQLPIPE_TEST_POSTGRES=1 GOWORK=off go test -tags postgres -count=1 ./...
 )
@@ -137,6 +151,7 @@ ran go
 
 echo "→ Go vulnerability scan"
 (cd go/sqlpipe && GOWORK=off govulncheck ./...)
+(cd go/sqlpipe/transport/ws && GOWORK=off govulncheck ./...)
 echo "✓ Go vulnerability scan"
 
 if need swift swift; then

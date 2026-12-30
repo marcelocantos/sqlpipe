@@ -109,5 +109,6 @@ docker run --rm --platform "$PLATFORM" \
         cd /work
         cv test
         (cd go/sqlpipe && GOWORK=off go test -count=1 ./...)
+        (cd go/sqlpipe/transport/ws && GOWORK=off go test -count=1 ./...)
     '
 echo "✓ gate-linux"

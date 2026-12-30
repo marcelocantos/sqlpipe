@@ -3,7 +3,7 @@
 # is an optional extra OS check.
 # `bullseye` is the standing-invariants hook for bullseye_convergence.
 
-.PHONY: gate gate-full gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm publish-npm-preflight
+.PHONY: gate gate-full gate-linux gate-windows bullseye cv-test go-test check-dirty security publish-npm publish-npm-preflight tag-go-modules
 
 gate:
 	/bin/bash ./scripts/with-postgres.sh /bin/bash ./scripts/gate.sh
@@ -25,8 +25,10 @@ cv-test:
 	  (echo "✗ cv test failed"; cv test; exit 1)
 
 go-test:
-	@cd $(CURDIR)/go/sqlpipe && go test ./... >/dev/null 2>&1 && echo "✓ go test" || \
-	  (echo "✗ go test failed"; cd $(CURDIR)/go/sqlpipe && go test ./...; exit 1)
+	@for m in go/sqlpipe go/sqlpipe/transport/ws; do \
+	  (cd $(CURDIR)/$$m && GOWORK=off go test ./... >/dev/null 2>&1) && echo "✓ go test $$m" || \
+	  { echo "✗ go test $$m failed"; cd $(CURDIR)/$$m && GOWORK=off go test ./...; exit 1; }; \
+	done
 
 check-dirty:
 	@dirty=$$(git status --porcelain | grep -vE 'bullseye\.yaml$$' || true); \
@@ -49,6 +51,7 @@ check-dirty:
 
 security:
 	cd go/sqlpipe && GOWORK=off govulncheck ./...
+	cd go/sqlpipe/transport/ws && GOWORK=off govulncheck ./...
 	cd web && npm audit --audit-level=high
 
 # A release runs publish-npm-preflight before the GitHub release is
@@ -71,6 +74,14 @@ endif
 publish-npm-preflight:
 ifeq ($(origin VERSION),command line)
 	python3 -I scripts/publish-npm.py --preflight "$$VERSION"
+else
+	$(npm_usage)
+endif
+
+# Run after the release tag exists: tags the Go modules on its commit.
+tag-go-modules:
+ifeq ($(origin VERSION),command line)
+	python3 -I scripts/tag-go-modules.py "$$VERSION"
 else
 	$(npm_usage)
 endif

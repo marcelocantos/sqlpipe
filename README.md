@@ -266,7 +266,9 @@ handshake and live insert/update/delete, checks convergence, and runs in the own
 
 `go get github.com/marcelocantos/sqlpipe/go/sqlpipe`. The module carries
 its own SQLite, so there is nothing else to install. `transport/ws` is a
-WebSocket transport: a `Server` that serves one master to any number of
+WebSocket transport in a module of its own
+(`go get github.com/marcelocantos/sqlpipe/go/sqlpipe/transport/ws`), so only
+programs that use it depend on `github.com/coder/websocket`: a `Server` that serves one master to any number of
 replicas, and a `Client` that redials with backoff and converges on every
 connect.
 

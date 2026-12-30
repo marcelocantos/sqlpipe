@@ -40,7 +40,13 @@ cd go/sqlpipe
 GOWORK=off go test ./...
 ```
 
-Self-contained CGo module: vendored SQLite with session/preupdate flags.
+Two modules: `go/sqlpipe`, the core, and `go/sqlpipe/transport/ws`, which
+requires it and `github.com/coder/websocket`. In the repository a `replace`
+builds ws against the core beside it; consumers get the version its `go.mod`
+requires. `./...` does not cross into a nested module, so run tests and
+`govulncheck` in both (`make go-test`, `make security`).
+
+The core is a self-contained CGo module: vendored SQLite with session/preupdate flags.
 `go.mod` names a `toolchain`, so the gate's tests and `govulncheck` run
 on that Go release whatever the machine has installed. When the scan
 reports a standard-library advisory fixed in a later release, raise that
@@ -58,8 +64,8 @@ call into it under its own lock (`Server.Flush`, not `Master.Flush`;
 `Server.Close` before `Master.Close`), and `ws.Client` keeps a Replica
 connected, redialling with backoff and converging on every connect.
 `ws.Server.View` gives each connection its own `MasterView` (scoped
-replication). Its tests run over a real socket. It adds the module's second dependency,
-`github.com/coder/websocket`.
+replication). Its tests run over a real socket. It imports the core's
+`internal/reprobe`, so that package's API may only grow.
 
 For TLC reuse see [the test guide](agent-tests.md).
 
@@ -85,19 +91,26 @@ peer log contexts and a native peer handshake followed by live insertion.
 When bumping the version, update all of these:
 
 1. `dist/sqlpipe.h` — `SQLPIPE_VERSION` + `_MAJOR`/`_MINOR`/`_PATCH`
-2. `go/sqlpipe/types.go` — `Version` + `VersionMajor`/`VersionMinor`/`VersionPatch`
+2. `go/sqlpipe/types.go` — `Version` + `VersionMajor`/`VersionMinor`/`VersionPatch`,
+   and the core version `go/sqlpipe/transport/ws/go.mod` and
+   `tools/blobbench/go.mod` require (the gate fails if they differ):
+   `go mod edit -require=github.com/marcelocantos/sqlpipe/go/sqlpipe@v<VERSION>`
+   in each of those two directories
 3. `web/package.json` — `"version"`
 4. `STABILITY.md` — snapshot line + version macro table
 
-After tagging the release, also create the Go module subdirectory tag:
+After the release tag `v<VERSION>` exists, tag the Go modules:
 
 ```sh
-git tag go/sqlpipe/v<VERSION> v<VERSION>
-git push origin go/sqlpipe/v<VERSION>
+make tag-go-modules VERSION=<VERSION>
 ```
 
-Required for `go get github.com/marcelocantos/sqlpipe/go/sqlpipe@v<VERSION>`
-(subdirectory modules need path-prefixed tags).
+There are two published modules, so two path-prefixed tags,
+`go/sqlpipe/v<VERSION>` and `go/sqlpipe/transport/ws/v<VERSION>`; `go get`
+finds neither without its tag. The target puts both on the release commit and
+pushes them atomically. Use it instead of tagging by hand, including where the
+`/release` skill's step 7 says to tag each Go module; the `go.mod` files under
+`tools/` and `vendor/` are not published and get no tag.
 
 The npm package is part of the release, in two steps. A failure in
 either fails the release:
